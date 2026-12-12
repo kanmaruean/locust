@@ -1,0 +1,33 @@
+{
+  "version": "0.1",
+  "name": "space_frame_basket_cad",
+  "description": "Exact NURBS B-Rep double-layer space-truss basket (200 cylindrical NURBS struts + 61 spherical NURBS node hubs) exportable as a compact ISO 10303-21 STEP file.",
+  "nodes": [
+    {
+      "id": "frame",
+      "op": "space_truss_dish",
+      "inputs": {
+        "bays_x": 5,
+        "bays_y": 5,
+        "top_size_x": 12.0,
+        "top_size_y": 12.0,
+        "bottom_size_x": 8.0,
+        "bottom_size_y": 8.0,
+        "height": 3.3,
+        "floor_z": 0.65
+      }
+    },
+    {
+      "id": "truss_breps",
+      "op": "brep_pipe",
+      "inputs": {
+        "radius": 0.11,
+        "node_radius": 0.16
+      }
+    }
+  ],
+  "wires": [
+    { "from": "frame.all_struts", "to": "truss_breps.curves" }
+  ],
+  "outputs": ["truss_breps.breps"]
+}

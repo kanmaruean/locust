@@ -1,0 +1,69 @@
+{
+  "version": "0.1",
+  "name": "twisted_tower",
+  "description": "Classic Grasshopper twisted and undulating parametric tower built from lofted floor polygons.",
+  "nodes": [
+    {
+      "id": "floor_z",
+      "op": "series",
+      "inputs": { "start": 0.0, "step": 3.5, "count": 25 }
+    },
+    {
+      "id": "twist_angles",
+      "op": "series",
+      "inputs": { "start": 0.0, "step": 5.0, "count": 25 }
+    },
+    {
+      "id": "wave_phase",
+      "op": "range",
+      "inputs": { "start": 0.0, "end": 6.283185307, "steps": 24 }
+    },
+    {
+      "id": "wave_sin",
+      "op": "math_sin"
+    },
+    {
+      "id": "scale_factors",
+      "op": "remap",
+      "inputs": { "target_min": 0.7, "target_max": 1.15 }
+    },
+    {
+      "id": "floor_centers",
+      "op": "point",
+      "inputs": { "x": 0.0, "y": 0.0 }
+    },
+    {
+      "id": "base_floors",
+      "op": "polygon",
+      "inputs": { "radius": 10.0, "sides": 8 }
+    },
+    {
+      "id": "scaled_floors",
+      "op": "scale_curve"
+    },
+    {
+      "id": "twisted_floors",
+      "op": "rotate_curve",
+      "inputs": { "axis": [0.0, 0.0, 1.0] }
+    },
+    {
+      "id": "tower_mesh",
+      "op": "loft",
+      "inputs": { "cap": true }
+    }
+  ],
+  "wires": [
+    { "from": "floor_z.values", "to": "floor_centers.z" },
+    { "from": "floor_centers.point", "to": "base_floors.center" },
+    { "from": "wave_phase.values", "to": "wave_sin.radians" },
+    { "from": "wave_sin.result", "to": "scale_factors.values" },
+    { "from": "base_floors.curve", "to": "scaled_floors.curve" },
+    { "from": "floor_centers.point", "to": "scaled_floors.origin" },
+    { "from": "scale_factors.values", "to": "scaled_floors.factor" },
+    { "from": "scaled_floors.curve", "to": "twisted_floors.curve" },
+    { "from": "floor_centers.point", "to": "twisted_floors.origin" },
+    { "from": "twist_angles.values", "to": "twisted_floors.angle_deg" },
+    { "from": "twisted_floors.curve", "to": "tower_mesh.curves" }
+  ],
+  "outputs": ["tower_mesh.mesh"]
+}

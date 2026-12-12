@@ -1,0 +1,38 @@
+# AGENTS.md
+
+Guidance for AI coding agents working on or using this repository.
+
+## Project Summary
+
+Pure-Rust, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server (`algo-core`, `algo-graph`, `algo-cli`).
+Generates parametric meshes and exact NURBS B-Rep CAD solids from declarative JSON DAGs, renders headless PNG previews for multimodal verification, and exports **STEP (`.step`/`.stp`)**, **GLB (`.glb`)**, **STL (`.stl`)**, and **OBJ (`.obj`)**.
+
+- **For AI agents *designing 3D models* with this tool**: read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or run `locust catalog --json`).
+- **For AI agents *developing* this codebase**: follow the layout and conventions below.
+
+## Workspace Layout
+
+- `crates/algo-core`: Pure geometry & data structures (no CLI/graph concerns).
+  - `tree.rs`: Grasshopper-style `DataTree<T>`, `DataPath`, `flatten`, `graft`, branch & longest-list matching.
+  - `geometry.rs`: Double-precision (`f64`) `Polyline` (polygon, rectangle, Bezier, B-Spline) and `Mesh` (primitives, loft, extrude, Loop subdivision, Taubin smoothing, `MeshStats` watertightness diagnostics).
+  - `csg.rs`: Double-precision BSP-tree mesh CSG booleans (`Union`, `Difference`, `Intersection`) with vertex welding & T-junction stitching.
+  - `multipipe.rs`: Sparse smooth-min (`smin`) capsule SDF + Naive Surface Nets + Taubin smoothing (`multipipe`), `space_truss_dish`, `color_mesh_by_curves`.
+  - `brep.rs`: Exact NURBS B-Rep CAD solids via `truck` (`box`, `cylinder`, `sphere`, `extrude`, `revolve`, `loft`, `pipe_network`, booleans, welded tessellation, `write_step`).
+  - `export.rs`: Wavefront OBJ, binary STL, binary glTF 2.0 (`.glb` with `COLOR_0`), and ISO 10303-21 AP214 `FACETED_BREP` STEP.
+  - `render.rs`: Pure-Rust Z-buffer software rasterizer (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) outputting RGB PNGs.
+- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 55 operators (`nodes.rs`), static validator & deterministic evaluator (`eval.rs`).
+- `crates/algo-cli`: `clap` CLI (`main.rs`) and stdio JSON-RPC 2.0 MCP server (`mcp.rs`).
+- `examples/`: Reference parametric graphs covering lofts, attractors, CSG, splines, MultiPipe space frames, and NURBS STEP CAD.
+
+## Development Rules & Commands
+
+- Keep everything pure Rust (zero C++ FFI) and deterministic (`BTreeMap` ordering, finite-coordinate checks, validated mesh indices).
+- Encode units in port names (`angle_deg`, `radians`) to prevent AI ambiguity.
+- When adding an operator: implement `NodeOp` in `crates/algo-graph/src/nodes.rs`, register it in `default_registry()`, and add a unit test in `algo-core` or `algo-graph`.
+- Verify before committing:
+
+```bash
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```

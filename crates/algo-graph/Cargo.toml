@@ -1,0 +1,12 @@
+[package]
+name = "algo-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+algo-core.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

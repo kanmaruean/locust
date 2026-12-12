@@ -1,0 +1,617 @@
+use std::collections::HashMap;
+use std::io::Write;
+
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use truck_meshalgo::prelude::{MeshableShape, MeshedShape};
+use truck_modeling::{
+    InnerSpace, Matrix4, Point3, Rad, Shell, Solid, Vector3, Wire, builder,
+};
+use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModels};
+
+use crate::error::{CoreError, Result};
+use crate::geometry::{Mesh, Polyline};
+
+fn to_pt3(v: DVec3) -> Point3 {
+    Point3::new(v.x, v.y, v.z)
+}
+
+fn to_vec3(v: DVec3) -> Vector3 {
+    Vector3::new(v.x, v.y, v.z)
+}
+
+fn check_finite(v: DVec3, context: &'static str) -> Result<()> {
+    if !v.is_finite() {
+        return Err(CoreError::NonFiniteCoordinate { context });
+    }
+    Ok(())
+}
+
+fn check_finite_f64(x: f64, context: &'static str) -> Result<()> {
+    if !x.is_finite() {
+        return Err(CoreError::NonFiniteCoordinate { context });
+    }
+    Ok(())
+}
+
+/// Summary metrics for an exact NURBS B-Rep solid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrepStats {
+    pub shell_count: usize,
+    pub face_count: usize,
+    pub edge_count: usize,
+    pub vertex_count: usize,
+}
+
+/// Exact double-precision NURBS Boundary Representation (B-Rep) solid backed by `truck`.
+#[derive(Debug, Clone)]
+pub struct Brep {
+    solid: Solid,
+}
+
+impl PartialEq for Brep {
+    fn eq(&self, other: &Self) -> bool {
+        self.stats() == other.stats()
+    }
+}
+
+impl Brep {
+    pub fn from_solid(solid: Solid) -> Self {
+        Self { solid }
+    }
+
+    pub fn solid(&self) -> &Solid {
+        &self.solid
+    }
+
+    /// Topological summary (shells, NURBS faces, edges, vertices).
+    pub fn stats(&self) -> BrepStats {
+        let boundaries = self.solid.boundaries();
+        let shell_count = boundaries.len();
+        let face_count: usize = boundaries.iter().map(|s| s.len()).sum();
+        let edge_count: usize = boundaries.iter().map(|s| s.edge_iter().count()).sum();
+        let vertex_count: usize = boundaries.iter().map(|s| s.vertex_iter().count()).sum();
+        BrepStats {
+            shell_count,
+            face_count,
+            edge_count,
+            vertex_count,
+        }
+    }
+
+    /// Exact 6-plane B-Rep box centered at `center` with dimensions `size`.
+    pub fn box_centered(center: DVec3, size: DVec3) -> Result<Self> {
+        check_finite(center, "brep box center")?;
+        check_finite(size, "brep box size")?;
+        if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep box dimensions must be > 0, got ({}, {}, {})",
+                size.x, size.y, size.z
+            )));
+        }
+        let origin = center - size * 0.5;
+        let v = builder::vertex(to_pt3(origin));
+        let edge = builder::tsweep(&v, Vector3::new(size.x, 0.0, 0.0));
+        let face = builder::tsweep(&edge, Vector3::new(0.0, size.y, 0.0));
+        let solid = builder::tsweep(&face, Vector3::new(0.0, 0.0, size.z));
+        Ok(Self { solid })
+    }
+
+    /// Exact NURBS cylinder along +Z with circular base centered at `base_center`.
+    pub fn cylinder(base_center: DVec3, radius: f64, height: f64) -> Result<Self> {
+        check_finite(base_center, "brep cylinder base")?;
+        check_finite_f64(radius, "brep cylinder radius")?;
+        check_finite_f64(height, "brep cylinder height")?;
+        if radius <= 0.0 || height <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep cylinder radius and height must be > 0, got radius={radius}, height={height}"
+            )));
+        }
+        let v0 = builder::vertex(to_pt3(base_center + DVec3::new(radius, 0.0, 0.0)));
+        // In truck-modeling, Rad(7.0) (> 2*PI) explicitly requests a closed full-revolution sweep.
+        let circle: Wire = builder::rsweep(&v0, to_pt3(base_center), Vector3::unit_z(), Rad(7.0));
+        let disk = builder::try_attach_plane(&[circle]).map_err(|e| {
+            CoreError::InvalidParameter(format!("failed to cap cylinder base: {e}"))
+        })?;
+        let solid = builder::tsweep(&disk, Vector3::new(0.0, 0.0, height));
+        Ok(Self { solid })
+    }
+
+    /// Exact rational NURBS sphere centered at `center`.
+    pub fn sphere(center: DVec3, radius: f64) -> Result<Self> {
+        check_finite(center, "brep sphere center")?;
+        check_finite_f64(radius, "brep sphere radius")?;
+        if radius <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep sphere radius must be > 0, got {radius}"
+            )));
+        }
+        // Revolve a circular meridian around Z and close both poles with tiny planar caps
+        // (radius >= 2% of r so plane-normal cross products stay well above truck's 1e-6 tolerance).
+        let eps = (radius * 0.02).max(1e-3).min(radius * 0.25);
+        let z_pole = (radius * radius - eps * eps).sqrt();
+        let v_south = builder::vertex(to_pt3(center + DVec3::new(eps, 0.0, -z_pole)));
+        let v_north = builder::vertex(to_pt3(center + DVec3::new(eps, 0.0, z_pole)));
+        let arc = builder::circle_arc(
+            &v_north,
+            &v_south,
+            to_pt3(center + DVec3::new(radius, 0.0, 0.0)),
+        );
+        let side_shell: Shell =
+            builder::rsweep(&arc, to_pt3(center), Vector3::unit_z(), Rad(7.0));
+
+        let mut faces: Vec<_> = side_shell.face_iter().cloned().collect();
+        for bwire in side_shell.extract_boundaries() {
+            let cap = builder::try_attach_plane(&[bwire.inverse()]).map_err(|e| {
+                CoreError::InvalidParameter(format!("failed to cap sphere pole: {e}"))
+            })?;
+            faces.push(cap);
+        }
+
+        let solid = Solid::try_new(vec![Shell::from(faces)]).map_err(|e| {
+            CoreError::InvalidParameter(format!("failed to construct sphere solid: {e}"))
+        })?;
+        Ok(Self { solid })
+    }
+
+    /// Build exact NURBS cylindrical struts along all segments of `curves`, optionally placing
+    /// one deduplicated NURBS sphere of `node_radius` at every unique curve vertex.
+    pub fn pipe_network(
+        curves: &[Polyline],
+        radius: f64,
+        node_radius: f64,
+    ) -> Result<Vec<Self>> {
+        check_finite_f64(radius, "brep_pipe radius")?;
+        check_finite_f64(node_radius, "brep_pipe node_radius")?;
+        if radius <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep_pipe radius must be > 0, got {radius}"
+            )));
+        }
+        if node_radius < 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep_pipe node_radius must be >= 0, got {node_radius}"
+            )));
+        }
+
+        let mut breps = Vec::new();
+        let mut unique_nodes: HashMap<(i64, i64, i64), DVec3> = HashMap::new();
+        const NODE_SCALE: f64 = 1e5;
+
+        let mut record_node = |p: DVec3| {
+            let key = (
+                (p.x * NODE_SCALE).round() as i64,
+                (p.y * NODE_SCALE).round() as i64,
+                (p.z * NODE_SCALE).round() as i64,
+            );
+            unique_nodes.entry(key).or_insert(p);
+        };
+
+        let mut add_segment = |a: DVec3, b: DVec3| -> Result<()> {
+            let delta = b - a;
+            let len = delta.length();
+            if len <= 1e-9 {
+                return Ok(());
+            }
+            let dir = delta / len;
+            let cyl = Self::cylinder(DVec3::ZERO, radius, len)?;
+            let aligned = if dir.dot(DVec3::Z) > 1.0 - 1e-12 {
+                cyl
+            } else if dir.dot(DVec3::Z) < -1.0 + 1e-12 {
+                cyl.rotate_axis(DVec3::ZERO, DVec3::X, 180.0)?
+            } else {
+                let axis = DVec3::Z.cross(dir).normalize();
+                let angle_deg = DVec3::Z.dot(dir).clamp(-1.0, 1.0).acos().to_degrees();
+                cyl.rotate_axis(DVec3::ZERO, axis, angle_deg)?
+            };
+            breps.push(aligned.translate(a)?);
+            if node_radius > 0.0 {
+                record_node(a);
+                record_node(b);
+            }
+            Ok(())
+        };
+
+        for curve in curves {
+            let pts = curve.points();
+            if pts.len() < 2 {
+                continue;
+            }
+            for i in 0..(pts.len() - 1) {
+                add_segment(pts[i], pts[i + 1])?;
+            }
+            if curve.is_closed() {
+                add_segment(pts[pts.len() - 1], pts[0])?;
+            }
+        }
+
+        if breps.is_empty() {
+            return Err(CoreError::InvalidParameter(
+                "brep_pipe requires at least one non-degenerate curve segment".into(),
+            ));
+        }
+
+        if node_radius > 0.0 {
+            // Deterministic iteration order by sorted quantized key.
+            let mut entries: Vec<((i64, i64, i64), DVec3)> = unique_nodes.into_iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            for (_, center) in entries {
+                breps.push(Self::sphere(center, node_radius)?);
+            }
+        }
+
+        Ok(breps)
+    }
+
+    /// Extrude a closed planar polyline curve along `vector` into an exact B-Rep solid.
+    pub fn extrude_curve(curve: &Polyline, vector: DVec3) -> Result<Self> {
+        check_finite(vector, "brep extrude vector")?;
+        if !curve.is_closed() {
+            return Err(CoreError::InvalidParameter(
+                "brep_extrude requires a closed planar curve".into(),
+            ));
+        }
+        if vector.length_squared() <= 1e-24 {
+            return Err(CoreError::InvalidParameter(
+                "brep_extrude vector cannot be zero".into(),
+            ));
+        }
+        let wire = polyline_to_wire(curve)?;
+        let face = builder::try_attach_plane(&[wire]).map_err(|e| {
+            CoreError::InvalidParameter(format!("brep_extrude curve must be planar: {e}"))
+        })?;
+        let solid = builder::tsweep(&face, to_vec3(vector));
+        Ok(Self { solid })
+    }
+
+    /// Revolve a closed planar profile curve around `(origin, axis)` by `angle_deg` degrees
+    /// into an exact NURBS B-Rep solid (e.g., 360° flange, ring, or partial elbow).
+    pub fn revolve_curve(
+        curve: &Polyline,
+        origin: DVec3,
+        axis: DVec3,
+        angle_deg: f64,
+    ) -> Result<Self> {
+        check_finite(origin, "brep revolve origin")?;
+        check_finite(axis, "brep revolve axis")?;
+        check_finite_f64(angle_deg, "brep revolve angle")?;
+        let norm_axis = axis.try_normalize().ok_or_else(|| {
+            CoreError::InvalidParameter("brep_revolve axis cannot be zero".into())
+        })?;
+        if angle_deg.abs() <= 1e-6 || angle_deg.abs() > 360.0 + 1e-6 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep_revolve angle_deg must be in (-360, 0) or (0, 360], got {angle_deg}"
+            )));
+        }
+
+        let rad = Rad(angle_deg.to_radians());
+        if curve.is_closed() {
+            let wire = polyline_to_wire(curve)?;
+            let face = builder::try_attach_plane(&[wire]).map_err(|e| {
+                CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
+            })?;
+            let solid = builder::rsweep(&face, to_pt3(origin), to_vec3(norm_axis), rad);
+            Ok(Self { solid })
+        } else {
+            if (angle_deg.abs() - 360.0).abs() > 1e-4 {
+                return Err(CoreError::InvalidParameter(
+                    "open profile brep_revolve requires a full 360-degree revolution".into(),
+                ));
+            }
+            let wire = polyline_to_wire(curve)?;
+            let shell: Shell = builder::rsweep(&wire, to_pt3(origin), to_vec3(norm_axis), rad);
+            let solid = Solid::try_new(vec![shell]).map_err(|e| {
+                CoreError::InvalidParameter(format!(
+                    "open profile did not form a closed solid (ensure endpoints lie on axis): {e}"
+                ))
+            })?;
+            Ok(Self { solid })
+        }
+    }
+
+    /// Loft an ordered sequence of closed planar curves (matching point counts) into a ruled B-Rep solid.
+    pub fn loft_curves(curves: &[Polyline]) -> Result<Self> {
+        if curves.len() < 2 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep_loft requires at least 2 curves, got {}",
+                curves.len()
+            )));
+        }
+        let n_pts = curves[0].points().len();
+        for (i, c) in curves.iter().enumerate() {
+            if !c.is_closed() {
+                return Err(CoreError::InvalidParameter(format!(
+                    "brep_loft curve {i} must be closed"
+                )));
+            }
+            if c.points().len() != n_pts {
+                return Err(CoreError::InvalidParameter(format!(
+                    "brep_loft requires matching vertex counts: curve 0 has {n_pts}, curve {i} has {}",
+                    c.points().len()
+                )));
+            }
+        }
+
+        let wires: Vec<Wire> = curves
+            .iter()
+            .map(polyline_to_wire)
+            .collect::<Result<_>>()?;
+
+        let mut faces = Vec::new();
+        // Bottom cap (oriented outward / opposite loft direction).
+        let bottom_face = builder::try_attach_plane(&[wires[0].inverse()]).map_err(|e| {
+            CoreError::InvalidParameter(format!("brep_loft start curve must be planar: {e}"))
+        })?;
+        faces.push(bottom_face);
+
+        // Side ruled NURBS faces between consecutive wires.
+        for pair in wires.windows(2) {
+            for (e0, e1) in pair[0].edge_iter().zip(pair[1].edge_iter()) {
+                faces.push(builder::homotopy(e0, e1));
+            }
+        }
+
+        // Top cap.
+        let top_face = builder::try_attach_plane(&[wires[wires.len() - 1].clone()]).map_err(|e| {
+            CoreError::InvalidParameter(format!("brep_loft end curve must be planar: {e}"))
+        })?;
+        faces.push(top_face);
+
+        let shell = Shell::from(faces);
+        let solid = Solid::try_new(vec![shell]).map_err(|e| {
+            CoreError::InvalidParameter(format!("brep_loft failed to close solid shell: {e}"))
+        })?;
+        Ok(Self { solid })
+    }
+
+    pub fn translate(&self, delta: DVec3) -> Result<Self> {
+        check_finite(delta, "brep translate vector")?;
+        let mat = Matrix4::from_translation(to_vec3(delta));
+        Ok(Self {
+            solid: builder::transformed(&self.solid, mat),
+        })
+    }
+
+    pub fn rotate_axis(&self, origin: DVec3, axis: DVec3, angle_deg: f64) -> Result<Self> {
+        check_finite(origin, "brep rotate origin")?;
+        check_finite(axis, "brep rotate axis")?;
+        check_finite_f64(angle_deg, "brep rotate angle")?;
+        let norm_axis = axis.try_normalize().ok_or_else(|| {
+            CoreError::InvalidParameter("brep rotate axis cannot be zero".into())
+        })?;
+        let to_origin = Matrix4::from_translation(-to_vec3(origin));
+        let rot = Matrix4::from_axis_angle(to_vec3(norm_axis).normalize(), Rad(angle_deg.to_radians()));
+        let back = Matrix4::from_translation(to_vec3(origin));
+        Ok(Self {
+            solid: builder::transformed(&self.solid, back * rot * to_origin),
+        })
+    }
+
+    pub fn scale_about(&self, origin: DVec3, factor: DVec3) -> Result<Self> {
+        check_finite(origin, "brep scale origin")?;
+        check_finite(factor, "brep scale factor")?;
+        if factor.x <= 0.0 || factor.y <= 0.0 || factor.z <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "brep scale factors must be > 0, got ({}, {}, {})",
+                factor.x, factor.y, factor.z
+            )));
+        }
+        let to_origin = Matrix4::from_translation(-to_vec3(origin));
+        let scale = Matrix4::from_nonuniform_scale(factor.x, factor.y, factor.z);
+        let back = Matrix4::from_translation(to_vec3(origin));
+        Ok(Self {
+            solid: builder::transformed(&self.solid, back * scale * to_origin),
+        })
+    }
+
+    /// Exact B-Rep solid boolean union (`a ∪ b`).
+    pub fn union(&self, other: &Self, tolerance: f64) -> Result<Self> {
+        check_finite_f64(tolerance, "brep boolean tolerance")?;
+        if tolerance <= 0.0 {
+            return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
+        }
+        let solid = truck_shapeops::or(&self.solid, &other.solid, tolerance).ok_or_else(|| {
+            CoreError::InvalidParameter(
+                "brep_union failed (ensure solids intersect cleanly without tangent/coplanar degeneracy)".into(),
+            )
+        })?;
+        Ok(Self { solid })
+    }
+
+    /// Exact B-Rep solid boolean intersection (`a ∩ b`).
+    pub fn intersection(&self, other: &Self, tolerance: f64) -> Result<Self> {
+        check_finite_f64(tolerance, "brep boolean tolerance")?;
+        if tolerance <= 0.0 {
+            return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
+        }
+        let solid = truck_shapeops::and(&self.solid, &other.solid, tolerance).ok_or_else(|| {
+            CoreError::InvalidParameter(
+                "brep_intersection failed (ensure solids intersect cleanly without tangent/coplanar degeneracy)".into(),
+            )
+        })?;
+        Ok(Self { solid })
+    }
+
+    /// Exact B-Rep solid boolean difference (`a \ b`).
+    pub fn difference(&self, other: &Self, tolerance: f64) -> Result<Self> {
+        check_finite_f64(tolerance, "brep boolean tolerance")?;
+        if tolerance <= 0.0 {
+            return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
+        }
+        let mut neg_b = other.solid.clone();
+        neg_b.not();
+        let solid = truck_shapeops::and(&self.solid, &neg_b, tolerance).ok_or_else(|| {
+            CoreError::InvalidParameter(
+                "brep_difference failed (ensure cutter intersects base cleanly without coplanar faces)".into(),
+            )
+        })?;
+        Ok(Self { solid })
+    }
+
+    /// Tessellate this exact NURBS B-Rep into a triangle `Mesh` for preview rendering or OBJ/STL/GLB export.
+    pub fn to_mesh(&self, tolerance: f64) -> Result<Mesh> {
+        check_finite_f64(tolerance, "brep tessellation tolerance")?;
+        if tolerance <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "tessellation tolerance must be > 0, got {tolerance}"
+            )));
+        }
+
+        let poly = self.solid.triangulation(tolerance).to_polygon();
+        let positions = poly.positions();
+
+        // Weld identical vertices shared along B-Rep face seams for watertight mesh export.
+        const WELD_SCALE: f64 = 1e6;
+        let mut vertices: Vec<DVec3> = Vec::with_capacity(positions.len());
+        let mut weld_map: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(positions.len());
+        let mut remap = Vec::with_capacity(positions.len());
+        for p in positions {
+            let v = DVec3::new(p.x, p.y, p.z);
+            let key = (
+                (v.x * WELD_SCALE).round() as i64,
+                (v.y * WELD_SCALE).round() as i64,
+                (v.z * WELD_SCALE).round() as i64,
+            );
+            let idx = if let Some(&existing) = weld_map.get(&key) {
+                existing
+            } else {
+                let next = u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
+                vertices.push(v);
+                weld_map.insert(key, next);
+                next
+            };
+            remap.push(idx);
+        }
+
+        let mut faces: Vec<[u32; 3]> = Vec::new();
+        let mut push_tri = |a: u32, b: u32, c: u32| {
+            if a != b && b != c && c != a {
+                faces.push([a, b, c]);
+            }
+        };
+
+        for tri in poly.tri_faces() {
+            push_tri(remap[tri[0].pos], remap[tri[1].pos], remap[tri[2].pos]);
+        }
+        for quad in poly.quad_faces() {
+            let (a, b, c, d) = (
+                remap[quad[0].pos],
+                remap[quad[1].pos],
+                remap[quad[2].pos],
+                remap[quad[3].pos],
+            );
+            push_tri(a, b, c);
+            push_tri(a, c, d);
+        }
+        for other in poly.other_faces() {
+            if other.len() >= 3 {
+                let i0 = remap[other[0].pos];
+                for k in 1..(other.len() - 1) {
+                    push_tri(i0, remap[other[k].pos], remap[other[k + 1].pos]);
+                }
+            }
+        }
+
+        Mesh::new(vertices, faces)
+    }
+}
+
+fn polyline_to_wire(curve: &Polyline) -> Result<Wire> {
+    let pts = curve.points();
+    let verts: Vec<_> = pts.iter().map(|&p| builder::vertex(to_pt3(p))).collect();
+    let mut edges = Vec::with_capacity(pts.len());
+    for i in 0..(verts.len() - 1) {
+        edges.push(builder::line(&verts[i], &verts[i + 1]));
+    }
+    if curve.is_closed() {
+        edges.push(builder::line(&verts[verts.len() - 1], &verts[0]));
+    }
+    Ok(Wire::from(edges))
+}
+
+/// Export one or more exact NURBS `Brep` solids to an ISO 10303-21 STEP file (`.step` / `.stp`).
+pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
+    if breps.is_empty() {
+        return Err(CoreError::InvalidParameter(
+            "cannot export STEP: no B-Rep solids provided".into(),
+        ));
+    }
+
+    let compressed: Vec<_> = breps.iter().map(|b| b.solid.compress()).collect();
+    let header = StepHeaderDescriptor {
+        file_name: "locust_model.step".to_string(),
+        organization_system: "locust".to_string(),
+        ..Default::default()
+    };
+
+    let models: StepModels<_, _, _> = compressed.iter().collect();
+    let display = CompleteStepDisplay::new(models, header);
+    write!(writer, "{display}")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brep_primitives_tessellate_and_export_step() {
+        let box_b = Brep::box_centered(DVec3::ZERO, DVec3::new(4.0, 3.0, 2.0)).unwrap();
+        assert_eq!(box_b.stats().face_count, 6);
+
+        let cyl_b = Brep::cylinder(DVec3::ZERO, 1.5, 4.0).unwrap();
+        let cyl_mesh = cyl_b.to_mesh(0.05).unwrap();
+        assert!(cyl_mesh.faces().len() > 20);
+
+        let mut step = Vec::new();
+        write_step(&[&box_b, &cyl_b], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(text.starts_with("ISO-10303-21;"));
+        assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"));
+        assert!(text.contains("END-ISO-10303-21;"));
+    }
+
+    #[test]
+    fn brep_pipe_network_builds_cylinders_and_deduplicated_node_spheres() {
+        let c1 = Polyline::new(vec![DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0)], false).unwrap();
+        let c2 = Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 2.0, 1.0)], false).unwrap();
+        let c3 = Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 0.0, -2.0)], false).unwrap();
+
+        let breps = Brep::pipe_network(&[c1, c2, c3], 0.12, 0.16).unwrap();
+        // 3 cylindrical struts + 4 unique vertices (origin shared by all 3).
+        assert_eq!(breps.len(), 7);
+
+        // Verify sphere nodes have outward-facing normals (positive signed volume).
+        let sphere_mesh = breps[3].to_mesh(0.02).unwrap();
+        let signed_vol: f64 = sphere_mesh
+            .faces()
+            .iter()
+            .map(|&[a, b, c]| {
+                let v = sphere_mesh.vertices();
+                v[a as usize].dot(v[b as usize].cross(v[c as usize])) / 6.0
+            })
+            .sum();
+        assert!(signed_vol > 0.0, "sphere normals are inverted: signed_vol={signed_vol}");
+
+        let refs: Vec<&Brep> = breps.iter().collect();
+        let mut step = Vec::new();
+        write_step(&refs, &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"));
+    }
+
+    #[test]
+    fn brep_boolean_difference_exports_valid_step() {
+        let block = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(6.0, 4.0, 2.0)).unwrap();
+        let bore = Brep::cylinder(DVec3::new(0.0, 0.0, -0.5), 1.0, 3.0).unwrap();
+        let drilled = block.difference(&bore, 0.01).unwrap();
+
+        let mesh = drilled.to_mesh(0.05).unwrap();
+        assert!(mesh.faces().len() > 30);
+
+        let mut step = Vec::new();
+        write_step(&[&drilled], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(text.contains("MANIFOLD_SOLID_BREP"));
+    }
+}

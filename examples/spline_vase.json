@@ -1,0 +1,100 @@
+{
+  "version": "0.1",
+  "name": "spline_vase",
+  "description": "Organic sculptural vessel created from a closed cubic B-Spline profile lofted across twisted/scaled levels and refined with Loop subdivision.",
+  "nodes": [
+    {
+      "id": "profile",
+      "op": "bspline_curve",
+      "inputs": {
+        "points": [
+          [4.0, 0.0, 0.0],
+          [2.6, 2.6, 0.0],
+          [0.0, 4.4, 0.0],
+          [-2.6, 2.6, 0.0],
+          [-4.0, 0.0, 0.0],
+          [-2.6, -2.6, 0.0],
+          [0.0, -4.4, 0.0],
+          [2.6, -2.6, 0.0]
+        ],
+        "degree": 3,
+        "segments": 16,
+        "closed": true
+      }
+    },
+    {
+      "id": "z_levels",
+      "op": "series",
+      "inputs": { "start": 0.0, "step": 2.0, "count": 9 }
+    },
+    {
+      "id": "twist",
+      "op": "series",
+      "inputs": { "start": 0.0, "step": 10.0, "count": 9 }
+    },
+    {
+      "id": "scale_profile",
+      "op": "range",
+      "inputs": { "start": 0.0, "end": 4.71238898, "steps": 8 }
+    },
+    {
+      "id": "scale_sin",
+      "op": "math_sin"
+    },
+    {
+      "id": "scales",
+      "op": "remap",
+      "inputs": { "target_min": 0.65, "target_max": 1.25 }
+    },
+    {
+      "id": "lift_vecs",
+      "op": "vector",
+      "inputs": { "x": 0.0, "y": 0.0 }
+    },
+    {
+      "id": "level_centers",
+      "op": "point",
+      "inputs": { "x": 0.0, "y": 0.0 }
+    },
+    {
+      "id": "stacked",
+      "op": "move_curve"
+    },
+    {
+      "id": "scaled",
+      "op": "scale_curve"
+    },
+    {
+      "id": "rotated",
+      "op": "rotate_curve",
+      "inputs": { "axis": [0.0, 0.0, 1.0] }
+    },
+    {
+      "id": "coarse_loft",
+      "op": "loft",
+      "inputs": { "cap": true }
+    },
+    {
+      "id": "smooth_vessel",
+      "op": "subdivide_mesh",
+      "inputs": { "iterations": 1 }
+    }
+  ],
+  "wires": [
+    { "from": "z_levels.values", "to": "lift_vecs.z" },
+    { "from": "z_levels.values", "to": "level_centers.z" },
+    { "from": "profile.curve", "to": "stacked.curve" },
+    { "from": "lift_vecs.vector", "to": "stacked.vector" },
+    { "from": "scale_profile.values", "to": "scale_sin.radians" },
+    { "from": "scale_sin.result", "to": "scales.values" },
+    { "from": "stacked.curve", "to": "scaled.curve" },
+    { "from": "level_centers.point", "to": "scaled.origin" },
+    { "from": "scales.values", "to": "scaled.factor" },
+    { "from": "scaled.curve", "to": "rotated.curve" },
+    { "from": "level_centers.point", "to": "rotated.origin" },
+    { "from": "twist.values", "to": "rotated.angle_deg" },
+    { "from": "rotated.curve", "to": "coarse_loft.curves" },
+    { "from": "coarse_loft.mesh", "to": "smooth_vessel.mesh" }
+  ],
+  "outputs": ["smooth_vessel.mesh"]
+}

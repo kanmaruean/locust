@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/algo-core",
+    "crates/algo-graph",
+    "crates/algo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+png = "0.17"
+base64 = "0.22"
+truck-modeling = "0.6"
+truck-meshalgo = "0.4"
+truck-shapeops = "0.4"
+truck-stepio = "0.3"
+algo-core = { path = "crates/algo-core" }
+algo-graph = { path = "crates/algo-graph" }

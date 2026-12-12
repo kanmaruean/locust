@@ -1,0 +1,549 @@
+use glam::DVec3;
+
+use crate::error::{CoreError, Result};
+use crate::geometry::{Mesh, Polyline};
+
+const MAX_GRID_CELLS: usize = 12_000_000;
+
+/// Distance from point `p` to finite 3D line segment `(a, b)`.
+fn point_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let ba = b - a;
+    let len_sq = ba.length_squared();
+    if len_sq <= 1e-24 {
+        return p.distance_squared(a);
+    }
+    let t = ((p - a).dot(ba) / len_sq).clamp(0.0, 1.0);
+    p.distance_squared(a + ba * t)
+}
+
+fn extract_segments(curves: &[Polyline]) -> Vec<(DVec3, DVec3)> {
+    let mut segs = Vec::new();
+    for curve in curves {
+        let pts = curve.points();
+        if pts.len() < 2 {
+            continue;
+        }
+        for i in 0..(pts.len() - 1) {
+            if pts[i].distance_squared(pts[i + 1]) > 1e-18 {
+                segs.push((pts[i], pts[i + 1]));
+            }
+        }
+        if curve.is_closed() && pts[pts.len() - 1].distance_squared(pts[0]) > 1e-18 {
+            segs.push((pts[pts.len() - 1], pts[0]));
+        }
+    }
+    segs
+}
+
+/// Thicken an arbitrary 3D network of curves into a single watertight, organically blended
+/// triangle mesh (similar to Grasshopper's MultiPipe / Dendro) using a sparse narrow-band
+/// smooth-minimum capsule SDF, Naive Surface Nets, and Taubin smoothing.
+pub fn multipipe(
+    curves: &[Polyline],
+    radius: f64,
+    blend: f64,
+    voxel_size: f64,
+    smooth_iters: usize,
+) -> Result<Mesh> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(CoreError::InvalidParameter(format!(
+            "multipipe radius must be > 0, got {radius}"
+        )));
+    }
+    if !blend.is_finite() || blend < 0.0 {
+        return Err(CoreError::InvalidParameter(format!(
+            "multipipe blend must be >= 0, got {blend}"
+        )));
+    }
+    if !voxel_size.is_finite() || voxel_size <= 0.0 {
+        return Err(CoreError::InvalidParameter(format!(
+            "multipipe voxel_size must be > 0, got {voxel_size}"
+        )));
+    }
+
+    let segs = extract_segments(curves);
+    if segs.is_empty() {
+        return Err(CoreError::InvalidParameter(
+            "multipipe requires at least one non-degenerate curve segment".into(),
+        ));
+    }
+
+    // Compute world AABB across all segments with generous padding so the isosurface stays strictly interior.
+    let mut min_pt = segs[0].0;
+    let mut max_pt = segs[0].0;
+    for &(a, b) in &segs {
+        min_pt = min_pt.min(a).min(b);
+        max_pt = max_pt.max(a).max(b);
+    }
+
+    let influence = radius + blend + voxel_size * 2.5;
+    let grid_min = min_pt - DVec3::splat(influence + voxel_size);
+    let grid_max = max_pt + DVec3::splat(influence + voxel_size);
+    let extent = grid_max - grid_min;
+
+    let nx = (extent.x / voxel_size).ceil() as usize + 1;
+    let ny = (extent.y / voxel_size).ceil() as usize + 1;
+    let nz = (extent.z / voxel_size).ceil() as usize + 1;
+    let total_nodes = nx
+        .checked_mul(ny)
+        .and_then(|v| v.checked_mul(nz))
+        .ok_or_else(|| CoreError::InvalidParameter("multipipe grid dimensions overflowed".into()))?;
+
+    if total_nodes > MAX_GRID_CELLS {
+        return Err(CoreError::InvalidParameter(format!(
+            "multipipe grid ({nx}x{ny}x{nz} = {total_nodes} nodes) exceeds limit ({MAX_GRID_CELLS}); increase voxel_size"
+        )));
+    }
+
+    // Track the two closest capsule SDF distances per voxel node for symmetric polynomial smin.
+    // This produces sleek concave MultiPipe node fillets without inflating high-valence hubs into bulbs.
+    let mut d1 = vec![f32::INFINITY; total_nodes];
+    let mut d2 = vec![f32::INFINITY; total_nodes];
+
+    let inv_h = 1.0 / voxel_size;
+    let k = blend as f32;
+    let use_smooth = blend > 1e-6;
+    let r_f64 = radius;
+    let band_f64 = influence;
+    let band_sq = band_f64 * band_f64;
+
+    for &(a, b) in &segs {
+        let seg_min = a.min(b) - DVec3::splat(band_f64);
+        let seg_max = a.max(b) + DVec3::splat(band_f64);
+
+        let ix0 = ((seg_min.x - grid_min.x) * inv_h).floor().max(0.0) as usize;
+        let iy0 = ((seg_min.y - grid_min.y) * inv_h).floor().max(0.0) as usize;
+        let iz0 = ((seg_min.z - grid_min.z) * inv_h).floor().max(0.0) as usize;
+        let ix1 = (((seg_max.x - grid_min.x) * inv_h).ceil() as usize).min(nx - 1);
+        let iy1 = (((seg_max.y - grid_min.y) * inv_h).ceil() as usize).min(ny - 1);
+        let iz1 = (((seg_max.z - grid_min.z) * inv_h).ceil() as usize).min(nz - 1);
+
+        for iz in iz0..=iz1 {
+            let pz = grid_min.z + (iz as f64) * voxel_size;
+            let z_off = iz * ny * nx;
+            for iy in iy0..=iy1 {
+                let py = grid_min.y + (iy as f64) * voxel_size;
+                let yz_off = z_off + iy * nx;
+                for ix in ix0..=ix1 {
+                    let px = grid_min.x + (ix as f64) * voxel_size;
+                    let d_sq = point_segment_dist_sq(DVec3::new(px, py, pz), a, b);
+                    if d_sq > band_sq {
+                        continue;
+                    }
+                    let d = (d_sq.sqrt() - r_f64) as f32;
+                    let idx = yz_off + ix;
+                    if d < d1[idx] {
+                        d2[idx] = d1[idx];
+                        d1[idx] = d;
+                    } else if d < d2[idx] {
+                        d2[idx] = d;
+                    }
+                }
+            }
+        }
+    }
+
+    // Finalize scalar SDF grid via symmetric quadratic polynomial smooth-min on (d1, d2).
+    let mut sdf = vec![1.0f32; total_nodes];
+    for idx in 0..total_nodes {
+        let a = d1[idx];
+        if !a.is_finite() {
+            continue;
+        }
+        let b = d2[idx];
+        sdf[idx] = if use_smooth && b.is_finite() {
+            let h = ((k - (b - a)).max(0.0)) / k;
+            a - 0.25 * k * h * h
+        } else {
+            a
+        };
+    }
+
+    let raw_mesh = extract_surface_nets(&sdf, nx, ny, nz, grid_min, voxel_size)?;
+    if smooth_iters > 0 && !raw_mesh.faces().is_empty() {
+        raw_mesh.smooth_taubin(smooth_iters, 0.45)
+    } else {
+        Ok(raw_mesh)
+    }
+}
+
+/// Extract a watertight manifold triangle mesh from a scalar 3D SDF grid via Naive Surface Nets.
+fn extract_surface_nets(
+    sdf: &[f32],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    grid_min: DVec3,
+    h: f64,
+) -> Result<Mesh> {
+    let cx_n = nx - 1;
+    let cy_n = ny - 1;
+    let cz_n = nz - 1;
+
+    let node_idx = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
+    let cell_idx = |x: usize, y: usize, z: usize| -> usize { (z * cy_n + y) * cx_n + x };
+
+    let mut cell_to_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
+    let mut vertices: Vec<DVec3> = Vec::new();
+
+    const CORNER_OFFSETS: [(usize, usize, usize); 8] = [
+        (0, 0, 0),
+        (1, 0, 0),
+        (0, 1, 0),
+        (1, 1, 0),
+        (0, 0, 1),
+        (1, 0, 1),
+        (0, 1, 1),
+        (1, 1, 1),
+    ];
+    const CELL_EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    // 1. Create one vertex per sign-changing grid cell at the average of its edge crossings.
+    for cz in 0..cz_n {
+        for cy in 0..cy_n {
+            for cx in 0..cx_n {
+                let mut vals = [0.0f32; 8];
+                let mut inside_mask = 0u8;
+                for (c, &(dx, dy, dz)) in CORNER_OFFSETS.iter().enumerate() {
+                    let v = sdf[node_idx(cx + dx, cy + dy, cz + dz)];
+                    vals[c] = v;
+                    if v < 0.0 {
+                        inside_mask |= 1 << c;
+                    }
+                }
+                if inside_mask == 0 || inside_mask == 0xFF {
+                    continue;
+                }
+
+                let mut sum = DVec3::ZERO;
+                let mut count = 0usize;
+                for &(a, b) in &CELL_EDGES {
+                    let va = vals[a];
+                    let vb = vals[b];
+                    if (va < 0.0) != (vb < 0.0) {
+                        let t = (va / (va - vb)).clamp(0.0, 1.0) as f64;
+                        let (ax, ay, az) = CORNER_OFFSETS[a];
+                        let (bx, by, bz) = CORNER_OFFSETS[b];
+                        let pa = DVec3::new(ax as f64, ay as f64, az as f64);
+                        let pb = DVec3::new(bx as f64, by as f64, bz as f64);
+                        sum += pa.lerp(pb, t);
+                        count += 1;
+                    }
+                }
+
+                let local = sum / (count.max(1) as f64);
+                let world = grid_min
+                    + DVec3::new(
+                        (cx as f64 + local.x) * h,
+                        (cy as f64 + local.y) * h,
+                        (cz as f64 + local.z) * h,
+                    );
+                let v_idx =
+                    u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
+                vertices.push(world);
+                cell_to_vert[cell_idx(cx, cy, cz)] = v_idx;
+            }
+        }
+    }
+
+    let mut faces: Vec<[u32; 3]> = Vec::with_capacity(vertices.len() * 2);
+    let mut emit_quad = |c0: u32, c1: u32, c2: u32, c3: u32, flip: bool| {
+        if c0 == u32::MAX || c1 == u32::MAX || c2 == u32::MAX || c3 == u32::MAX {
+            return;
+        }
+        // Choose shorter diagonal for cleaner triangles.
+        let d02 = vertices[c0 as usize].distance_squared(vertices[c2 as usize]);
+        let d13 = vertices[c1 as usize].distance_squared(vertices[c3 as usize]);
+        if !flip {
+            if d02 <= d13 {
+                faces.push([c0, c1, c2]);
+                faces.push([c0, c2, c3]);
+            } else {
+                faces.push([c0, c1, c3]);
+                faces.push([c1, c2, c3]);
+            }
+        } else if d02 <= d13 {
+            faces.push([c0, c2, c1]);
+            faces.push([c0, c3, c2]);
+        } else {
+            faces.push([c0, c3, c1]);
+            faces.push([c1, c3, c2]);
+        }
+    };
+
+    // 2. Emit one quad (2 triangles) per interior sign-changing grid edge.
+    for z in 1..cz_n {
+        for y in 1..cy_n {
+            for x in 0..cx_n {
+                let v0 = sdf[node_idx(x, y, z)];
+                let v1 = sdf[node_idx(x + 1, y, z)];
+                if (v0 < 0.0) != (v1 < 0.0) {
+                    let c0 = cell_to_vert[cell_idx(x, y - 1, z - 1)];
+                    let c1 = cell_to_vert[cell_idx(x, y, z - 1)];
+                    let c2 = cell_to_vert[cell_idx(x, y, z)];
+                    let c3 = cell_to_vert[cell_idx(x, y - 1, z)];
+                    emit_quad(c0, c1, c2, c3, v0 >= 0.0);
+                }
+            }
+        }
+    }
+
+    for z in 1..cz_n {
+        for y in 0..cy_n {
+            for x in 1..cx_n {
+                let v0 = sdf[node_idx(x, y, z)];
+                let v1 = sdf[node_idx(x, y + 1, z)];
+                if (v0 < 0.0) != (v1 < 0.0) {
+                    let c0 = cell_to_vert[cell_idx(x - 1, y, z - 1)];
+                    let c1 = cell_to_vert[cell_idx(x - 1, y, z)];
+                    let c2 = cell_to_vert[cell_idx(x, y, z)];
+                    let c3 = cell_to_vert[cell_idx(x, y, z - 1)];
+                    emit_quad(c0, c1, c2, c3, v0 >= 0.0);
+                }
+            }
+        }
+    }
+
+    for z in 0..cz_n {
+        for y in 1..cy_n {
+            for x in 1..cx_n {
+                let v0 = sdf[node_idx(x, y, z)];
+                let v1 = sdf[node_idx(x, y, z + 1)];
+                if (v0 < 0.0) != (v1 < 0.0) {
+                    let c0 = cell_to_vert[cell_idx(x - 1, y - 1, z)];
+                    let c1 = cell_to_vert[cell_idx(x, y - 1, z)];
+                    let c2 = cell_to_vert[cell_idx(x, y, z)];
+                    let c3 = cell_to_vert[cell_idx(x - 1, y, z)];
+                    emit_quad(c0, c1, c2, c3, v0 >= 0.0);
+                }
+            }
+        }
+    }
+
+    Mesh::new(vertices, faces)
+}
+
+/// Assign per-face colors to a mesh based on whether each face centroid is closer to
+/// `curves_a` or `curves_b` (useful for coloring multi-layer space frames cleanly).
+pub fn color_mesh_by_curves(
+    mesh: &Mesh,
+    curves_a: &[Polyline],
+    curves_b: &[Polyline],
+    color_a: [u8; 3],
+    color_b: [u8; 3],
+) -> Result<Mesh> {
+    let segs_a = extract_segments(curves_a);
+    let segs_b = extract_segments(curves_b);
+    if segs_a.is_empty() && segs_b.is_empty() {
+        return Ok(mesh.clone());
+    }
+
+    let verts = mesh.vertices();
+    let mut colors = Vec::with_capacity(mesh.faces().len());
+    for &[ia, ib, ic] in mesh.faces() {
+        let centroid = (verts[ia as usize] + verts[ib as usize] + verts[ic as usize]) / 3.0;
+        let dist_a = segs_a
+            .iter()
+            .map(|&(a, b)| point_segment_dist_sq(centroid, a, b))
+            .fold(f64::INFINITY, f64::min);
+        let dist_b = segs_b
+            .iter()
+            .map(|&(a, b)| point_segment_dist_sq(centroid, a, b))
+            .fold(f64::INFINITY, f64::min);
+        // Slight bias toward primary chords so node hubs read cleanly as primary color.
+        if dist_a <= dist_b * 1.15 {
+            colors.push(color_a);
+        } else {
+            colors.push(color_b);
+        }
+    }
+
+    mesh.clone().with_face_colors(colors)
+}
+
+/// Generated strut curves for a double-layer offset space-truss dish/basket.
+pub struct SpaceTrussFrame {
+    pub chords: Vec<Polyline>,
+    pub webs: Vec<Polyline>,
+}
+
+/// Configuration parameters for a double-layer offset space-truss dish/basket.
+#[derive(Debug, Clone, Copy)]
+pub struct SpaceTrussSpec {
+    pub bays_x: usize,
+    pub bays_y: usize,
+    pub top_size_x: f64,
+    pub top_size_y: f64,
+    pub bottom_size_x: f64,
+    pub bottom_size_y: f64,
+    pub height: f64,
+    pub floor_z: f64,
+}
+
+/// Generate a double-layer offset square space-truss dish / basket:
+/// - Upper (inner) grid has `(bays_x + 1) x (bays_y + 1)` nodes forming a flared rim & dished floor.
+/// - Lower (outer) grid has `bays_x x bays_y` nodes sitting flat on `z = 0` at the offset half-bays.
+/// - `chords`: orthogonal grid struts of both upper and lower layers.
+/// - `webs`: diagonal struts connecting every lower node to its 4 surrounding upper nodes.
+pub fn space_truss_dish(spec: SpaceTrussSpec) -> Result<SpaceTrussFrame> {
+    let SpaceTrussSpec {
+        bays_x,
+        bays_y,
+        top_size_x,
+        top_size_y,
+        bottom_size_x,
+        bottom_size_y,
+        height,
+        floor_z,
+    } = spec;
+
+    if bays_x < 2 || bays_y < 2 {
+        return Err(CoreError::InvalidParameter(format!(
+            "space_truss_dish requires bays_x >= 2 and bays_y >= 2, got ({bays_x}, {bays_y})"
+        )));
+    }
+    for (val, name) in [
+        (top_size_x, "top_size_x"),
+        (top_size_y, "top_size_y"),
+        (bottom_size_x, "bottom_size_x"),
+        (bottom_size_y, "bottom_size_y"),
+        (height, "height"),
+    ] {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "space_truss_dish {name} must be > 0, got {val}"
+            )));
+        }
+    }
+    if !floor_z.is_finite() || floor_z < 0.0 || floor_z >= height {
+        return Err(CoreError::InvalidParameter(format!(
+            "space_truss_dish floor_z must be in [0, height), got {floor_z}"
+        )));
+    }
+
+    // Lower flat grid L[ix][iy] on z = 0: bays_x x bays_y nodes.
+    let mut lower = vec![vec![DVec3::ZERO; bays_y]; bays_x];
+    for (ix, col) in lower.iter_mut().enumerate() {
+        let ux = (ix as f64) / ((bays_x - 1) as f64) - 0.5;
+        for (iy, cell) in col.iter_mut().enumerate() {
+            let uy = (iy as f64) / ((bays_y - 1) as f64) - 0.5;
+            *cell = DVec3::new(ux * bottom_size_x, uy * bottom_size_y, 0.0);
+        }
+    }
+
+    // Upper flared dish grid U[ix][iy]: (bays_x + 1) x (bays_y + 1) nodes.
+    let ux_n = bays_x + 1;
+    let uy_n = bays_y + 1;
+    let mut upper = vec![vec![DVec3::ZERO; uy_n]; ux_n];
+    let inner_step_x = bottom_size_x / ((bays_x - 1) as f64);
+    let inner_step_y = bottom_size_y / ((bays_y - 1) as f64);
+
+    for (ix, col) in upper.iter_mut().enumerate() {
+        for (iy, cell) in col.iter_mut().enumerate() {
+            let is_rim = ix == 0 || ix == bays_x || iy == 0 || iy == bays_y;
+            if is_rim {
+                let fx = (ix as f64) / (bays_x as f64) - 0.5;
+                let fy = (iy as f64) / (bays_y as f64) - 0.5;
+                *cell = DVec3::new(fx * top_size_x, fy * top_size_y, height);
+            } else {
+                // Interior nodes sit halfway between lower grid nodes with a gentle concave dish.
+                let px = (ix as f64 - 0.5 * (bays_x as f64)) * inner_step_x;
+                let py = (iy as f64 - 0.5 * (bays_y as f64)) * inner_step_y;
+                let rx = (px / (0.5 * bottom_size_x)).abs();
+                let ry = (py / (0.5 * bottom_size_y)).abs();
+                let r_sq = (rx * rx + ry * ry).min(1.0);
+                let z = floor_z * (0.68 + 0.32 * r_sq);
+                *cell = DVec3::new(px, py, z);
+            }
+        }
+    }
+
+    let mut chords = Vec::new();
+    // Upper grid chords.
+    for ix in 0..ux_n {
+        for iy in 0..uy_n {
+            if ix + 1 < ux_n {
+                chords.push(Polyline::new(vec![upper[ix][iy], upper[ix + 1][iy]], false)?);
+            }
+            if iy + 1 < uy_n {
+                chords.push(Polyline::new(vec![upper[ix][iy], upper[ix][iy + 1]], false)?);
+            }
+        }
+    }
+    // Lower grid chords.
+    for ix in 0..bays_x {
+        for iy in 0..bays_y {
+            if ix + 1 < bays_x {
+                chords.push(Polyline::new(vec![lower[ix][iy], lower[ix + 1][iy]], false)?);
+            }
+            if iy + 1 < bays_y {
+                chords.push(Polyline::new(vec![lower[ix][iy], lower[ix][iy + 1]], false)?);
+            }
+        }
+    }
+
+    // Diagonal web struts connecting each lower node to its 4 surrounding upper nodes.
+    let mut webs = Vec::with_capacity(bays_x * bays_y * 4);
+    for ix in 0..bays_x {
+        for iy in 0..bays_y {
+            let p_low = lower[ix][iy];
+            for (du, dv) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                webs.push(Polyline::new(vec![p_low, upper[ix + du][iy + dv]], false)?);
+            }
+        }
+    }
+
+    Ok(SpaceTrussFrame { chords, webs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipipe_y_junction_is_watertight() {
+        let curves = vec![
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(-1.0, 1.7, 0.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(-1.0, -1.7, 0.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 0.0, 2.0)], false).unwrap(),
+        ];
+
+        let mesh = multipipe(&curves, 0.25, 0.12, 0.08, 2).unwrap();
+        let stats = mesh.stats();
+        assert!(stats.face_count > 100);
+        assert!(stats.is_watertight);
+    }
+
+    #[test]
+    fn space_truss_dish_has_expected_strut_counts() {
+        let frame = space_truss_dish(SpaceTrussSpec {
+            bays_x: 5,
+            bays_y: 5,
+            top_size_x: 12.0,
+            top_size_y: 12.0,
+            bottom_size_x: 8.2,
+            bottom_size_y: 8.2,
+            height: 3.4,
+            floor_z: 0.75,
+        })
+        .unwrap();
+        // Upper 6x6 grid has 60 edges, lower 5x5 grid has 40 edges => 100 chord struts.
+        assert_eq!(frame.chords.len(), 100);
+        // 5x5 = 25 lower nodes x 4 diagonals => 100 web struts.
+        assert_eq!(frame.webs.len(), 100);
+    }
+}

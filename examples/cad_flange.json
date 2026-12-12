@@ -1,0 +1,52 @@
+{
+  "version": "0.1",
+  "name": "cad_flange",
+  "description": "Exact NURBS B-Rep mechanical mounting flange (base plate + cylindrical boss - center through-bore) exportable to ISO 10303-21 STEP.",
+  "nodes": [
+    {
+      "id": "base_plate",
+      "op": "brep_box",
+      "inputs": {
+        "center": [0.0, 0.0, 1.0],
+        "size_x": 8.0,
+        "size_y": 6.0,
+        "size_z": 2.0
+      }
+    },
+    {
+      "id": "hub_boss",
+      "op": "brep_cylinder",
+      "inputs": {
+        "base": [0.0, 0.0, 0.4],
+        "radius": 2.4,
+        "height": 3.6
+      }
+    },
+    {
+      "id": "body",
+      "op": "brep_union",
+      "inputs": { "tolerance": 0.01 }
+    },
+    {
+      "id": "center_bore",
+      "op": "brep_cylinder",
+      "inputs": {
+        "base": [0.0, 0.0, -0.5],
+        "radius": 1.2,
+        "height": 5.5
+      }
+    },
+    {
+      "id": "flange",
+      "op": "brep_difference",
+      "inputs": { "tolerance": 0.01 }
+    }
+  ],
+  "wires": [
+    { "from": "base_plate.brep", "to": "body.a" },
+    { "from": "hub_boss.brep", "to": "body.b" },
+    { "from": "body.brep", "to": "flange.a" },
+    { "from": "center_bore.brep", "to": "flange.b" }
+  ],
+  "outputs": ["flange.brep"]
+}

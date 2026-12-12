@@ -1,0 +1,11 @@
+pub mod error;
+pub mod eval;
+pub mod nodes;
+pub mod registry;
+pub mod schema;
+
+pub use error::{GraphError, Result, ValidationIssue, ValidationReport};
+pub use eval::{EvalOutput, InspectionReport, OutputSummary, evaluate, validate};
+pub use nodes::default_registry;
+pub use registry::{NodeMeta, NodeOp, NodeRegistry, OutputPortSpec, ParamAccess, PortSpec};
+pub use schema::{Endpoint, GraphDoc, NodeSpecDoc, WireDoc};

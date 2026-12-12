@@ -1,0 +1,73 @@
+{
+  "version": "0.1",
+  "name": "attractor_grid",
+  "description": "Classic Grasshopper point-attractor facade: box heights respond inversely to distance from an attractor point.",
+  "nodes": [
+    {
+      "id": "grid",
+      "op": "grid_2d",
+      "inputs": {
+        "origin": [0.0, 0.0, 0.0],
+        "count_x": 8,
+        "count_y": 8,
+        "spacing_x": 2.0,
+        "spacing_y": 2.0
+      }
+    },
+    {
+      "id": "flat_pts",
+      "op": "flatten"
+    },
+    {
+      "id": "attractor",
+      "op": "point",
+      "inputs": { "x": 6.0, "y": 8.0, "z": 0.0 }
+    },
+    {
+      "id": "dists",
+      "op": "distance"
+    },
+    {
+      "id": "heights",
+      "op": "remap",
+      "inputs": { "target_min": 6.0, "target_max": 0.6 }
+    },
+    {
+      "id": "half_heights",
+      "op": "math_mul",
+      "inputs": { "b": 0.5 }
+    },
+    {
+      "id": "lift_vecs",
+      "op": "vector",
+      "inputs": { "x": 0.0, "y": 0.0 }
+    },
+    {
+      "id": "box_centers",
+      "op": "point_offset"
+    },
+    {
+      "id": "boxes",
+      "op": "box",
+      "inputs": { "size_x": 1.6, "size_y": 1.6 }
+    },
+    {
+      "id": "combined",
+      "op": "merge_mesh"
+    }
+  ],
+  "wires": [
+    { "from": "grid.points", "to": "flat_pts.data" },
+    { "from": "flat_pts.data", "to": "dists.a" },
+    { "from": "attractor.point", "to": "dists.b" },
+    { "from": "dists.distance", "to": "heights.values" },
+    { "from": "heights.values", "to": "half_heights.a" },
+    { "from": "half_heights.result", "to": "lift_vecs.z" },
+    { "from": "flat_pts.data", "to": "box_centers.point" },
+    { "from": "lift_vecs.vector", "to": "box_centers.vector" },
+    { "from": "box_centers.point", "to": "boxes.center" },
+    { "from": "heights.values", "to": "boxes.size_z" },
+    { "from": "boxes.mesh", "to": "combined.meshes" }
+  ],
+  "outputs": ["combined.mesh"]
+}
