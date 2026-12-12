@@ -86,10 +86,30 @@ pub fn default_registry() -> NodeRegistry {
     reg
 }
 
+const MAX_GENERATED_ITEMS: usize = 1_000_000;
+
 fn require_non_negative_usize(val: i64, label: &str) -> Result<usize, CoreError> {
     usize::try_from(val).map_err(|_| {
         CoreError::InvalidParameter(format!("{label} must be >= 0, got {val}"))
     })
+}
+
+fn require_bounded_count(count: usize, label: &str) -> Result<usize, CoreError> {
+    if count > MAX_GENERATED_ITEMS {
+        return Err(CoreError::InvalidParameter(format!(
+            "{label} ({count}) exceeds safety limit ({MAX_GENERATED_ITEMS})"
+        )));
+    }
+    Ok(count)
+}
+
+fn require_input<'a>(
+    inputs: &'a BTreeMap<String, DataTree<Value>>,
+    name: &str,
+) -> Result<&'a DataTree<Value>, CoreError> {
+    inputs
+        .get(name)
+        .ok_or_else(|| CoreError::InvalidParameter(format!("missing input port '{name}'")))
 }
 
 fn require_finite(val: f64, context: &'static str) -> Result<f64, CoreError> {
@@ -121,12 +141,16 @@ impl NodeOp for SeriesNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_generator_node(inputs, &["start", "step", "count"], "values", |row| {
-            let start = row[0].as_number()?;
-            let step = row[1].as_number()?;
-            let count = require_non_negative_usize(row[2].as_int()?, "series count")?;
+            let start = require_finite(row[0].as_number()?, "series start")?;
+            let step = require_finite(row[1].as_number()?, "series step")?;
+            let count = require_bounded_count(
+                require_non_negative_usize(row[2].as_int()?, "series count")?,
+                "series count",
+            )?;
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                out.push(Value::Number(start + step * (i as f64)));
+                let v = require_finite(start + step * (i as f64), "series value")?;
+                out.push(Value::Number(v));
             }
             Ok(out)
         })
@@ -151,16 +175,20 @@ impl NodeOp for RangeNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_generator_node(inputs, &["start", "end", "steps"], "values", |row| {
-            let start = row[0].as_number()?;
-            let end = row[1].as_number()?;
-            let steps = require_non_negative_usize(row[2].as_int()?, "range steps")?;
+            let start = require_finite(row[0].as_number()?, "range start")?;
+            let end = require_finite(row[1].as_number()?, "range end")?;
+            let steps = require_bounded_count(
+                require_non_negative_usize(row[2].as_int()?, "range steps")?,
+                "range steps",
+            )?;
             if steps == 0 {
                 return Err(CoreError::InvalidParameter("range steps must be >= 1".into()));
             }
             let mut out = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
                 let t = (i as f64) / (steps as f64);
-                out.push(Value::Number(start + (end - start) * t));
+                let v = require_finite(start + (end - start) * t, "range value")?;
+                out.push(Value::Number(v));
             }
             Ok(out)
         })
@@ -265,8 +293,8 @@ impl NodeOp for MergeListsNode {
     }
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-        let a = &inputs["a"];
-        let b = &inputs["b"];
+        let a = require_input(inputs, "a")?;
+        let b = require_input(inputs, "b")?;
         let mut out_tree = DataTree::new();
         for (path, slices) in DataTree::match_branches(&[a, b]) {
             let mut combined = Vec::with_capacity(slices[0].len() + slices[1].len());
@@ -301,7 +329,10 @@ impl NodeOp for MathAddNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["a", "b"], "result", |row| {
-            Ok(Value::Number(row[0].as_number()? + row[1].as_number()?))
+            Ok(Value::Number(require_finite(
+                row[0].as_number()? + row[1].as_number()?,
+                "math_add result",
+            )?))
         })
     }
 }
@@ -323,7 +354,10 @@ impl NodeOp for MathMulNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["a", "b"], "result", |row| {
-            Ok(Value::Number(row[0].as_number()? * row[1].as_number()?))
+            Ok(Value::Number(require_finite(
+                row[0].as_number()? * row[1].as_number()?,
+                "math_mul result",
+            )?))
         })
     }
 }
@@ -342,7 +376,10 @@ impl NodeOp for MathSinNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["radians"], "result", |row| {
-            Ok(Value::Number(row[0].as_number()?.sin()))
+            Ok(Value::Number(require_finite(
+                row[0].as_number()?.sin(),
+                "math_sin result",
+            )?))
         })
     }
 }
@@ -361,7 +398,10 @@ impl NodeOp for MathCosNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["radians"], "result", |row| {
-            Ok(Value::Number(row[0].as_number()?.cos()))
+            Ok(Value::Number(require_finite(
+                row[0].as_number()?.cos(),
+                "math_cos result",
+            )?))
         })
     }
 }
@@ -489,25 +529,21 @@ impl NodeOp for Grid2DNode {
     }
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-        let origin = inputs["origin"].iter_items().next().ok_or_else(|| {
-            CoreError::InvalidParameter("grid_2d requires an origin point".into())
-        })?.as_point()?;
-        let count_x = require_non_negative_usize(
-            inputs["count_x"].iter_items().next().ok_or_else(|| CoreError::InvalidParameter("missing count_x".into()))?.as_int()?,
-            "grid_2d count_x",
-        )?;
-        let count_y = require_non_negative_usize(
-            inputs["count_y"].iter_items().next().ok_or_else(|| CoreError::InvalidParameter("missing count_y".into()))?.as_int()?,
-            "grid_2d count_y",
-        )?;
-        let spacing_x = require_finite(
-            inputs["spacing_x"].iter_items().next().ok_or_else(|| CoreError::InvalidParameter("missing spacing_x".into()))?.as_number()?,
-            "grid_2d spacing_x",
-        )?;
-        let spacing_y = require_finite(
-            inputs["spacing_y"].iter_items().next().ok_or_else(|| CoreError::InvalidParameter("missing spacing_y".into()))?.as_number()?,
-            "grid_2d spacing_y",
-        )?;
+        let first = |k: &str| -> Result<&Value, CoreError> {
+            require_input(inputs, k)?
+                .iter_items()
+                .next()
+                .ok_or_else(|| CoreError::InvalidParameter(format!("grid_2d missing '{k}'")))
+        };
+        let origin = first("origin")?.as_point()?;
+        let count_x = require_non_negative_usize(first("count_x")?.as_int()?, "grid_2d count_x")?;
+        let count_y = require_non_negative_usize(first("count_y")?.as_int()?, "grid_2d count_y")?;
+        let total = count_x
+            .checked_mul(count_y)
+            .ok_or_else(|| CoreError::InvalidParameter("grid_2d size overflowed".into()))?;
+        require_bounded_count(total, "grid_2d point count")?;
+        let spacing_x = require_finite(first("spacing_x")?.as_number()?, "grid_2d spacing_x")?;
+        let spacing_y = require_finite(first("spacing_y")?.as_number()?, "grid_2d spacing_y")?;
         if !origin.is_finite() {
             return Err(CoreError::NonFiniteCoordinate { context: "grid_2d origin" });
         }
@@ -737,7 +773,7 @@ impl NodeOp for SpaceTrussDishNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         let first = |k: &str| -> Result<&Value, CoreError> {
-            inputs[k]
+            require_input(inputs, k)?
                 .iter_items()
                 .next()
                 .ok_or_else(|| CoreError::InvalidParameter(format!("missing '{k}'")))
@@ -1068,11 +1104,11 @@ impl NodeOp for ColorByCurvesNode {
                 v.z.clamp(0.0, 255.0).round() as u8,
             ]
         };
-        let curves_a: Vec<Polyline> = inputs["curves_a"]
+        let curves_a: Vec<Polyline> = require_input(inputs, "curves_a")?
             .iter_items()
             .map(|v| v.as_curve().cloned())
             .collect::<Result<_, _>>()?;
-        let curves_b: Vec<Polyline> = inputs["curves_b"]
+        let curves_b: Vec<Polyline> = require_input(inputs, "curves_b")?
             .iter_items()
             .map(|v| v.as_curve().cloned())
             .collect::<Result<_, _>>()?;

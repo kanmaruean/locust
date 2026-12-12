@@ -40,76 +40,45 @@ pub struct OutputSummary {
     pub brep_stats: Option<BrepStats>,
 }
 
+/// Default chord-error tolerance when auto-tessellating B-Rep solids for export, preview, or metrics.
+pub const DEFAULT_BREP_TESSELLATION_TOL: f64 = 0.02;
+
 impl EvalOutput {
-    /// Collect all exact NURBS `Brep` solids from declared outputs (or sink nodes if `outputs` is empty).
-    pub fn collect_breps(&self, doc: &GraphDoc) -> std::result::Result<Vec<&Brep>, String> {
+    /// Collect all exact NURBS `Brep` solids from resolved outputs (declared `outputs` or sink nodes).
+    pub fn collect_breps(&self) -> std::result::Result<Vec<&Brep>, String> {
         let mut breps: Vec<&Brep> = Vec::new();
-        if !self.outputs.is_empty() {
-            for (_, tree) in &self.outputs {
-                for v in tree.iter_items() {
-                    if let Value::Brep(b) = v {
-                        breps.push(b);
-                    }
-                }
-            }
-        } else {
-            let mut has_outgoing = BTreeSet::new();
-            for wire in &doc.wires {
-                if let Some(src) = Endpoint::parse(&wire.from) {
-                    has_outgoing.insert(src.node_id);
-                }
-            }
-            for ((node_id, _), tree) in &self.values {
-                if !has_outgoing.contains(node_id) {
-                    for v in tree.iter_items() {
-                        if let Value::Brep(b) = v {
-                            breps.push(b);
-                        }
-                    }
+        for (_, tree) in &self.outputs {
+            for v in tree.iter_items() {
+                if let Value::Brep(b) = v {
+                    breps.push(b);
                 }
             }
         }
 
         if breps.is_empty() {
             return Err(
-                "graph evaluation produced no B-Rep solids; STEP export requires 'brep' outputs (e.g. brep_box, brep_cylinder, brep_revolve, brep_extrude, brep_loft)"
+                "graph evaluation produced no B-Rep solids; NURBS STEP export requires 'brep' outputs"
                     .into(),
             );
         }
         Ok(breps)
     }
 
-    /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from declared outputs
-    /// (or sink nodes if `outputs` is empty) and merge them into a single exportable mesh.
-    pub fn collect_merged_mesh(&self, doc: &GraphDoc) -> std::result::Result<Mesh, String> {
+    /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from resolved outputs
+    /// and merge them into a single exportable mesh.
+    pub fn collect_merged_mesh(&self) -> std::result::Result<Mesh, String> {
         let mut owned_meshes: Vec<Mesh> = Vec::new();
-        let mut collect_from_tree = |tree: &DataTree<Value>| -> std::result::Result<(), String> {
+        for (_, tree) in &self.outputs {
             for v in tree.iter_items() {
                 match v {
                     Value::Mesh(m) => owned_meshes.push(m.clone()),
                     Value::Brep(b) => {
-                        owned_meshes.push(b.to_mesh(0.02).map_err(|e| e.to_string())?);
+                        owned_meshes.push(
+                            b.to_mesh(DEFAULT_BREP_TESSELLATION_TOL)
+                                .map_err(|e| e.to_string())?,
+                        );
                     }
                     _ => {}
-                }
-            }
-            Ok(())
-        };
-
-        if !self.outputs.is_empty() {
-            for (_, tree) in &self.outputs {
-                collect_from_tree(tree)?;
-            }
-        } else {
-            let mut has_outgoing = BTreeSet::new();
-            for wire in &doc.wires {
-                if let Some(src) = Endpoint::parse(&wire.from) {
-                    has_outgoing.insert(src.node_id);
-                }
-            }
-            for ((node_id, _), tree) in &self.values {
-                if !has_outgoing.contains(node_id) {
-                    collect_from_tree(tree)?;
                 }
             }
         }
@@ -145,7 +114,7 @@ impl EvalOutput {
                             entry.face_count += s.face_count;
                             entry.edge_count += s.edge_count;
                             entry.vertex_count += s.vertex_count;
-                            if let Ok(m) = b.to_mesh(0.05) {
+                            if let Ok(m) = b.to_mesh(DEFAULT_BREP_TESSELLATION_TOL) {
                                 meshes.push(m);
                             }
                         }
@@ -566,14 +535,29 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
         }
     }
 
-    let mut outputs = Vec::with_capacity(doc.outputs.len());
-    for raw_ep in &doc.outputs {
-        let ep = Endpoint::parse(raw_ep).expect("validated");
-        let tree = values
-            .get(&(ep.node_id, ep.port))
-            .cloned()
-            .unwrap_or_default();
-        outputs.push((raw_ep.clone(), tree));
+    // Resolve declared outputs, or fall back deterministically to all sink-node outputs
+    // when `doc.outputs` is omitted so inspection, mesh collection, and STEP export stay consistent.
+    let mut outputs = Vec::new();
+    if !doc.outputs.is_empty() {
+        for raw_ep in &doc.outputs {
+            let ep = Endpoint::parse(raw_ep).expect("validated");
+            let tree = values
+                .get(&(ep.node_id, ep.port))
+                .cloned()
+                .unwrap_or_default();
+            outputs.push((raw_ep.clone(), tree));
+        }
+    } else {
+        let mut has_outgoing = BTreeSet::new();
+        for wire in &doc.wires {
+            let src = Endpoint::parse(&wire.from).expect("validated");
+            has_outgoing.insert(src.node_id);
+        }
+        for ((node_id, port_name), tree) in &values {
+            if !has_outgoing.contains(node_id) {
+                outputs.push((format!("{node_id}.{port_name}"), tree.clone()));
+            }
+        }
     }
 
     Ok(EvalOutput {
@@ -685,9 +669,50 @@ mod tests {
         .unwrap();
 
         let out = evaluate(&doc, &default_registry()).unwrap();
-        let mesh = out.collect_merged_mesh(&doc).unwrap();
+        let mesh = out.collect_merged_mesh().unwrap();
         let stats = mesh.stats();
         assert!(stats.is_watertight);
         assert_eq!(stats.bbox.unwrap().max[2], 8.0);
+    }
+
+    #[test]
+    fn omitted_outputs_falls_back_to_sink_nodes_consistently() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "name": "implicit_sink",
+                "nodes": [
+                    { "id": "b", "op": "box", "inputs": { "size_x": 2.0, "size_y": 2.0, "size_z": 2.0 } },
+                    { "id": "moved", "op": "move_mesh", "inputs": { "vector": [1.0, 0.0, 0.0] } }
+                ],
+                "wires": [
+                    { "from": "b.mesh", "to": "moved.mesh" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let report = out.inspection_report(&doc);
+        assert_eq!(report.outputs.len(), 1);
+        assert_eq!(report.outputs[0].endpoint, "moved.mesh");
+        let mesh = out.collect_merged_mesh().unwrap();
+        assert_eq!(mesh.faces().len(), 12);
+        assert!((mesh.bbox().unwrap().center()[0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn guards_against_huge_series_and_float_overflow() {
+        let reg = default_registry();
+        let huge: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "s", "op": "series", "inputs": { "count": 50000000 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&huge, &reg).is_err());
+
+        let overflow: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "m", "op": "math_mul", "inputs": { "a": 1e308, "b": 10.0 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&overflow, &reg).is_err());
     }
 }

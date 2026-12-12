@@ -5,7 +5,8 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape};
 use truck_modeling::{
-    InnerSpace, Matrix4, Point3, Rad, Shell, Solid, Vector3, Wire, builder,
+    BSplineSurface, Face, InnerSpace, KnotVec, Matrix4, Point3, Rad, Shell, Solid, Surface,
+    Vector3, Wire, builder,
 };
 use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModels};
 
@@ -51,7 +52,20 @@ pub struct Brep {
 
 impl PartialEq for Brep {
     fn eq(&self, other: &Self) -> bool {
-        self.stats() == other.stats()
+        if self.stats() != other.stats() {
+            return false;
+        }
+        let pts = |s: &Solid| -> Vec<[f64; 3]> {
+            s.boundaries()
+                .iter()
+                .flat_map(|sh| sh.vertex_iter())
+                .map(|v| {
+                    let p = v.point();
+                    [p.x, p.y, p.z]
+                })
+                .collect()
+        };
+        pts(&self.solid) == pts(&other.solid)
     }
 }
 
@@ -260,7 +274,7 @@ impl Brep {
         let face = builder::try_attach_plane(&[wire]).map_err(|e| {
             CoreError::InvalidParameter(format!("brep_extrude curve must be planar: {e}"))
         })?;
-        let solid = builder::tsweep(&face, to_vec3(vector));
+        let solid = ensure_outward_solid(builder::tsweep(&face, to_vec3(vector)));
         Ok(Self { solid })
     }
 
@@ -284,16 +298,24 @@ impl Brep {
             )));
         }
 
-        let rad = Rad(angle_deg.to_radians());
+        // In truck-modeling, |rad| >= 2*PI triggers a closed full revolution; Rad(7.0) avoids
+        // floating-point boundary misses around exact TAU.
+        let is_full = (angle_deg.abs() - 360.0).abs() <= 1e-4;
+        let rad = if is_full {
+            Rad(7.0 * angle_deg.signum())
+        } else {
+            Rad(angle_deg.to_radians())
+        };
         if curve.is_closed() {
             let wire = polyline_to_wire(curve)?;
             let face = builder::try_attach_plane(&[wire]).map_err(|e| {
                 CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
             })?;
-            let solid = builder::rsweep(&face, to_pt3(origin), to_vec3(norm_axis), rad);
+            let solid =
+                ensure_outward_solid(builder::rsweep(&face, to_pt3(origin), to_vec3(norm_axis), rad));
             Ok(Self { solid })
         } else {
-            if (angle_deg.abs() - 360.0).abs() > 1e-4 {
+            if !is_full {
                 return Err(CoreError::InvalidParameter(
                     "open profile brep_revolve requires a full 360-degree revolution".into(),
                 ));
@@ -305,7 +327,9 @@ impl Brep {
                     "open profile did not form a closed solid (ensure endpoints lie on axis): {e}"
                 ))
             })?;
-            Ok(Self { solid })
+            Ok(Self {
+                solid: ensure_outward_solid(solid),
+            })
         }
     }
 
@@ -332,27 +356,62 @@ impl Brep {
             }
         }
 
-        let wires: Vec<Wire> = curves
-            .iter()
-            .map(polyline_to_wire)
-            .collect::<Result<_>>()?;
+        // Build shared vertices, horizontal section edges, and vertical seam edges so every
+        // adjacent face in the shell shares exact topological Edge handles.
+        let mut grid_verts: Vec<Vec<_>> = Vec::with_capacity(curves.len());
+        let mut h_edges: Vec<Vec<_>> = Vec::with_capacity(curves.len());
+        for c in curves {
+            let row_v: Vec<_> = c.points().iter().map(|&p| builder::vertex(to_pt3(p))).collect();
+            let mut row_e = Vec::with_capacity(n_pts);
+            for i in 0..n_pts {
+                row_e.push(builder::line(&row_v[i], &row_v[(i + 1) % n_pts]));
+            }
+            grid_verts.push(row_v);
+            h_edges.push(row_e);
+        }
 
-        let mut faces = Vec::new();
-        // Bottom cap (oriented outward / opposite loft direction).
-        let bottom_face = builder::try_attach_plane(&[wires[0].inverse()]).map_err(|e| {
+        let mut v_edges: Vec<Vec<_>> = Vec::with_capacity(curves.len() - 1);
+        for row in 0..(curves.len() - 1) {
+            let mut seam = Vec::with_capacity(n_pts);
+            for i in 0..n_pts {
+                seam.push(builder::line(&grid_verts[row][i], &grid_verts[row + 1][i]));
+            }
+            v_edges.push(seam);
+        }
+
+        let mut faces = Vec::with_capacity(2 + (curves.len() - 1) * n_pts);
+        // Bottom cap (oriented opposite bottom wire so edge directions oppose the side quads).
+        let bottom_wire = Wire::from(h_edges[0].clone());
+        let bottom_face = builder::try_attach_plane(&[bottom_wire.inverse()]).map_err(|e| {
             CoreError::InvalidParameter(format!("brep_loft start curve must be planar: {e}"))
         })?;
         faces.push(bottom_face);
 
-        // Side ruled NURBS faces between consecutive wires.
-        for pair in wires.windows(2) {
-            for (e0, e1) in pair[0].edge_iter().zip(pair[1].edge_iter()) {
-                faces.push(builder::homotopy(e0, e1));
+        // Side ruled bilinear NURBS patches sharing exact vertical & horizontal edges.
+        for row in 0..(curves.len() - 1) {
+            for i in 0..n_pts {
+                let next_i = (i + 1) % n_pts;
+                let p00 = grid_verts[row][i].point();
+                let p10 = grid_verts[row][next_i].point();
+                let p01 = grid_verts[row + 1][i].point();
+                let p11 = grid_verts[row + 1][next_i].point();
+                let surf = Surface::BSplineSurface(BSplineSurface::new(
+                    (KnotVec::bezier_knot(1), KnotVec::bezier_knot(1)),
+                    vec![vec![p00, p01], vec![p10, p11]],
+                ));
+                let loop_wire = Wire::from(vec![
+                    h_edges[row][i].clone(),
+                    v_edges[row][next_i].clone(),
+                    h_edges[row + 1][i].inverse(),
+                    v_edges[row][i].inverse(),
+                ]);
+                faces.push(Face::new(vec![loop_wire], surf));
             }
         }
 
         // Top cap.
-        let top_face = builder::try_attach_plane(&[wires[wires.len() - 1].clone()]).map_err(|e| {
+        let top_wire = Wire::from(h_edges[curves.len() - 1].clone());
+        let top_face = builder::try_attach_plane(&[top_wire]).map_err(|e| {
             CoreError::InvalidParameter(format!("brep_loft end curve must be planar: {e}"))
         })?;
         faces.push(top_face);
@@ -361,7 +420,9 @@ impl Brep {
         let solid = Solid::try_new(vec![shell]).map_err(|e| {
             CoreError::InvalidParameter(format!("brep_loft failed to close solid shell: {e}"))
         })?;
-        Ok(Self { solid })
+        Ok(Self {
+            solid: ensure_outward_solid(solid),
+        })
     }
 
     pub fn translate(&self, delta: DVec3) -> Result<Self> {
@@ -516,6 +577,38 @@ impl Brep {
     }
 }
 
+/// Invert a closed B-Rep solid if its coarse tessellation has negative signed volume,
+/// ensuring outward-facing surface normals regardless of profile winding or sweep sign.
+fn ensure_outward_solid(mut solid: Solid) -> Solid {
+    let poly = solid.triangulation(0.1).to_polygon();
+    let pos = poly.positions();
+    let mut vol6 = 0.0f64;
+    let mut accum = |a: usize, b: usize, c: usize| {
+        let va = DVec3::new(pos[a].x, pos[a].y, pos[a].z);
+        let vb = DVec3::new(pos[b].x, pos[b].y, pos[b].z);
+        let vc = DVec3::new(pos[c].x, pos[c].y, pos[c].z);
+        vol6 += va.dot(vb.cross(vc));
+    };
+    for tri in poly.tri_faces() {
+        accum(tri[0].pos, tri[1].pos, tri[2].pos);
+    }
+    for quad in poly.quad_faces() {
+        accum(quad[0].pos, quad[1].pos, quad[2].pos);
+        accum(quad[0].pos, quad[2].pos, quad[3].pos);
+    }
+    for other in poly.other_faces() {
+        if other.len() >= 3 {
+            for k in 1..(other.len() - 1) {
+                accum(other[0].pos, other[k].pos, other[k + 1].pos);
+            }
+        }
+    }
+    if vol6 < 0.0 {
+        solid.not();
+    }
+    solid
+}
+
 fn polyline_to_wire(curve: &Polyline) -> Result<Wire> {
     let pts = curve.points();
     let verts: Vec<_> = pts.iter().map(|&p| builder::vertex(to_pt3(p))).collect();
@@ -598,6 +691,50 @@ mod tests {
         write_step(&refs, &mut step).unwrap();
         let text = String::from_utf8(step).unwrap();
         assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"));
+    }
+
+    fn signed_volume(mesh: &Mesh) -> f64 {
+        let v = mesh.vertices();
+        mesh.faces()
+            .iter()
+            .map(|&[a, b, c]| v[a as usize].dot(v[b as usize].cross(v[c as usize])) / 6.0)
+            .sum()
+    }
+
+    #[test]
+    fn brep_extrude_revolve_loft_and_equality_hold_outward_normals() {
+        // Distinct boxes must not compare equal.
+        let b1 = Brep::box_centered(DVec3::ZERO, DVec3::splat(2.0)).unwrap();
+        let b2 = Brep::box_centered(DVec3::new(5.0, 0.0, 0.0), DVec3::splat(2.0)).unwrap();
+        assert_ne!(b1, b2);
+        assert_eq!(b1, b1.clone());
+
+        // Negative-Z extrusion must remain outward-oriented.
+        let hex = Polyline::polygon(DVec3::ZERO, 2.0, 6).unwrap();
+        let ext_neg = Brep::extrude_curve(&hex, DVec3::new(0.0, 0.0, -3.0)).unwrap();
+        assert!(signed_volume(&ext_neg.to_mesh(0.05).unwrap()) > 0.0);
+
+        // 360° closed-profile revolution (annular ring) + 180° partial revolution.
+        let ring_section = Polyline::new(
+            vec![
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(3.0, 0.0, 0.0),
+                DVec3::new(3.0, 0.0, 1.0),
+                DVec3::new(2.0, 0.0, 1.0),
+            ],
+            true,
+        )
+        .unwrap();
+        let ring = Brep::revolve_curve(&ring_section, DVec3::ZERO, DVec3::Z, 360.0).unwrap();
+        assert!(signed_volume(&ring.to_mesh(0.05).unwrap()) > 0.0);
+        let half = Brep::revolve_curve(&ring_section, DVec3::ZERO, DVec3::Z, 180.0).unwrap();
+        assert!(signed_volume(&half.to_mesh(0.05).unwrap()) > 0.0);
+
+        // Loft downward (-Z) must stay outward-oriented.
+        let top = Polyline::polygon(DVec3::new(0.0, 0.0, 4.0), 2.0, 6).unwrap();
+        let bot = Polyline::polygon(DVec3::ZERO, 1.0, 6).unwrap();
+        let loft_down = Brep::loft_curves(&[top, bot]).unwrap();
+        assert!(signed_volume(&loft_down.to_mesh(0.05).unwrap()) > 0.0);
     }
 
     #[test]

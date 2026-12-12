@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use glam::DVec3;
 
@@ -366,13 +366,13 @@ fn polygons_to_mesh(polygons: &[BspPolygon]) -> Result<Mesh> {
 }
 
 /// Split triangles whose edges pass strictly through another vertex in the mesh (BSP T-junctions).
+/// Uses `BTreeMap`/`BTreeSet` and midpoint-first tie breaking for 100% deterministic output.
 fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
     const TOL: f64 = 1e-5;
     const TOL_SQ: f64 = TOL * TOL;
 
-    for _pass in 0..4 {
-        // Only inspect vertices touching open boundary edges to keep runtime O(boundary).
-        let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::new();
+    for _pass in 0..16 {
+        let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         for &[a, b, c] in &faces {
             for (u, v) in [(a, b), (b, c), (c, a)] {
                 let key = if u < v { (u, v) } else { (v, u) };
@@ -380,21 +380,17 @@ fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32;
             }
         }
 
-        let mut boundary_verts: Vec<u32> = Vec::new();
-        let mut seen = HashMap::new();
+        let mut boundary_set: BTreeSet<u32> = BTreeSet::new();
         for (&(u, v), &cnt) in &edge_counts {
             if cnt == 1 {
-                if seen.insert(u, ()).is_none() {
-                    boundary_verts.push(u);
-                }
-                if seen.insert(v, ()).is_none() {
-                    boundary_verts.push(v);
-                }
+                boundary_set.insert(u);
+                boundary_set.insert(v);
             }
         }
-        if boundary_verts.is_empty() {
+        if boundary_set.is_empty() {
             break;
         }
+        let boundary_verts: Vec<u32> = boundary_set.into_iter().collect();
 
         let mut next_faces = Vec::with_capacity(faces.len());
         let mut changed = false;
@@ -418,9 +414,9 @@ fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32;
                     continue;
                 }
 
-                // Find a boundary vertex strictly inside segment (pu, pv).
+                // Deterministically pick the collinear boundary vertex closest to the edge midpoint.
                 let mut best_vert = None;
-                let mut best_dist_sq = TOL_SQ;
+                let mut best_mid_dist = f64::INFINITY;
                 for &cand in &boundary_verts {
                     if cand == u || cand == v || cand == w {
                         continue;
@@ -432,9 +428,12 @@ fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32;
                     }
                     let proj = pu + dir * t;
                     let dist_sq = pc.distance_squared(proj);
-                    if dist_sq < best_dist_sq {
-                        best_dist_sq = dist_sq;
-                        best_vert = Some(cand);
+                    if dist_sq < TOL_SQ {
+                        let mid_dist = (t - 0.5).abs();
+                        if mid_dist < best_mid_dist {
+                            best_mid_dist = mid_dist;
+                            best_vert = Some(cand);
+                        }
                     }
                 }
 
@@ -555,12 +554,14 @@ mod tests {
     }
 
     #[test]
-    fn csg_box_minus_cylinder_is_valid() {
+    fn csg_box_minus_cylinder_is_valid_and_deterministic() {
         let block = Mesh::box_centered(DVec3::ZERO, DVec3::new(4.0, 4.0, 2.0)).unwrap();
         let hole = Mesh::cylinder(DVec3::new(0.0, 0.0, -2.0), 1.0, 4.0, 12).unwrap();
 
-        let result = boolean(&block, &hole, CsgOp::Difference).unwrap();
-        let stats = result.stats();
+        let r1 = boolean(&block, &hole, CsgOp::Difference).unwrap();
+        let r2 = boolean(&block, &hole, CsgOp::Difference).unwrap();
+        assert_eq!(r1, r2);
+        let stats = r1.stats();
         assert!(stats.face_count > 20);
         assert_eq!(stats.degenerate_faces, 0);
         assert!(stats.is_watertight);

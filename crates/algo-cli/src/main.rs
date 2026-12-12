@@ -1,14 +1,16 @@
+mod export_io;
 mod mcp;
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use algo_core::export::{write_glb, write_mesh_step_faceted, write_obj, write_stl_binary};
-use algo_core::{CameraView, RenderOptions, render_mesh_png, write_step};
+use algo_core::{CameraView, RenderOptions, render_mesh_png};
 use algo_graph::{GraphDoc, GraphError, default_registry, evaluate, validate};
 use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::export_io::{ExportKind, export_eval_output};
 
 #[derive(Parser)]
 #[command(
@@ -86,6 +88,17 @@ enum ExportFormat {
     Step,
 }
 
+impl ExportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            ExportFormat::Obj => "obj",
+            ExportFormat::Stl => "stl",
+            ExportFormat::Glb => "glb",
+            ExportFormat::Step => "step",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliView {
     Quad,
@@ -128,24 +141,15 @@ fn read_graph_doc(path: &Path) -> Result<GraphDoc, String> {
     serde_json::from_str(&raw).map_err(|e| format!("failed to parse graph JSON: {e}"))
 }
 
-fn resolve_format(out_path: &Path, explicit: Option<ExportFormat>) -> Result<ExportFormat, String> {
-    if let Some(fmt) = explicit {
-        return Ok(fmt);
-    }
-    match out_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("obj") => Ok(ExportFormat::Obj),
-        Some("stl") => Ok(ExportFormat::Stl),
-        Some("glb") => Ok(ExportFormat::Glb),
-        Some("step" | "stp") => Ok(ExportFormat::Step),
-        other => Err(format!(
-            "unsupported or missing file extension {:?}; use .obj, .stl, .glb, .step/.stp, or pass --format",
-            other
-        )),
+fn emit_error_msg(msg: &str, json: bool) {
+    if json {
+        let payload = serde_json::json!({
+            "ok": false,
+            "error": msg,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        eprintln!("error: {msg}");
     }
 }
 
@@ -213,7 +217,7 @@ fn main() -> ExitCode {
             let doc = match read_graph_doc(&graph) {
                 Ok(doc) => doc,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
                 }
             };
@@ -259,7 +263,7 @@ fn main() -> ExitCode {
             let doc = match read_graph_doc(&graph) {
                 Ok(doc) => doc,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
                 }
             };
@@ -275,81 +279,23 @@ fn main() -> ExitCode {
             let mut exported_path: Option<String> = None;
             let mut step_mode: Option<&'static str> = None;
             if let Some(out_path) = out {
-                let fmt = match resolve_format(&out_path, format) {
-                    Ok(f) => f,
+                let kind = match ExportKind::from_str_or_ext(&out_path, format.map(ExportFormat::as_str)) {
+                    Ok(k) => k,
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        emit_error_msg(&e, json);
                         return ExitCode::FAILURE;
                     }
                 };
-                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
-                    && let Err(e) = fs::create_dir_all(parent)
-                {
-                    eprintln!("error: failed to create output directory: {e}");
-                    return ExitCode::FAILURE;
-                }
-                let write_res = match fmt {
-                    ExportFormat::Step => {
-                        if let Ok(breps) = eval_output.collect_breps(&doc) {
-                            let file = match File::create(&out_path) {
-                                Ok(f) => f,
-                                Err(e) => {
-                                    eprintln!("error: failed to create '{}': {e}", out_path.display());
-                                    return ExitCode::FAILURE;
-                                }
-                            };
-                            let mut writer = BufWriter::new(file);
-                            step_mode = Some("advanced_nurbs_brep");
-                            write_step(&breps, &mut writer)
-                        } else {
-                            let mesh = match eval_output.collect_merged_mesh(&doc) {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    eprintln!("error: {e}");
-                                    return ExitCode::FAILURE;
-                                }
-                            };
-                            let file = match File::create(&out_path) {
-                                Ok(f) => f,
-                                Err(e) => {
-                                    eprintln!("error: failed to create '{}': {e}", out_path.display());
-                                    return ExitCode::FAILURE;
-                                }
-                            };
-                            let mut writer = BufWriter::new(file);
-                            step_mode = Some("faceted_brep");
-                            write_mesh_step_faceted(&mesh, &mut writer)
-                        }
+                match export_eval_output(&eval_output, &out_path, kind) {
+                    Ok(mode) => {
+                        step_mode = mode;
+                        exported_path = Some(out_path.display().to_string());
                     }
-                    ExportFormat::Obj | ExportFormat::Stl | ExportFormat::Glb => {
-                        let mesh = match eval_output.collect_merged_mesh(&doc) {
-                            Ok(m) => m,
-                            Err(e) => {
-                                eprintln!("error: {e}");
-                                return ExitCode::FAILURE;
-                            }
-                        };
-                        let file = match File::create(&out_path) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                eprintln!("error: failed to create '{}': {e}", out_path.display());
-                                return ExitCode::FAILURE;
-                            }
-                        };
-                        let mut writer = BufWriter::new(file);
-                        match fmt {
-                            ExportFormat::Obj => write_obj(&mesh, &mut writer),
-                            ExportFormat::Stl => write_stl_binary(&mesh, &mut writer),
-                            ExportFormat::Glb => write_glb(&mesh, &mut writer),
-                            ExportFormat::Step => unreachable!(),
-                        }
+                    Err(e) => {
+                        emit_error_msg(&e, json);
+                        return ExitCode::FAILURE;
                     }
-                };
-                if let Err(e) = write_res {
-                    eprintln!("error: failed to write output: {e}");
-                    return ExitCode::FAILURE;
                 }
-                exported_path = Some(out_path.display().to_string());
             }
 
             let report = eval_output.inspection_report(&doc);
@@ -425,7 +371,7 @@ fn main() -> ExitCode {
             let doc = match read_graph_doc(&graph) {
                 Ok(doc) => doc,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
                 }
             };
@@ -438,10 +384,10 @@ fn main() -> ExitCode {
                 }
             };
 
-            let mesh = match eval_output.collect_merged_mesh(&doc) {
+            let mesh = match eval_output.collect_merged_mesh() {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    emit_error_msg(&e, json);
                     return ExitCode::FAILURE;
                 }
             };
@@ -449,13 +395,13 @@ fn main() -> ExitCode {
             if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty())
                 && let Err(e) = fs::create_dir_all(parent)
             {
-                eprintln!("error: failed to create output directory: {e}");
+                emit_error_msg(&format!("failed to create output directory: {e}"), json);
                 return ExitCode::FAILURE;
             }
             let file = match File::create(&out) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("error: failed to create '{}': {e}", out.display());
+                    emit_error_msg(&format!("failed to create '{}': {e}", out.display()), json);
                     return ExitCode::FAILURE;
                 }
             };
@@ -470,7 +416,11 @@ fn main() -> ExitCode {
                 },
                 &mut writer,
             ) {
-                eprintln!("error: render failed: {e}");
+                emit_error_msg(&format!("render failed: {e}"), json);
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) = writer.flush() {
+                emit_error_msg(&format!("failed to flush '{}': {e}", out.display()), json);
                 return ExitCode::FAILURE;
             }
 

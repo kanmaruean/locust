@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 
 use glam::{DQuat, DVec3};
@@ -749,7 +749,7 @@ impl Mesh {
 
         let n = self.vertices.len();
         let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         for &[a, b, c] in &self.faces {
             for (u, v) in [(a, b), (b, c), (c, a)] {
                 let key = if u < v { (u, v) } else { (v, u) };
@@ -904,9 +904,8 @@ fn loop_subdivide_once(mesh: &Mesh) -> Result<Mesh> {
     }
 
     let old_n = mesh.vertices.len();
-    // Map undirected edge (u < v) -> list of opposite vertices in adjacent triangles.
-    let mut edge_opposites: HashMap<(u32, u32), Vec<u32>> =
-        HashMap::with_capacity(mesh.faces.len() * 3 / 2);
+    // Map undirected edge (u < v) -> list of opposite vertices in adjacent triangles (deterministic order).
+    let mut edge_opposites: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
     for &[a, b, c] in &mesh.faces {
         for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
             let key = if u < v { (u, v) } else { (v, u) };

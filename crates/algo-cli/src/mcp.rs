@@ -1,13 +1,14 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
-use algo_core::export::{write_glb, write_mesh_step_faceted, write_obj, write_stl_binary};
-use algo_core::{CameraView, RenderOptions, render_mesh_png, write_step};
+use algo_core::{CameraView, RenderOptions, render_mesh_png};
 use algo_graph::{GraphDoc, GraphError, NodeRegistry, default_registry, evaluate, validate};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+
+use crate::export_io::{ExportKind, export_eval_output};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -124,7 +125,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "category": {
                         "type": "string",
-                        "description": "Optional category filter (e.g. list, tree, math, point, vector, curve, transform, mesh, boolean)."
+                        "description": "Optional category filter (e.g. list, tree, math, point, vector, curve, transform, mesh, boolean, brep)."
                     }
                 }
             }
@@ -319,84 +320,18 @@ fn call_eval(args: &Value, registry: &NodeRegistry) -> Value {
     let mut step_mode: Option<&'static str> = None;
     if let Some(out_str) = args.get("out_path").and_then(Value::as_str) {
         let out_path = Path::new(out_str);
-        let fmt = args
-            .get("format")
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .or_else(|| {
-                out_path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_ascii_lowercase)
-            });
-
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty())
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            return tool_error(json!({ "error": format!("failed to create directory: {e}") }));
-        }
-
-        let res = match fmt.as_deref() {
-            Some("step" | "stp") => {
-                if let Ok(breps) = eval_output.collect_breps(&doc) {
-                    let file = match File::create(out_path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            return tool_error(
-                                json!({ "error": format!("failed to create file: {e}") }),
-                            );
-                        }
-                    };
-                    let mut writer = BufWriter::new(file);
-                    step_mode = Some("advanced_nurbs_brep");
-                    write_step(&breps, &mut writer)
-                } else {
-                    let mesh = match eval_output.collect_merged_mesh(&doc) {
-                        Ok(m) => m,
-                        Err(e) => return tool_error(json!({ "error": e })),
-                    };
-                    let file = match File::create(out_path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            return tool_error(
-                                json!({ "error": format!("failed to create file: {e}") }),
-                            );
-                        }
-                    };
-                    let mut writer = BufWriter::new(file);
-                    step_mode = Some("faceted_brep");
-                    write_mesh_step_faceted(&mesh, &mut writer)
-                }
-            }
-            Some("obj" | "stl" | "glb") => {
-                let mesh = match eval_output.collect_merged_mesh(&doc) {
-                    Ok(m) => m,
-                    Err(e) => return tool_error(json!({ "error": e })),
-                };
-                let file = match File::create(out_path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return tool_error(json!({ "error": format!("failed to create file: {e}") }));
-                    }
-                };
-                let mut writer = BufWriter::new(file);
-                match fmt.as_deref() {
-                    Some("obj") => write_obj(&mesh, &mut writer),
-                    Some("stl") => write_stl_binary(&mesh, &mut writer),
-                    Some("glb") => write_glb(&mesh, &mut writer),
-                    _ => unreachable!(),
-                }
-            }
-            other => {
-                return tool_error(json!({
-                    "error": format!("unsupported export format {:?}; use obj, stl, glb, or step", other)
-                }));
-            }
+        let explicit_fmt = args.get("format").and_then(Value::as_str);
+        let kind = match ExportKind::from_str_or_ext(out_path, explicit_fmt) {
+            Ok(k) => k,
+            Err(e) => return tool_error(json!({ "error": e })),
         };
-        if let Err(e) = res {
-            return tool_error(json!({ "error": format!("export failed: {e}") }));
+        match export_eval_output(&eval_output, out_path, kind) {
+            Ok(mode) => {
+                step_mode = mode;
+                exported_to = Some(out_str.to_string());
+            }
+            Err(e) => return tool_error(json!({ "error": e })),
         }
-        exported_to = Some(out_str.to_string());
     }
 
     tool_text(json!({
@@ -422,7 +357,7 @@ fn call_render(args: &Value, registry: &NodeRegistry) -> Value {
         Err(other) => return tool_error(json!({ "error": other.to_string() })),
     };
 
-    let mesh = match eval_output.collect_merged_mesh(&doc) {
+    let mesh = match eval_output.collect_merged_mesh() {
         Ok(m) => m,
         Err(e) => return tool_error(json!({ "error": e })),
     };
