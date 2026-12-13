@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 55-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 56-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -12,7 +12,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Primitives, lofting, extrusions, transforms
   - Bezier (`bezier_curve`) and clamped/periodic B-Spline (`bspline_curve`) curves
   - Loop subdivision (`subdivide_mesh`) and non-shrinking Taubin smoothing (`smooth_mesh`)
-  - Organic MultiPipe space-frame thickening (`multipipe`, `space_truss_dish`, `color_by_curves`)
+  - Organic MultiPipe space-frame thickening (`line`, `multipipe` with per-curve radii, `space_truss_dish`, `color_by_curves`)
   - Double-precision BSP-tree mesh CSG booleans (`csg_union`, `csg_difference`, `csg_intersection`)
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
@@ -37,7 +37,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 55 operators as JSON
+# Discover all 56 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -72,13 +72,14 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 55 built-in operators, and deterministic topological evaluator.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 56 built-in operators, and deterministic topological evaluator.
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
   - `cad_flange.json` — Exact NURBS B-Rep mechanical flange (→ `.step`)
   - `space_frame_basket_cad.json` — Exact NURBS space-truss basket (`brep_pipe`, 261 solids → `.step`)
   - `space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone shading (→ `.glb` / `.png` / faceted `.step`)
+  - `pipe_truss_tower.json` — Four-leg pipe truss from `line` struts, legs thicker than braces (per-curve `multipipe` radius)
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower
   - `attractor_grid.json` — Point-attractor DataTree facade
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore

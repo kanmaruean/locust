@@ -50,6 +50,32 @@ pub fn multipipe(
             "multipipe radius must be > 0, got {radius}"
         )));
     }
+    multipipe_radii(curves, &vec![radius; curves.len()], blend, voxel_size, smooth_iters)
+}
+
+/// [`multipipe`] with one radius per curve: `radii[i]` thickens `curves[i]`, so legs can be
+/// thicker than braces in one blended mesh. `radii` must have one entry per curve.
+pub fn multipipe_radii(
+    curves: &[Polyline],
+    radii: &[f64],
+    blend: f64,
+    voxel_size: f64,
+    smooth_iters: usize,
+) -> Result<Mesh> {
+    if radii.len() != curves.len() {
+        return Err(CoreError::InvalidParameter(format!(
+            "multipipe got {} radii for {} curves; give one radius per curve",
+            radii.len(),
+            curves.len()
+        )));
+    }
+    for (i, &r) in radii.iter().enumerate() {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "multipipe radius of curve {i} must be > 0, got {r}"
+            )));
+        }
+    }
     if !blend.is_finite() || blend < 0.0 {
         return Err(CoreError::InvalidParameter(format!(
             "multipipe blend must be >= 0, got {blend}"
@@ -61,7 +87,12 @@ pub fn multipipe(
         )));
     }
 
-    let segs = extract_segments(curves);
+    // Each segment carries the radius of the curve it came from.
+    let mut segs: Vec<(DVec3, DVec3, f64)> = Vec::new();
+    for (curve, &r) in curves.iter().zip(radii) {
+        let curve_segs = extract_segments(std::slice::from_ref(curve));
+        segs.extend(curve_segs.into_iter().map(|(a, b)| (a, b, r)));
+    }
     if segs.is_empty() {
         return Err(CoreError::InvalidParameter(
             "multipipe requires at least one non-degenerate curve segment".into(),
@@ -71,12 +102,16 @@ pub fn multipipe(
     // Compute world AABB across all segments with generous padding so the isosurface stays strictly interior.
     let mut min_pt = segs[0].0;
     let mut max_pt = segs[0].0;
-    for &(a, b) in &segs {
+    let mut max_radius = 0.0f64;
+    for &(a, b, r) in &segs {
         min_pt = min_pt.min(a).min(b);
         max_pt = max_pt.max(a).max(b);
+        max_radius = max_radius.max(r);
     }
 
-    let influence = radius + blend + voxel_size * 2.5;
+    // Each segment writes the SDF within its own radius plus this margin.
+    let margin = blend + voxel_size * 2.5;
+    let influence = max_radius + margin;
     let grid_min = min_pt - DVec3::splat(influence + voxel_size);
     let grid_max = max_pt + DVec3::splat(influence + voxel_size);
     let extent = grid_max - grid_min;
@@ -103,11 +138,10 @@ pub fn multipipe(
     let inv_h = 1.0 / voxel_size;
     let k = blend as f32;
     let use_smooth = blend > 1e-6;
-    let r_f64 = radius;
-    let band_f64 = influence;
-    let band_sq = band_f64 * band_f64;
 
-    for &(a, b) in &segs {
+    for &(a, b, r_f64) in &segs {
+        let band_f64 = r_f64 + margin;
+        let band_sq = band_f64 * band_f64;
         let seg_min = a.min(b) - DVec3::splat(band_f64);
         let seg_max = a.max(b) + DVec3::splat(band_f64);
 
@@ -526,6 +560,34 @@ mod tests {
         let stats = mesh.stats();
         assert!(stats.face_count > 100);
         assert!(stats.is_watertight);
+    }
+
+    #[test]
+    fn multipipe_radii_thickens_each_curve_by_its_own_radius() {
+        // Two vertical struts 10 apart: radius 1 at x = 0, radius 2 at x = 10.
+        let curves = vec![
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 0.0, 4.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::new(10.0, 0.0, 0.0), DVec3::new(10.0, 0.0, 4.0)], false)
+                .unwrap(),
+        ];
+        let mesh = multipipe_radii(&curves, &[1.0, 2.0], 0.0, 0.05, 0).unwrap();
+        assert!(mesh.stats().is_watertight);
+        let bbox = mesh.bbox().unwrap();
+        // Surface Nets places vertices within a voxel of the true surface.
+        let near = |got: f64, want: f64| (got - want).abs() < 0.06;
+        assert!(near(bbox.min[0], -1.0), "thin strut reaches x = {}", bbox.min[0]);
+        assert!(near(bbox.max[0], 12.0), "thick strut reaches x = {}", bbox.max[0]);
+        assert!(near(bbox.max[1], 2.0), "thick strut is {} wide in y", bbox.max[1]);
+
+        // One radius per curve: a short or long list is an error, not a silent broadcast.
+        assert!(multipipe_radii(&curves, &[1.0], 0.0, 0.05, 0).is_err());
+        assert!(multipipe_radii(&curves, &[1.0, 0.0], 0.0, 0.05, 0).is_err());
+
+        // A uniform list gives exactly the single-radius mesh.
+        let uniform = multipipe_radii(&curves, &[1.5, 1.5], 0.3, 0.1, 2).unwrap();
+        let single = multipipe(&curves, 1.5, 0.3, 0.1, 2).unwrap();
+        assert_eq!(uniform.vertices(), single.vertices());
+        assert_eq!(uniform.faces(), single.faces());
     }
 
     #[test]

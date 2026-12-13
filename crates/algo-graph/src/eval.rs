@@ -14,8 +14,11 @@ pub struct EvalOutput {
     pub values: BTreeMap<(String, String), DataTree<Value>>,
     /// Requested output endpoints in the order declared in `GraphDoc::outputs`.
     pub outputs: Vec<(String, DataTree<Value>)>,
-    /// Execution order (topologically sorted node IDs).
+    /// Execution order (topologically sorted IDs of the nodes that ran).
     pub eval_order: Vec<String>,
+    /// Nodes that did not run because no declared output depends on them, in topological
+    /// order. Empty when `GraphDoc::outputs` is omitted (then every node runs).
+    pub skipped_nodes: Vec<String>,
 }
 
 /// Structured, AI-readable inspection report for an evaluated graph.
@@ -25,6 +28,8 @@ pub struct InspectionReport {
     pub node_count: usize,
     pub wire_count: usize,
     pub eval_order: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_nodes: Vec<String>,
     pub outputs: Vec<OutputSummary>,
 }
 
@@ -143,6 +148,7 @@ impl EvalOutput {
             node_count: doc.nodes.len(),
             wire_count: doc.wires.len(),
             eval_order: self.eval_order.clone(),
+            skipped_nodes: self.skipped_nodes.clone(),
             outputs,
         }
     }
@@ -469,12 +475,44 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
     (report, order)
 }
 
+/// Split a topological order into the nodes the declared outputs depend on (kept in order)
+/// and the rest. With no declared outputs every node is needed.
+fn split_needed(doc: &GraphDoc, order: Vec<String>) -> (Vec<String>, Vec<String>) {
+    if doc.outputs.is_empty() {
+        return (order, Vec::new());
+    }
+    let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for wire in &doc.wires {
+        let src = Endpoint::parse(&wire.from).expect("validated");
+        let dst = Endpoint::parse(&wire.to).expect("validated");
+        sources.entry(dst.node_id).or_default().push(src.node_id);
+    }
+    let mut needed: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = doc
+        .outputs
+        .iter()
+        .map(|raw| Endpoint::parse(raw).expect("validated").node_id)
+        .collect();
+    while let Some(id) = stack.pop() {
+        if needed.insert(id.clone())
+            && let Some(srcs) = sources.get(&id)
+        {
+            stack.extend(srcs.iter().cloned());
+        }
+    }
+    order.into_iter().partition(|id| needed.contains(id))
+}
+
 /// Validate and deterministically evaluate a graph document.
+///
+/// With declared `outputs`, only the nodes those outputs depend on run (the others are listed in
+/// `EvalOutput::skipped_nodes`); validation still covers every node.
 pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
-    let (report, eval_order) = validate(doc, registry);
+    let (report, order) = validate(doc, registry);
     if !report.valid {
         return Err(GraphError::Validation(report));
     }
+    let (eval_order, skipped_nodes) = split_needed(doc, order);
 
     let node_lookup: BTreeMap<&str, &NodeSpecDoc> =
         doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -564,6 +602,7 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
         values,
         outputs,
         eval_order,
+        skipped_nodes,
     })
 }
 
@@ -698,6 +737,81 @@ mod tests {
         let mesh = out.collect_merged_mesh().unwrap();
         assert_eq!(mesh.faces().len(), 12);
         assert!((mesh.bbox().unwrap().center()[0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evaluates_only_the_nodes_declared_outputs_need() {
+        // `boom` overflows when it runs, and nothing in `outputs` depends on it.
+        let graph = |outputs: &str| {
+            serde_json::from_str::<GraphDoc>(&format!(
+                r#"{{
+                    "nodes": [
+                        {{ "id": "b", "op": "box", "inputs": {{ "size_x": 2.0, "size_y": 2.0, "size_z": 2.0 }} }},
+                        {{ "id": "moved", "op": "move_mesh", "inputs": {{ "vector": [1.0, 0.0, 0.0] }} }},
+                        {{ "id": "boom", "op": "math_mul", "inputs": {{ "a": 1e308, "b": 10.0 }} }}
+                    ],
+                    "wires": [{{ "from": "b.mesh", "to": "moved.mesh" }}],
+                    "outputs": {outputs}
+                }}"#
+            ))
+            .unwrap()
+        };
+        let reg = default_registry();
+
+        let doc = graph(r#"["moved.mesh"]"#);
+        let out = evaluate(&doc, &reg).unwrap();
+        assert_eq!(out.eval_order, ["b", "moved"]);
+        assert_eq!(out.skipped_nodes, ["boom"]);
+        assert!(!out.values.contains_key(&("boom".to_string(), "result".to_string())));
+        let report = serde_json::to_value(out.inspection_report(&doc)).unwrap();
+        assert_eq!(report["skipped_nodes"], serde_json::json!(["boom"]));
+
+        // Asking for its output (or omitting `outputs`) runs it, and the overflow is reported.
+        assert!(evaluate(&graph(r#"["moved.mesh", "boom.result"]"#), &reg).is_err());
+        assert!(evaluate(&graph("[]"), &reg).is_err());
+    }
+
+    #[test]
+    fn line_struts_feed_multipipe_with_one_radius_per_curve() {
+        let graph = |radius: &str| {
+            serde_json::from_str::<GraphDoc>(&format!(
+                r#"{{
+                    "nodes": [
+                        {{ "id": "struts", "op": "line", "inputs": {{
+                            "start": [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                            "end": [[4, 0, 0], [0, 4, 0], [0, 0, 4]] }} }},
+                        {{ "id": "pipes", "op": "multipipe", "inputs": {{
+                            "radius": {radius}, "blend": 0.2, "voxel_size": 0.05, "smooth_iters": 0 }} }}
+                    ],
+                    "wires": [{{ "from": "struts.curve", "to": "pipes.curves" }}],
+                    "outputs": ["pipes.mesh"]
+                }}"#
+            ))
+            .unwrap()
+        };
+        let reg = default_registry();
+
+        let out = evaluate(&graph("[0.3, 0.6, 0.9]"), &reg).unwrap();
+        let mesh = out.collect_merged_mesh().unwrap();
+        assert!(mesh.stats().is_watertight);
+        let bbox = mesh.bbox().unwrap();
+        // Each strut keeps its own radius: x strut 0.3, y strut 0.6, z strut 0.9.
+        let near = |got: f64, want: f64| (got - want).abs() < 0.06;
+        assert!(near(bbox.max[0], 4.3), "x strut ends at {}", bbox.max[0]);
+        assert!(near(bbox.max[1], 4.6), "y strut ends at {}", bbox.max[1]);
+        assert!(near(bbox.max[2], 4.9), "z strut ends at {}", bbox.max[2]);
+
+        // One radius still thickens every curve; a list of the wrong length is an error.
+        assert!(evaluate(&graph("0.3"), &reg).is_ok());
+        let err = evaluate(&graph("[0.3, 0.6]"), &reg).unwrap_err().to_string();
+        assert!(err.contains("2 values for 3 curves"), "{err}");
+
+        // A zero-length line is reported instead of silently vanishing from the truss.
+        let zero: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "l", "op": "line", "inputs": { "start": [1, 2, 3], "end": [1, 2, 3] } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&zero, &reg).is_err());
     }
 
     #[test]
