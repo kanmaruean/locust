@@ -875,4 +875,27 @@ mod tests {
         .unwrap();
         assert!(evaluate(&ok, &reg).is_ok());
     }
+
+    #[test]
+    fn grid_2d_rejects_non_finite_points() {
+        let reg = default_registry();
+        // Finite origin and spacing, but origin + ix * spacing overflows to infinity.
+        let overflow_x: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "g", "op": "grid_2d", "inputs": { "origin": [1e308, 0, 0], "count_x": 2, "count_y": 1, "spacing_x": 1e308 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&overflow_x, &reg).is_err());
+
+        let overflow_y: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "g", "op": "grid_2d", "inputs": { "origin": [0, -1e308, 0], "count_x": 1, "count_y": 3, "spacing_y": -1e308 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&overflow_y, &reg).is_err());
+
+        let ok: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "g", "op": "grid_2d", "inputs": { "count_x": 3, "count_y": 2 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&ok, &reg).is_ok());
+    }
 }
