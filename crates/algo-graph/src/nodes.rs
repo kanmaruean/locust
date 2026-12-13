@@ -436,19 +436,18 @@ impl NodeOp for RemapNode {
                 .collect::<Result<_, _>>()?;
             let s_min = nums.iter().copied().fold(f64::INFINITY, f64::min);
             let s_max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let span = s_max - s_min;
-            let mapped = nums
-                .into_iter()
+            let span = require_finite(s_max - s_min, "remap source range")?;
+            let t_span = require_finite(t_max - t_min, "remap target range")?;
+            nums.into_iter()
                 .map(|v| {
                     let t = if span.abs() <= 1e-12 {
                         0.5
                     } else {
                         (v - s_min) / span
                     };
-                    Value::Number(t_min + (t_max - t_min) * t)
+                    require_finite(t_min + t_span * t, "remap value").map(Value::Number)
                 })
-                .collect();
-            Ok(mapped)
+                .collect()
         })
     }
 }
@@ -583,7 +582,10 @@ impl NodeOp for DistanceNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["a", "b"], "distance", |row| {
-            Ok(Value::Number(row[0].as_point()?.distance(row[1].as_point()?)))
+            Ok(Value::Number(require_finite(
+                row[0].as_point()?.distance(row[1].as_point()?),
+                "distance result",
+            )?))
         })
     }
 }
@@ -605,7 +607,11 @@ impl NodeOp for PointOffsetNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["point", "vector"], "point", |row| {
-            Ok(Value::Point(row[0].as_point()? + row[1].as_vector()?))
+            let p = row[0].as_point()? + row[1].as_vector()?;
+            if !p.is_finite() {
+                return Err(CoreError::NonFiniteCoordinate { context: "point_offset result" });
+            }
+            Ok(Value::Point(p))
         })
     }
 }

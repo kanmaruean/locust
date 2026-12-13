@@ -829,4 +829,50 @@ mod tests {
         .unwrap();
         assert!(evaluate(&overflow, &reg).is_err());
     }
+
+    #[test]
+    fn remap_rejects_non_finite_results() {
+        let reg = default_registry();
+        // The target range overflows to infinity, so the first value would be NaN.
+        let wide_target: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "r", "op": "remap", "inputs": { "values": [0, 1, 2], "target_min": -1e308, "target_max": 1e308 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&wide_target, &reg).is_err());
+
+        // The source range overflows to infinity, so the values would come out 0, 0, NaN.
+        let wide_source: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "r", "op": "remap", "inputs": { "values": [-1e308, 0, 1e308] } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&wide_source, &reg).is_err());
+
+        let ok: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "r", "op": "remap", "inputs": { "values": [0, 5, 10], "target_min": 0, "target_max": 1 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&ok, &reg).is_ok());
+    }
+
+    #[test]
+    fn point_nodes_reject_non_finite_results() {
+        let reg = default_registry();
+        let offset: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "o", "op": "point_offset", "inputs": { "point": [1e308, 0, 0], "vector": [1e308, 0, 0] } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&offset, &reg).is_err());
+
+        let distance: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "d", "op": "distance", "inputs": { "a": [1e308, 0, 0], "b": [-1e308, 0, 0] } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&distance, &reg).is_err());
+
+        let ok: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "d", "op": "distance", "inputs": { "a": [3, 4, 0] } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&ok, &reg).is_ok());
+    }
 }
