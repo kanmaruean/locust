@@ -13,7 +13,8 @@ pub use csg::CsgOp;
 pub use error::{CoreError, Result};
 pub use geometry::{BBox, Mesh, MeshStats, Polyline};
 pub use multipipe::{
-    SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, space_truss_dish,
+    SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, multipipe_radii,
+    space_truss_dish,
 };
 pub use render::{CameraView, RenderOptions, render_mesh_png};
 pub use tree::{DataPath, DataTree, zip_longest};

@@ -1,0 +1,43 @@
+{
+  "version": "0.1",
+  "name": "pipe_truss_tower",
+  "description": "Four-leg pipe truss tower (mm): 16 struts from `line` (one per start/end pair) blended by `multipipe` with one radius per strut, so the legs are thicker than the top ring and the diagonals. The base is 60 x 60, the top 40 x 40 at z 80; each face carries a pair of diagonals that meet at the middle of its top edge.",
+  "nodes": [
+    {
+      "id": "struts",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [30, 30, 0], [-30, 30, 0], [-30, -30, 0], [30, -30, 0],
+          [20, 20, 80], [-20, 20, 80], [-20, -20, 80], [20, -20, 80],
+          [30, 30, 0], [-30, 30, 0],
+          [-30, 30, 0], [-30, -30, 0],
+          [-30, -30, 0], [30, -30, 0],
+          [30, -30, 0], [30, 30, 0]
+        ],
+        "end": [
+          [20, 20, 80], [-20, 20, 80], [-20, -20, 80], [20, -20, 80],
+          [-20, 20, 80], [-20, -20, 80], [20, -20, 80], [20, 20, 80],
+          [0, 20, 80], [0, 20, 80],
+          [-20, 0, 80], [-20, 0, 80],
+          [0, -20, 80], [0, -20, 80],
+          [20, 0, 80], [20, 0, 80]
+        ]
+      }
+    },
+    {
+      "id": "pipes",
+      "op": "multipipe",
+      "inputs": {
+        "radius": [2.4, 2.4, 2.4, 2.4, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6],
+        "blend": 1.5,
+        "voxel_size": 0.5,
+        "smooth_iters": 2
+      }
+    }
+  ],
+  "wires": [
+    { "from": "struts.curve", "to": "pipes.curves" }
+  ],
+  "outputs": ["pipes.mesh"]
+}

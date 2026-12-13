@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use algo_core::{
     Brep, CoreError, CsgOp, DataPath, DataTree, Mesh, Polyline, SpaceTrussSpec, Value, ValueType,
-    color_mesh_by_curves, csg, multipipe, space_truss_dish,
+    color_mesh_by_curves, csg, multipipe_radii, space_truss_dish, zip_longest,
 };
 use glam::DVec3;
 use serde_json::json;
@@ -42,6 +42,7 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(PolygonNode);
     reg.register(RectangleNode);
     reg.register(PolylineNode);
+    reg.register(LineNode);
     reg.register(BezierCurveNode);
     reg.register(BSplineCurveNode);
     reg.register(SpaceTrussDishNode);
@@ -692,6 +693,34 @@ impl NodeOp for PolylineNode {
     }
 }
 
+struct LineNode;
+impl NodeOp for LineNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "line".into(),
+            category: "curve".into(),
+            description: "Straight line from `start` to `end` (an open 2-point polyline). Item access: a list of starts and a list of ends make one line per pair, e.g. the struts of a truss for `multipipe`.".into(),
+            inputs: vec![
+                port("start", ValueType::Point, ParamAccess::Item, None, "Start point"),
+                port("end", ValueType::Point, ParamAccess::Item, None, "End point (must differ from start)"),
+            ],
+            outputs: vec![out_port("curve", ValueType::Curve, "Open 2-point polyline")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["start", "end"], "curve", |row| {
+            let (start, end) = (row[0].as_point()?, row[1].as_point()?);
+            if start.distance_squared(end) <= 1e-18 {
+                return Err(CoreError::InvalidParameter(format!(
+                    "line start and end are the same point {start}"
+                )));
+            }
+            Ok(Value::Curve(Polyline::new(vec![start, end], false)?))
+        })
+    }
+}
+
 struct BezierCurveNode;
 impl NodeOp for BezierCurveNode {
     fn meta(&self) -> NodeMeta {
@@ -1041,7 +1070,7 @@ impl NodeOp for MultiPipeNode {
             description: "Thicken a network of 3D curves into a single watertight, organically blended lattice mesh (Grasshopper MultiPipe / Dendro style).".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, None, "Strut / wireframe curves"),
-                port("radius", ValueType::Number, ParamAccess::Item, Some(json!(0.14)), "Strut pipe radius (> 0)"),
+                port("radius", ValueType::Number, ParamAccess::List, Some(json!(0.14)), "Strut pipe radius (> 0): one value for every curve, or one value per curve in the same order"),
                 port("blend", ValueType::Number, ParamAccess::Item, Some(json!(0.09)), "Organic smooth junction blend radius (>= 0)"),
                 port("voxel_size", ValueType::Number, ParamAccess::Item, Some(json!(0.075)), "Surface Nets sampling resolution (> 0)"),
                 port("smooth_iters", ValueType::Int, ParamAccess::Item, Some(json!(2)), "Post-extraction Taubin smoothing iterations"),
@@ -1051,30 +1080,53 @@ impl NodeOp for MultiPipeNode {
     }
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-        eval_list_node(
-            inputs,
-            "curves",
-            &["radius", "blend", "voxel_size", "smooth_iters"],
-            "mesh",
-            |list, row| {
-                let curves: Vec<Polyline> = list
-                    .iter()
-                    .map(|v| v.as_curve().cloned())
-                    .collect::<Result<_, _>>()?;
-                let radius = row[0].as_number()?;
-                let blend = row[1].as_number()?;
-                let voxel_size = row[2].as_number()?;
+        let ports = ["curves", "radius", "blend", "voxel_size", "smooth_iters"];
+        let trees: Vec<&DataTree<Value>> = ports
+            .iter()
+            .map(|name| {
+                inputs.get(*name).ok_or_else(|| {
+                    CoreError::InvalidParameter(format!("missing input port '{name}'"))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+
+        // `curves` and `radius` are both read a whole branch at a time; the other ports are
+        // items, and each matched row of them makes one mesh, as with any list node.
+        let mut out_tree = DataTree::new();
+        for (path, slices) in DataTree::match_branches(&trees) {
+            let curves: Vec<Polyline> = slices[0]
+                .iter()
+                .map(|v| v.as_curve().cloned())
+                .collect::<Result<_, _>>()?;
+            let radii: Vec<f64> = slices[1].iter().map(Value::as_number).collect::<Result<_, _>>()?;
+            let radii = match radii.len() {
+                1 => vec![radii[0]; curves.len()],
+                n if n == curves.len() => radii,
+                n => {
+                    return Err(CoreError::InvalidParameter(format!(
+                        "multipipe radius has {n} values for {} curves in branch {path}; give one radius for all curves or one per curve",
+                        curves.len()
+                    )));
+                }
+            };
+            let mut meshes = Vec::new();
+            for row in zip_longest(&slices[2..]) {
                 let smooth_iters =
-                    require_non_negative_usize(row[3].as_int()?, "multipipe smooth_iters")?;
-                Ok(vec![Value::Mesh(multipipe(
+                    require_non_negative_usize(row[2].as_int()?, "multipipe smooth_iters")?;
+                meshes.push(Value::Mesh(multipipe_radii(
                     &curves,
-                    radius,
-                    blend,
-                    voxel_size,
+                    &radii,
+                    row[0].as_number()?,
+                    row[1].as_number()?,
                     smooth_iters,
-                )?)])
-            },
-        )
+                )?));
+            }
+            out_tree.insert_branch(path, meshes);
+        }
+
+        let mut out = BTreeMap::new();
+        out.insert("mesh".to_string(), out_tree);
+        Ok(out)
     }
 }
 
