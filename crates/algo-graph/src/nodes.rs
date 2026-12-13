@@ -552,9 +552,11 @@ impl NodeOp for Grid2DNode {
         for ix in 0..count_x {
             let mut col = Vec::with_capacity(count_y);
             for iy in 0..count_y {
-                col.push(Value::Point(
-                    origin + DVec3::new((ix as f64) * spacing_x, (iy as f64) * spacing_y, 0.0),
-                ));
+                let p = origin + DVec3::new((ix as f64) * spacing_x, (iy as f64) * spacing_y, 0.0);
+                if !p.is_finite() {
+                    return Err(CoreError::NonFiniteCoordinate { context: "grid_2d point" });
+                }
+                col.push(Value::Point(p));
             }
             tree.insert_branch(DataPath::new(vec![0, ix]), col);
         }
