@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 56-operator reference, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 75-operator reference, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples

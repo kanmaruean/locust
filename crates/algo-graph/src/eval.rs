@@ -898,4 +898,206 @@ mod tests {
         .unwrap();
         assert!(evaluate(&ok, &reg).is_ok());
     }
+
+    fn run(json: &str) -> Result<EvalOutput> {
+        let doc: GraphDoc = serde_json::from_str(json).unwrap();
+        evaluate(&doc, &default_registry())
+    }
+
+    fn values(out: &EvalOutput, node: &str, port: &str) -> Vec<Value> {
+        out.values[&(node.to_string(), port.to_string())]
+            .iter_items()
+            .cloned()
+            .collect()
+    }
+
+    fn numbers(out: &EvalOutput, node: &str, port: &str) -> Vec<f64> {
+        values(out, node, port).iter().map(|v| v.as_number().unwrap()).collect()
+    }
+
+    #[test]
+    fn math_nodes_compute_and_guard_their_domains() {
+        let out = run(
+            r#"{ "nodes": [
+                { "id": "x", "op": "series", "inputs": { "start": -2.0, "count": 5 } },
+                { "id": "sub", "op": "math_sub", "inputs": { "b": 10.0 } },
+                { "id": "div", "op": "math_div", "inputs": { "b": 4.0 } },
+                { "id": "mod", "op": "math_mod", "inputs": { "b": 3.0 } },
+                { "id": "pow", "op": "math_pow" },
+                { "id": "abs", "op": "math_abs" },
+                { "id": "min", "op": "math_min", "inputs": { "b": 0.0 } },
+                { "id": "max", "op": "math_max", "inputs": { "b": 0.0 } }
+            ], "wires": [
+                { "from": "x.values", "to": "sub.a" },
+                { "from": "x.values", "to": "div.a" },
+                { "from": "x.values", "to": "mod.a" },
+                { "from": "x.values", "to": "pow.base" },
+                { "from": "x.values", "to": "abs.value" },
+                { "from": "x.values", "to": "min.a" },
+                { "from": "x.values", "to": "max.a" }
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(numbers(&out, "sub", "result"), [-12.0, -11.0, -10.0, -9.0, -8.0]);
+        assert_eq!(numbers(&out, "div", "result"), [-0.5, -0.25, 0.0, 0.25, 0.5]);
+        assert_eq!(numbers(&out, "mod", "result"), [1.0, 2.0, 0.0, 1.0, 2.0]);
+        assert_eq!(numbers(&out, "pow", "result"), [4.0, 1.0, 0.0, 1.0, 4.0]);
+        assert_eq!(numbers(&out, "abs", "result"), [2.0, 1.0, 0.0, 1.0, 2.0]);
+        assert_eq!(numbers(&out, "min", "result"), [-2.0, -1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(numbers(&out, "max", "result"), [0.0, 0.0, 0.0, 1.0, 2.0]);
+
+        let div_zero = run(r#"{ "nodes": [{ "id": "d", "op": "math_div", "inputs": { "a": 1.0, "b": 0.0 } }] }"#);
+        assert!(div_zero.unwrap_err().to_string().contains("divide"));
+        assert!(run(r#"{ "nodes": [{ "id": "m", "op": "math_mod", "inputs": { "a": 1.0, "b": 0.0 } }] }"#).is_err());
+        // Square root of a negative number is not finite.
+        assert!(run(r#"{ "nodes": [{ "id": "p", "op": "math_pow", "inputs": { "base": -4.0, "exponent": 0.5 } }] }"#).is_err());
+        assert!(run(r#"{ "nodes": [{ "id": "p", "op": "math_pow", "inputs": { "base": 1e200, "exponent": 2.0 } }] }"#).is_err());
+    }
+
+    #[test]
+    fn comparisons_and_gates_produce_booleans() {
+        let out = run(r#"{ "nodes": [
+                { "id": "x", "op": "series", "inputs": { "count": 5 } },
+                { "id": "gt", "op": "greater_than", "inputs": { "b": 2.0 } },
+                { "id": "ge", "op": "greater_than", "inputs": { "b": 2.0, "or_equal": true } },
+                { "id": "lt", "op": "less_than", "inputs": { "b": 2.0 } },
+                { "id": "le", "op": "less_than", "inputs": { "b": 2.0, "or_equal": true } },
+                { "id": "eq", "op": "equals", "inputs": { "b": 2.0000000001 } },
+                { "id": "and", "op": "logic_and" },
+                { "id": "or", "op": "logic_or" },
+                { "id": "not", "op": "logic_not" }
+            ], "wires": [
+                { "from": "x.values", "to": "gt.a" },
+                { "from": "x.values", "to": "ge.a" },
+                { "from": "x.values", "to": "lt.a" },
+                { "from": "x.values", "to": "le.a" },
+                { "from": "x.values", "to": "eq.a" },
+                { "from": "ge.result", "to": "and.a" },
+                { "from": "le.result", "to": "and.b" },
+                { "from": "gt.result", "to": "or.a" },
+                { "from": "lt.result", "to": "or.b" },
+                { "from": "or.result", "to": "not.value" }
+            ] }"#)
+        .unwrap();
+        let bools = |node: &str| -> Vec<bool> {
+            values(&out, node, "result").iter().map(|v| v.as_bool().unwrap()).collect()
+        };
+        // x = [0, 1, 2, 3, 4]
+        assert_eq!(bools("gt"), [false, false, false, true, true]);
+        assert_eq!(bools("ge"), [false, false, true, true, true]);
+        assert_eq!(bools("lt"), [true, true, false, false, false]);
+        assert_eq!(bools("le"), [true, true, true, false, false]);
+        assert_eq!(bools("eq"), [false, false, true, false, false]);
+        assert_eq!(bools("and"), [false, false, true, false, false]);
+        assert_eq!(bools("not"), [false, false, true, false, false]);
+
+        let negative_tol = run(r#"{ "nodes": [{ "id": "e", "op": "equals", "inputs": { "a": 1.0, "tolerance": -1.0 } }] }"#);
+        assert!(negative_tol.is_err());
+    }
+
+    #[test]
+    fn if_else_and_dispatch_choose_between_branches() {
+        let out = run(
+            r#"{ "nodes": [
+                { "id": "x", "op": "series", "inputs": { "count": 5 } },
+                { "id": "big", "op": "greater_than", "inputs": { "b": 2.0 } },
+                { "id": "pick", "op": "if_else", "inputs": { "if_false": -1.0 } },
+                { "id": "split", "op": "dispatch" },
+                { "id": "alt", "op": "dispatch" }
+            ], "wires": [
+                { "from": "x.values", "to": "big.a" },
+                { "from": "big.result", "to": "pick.condition" },
+                { "from": "x.values", "to": "pick.if_true" },
+                { "from": "x.values", "to": "split.values" },
+                { "from": "big.result", "to": "split.pattern" },
+                { "from": "x.values", "to": "alt.values" }
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(numbers(&out, "pick", "result"), [-1.0, -1.0, -1.0, 3.0, 4.0]);
+        assert_eq!(numbers(&out, "split", "a"), [3.0, 4.0]);
+        assert_eq!(numbers(&out, "split", "b"), [0.0, 1.0, 2.0]);
+        // Default pattern [true, false] repeats: alternate items.
+        assert_eq!(numbers(&out, "alt", "a"), [0.0, 2.0, 4.0]);
+        assert_eq!(numbers(&out, "alt", "b"), [1.0, 3.0]);
+
+        // A number wired into a true/false port is caught before evaluation.
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [
+                { "id": "x", "op": "series" },
+                { "id": "pick", "op": "if_else", "inputs": { "if_true": 1.0, "if_false": 0.0 } }
+            ], "wires": [{ "from": "x.values", "to": "pick.condition" }] }"#,
+        )
+        .unwrap();
+        let (report, _) = validate(&doc, &default_registry());
+        assert!(report.issues.iter().any(|i| i.code == "TYPE_MISMATCH"));
+    }
+
+    #[test]
+    fn curve_nodes_divide_measure_and_find_closest_points() {
+        let out = run(
+            r#"{ "nodes": [
+                { "id": "sq", "op": "rectangle", "inputs": { "center": [0.5, 0.5, 0], "width": 1.0, "depth": 1.0 } },
+                { "id": "len", "op": "curve_length" },
+                { "id": "div", "op": "divide_curve", "inputs": { "count": 8 } },
+                { "id": "mid", "op": "point_on_curve", "inputs": { "t": 0.5 } },
+                { "id": "near", "op": "curve_closest_point", "inputs": { "point": [[0.25, -3, 0], [2, 0.5, 0]] } }
+            ], "wires": [
+                { "from": "sq.curve", "to": "len.curve" },
+                { "from": "sq.curve", "to": "div.curve" },
+                { "from": "sq.curve", "to": "mid.curve" },
+                { "from": "sq.curve", "to": "near.curve" }
+            ] }"#,
+        )
+        .unwrap();
+        assert!((numbers(&out, "len", "length")[0] - 4.0).abs() < 1e-12);
+
+        // Closed square, 8 segments: 8 points (start not repeated), t = k / 8.
+        let pts = values(&out, "div", "points");
+        assert_eq!(pts.len(), 8);
+        assert_eq!(pts[0].as_point().unwrap(), glam::DVec3::new(0.0, 0.0, 0.0));
+        assert!(pts[1].as_point().unwrap().distance(glam::DVec3::new(0.5, 0.0, 0.0)) < 1e-12);
+        let ts = numbers(&out, "div", "t");
+        assert_eq!(ts.len(), 8);
+        assert!((ts[3] - 0.375).abs() < 1e-12);
+
+        let mid = values(&out, "mid", "point")[0].as_point().unwrap();
+        assert!(mid.distance(glam::DVec3::new(1.0, 1.0, 0.0)) < 1e-12);
+
+        let near_pts = values(&out, "near", "point");
+        assert!(near_pts[0].as_point().unwrap().distance(glam::DVec3::new(0.25, 0.0, 0.0)) < 1e-12);
+        assert!(near_pts[1].as_point().unwrap().distance(glam::DVec3::new(1.0, 0.5, 0.0)) < 1e-12);
+        assert_eq!(numbers(&out, "near", "distance"), [3.0, 1.0]);
+        let near_t = numbers(&out, "near", "t");
+        assert!((near_t[0] - 0.0625).abs() < 1e-12);
+        assert!((near_t[1] - 0.375).abs() < 1e-12);
+
+        let bad_t = r#"{ "nodes": [
+            { "id": "l", "op": "line", "inputs": { "start": [0, 0, 0], "end": [1, 0, 0] } },
+            { "id": "p", "op": "point_on_curve", "inputs": { "t": 1.5 } }
+        ], "wires": [{ "from": "l.curve", "to": "p.curve" }] }"#;
+        assert!(run(bad_t).is_err());
+        let zero_count = r#"{ "nodes": [
+            { "id": "l", "op": "line", "inputs": { "start": [0, 0, 0], "end": [1, 0, 0] } },
+            { "id": "d", "op": "divide_curve", "inputs": { "count": 0 } }
+        ], "wires": [{ "from": "l.curve", "to": "d.curve" }] }"#;
+        assert!(run(zero_count).is_err());
+    }
+
+    #[test]
+    fn divide_curve_puts_each_curve_in_its_own_branch() {
+        let out = run(
+            r#"{ "nodes": [
+                { "id": "l", "op": "line", "inputs": { "start": [[0, 0, 0], [0, 1, 0]], "end": [[4, 0, 0], [4, 1, 0]] } },
+                { "id": "d", "op": "divide_curve", "inputs": { "count": 4 } }
+            ], "wires": [{ "from": "l.curve", "to": "d.curve" }] }"#,
+        )
+        .unwrap();
+        for port in ["points", "t"] {
+            let tree = &out.values[&("d".to_string(), port.to_string())];
+            assert_eq!(tree.branch_count(), 2, "{port}");
+            assert_eq!(tree.item_count(), 10, "{port}");
+        }
+        assert_eq!(numbers(&out, "d", "t")[..5], [0.0, 0.25, 0.5, 0.75, 1.0]);
+    }
 }
