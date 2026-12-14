@@ -46,12 +46,7 @@ fn state_with(text: &str, tag: &str) -> (TempDir, PreviewState) {
     let dir = TempDir::new(tag);
     let path = dir.0.join("graph.json");
     fs::write(&path, text).unwrap();
-    let state = PreviewState {
-        graph_path: path,
-        texts: Vec::new(),
-        registry: algo_graph::default_registry(),
-        port: 7878,
-    };
+    let state = PreviewState::new(path, Vec::new(), algo_graph::default_registry(), 7878);
     (dir, state)
 }
 
@@ -140,6 +135,17 @@ fn evaluates_with_layers_and_previewed_nodes() {
 }
 
 #[test]
+fn previewed_ports_the_node_lacks_are_noted_not_fatal() {
+    // A Show toggle left on after the node's op changed on disk: the graph still runs.
+    let (_dir, state) = state_with(GRAPH, "staleport");
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": graph_json(), "preview": ["ring.mesh", "ring.curve"] }))));
+    assert_eq!(r["ok"], true, "{r}");
+    let endpoints: Vec<&str> = r["layers"].as_array().unwrap().iter().map(|l| l["endpoint"].as_str().unwrap()).collect();
+    assert_eq!(endpoints, ["solid.mesh", "ring.curve"]);
+    assert_eq!(r["notes"], json!(["'ring.mesh' is not a node output in this graph, so it is not shown"]));
+}
+
+#[test]
 fn evaluates_graph_without_declared_outputs() {
     let mut g = graph_json();
     g.as_object_mut().unwrap().remove("outputs");
@@ -214,6 +220,72 @@ fn saves_text_as_given_and_guards_against_changes_on_disk() {
     // No temporary files left behind.
     let leftovers = fs::read_dir(state.graph_path.parent().unwrap()).unwrap().count();
     assert_eq!(leftovers, 1);
+}
+
+/// Graph texts that differ from `GRAPH` and from each other in length, so each save changes the
+/// file stamp whatever the file system's time resolution.
+fn edits(n: usize) -> Vec<String> {
+    (0..n).map(|i| GRAPH.replace("\"radius\": 3.0", &format!("\"radius\": 3.{}", "5".repeat(i + 2)))).collect()
+}
+
+fn leftover_temp_files(state: &PreviewState) -> Vec<String> {
+    fs::read_dir(state.graph_path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect()
+}
+
+#[test]
+fn overlapping_saves_run_one_at_a_time() {
+    let (_dir, state) = state_with(GRAPH, "concurrent");
+    let stamp = file_stamp(&state.graph_path).unwrap();
+    let texts = edits(8);
+    let (state, stamp) = (&state, &stamp);
+
+    // From the same base stamp, exactly one save wins and the rest see the change.
+    let statuses: Vec<u16> = std::thread::scope(|s| {
+        let handles: Vec<_> = texts
+            .iter()
+            .map(|t| s.spawn(move || handle(state, post("/api/save", json!({ "text": t, "base_stamp": stamp }))).status))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(statuses.iter().filter(|&&s| s == 200).count(), 1, "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|&&s| s == 409).count(), texts.len() - 1, "{statuses:?}");
+    let on_disk = fs::read_to_string(&state.graph_path).unwrap();
+    assert!(texts.contains(&on_disk));
+
+    // Forced, every save lands whole, one after another.
+    let statuses: Vec<u16> = std::thread::scope(|s| {
+        let handles: Vec<_> = texts
+            .iter()
+            .map(|t| s.spawn(move || handle(state, post("/api/save", json!({ "text": t, "force": true }))).status))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(statuses.iter().all(|&s| s == 200), "{statuses:?}");
+    let on_disk = fs::read_to_string(&state.graph_path).unwrap();
+    assert!(texts.contains(&on_disk));
+    assert_eq!(leftover_temp_files(state), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_through_a_symlink_keeps_the_link() {
+    let (dir, mut state) = state_with(GRAPH, "symlink");
+    let real = state.graph_path.clone();
+    let link = dir.0.join("link.json");
+    std::os::unix::fs::symlink("graph.json", &link).unwrap();
+    state.graph_path = link.clone();
+
+    let stamp = file_stamp(&link).unwrap();
+    let edited = edits(1).remove(0);
+    let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": stamp })));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), edited);
+    assert_eq!(leftover_temp_files(&state), Vec::<String>::new());
 }
 
 #[test]

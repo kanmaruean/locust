@@ -126,6 +126,7 @@ function el(tag, attrs, ...children) {
     if (v === undefined || v === null || v === false) continue;
     if (k === 'class') node.className = v;
     else if (k === 'text') node.textContent = v;
+    else if (k === 'style') Object.assign(node.style, v); // the CSP drops style attributes
     else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
     else node.setAttribute(k, v === true ? '' : v);
   }
@@ -804,7 +805,7 @@ function renderLayers(layers) {
     const swatchColor = layer.source === 'output' ? (layer.mesh ? '#c9ccc8' : '#2b2f35') : layerColor(layer, k);
     host.append(el('label', { class: 'layer' },
       box,
-      el('span', { class: 'swatch', style: `background:${swatchColor}` }),
+      el('span', { class: 'swatch', style: { background: swatchColor } }),
       el('span', {},
         el('div', { class: 'name', text: layer.endpoint }),
         el('div', { class: 'meta', text: `${layer.source === 'preview' ? 'shown node · ' : ''}${parts.join(', ')}` }),
@@ -1305,13 +1306,17 @@ function loadText(text, stamp) {
     parsed = parseJsonTracked(text);
   } catch (e) {
     showBanner(`The graph file is not valid JSON: ${e.message}. Fix it in your editor; this window reloads it.`, [['OK', () => {}]]);
-    S.stamp = stamp;
+    // Not S.stamp: this window still holds the graph it loaded before, and a save must not
+    // overwrite the file on disk without asking. Remembered only so the poll doesn't re-banner.
+    S.ignoredStamp = stamp;
     return false;
   }
   S.doc = parsed.value;
   if (!Array.isArray(S.doc.nodes)) S.doc.nodes = [];
   S.floats = parsed.floats;
   S.stamp = stamp;
+  const outputs = new Set(S.doc.nodes.flatMap((n) => geometryOutputs(n)));
+  for (const ep of S.preview) if (!outputs.has(ep)) S.preview.delete(ep);
   S.savedText = graphText();
   S.ranges = new Map();
   $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');

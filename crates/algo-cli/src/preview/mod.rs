@@ -8,10 +8,12 @@
 pub mod http;
 pub mod scene;
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, UNIX_EPOCH};
 
 use algo_core::{DataTree, Value};
@@ -41,6 +43,14 @@ pub struct PreviewState {
     pub texts: Vec<(String, String)>,
     pub registry: NodeRegistry,
     pub port: u16,
+    /// Held from a save's stamp check to its rename, so overlapping saves run one at a time.
+    save_lock: Mutex<()>,
+}
+
+impl PreviewState {
+    pub fn new(graph_path: PathBuf, texts: Vec<(String, String)>, registry: NodeRegistry, port: u16) -> Self {
+        Self { graph_path, texts, registry, port, save_lock: Mutex::new(()) }
+    }
 }
 
 /// Options of the `preview` command.
@@ -69,12 +79,7 @@ pub fn run(options: PreviewOptions, registry: NodeRegistry) -> Result<(), String
 
     let listener = bind(options.port)?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let state = Arc::new(PreviewState {
-        graph_path: options.graph.clone(),
-        texts,
-        registry,
-        port,
-    });
+    let state = Arc::new(PreviewState::new(options.graph.clone(), texts, registry, port));
     let url = format!("http://127.0.0.1:{port}/");
     println!("Locust preview of '{}' at {url}", options.graph.display());
     println!("Edits are saved to the graph file only when you press Save. Press Ctrl+C to stop.");
@@ -267,7 +272,17 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     let mut notes = Vec::new();
     let mut previews: Vec<String> = Vec::new();
     for raw in body.preview.into_iter().take(MAX_PREVIEW_ENDPOINTS) {
-        let known = Endpoint::parse(&raw).is_some_and(|ep| doc.nodes.iter().any(|n| n.id == ep.node_id));
+        // The port is checked too: once previewed endpoints join the declared outputs, one the
+        // node no longer has (its op changed on disk) would fail the whole graph's validation.
+        let known = Endpoint::parse(&raw).is_some_and(|ep| {
+            doc.nodes.iter().any(|n| {
+                n.id == ep.node_id
+                    && state
+                        .registry
+                        .get(&n.op)
+                        .is_some_and(|op| op.meta().outputs.iter().any(|p| p.name == ep.port))
+            })
+        });
         if !known {
             notes.push(format!("'{raw}' is not a node output in this graph, so it is not shown"));
         } else if !previews.contains(&raw) && !doc.outputs.contains(&raw) {
@@ -359,6 +374,8 @@ fn api_save(state: &PreviewState, req: &Request) -> Response {
     if let Err(e) = serde_json::from_str::<GraphDoc>(&body.text) {
         return Response::error(422, &format!("not saved: the graph is not valid JSON for Locust: {e}"));
     }
+    // From the stamp check to the rename, one save at a time: each connection has its own thread.
+    let _saving = state.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
     let current = file_stamp(&state.graph_path);
     if !body.force && body.base_stamp != current {
         return Response::json(
@@ -377,18 +394,46 @@ fn api_save(state: &PreviewState, req: &Request) -> Response {
 }
 
 /// Write `bytes` to a temporary file next to `path`, then rename it over `path`, so a failed
-/// write never leaves a half-written graph.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.locust-preview.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-    fs::rename(&tmp, path).inspect_err(|_| {
+/// write never leaves a half-written graph. A symlinked graph keeps its link: the file it points
+/// to is the one replaced.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (tmp, mut file) = create_temp(dir, &name)?;
+    let written = (|| {
+        file.write_all(bytes)?;
+        if let Ok(meta) = fs::metadata(&target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
         let _ = fs::remove_file(&tmp);
-    })
+    }
+    written
+}
+
+/// Create a new temporary file in `dir`, under a name no other save (in this process or another)
+/// is using.
+fn create_temp(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut tries = 0;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.locust-preview.{}.{n}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn api_export(state: &PreviewState, req: &Request) -> Response {
