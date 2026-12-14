@@ -118,12 +118,22 @@ pub fn serve(listener: TcpListener, state: Arc<PreviewState>) {
             continue;
         }
         let state = Arc::clone(&state);
-        let open = Arc::clone(&open);
+        let slot = ConnectionSlot(Arc::clone(&open));
         std::thread::spawn(move || {
+            let _slot = slot;
             let port = state.port;
             http::serve_connection(stream, port, |req| guard(&state, req), |req| handle(&state, req));
-            open.fetch_sub(1, Ordering::SeqCst);
         });
+    }
+}
+
+/// One of the [`MAX_CONNECTIONS`] slots, given back when its thread ends, even by a panic:
+/// otherwise every panicking request would use one up for good, until the server refused all.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

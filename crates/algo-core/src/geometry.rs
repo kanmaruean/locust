@@ -425,6 +425,9 @@ pub struct MeshStats {
     pub surface_area: f64,
 }
 
+/// Most Taubin smoothing passes one call runs; each pass touches every vertex.
+pub const MAX_SMOOTH_ITERATIONS: usize = 1000;
+
 /// Validated indexed triangle mesh in double precision.
 /// Invariant: all vertex coordinates are finite, all face indices are in bounds,
 /// and if `face_colors` is `Some`, its length equals `faces.len()`.
@@ -943,6 +946,11 @@ impl Mesh {
     /// Non-shrinking Taubin smoothing (alternating +lambda / -mu Laplacian steps).
     pub fn smooth_taubin(&self, iterations: usize, lambda: f64) -> Result<Self> {
         check_finite_f64(lambda, "smooth lambda")?;
+        if iterations > MAX_SMOOTH_ITERATIONS {
+            return Err(CoreError::InvalidParameter(format!(
+                "smoothing iterations must be at most {MAX_SMOOTH_ITERATIONS}, got {iterations}"
+            )));
+        }
         if lambda <= 0.0 || lambda >= 1.0 {
             return Err(CoreError::InvalidParameter(format!(
                 "smooth factor must be in (0, 1), got {lambda}"

@@ -718,13 +718,59 @@ impl Evaluator<'_> {
         }
         let node_inputs = self.gather_inputs(node_id, values)?;
         let op = self.registry.get(&node.op).expect("validated op");
-        let produced = op
-            .eval(&node_inputs)
-            .map_err(|err| self.eval_error(node_id, err.to_string()))?;
+        // A bug or an extreme input inside an operation must not take the whole process down
+        // (the MCP server, the preview window or an optimizer run): report it on the node.
+        let produced = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op.eval(&node_inputs))) {
+            Ok(result) => result.map_err(|err| self.eval_error(node_id, err.to_string()))?,
+            Err(payload) => {
+                return Err(self.eval_error(
+                    node_id,
+                    format!(
+                        "the operation failed unexpectedly ({}); check its inputs for extreme or degenerate values",
+                        panic_message(payload.as_ref())
+                    ),
+                ));
+            }
+        };
+        // Every input is checked to be finite, so a NaN or infinity here means the operation
+        // overflowed. Passing it on would show up as `null` or as a silently wrong result.
+        for (out_name, out_tree) in &produced {
+            if let Some(what) = out_tree.iter_items().find_map(non_finite_part) {
+                return Err(self.eval_error(
+                    node_id,
+                    format!(
+                        "output '{out_name}' holds a {what} that is NaN or infinite; an input is probably too large or too small for this operation"
+                    ),
+                ));
+            }
+        }
         for (out_name, out_tree) in produced {
             values.insert((node.id.clone(), out_name), out_tree);
         }
         Ok(())
+    }
+}
+
+/// The text of a caught panic, for an error message.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "internal error".to_string()
+    }
+}
+
+/// Names the part of a value that is NaN or infinite, if any.
+fn non_finite_part(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Number(n) if !n.is_finite() => Some("number"),
+        Value::Point(p) if !p.is_finite() => Some("point"),
+        Value::Vector(v) if !v.is_finite() => Some("vector"),
+        Value::Curve(c) if !c.points().iter().all(|p| p.is_finite()) => Some("curve point"),
+        Value::Mesh(m) if !m.vertices().iter().all(|p| p.is_finite()) => Some("mesh vertex"),
+        _ => None,
     }
 }
 
@@ -1358,6 +1404,47 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_outputs_are_errors_not_nulls() {
+        // A near-zero section makes the displacements overflow to infinity; before, the run
+        // reported success with `null` results.
+        let err = run(r#"{
+            "nodes": [
+                { "id": "bars", "op": "line", "inputs": {
+                    "start": [[-1000, 0, 0], [1000, 0, 0]],
+                    "end": [[0, 0, 1000], [0, 0, 1000]] } },
+                { "id": "fe", "op": "truss_analysis", "inputs": {
+                    "supports": [[-1000, 0, 0], [1000, 0, 0]],
+                    "load_points": [[0, 0, 1000]],
+                    "loads_kn": [0, 0, -10],
+                    "area_mm2": 1e-300,
+                    "model_unit_m": 0.001 } }
+            ],
+            "wires": [{ "from": "bars.curve", "to": "fe.elements" }],
+            "outputs": ["fe.max_displacement_mm"]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("node 'fe'") && err.contains("NaN or infinite"), "{err}");
+    }
+
+    #[test]
+    fn a_panicking_operation_is_an_error_on_its_node() {
+        // The CAD kernel panics on this extrusion; the evaluator reports it instead of crashing
+        // the process (the MCP server or the preview window with it).
+        let err = run(r#"{
+            "nodes": [
+                { "id": "c", "op": "polygon" },
+                { "id": "b", "op": "brep_extrude", "inputs": { "vector": [0, 0, 1e300] } }
+            ],
+            "wires": [{ "from": "c.curve", "to": "b.curve" }],
+            "outputs": ["b.brep"]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("node 'b'") && err.contains("failed unexpectedly"), "{err}");
+    }
+
+    #[test]
     fn truss_analysis_matches_hand_calculation_in_mm() {
         // Two-bar V truss in millimetres: supports 2000 mm apart, apex 1000 mm up (θ = 45°),
         // A = 100 mm², E = 200 GPa, 10 kN down at the apex.
@@ -1768,6 +1855,44 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(nested.contains("passes in total"), "{nested}");
+    }
+
+    #[test]
+    fn loop_data_that_doubles_every_pass_stops_with_an_error() {
+        // merge_lists(a, a) doubles the list each pass: 2^60 items would run out of memory.
+        let err = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": [1, 2], "iterations": 60 } },
+                { "id": "grow", "op": "merge_lists" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "grow.a" },
+                { "from": "start.data_0", "to": "grow.b" },
+                { "from": "grow.list", "to": "end.data_0" }
+            ]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("grew past"), "{err}");
+
+        // A few doublings stay well under the limit.
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": [1, 2], "iterations": 10 } },
+                { "id": "grow", "op": "merge_lists" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "grow.a" },
+                { "from": "start.data_0", "to": "grow.b" },
+                { "from": "grow.list", "to": "end.data_0" }
+            ]
+        }"#)
+        .unwrap();
+        assert_eq!(values(&out, "end", "data_0").len(), 2048);
     }
 
     #[test]

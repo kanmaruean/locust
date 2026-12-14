@@ -148,7 +148,7 @@ pub enum Method {
 #[serde(deny_unknown_fields, default)]
 pub struct SolverSpec {
     pub method: Method,
-    /// Individuals per generation (evolutionary, at least 4); block size for annealing.
+    /// Individuals per generation (evolutionary, from 4 to 10000); block size for annealing.
     pub population: usize,
     /// Generations (evolutionary). Annealing uses `population * generations` evaluations.
     pub generations: usize,
@@ -341,6 +341,10 @@ struct Problem<'a> {
 const MAX_OBJECTIVES: usize = 4;
 /// Largest `solver.front_size` accepted.
 const MAX_FRONT_SIZE: usize = 10_000;
+/// Largest `solver.population` accepted: every individual is kept in memory each generation.
+const MAX_POPULATION: usize = 10_000;
+/// Largest number of genes (counting each item of a `count` gene) one run may optimize.
+const MAX_GENE_DIMENSIONS: usize = 10_000;
 
 fn issue(code: &'static str, message: String, suggestion: Option<String>) -> ValidationIssue {
     ValidationIssue {
@@ -437,10 +441,15 @@ impl<'a> Problem<'a> {
                     continue;
                 }
             };
-            if !(gene.min.is_finite() && gene.max.is_finite() && gene.min < gene.max) {
+            // The span must be finite too: the solvers sample `min + t * (max - min)`.
+            if !(gene.min.is_finite() && gene.max.is_finite() && gene.min < gene.max && (gene.max - gene.min).is_finite())
+            {
                 issues.push(issue(
                     "optimize_bad_range",
-                    format!("{label}: needs finite min < max, got {} and {}", gene.min, gene.max),
+                    format!(
+                        "{label}: needs finite min < max with a finite max - min, got {} and {}",
+                        gene.min, gene.max
+                    ),
                     None,
                 ));
                 continue;
@@ -457,6 +466,17 @@ impl<'a> Problem<'a> {
             }
             if gene.count == Some(0) {
                 issues.push(issue("optimize_bad_count", format!("{label}: count must be >= 1"), None));
+                continue;
+            }
+            if gene.count.unwrap_or(1) > MAX_GENE_DIMENSIONS.saturating_sub(dims.len()) {
+                issues.push(issue(
+                    "optimize_bad_count",
+                    format!(
+                        "{label}: count {} would make more than {MAX_GENE_DIMENSIONS} genes in total",
+                        gene.count.unwrap_or(1)
+                    ),
+                    None,
+                ));
                 continue;
             }
 
@@ -760,11 +780,11 @@ impl<'a> Problem<'a> {
             }
         }
         let s = &spec.solver;
-        if s.population < 4 || s.generations < 1 {
+        if s.population < 4 || s.population > MAX_POPULATION || s.generations < 1 {
             issues.push(issue(
                 "optimize_bad_solver",
                 format!(
-                    "optimize.solver: population must be >= 4 and generations >= 1, got {} and {}",
+                    "optimize.solver: population must be from 4 to {MAX_POPULATION} and generations >= 1, got {} and {}",
                     s.population, s.generations
                 ),
                 None,
@@ -1610,6 +1630,49 @@ mod tests {
         assert_eq!(
             codes,
             ["optimize_wired_input", "optimize_unknown_port", "optimize_bad_range", "optimize_unknown_port"]
+        );
+    }
+
+    #[test]
+    fn oversized_or_unbounded_setups_are_refused_up_front() {
+        let reg = default_registry();
+        let codes = |spec: serde_json::Value| -> Vec<&'static str> {
+            let spec: OptimizeSpec = serde_json::from_value(spec).unwrap();
+            match optimize(&bowl(), &spec, &reg) {
+                Err(GraphError::Validation(report)) => {
+                    report.issues.iter().map(|i| i.code).collect()
+                }
+                other => panic!(
+                    "expected a validation error, got {:?}",
+                    other.map(|o| o.report.evaluations)
+                ),
+            }
+        };
+        // A range whose width overflows gave NaN genes (written as null) on every candidate.
+        assert_eq!(
+            codes(serde_json::json!({
+                "genes": [{ "input": "dx.a", "min": -1.7e308, "max": 1.7e308 }],
+                "objective": { "output": "f.result" },
+                "solver": { "population": 4, "generations": 2 }
+            })),
+            ["optimize_bad_range"]
+        );
+        // A huge population or gene count tried to allocate it all and aborted the process.
+        assert_eq!(
+            codes(serde_json::json!({
+                "genes": [{ "input": "dx.a", "min": 0, "max": 1 }],
+                "objective": { "output": "f.result" },
+                "solver": { "population": 100_000_000_000u64, "generations": 1, "max_evaluations": 10 }
+            })),
+            ["optimize_bad_solver"]
+        );
+        assert_eq!(
+            codes(serde_json::json!({
+                "genes": [{ "input": "dx.a", "count": 10_000_000_000u64, "min": 0, "max": 1 }],
+                "objective": { "output": "f.result" },
+                "solver": { "population": 4, "generations": 1 }
+            })),
+            ["optimize_bad_count"]
         );
     }
 

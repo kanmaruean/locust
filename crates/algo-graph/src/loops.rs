@@ -30,6 +30,10 @@ pub const MAX_TOTAL_LOOP_PASSES: u64 = 100_000;
 /// [`history_weight`]: 1 per number, point or similar item, a curve's point count, a mesh's
 /// vertex plus face count, a solid's face, edge and vertex count.
 pub const MAX_LOOP_HISTORY_SIZE: usize = 5_000_000;
+/// Largest size the state a loop carries into its next pass may have, counted like
+/// [`MAX_LOOP_HISTORY_SIZE`], so a body that grows its data every pass stops with an error
+/// before it runs out of memory.
+pub const MAX_LOOP_STATE_SIZE: usize = 5_000_000;
 
 pub fn data_port(slot: usize) -> String {
     format!("data_{slot}")
@@ -458,6 +462,19 @@ pub(crate) fn run_loop(
 
         if stop {
             break;
+        }
+
+        let state_size: usize = state
+            .iter()
+            .map(|tree| tree.iter_items().map(history_weight).sum::<usize>())
+            .sum();
+        if state_size > MAX_LOOP_STATE_SIZE && passes < iterations {
+            return Err(loop_error(
+                end_id,
+                format!(
+                    "the loop's data grew past {MAX_LOOP_STATE_SIZE} items after pass {pass} (curves count their points, meshes their vertices and faces); the body adds data every pass, so lower 'iterations' or keep the data from growing"
+                ),
+            ));
         }
     }
 

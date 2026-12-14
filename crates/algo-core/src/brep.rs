@@ -500,10 +500,12 @@ impl Brep {
 
         let mut v_edges: Vec<Vec<_>> = Vec::with_capacity(curves.len() - 1);
         for row in 0..(curves.len() - 1) {
-            let mut seam = Vec::with_capacity(n_pts);
-            for i in 0..n_pts {
-                seam.push(builder::line(&grid_verts[row][i], &grid_verts[row + 1][i]));
-            }
+            let seam: Vec<_> = grid_verts[row]
+                .iter()
+                .zip(&grid_verts[row + 1])
+                .take(n_pts)
+                .map(|(lo, hi)| builder::line(lo, hi))
+                .collect();
             v_edges.push(seam);
         }
 

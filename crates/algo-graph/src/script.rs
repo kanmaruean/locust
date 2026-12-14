@@ -39,6 +39,10 @@ pub const MAX_OPERATIONS_LIMIT: i64 = 100_000_000;
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_ARRAY_ITEMS: usize = 1_000_000;
 const MAX_MAP_ENTRIES: usize = 100_000;
+/// Most geometry one run may copy into its outputs, counted as curve points, mesh vertices plus
+/// faces and solid faces plus edges plus vertices. An array holding the same curve or mesh many
+/// times costs nothing inside the script but becomes one copy per item on the way out.
+const MAX_OUTPUT_COPY_SIZE: usize = 10_000_000;
 const MAX_CALL_LEVELS: usize = 64;
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_LOG_LINES: usize = 1_000;
@@ -358,6 +362,7 @@ fn run_once(
     })?;
 
     let mut results: [PortResult; 3] = [None, None, None];
+    let mut copied = 0usize;
     for (k, name) in DATA_OUTPUTS.iter().enumerate() {
         let mut value = scope.get_value::<Dynamic>(name).unwrap_or(Dynamic::UNIT);
         if value.is::<Unset>() {
@@ -366,7 +371,7 @@ fn run_once(
         if value.is::<Unset>() {
             value = Dynamic::UNIT;
         }
-        results[k] = dynamic_to_values(engine, value).map_err(|msg| {
+        results[k] = dynamic_to_values(engine, value, &mut copied).map_err(|msg| {
             CoreError::Script(format!("output '{name}' at {at}: {msg}"))
         })?;
     }
@@ -526,12 +531,32 @@ fn value_to_dynamic(value: &Value) -> Dynamic {
 }
 
 /// Take shared geometry out of its `Rc`, copying only when a script still holds another handle.
-fn unshare<T: Clone>(rc: Rc<T>) -> T {
-    Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone())
+/// `size` is the geometry's size for [`MAX_OUTPUT_COPY_SIZE`]; `copied` adds up what was copied.
+fn unshare<T: Clone>(
+    rc: Rc<T>,
+    size: impl FnOnce(&T) -> usize,
+    copied: &mut usize,
+) -> Result<T, String> {
+    match Rc::try_unwrap(rc) {
+        Ok(owned) => Ok(owned),
+        Err(rc) => {
+            *copied = copied.saturating_add(size(&rc).max(1));
+            if *copied > MAX_OUTPUT_COPY_SIZE {
+                return Err(format!(
+                    "the output repeats the same geometry so often that copying it would take more than {MAX_OUTPUT_COPY_SIZE} points, vertices and faces; output fewer copies"
+                ));
+            }
+            Ok((*rc).clone())
+        }
+    }
 }
 
 /// `()` gives no result; an array gives its elements; anything else gives one item.
-fn dynamic_to_values(engine: &Engine, value: Dynamic) -> Result<PortResult, String> {
+fn dynamic_to_values(
+    engine: &Engine,
+    value: Dynamic,
+    copied: &mut usize,
+) -> Result<PortResult, String> {
     if value.is_unit() {
         return Ok(None);
     }
@@ -547,14 +572,17 @@ fn dynamic_to_values(engine: &Engine, value: Dynamic) -> Result<PortResult, Stri
                     "element {i} is an array; return a flat array (nested arrays are not supported)"
                 ));
             }
-            items.push(scalar_to_value(engine, element).map_err(|m| format!("element {i}: {m}"))?);
+            items.push(
+                scalar_to_value(engine, element, copied)
+                    .map_err(|m| format!("element {i}: {m}"))?,
+            );
         }
         return Ok(Some((items, true)));
     }
-    Ok(Some((vec![scalar_to_value(engine, value)?], false)))
+    Ok(Some((vec![scalar_to_value(engine, value, copied)?], false)))
 }
 
-fn scalar_to_value(engine: &Engine, value: Dynamic) -> Result<Value, String> {
+fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Result<Value, String> {
     let finite = |v: DVec3, what: &str| {
         if v.is_finite() {
             Ok(v)
@@ -588,13 +616,27 @@ fn scalar_to_value(engine: &Engine, value: Dynamic) -> Result<Value, String> {
         return Ok(Value::Vector(finite(value.cast::<ScriptVector>().0, "vector")?));
     }
     if value.is::<ScriptCurve>() {
-        return Ok(Value::Curve(unshare(value.cast::<ScriptCurve>().0)));
+        let curve = unshare(value.cast::<ScriptCurve>().0, |c| c.points().len(), copied)?;
+        return Ok(Value::Curve(curve));
     }
     if value.is::<ScriptMesh>() {
-        return Ok(Value::Mesh(unshare(value.cast::<ScriptMesh>().0)));
+        let mesh = unshare(
+            value.cast::<ScriptMesh>().0,
+            |m| m.vertices().len() + m.faces().len(),
+            copied,
+        )?;
+        return Ok(Value::Mesh(mesh));
     }
     if value.is::<ScriptBrep>() {
-        return Ok(Value::Brep(unshare(value.cast::<ScriptBrep>().0)));
+        let size = |b: &Brep| {
+            let s = b.stats();
+            s.face_count + s.edge_count + s.vertex_count
+        };
+        return Ok(Value::Brep(unshare(
+            value.cast::<ScriptBrep>().0,
+            size,
+            copied,
+        )?));
     }
     Err(format!(
         "cannot output a value of type '{}'; use numbers, ints, bools, strings, points, vectors, curves, meshes, breps or a flat array of them",
@@ -830,6 +872,25 @@ mod tests {
                 other => other.to_string(),
             },
         }
+    }
+
+    #[test]
+    fn outputting_one_curve_many_times_is_an_error_not_an_out_of_memory_abort() {
+        // Inside the script the array holds a million handles to one 20,000-point curve; copying
+        // each into the output would take hundreds of gigabytes.
+        let code = "let pts = []; for i in 0..20000 { pts.push(point(i.to_float(), 0.0, 0.0)); } \
+                    let c = polyline(pts); let a = []; a.pad(1000000, c); a";
+        let msg = err_text(run(json!({
+            "nodes": [{"id": "sc", "op": "script", "inputs": {"code": code, "max_operations": 10000000}}]
+        })));
+        assert!(msg.contains("output fewer copies"), "{msg}");
+
+        // A handful of copies is fine.
+        let out = run(json!({
+            "nodes": [{"id": "sc", "op": "script", "inputs": {"code": "let c = polyline([point(0.0, 0.0, 0.0), point(1.0, 0.0, 0.0)]); [c, c, c]"}}]
+        }))
+        .unwrap();
+        assert_eq!(items(&out, "sc", "a").len(), 3);
     }
 
     #[test]

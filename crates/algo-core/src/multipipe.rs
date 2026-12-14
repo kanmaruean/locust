@@ -116,19 +116,18 @@ pub fn multipipe_radii(
     let grid_max = max_pt + DVec3::splat(influence + voxel_size);
     let extent = grid_max - grid_min;
 
-    let nx = (extent.x / voxel_size).ceil() as usize + 1;
-    let ny = (extent.y / voxel_size).ceil() as usize + 1;
-    let nz = (extent.z / voxel_size).ceil() as usize + 1;
-    let total_nodes = nx
-        .checked_mul(ny)
-        .and_then(|v| v.checked_mul(nz))
-        .ok_or_else(|| CoreError::InvalidParameter("multipipe grid dimensions overflowed".into()))?;
-
-    if total_nodes > MAX_GRID_CELLS {
+    // Count the nodes in floating point first: a float-to-int cast saturates, so a huge or
+    // overflowing extent would otherwise wrap round to an empty grid and index out of bounds.
+    let counts = (extent / voxel_size).ceil() + DVec3::ONE;
+    let total = counts.x * counts.y * counts.z;
+    if !total.is_finite() || total > MAX_GRID_CELLS as f64 {
         return Err(CoreError::InvalidParameter(format!(
-            "multipipe grid ({nx}x{ny}x{nz} = {total_nodes} nodes) exceeds limit ({MAX_GRID_CELLS}); increase voxel_size"
+            "multipipe grid ({} x {} x {} nodes) exceeds the limit of {MAX_GRID_CELLS} nodes; increase voxel_size or check the curves and radii for extreme values",
+            counts.x, counts.y, counts.z
         )));
     }
+    let (nx, ny, nz) = (counts.x as usize, counts.y as usize, counts.z as usize);
+    let total_nodes = nx * ny * nz;
 
     // Track the two closest capsule SDF distances per voxel node for symmetric polynomial smin.
     // This produces sleek concave MultiPipe node fillets without inflating high-valence hubs into bulbs.
@@ -560,6 +559,29 @@ mod tests {
         let stats = mesh.stats();
         assert!(stats.face_count > 100);
         assert!(stats.is_watertight);
+    }
+
+    #[test]
+    fn multipipe_refuses_grids_too_large_to_count_instead_of_crashing() {
+        let strut = |end: DVec3| vec![Polyline::new(vec![DVec3::ZERO, end], false).unwrap()];
+        // Each of these made a grid whose node count saturated and wrapped round to an empty
+        // grid, then indexed it out of bounds (or looped for ever).
+        let cases = [
+            multipipe(&strut(DVec3::new(1e300, 0.0, 0.0)), 0.25, 0.1, 0.08, 2),
+            multipipe(&strut(DVec3::new(2.0, 0.0, 0.0)), 1e300, 0.1, 0.08, 2),
+            multipipe(&strut(DVec3::new(2.0, 0.0, 0.0)), 0.25, 1e300, 0.08, 2),
+            multipipe(&strut(DVec3::new(2.0, 0.0, 0.0)), 0.25, 0.1, 1e-300, 2),
+            multipipe(&strut(DVec3::new(f64::MAX, 0.0, 0.0)), 0.25, 0.1, 0.08, 2),
+        ];
+        for result in cases {
+            let msg = result.unwrap_err().to_string();
+            assert!(msg.contains("exceeds the limit"), "{msg}");
+        }
+        // Smoothing passes are capped too.
+        let msg = multipipe(&strut(DVec3::new(2.0, 0.0, 0.0)), 0.25, 0.1, 0.08, usize::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("at most 1000"), "{msg}");
     }
 
     #[test]

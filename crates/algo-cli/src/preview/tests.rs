@@ -388,3 +388,31 @@ fn serves_over_tcp_and_refuses_foreign_hosts() {
     s.read_to_string(&mut out).unwrap();
     assert!(out.starts_with("HTTP/1.1 413"), "{out}");
 }
+
+#[test]
+fn an_operation_that_panics_is_an_error_in_the_page_and_frees_its_connection_slot() {
+    // The CAD kernel panics on this extrusion. Before, the panic ended the connection's thread
+    // without a reply and kept its connection slot for good.
+    let (_dir, state) = state_with(GRAPH, "panic");
+    let graph = json!({
+        "nodes": [
+            { "id": "c", "op": "polygon" },
+            { "id": "b", "op": "brep_extrude", "inputs": { "vector": [0, 0, 1e300] } }
+        ],
+        "wires": [{ "from": "c.curve", "to": "b.curve" }],
+        "outputs": ["b.brep"]
+    });
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": graph }))));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r.to_string().contains("failed unexpectedly"), "{r}");
+
+    let open = Arc::new(AtomicUsize::new(1));
+    let slot = ConnectionSlot(Arc::clone(&open));
+    let joined = std::thread::spawn(move || {
+        let _slot = slot;
+        panic!("a request handler panicked");
+    })
+    .join();
+    assert!(joined.is_err());
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+}
