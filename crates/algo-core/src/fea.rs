@@ -757,6 +757,19 @@ mod tests {
     }
 
     #[test]
+    fn truss_beyond_the_solver_limit_is_rejected() {
+        // Sized so that any n_dof² buffer (600 003² f64, about 2.9 TB) cannot be allocated.
+        let bars = (0..200_000)
+            .map(|i| [DVec3::new(i as f64, 0.0, 0.0), DVec3::new((i + 1) as f64, 0.0, 0.0)])
+            .collect();
+        let mut inp = input(bars);
+        inp.split_at_nodes = false;
+        inp.supports.push((DVec3::ZERO, [true; 3]));
+        let err = analyze_truss(&inp).unwrap_err().to_string();
+        assert!(err.contains("free degrees of freedom"), "{err}");
+    }
+
+    #[test]
     fn support_off_the_structure_is_rejected() {
         let mut inp = input(vec![[DVec3::ZERO, DVec3::X]]);
         inp.supports.push((DVec3::new(5.0, 0.0, 0.0), [true; 3]));
