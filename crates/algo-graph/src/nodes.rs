@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 
 use algo_core::{
-    Brep, CoreError, CsgOp, DataPath, DataTree, Mesh, Polyline, SpaceTrussSpec, Value, ValueType,
-    color_mesh_by_curves, csg, multipipe_radii, space_truss_dish, zip_longest,
+    Brep, CoreError, CsgOp, DataPath, DataTree, Mesh, Polyline, SpaceTrussSpec, TrussInput,
+    TrussSection, Value, ValueType, analyze_truss, color_mesh_by_curves, csg, member_mesh,
+    multipipe_radii, space_truss_dish, zip_longest,
 };
 use glam::DVec3;
 use serde_json::json;
 
 use crate::registry::{
-    NodeMeta, NodeOp, NodeRegistry, ParamAccess, eval_generator_node, eval_item_node,
-    eval_list_node, out_port, port,
+    NodeMeta, NodeOp, NodeRegistry, ParamAccess, eval_generator_node, eval_generator_node_multi,
+    eval_item_node, eval_item_node_multi, eval_list_node, out_port, port,
 };
 
 /// Build the default node registry containing all standard Grasshopper-inspired operators.
@@ -30,6 +31,23 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(MathSinNode);
     reg.register(MathCosNode);
     reg.register(RemapNode);
+    reg.register(MathSubNode);
+    reg.register(MathDivNode);
+    reg.register(MathModNode);
+    reg.register(MathPowNode);
+    reg.register(MathAbsNode);
+    reg.register(MathMinNode);
+    reg.register(MathMaxNode);
+
+    // Logic (comparisons, true/false gates, branching)
+    reg.register(GreaterThanNode);
+    reg.register(LessThanNode);
+    reg.register(EqualsNode);
+    reg.register(LogicAndNode);
+    reg.register(LogicOrNode);
+    reg.register(LogicNotNode);
+    reg.register(IfElseNode);
+    reg.register(DispatchNode);
 
     // Points & Vectors
     reg.register(PointNode);
@@ -49,6 +67,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(MoveCurveNode);
     reg.register(RotateCurveNode);
     reg.register(ScaleCurveNode);
+    reg.register(CurveLengthNode);
+    reg.register(DivideCurveNode);
+    reg.register(PointOnCurveNode);
+    reg.register(CurveClosestPointNode);
 
     // Meshes, Subdivision, MultiPipe & CSG Booleans
     reg.register(BoxNode);
@@ -83,6 +105,9 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(BrepDifferenceNode);
     reg.register(BrepIntersectionNode);
     reg.register(BrepToMeshNode);
+
+    // Structural analysis (Karamba-style)
+    reg.register(TrussAnalysisNode);
 
     reg
 }
@@ -471,6 +496,350 @@ impl NodeOp for RemapNode {
                 })
                 .collect()
         })
+    }
+}
+
+/// Shared shape for two-operand number nodes (`a`, `b` → `result`).
+fn binary_number_meta(op: &str, description: &str, default_a: f64, default_b: f64, out_desc: &str) -> NodeMeta {
+    NodeMeta {
+        op: op.into(),
+        category: "math".into(),
+        description: description.into(),
+        inputs: vec![
+            port("a", ValueType::Number, ParamAccess::Item, Some(json!(default_a)), "First operand"),
+            port("b", ValueType::Number, ParamAccess::Item, Some(json!(default_b)), "Second operand"),
+        ],
+        outputs: vec![out_port("result", ValueType::Number, out_desc)],
+    }
+}
+
+fn eval_binary_number(
+    inputs: &BTreeMap<String, DataTree<Value>>,
+    context: &'static str,
+    f: impl Fn(f64, f64) -> Result<f64, CoreError>,
+) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+    eval_item_node(inputs, &["a", "b"], "result", |row| {
+        let v = f(row[0].as_number()?, row[1].as_number()?)?;
+        Ok(Value::Number(require_finite(v, context)?))
+    })
+}
+
+struct MathSubNode;
+impl NodeOp for MathSubNode {
+    fn meta(&self) -> NodeMeta {
+        binary_number_meta("math_sub", "Subtract two numbers (`a - b`).", 0.0, 0.0, "Difference `a - b`")
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_binary_number(inputs, "math_sub result", |a, b| Ok(a - b))
+    }
+}
+
+struct MathDivNode;
+impl NodeOp for MathDivNode {
+    fn meta(&self) -> NodeMeta {
+        binary_number_meta("math_div", "Divide two numbers (`a / b`). A zero divisor is an error.", 0.0, 1.0, "Quotient `a / b`")
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_binary_number(inputs, "math_div result", |a, b| {
+            if b == 0.0 {
+                return Err(CoreError::InvalidParameter(format!("math_div: cannot divide {a} by zero")));
+            }
+            Ok(a / b)
+        })
+    }
+}
+
+struct MathModNode;
+impl NodeOp for MathModNode {
+    fn meta(&self) -> NodeMeta {
+        binary_number_meta(
+            "math_mod",
+            "Euclidean remainder of `a / b`, always in `[0, |b|)` (so `-1 mod 4 = 3`). A zero divisor is an error.",
+            0.0,
+            1.0,
+            "Remainder in [0, |b|)",
+        )
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_binary_number(inputs, "math_mod result", |a, b| {
+            if b == 0.0 {
+                return Err(CoreError::InvalidParameter(format!("math_mod: cannot take {a} modulo zero")));
+            }
+            // rem_euclid rounds up to |b| when `a` is a tiny negative number.
+            let r = a.rem_euclid(b);
+            Ok(if r >= b.abs() { 0.0 } else { r })
+        })
+    }
+}
+
+struct MathPowNode;
+impl NodeOp for MathPowNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "math_pow".into(),
+            category: "math".into(),
+            description: "Raise `base` to `exponent` (`base ^ exponent`). Use exponent 0.5 for a square root. A negative base with a fractional exponent is an error.".into(),
+            inputs: vec![
+                port("base", ValueType::Number, ParamAccess::Item, None, "Base"),
+                port("exponent", ValueType::Number, ParamAccess::Item, Some(json!(2.0)), "Exponent"),
+            ],
+            outputs: vec![out_port("result", ValueType::Number, "`base ^ exponent`")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["base", "exponent"], "result", |row| {
+            Ok(Value::Number(require_finite(
+                row[0].as_number()?.powf(row[1].as_number()?),
+                "math_pow result",
+            )?))
+        })
+    }
+}
+
+struct MathAbsNode;
+impl NodeOp for MathAbsNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "math_abs".into(),
+            category: "math".into(),
+            description: "Absolute value `|value|`.".into(),
+            inputs: vec![port("value", ValueType::Number, ParamAccess::Item, None, "Input number")],
+            outputs: vec![out_port("result", ValueType::Number, "Absolute value")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["value"], "result", |row| Ok(Value::Number(row[0].as_number()?.abs())))
+    }
+}
+
+struct MathMinNode;
+impl NodeOp for MathMinNode {
+    fn meta(&self) -> NodeMeta {
+        binary_number_meta("math_min", "Smaller of two numbers, item by item (`min(a, b)`).", 0.0, 0.0, "Smaller value")
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_binary_number(inputs, "math_min result", |a, b| Ok(a.min(b)))
+    }
+}
+
+struct MathMaxNode;
+impl NodeOp for MathMaxNode {
+    fn meta(&self) -> NodeMeta {
+        binary_number_meta("math_max", "Larger of two numbers, item by item (`max(a, b)`).", 0.0, 0.0, "Larger value")
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_binary_number(inputs, "math_max result", |a, b| Ok(a.max(b)))
+    }
+}
+
+// ============================================================================
+// Logic (comparisons, true/false gates, branching)
+// ============================================================================
+
+fn comparison_meta(op: &str, description: &str, out_desc: &str) -> NodeMeta {
+    NodeMeta {
+        op: op.into(),
+        category: "logic".into(),
+        description: description.into(),
+        inputs: vec![
+            port("a", ValueType::Number, ParamAccess::Item, None, "Number to test"),
+            port("b", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Number to compare against"),
+            port("or_equal", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Also true when `a == b`"),
+        ],
+        outputs: vec![out_port("result", ValueType::Bool, out_desc)],
+    }
+}
+
+struct GreaterThanNode;
+impl NodeOp for GreaterThanNode {
+    fn meta(&self) -> NodeMeta {
+        comparison_meta("greater_than", "True where `a > b` (or `a >= b` when `or_equal` is true).", "Comparison result")
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["a", "b", "or_equal"], "result", |row| {
+            let (a, b) = (row[0].as_number()?, row[1].as_number()?);
+            Ok(Value::Bool(if row[2].as_bool()? { a >= b } else { a > b }))
+        })
+    }
+}
+
+struct LessThanNode;
+impl NodeOp for LessThanNode {
+    fn meta(&self) -> NodeMeta {
+        comparison_meta("less_than", "True where `a < b` (or `a <= b` when `or_equal` is true).", "Comparison result")
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["a", "b", "or_equal"], "result", |row| {
+            let (a, b) = (row[0].as_number()?, row[1].as_number()?);
+            Ok(Value::Bool(if row[2].as_bool()? { a <= b } else { a < b }))
+        })
+    }
+}
+
+struct EqualsNode;
+impl NodeOp for EqualsNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "equals".into(),
+            category: "logic".into(),
+            description: "True where `|a - b| <= tolerance` (floating-point safe equality).".into(),
+            inputs: vec![
+                port("a", ValueType::Number, ParamAccess::Item, None, "First number"),
+                port("b", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Second number"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(1e-9)), "Largest difference still counted as equal (>= 0)"),
+            ],
+            outputs: vec![out_port("result", ValueType::Bool, "Equality result")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["a", "b", "tolerance"], "result", |row| {
+            let tol = row[2].as_number()?;
+            if tol < 0.0 {
+                return Err(CoreError::InvalidParameter(format!("equals tolerance must be >= 0, got {tol}")));
+            }
+            let diff = (row[0].as_number()? - row[1].as_number()?).abs();
+            Ok(Value::Bool(diff <= tol))
+        })
+    }
+}
+
+struct LogicAndNode;
+impl NodeOp for LogicAndNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "logic_and".into(),
+            category: "logic".into(),
+            description: "True only where both `a` and `b` are true.".into(),
+            inputs: vec![
+                port("a", ValueType::Bool, ParamAccess::Item, None, "First condition"),
+                port("b", ValueType::Bool, ParamAccess::Item, None, "Second condition"),
+            ],
+            outputs: vec![out_port("result", ValueType::Bool, "`a AND b`")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["a", "b"], "result", |row| {
+            Ok(Value::Bool(row[0].as_bool()? && row[1].as_bool()?))
+        })
+    }
+}
+
+struct LogicOrNode;
+impl NodeOp for LogicOrNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "logic_or".into(),
+            category: "logic".into(),
+            description: "True where `a`, `b`, or both are true.".into(),
+            inputs: vec![
+                port("a", ValueType::Bool, ParamAccess::Item, None, "First condition"),
+                port("b", ValueType::Bool, ParamAccess::Item, None, "Second condition"),
+            ],
+            outputs: vec![out_port("result", ValueType::Bool, "`a OR b`")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["a", "b"], "result", |row| {
+            Ok(Value::Bool(row[0].as_bool()? || row[1].as_bool()?))
+        })
+    }
+}
+
+struct LogicNotNode;
+impl NodeOp for LogicNotNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "logic_not".into(),
+            category: "logic".into(),
+            description: "Invert a condition (true becomes false and false becomes true).".into(),
+            inputs: vec![port("value", ValueType::Bool, ParamAccess::Item, None, "Condition to invert")],
+            outputs: vec![out_port("result", ValueType::Bool, "`NOT value`")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["value"], "result", |row| Ok(Value::Bool(!row[0].as_bool()?)))
+    }
+}
+
+struct IfElseNode;
+impl NodeOp for IfElseNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "if_else".into(),
+            category: "logic".into(),
+            description: "Pick `if_true` where `condition` is true and `if_false` where it is false, item by item (longest-list matching). Both inputs are always evaluated; use `dispatch` to split one list into two.".into(),
+            inputs: vec![
+                port("condition", ValueType::Bool, ParamAccess::Item, None, "Which value to pick"),
+                port("if_true", ValueType::Any, ParamAccess::Item, None, "Value used where condition is true"),
+                port("if_false", ValueType::Any, ParamAccess::Item, None, "Value used where condition is false"),
+            ],
+            outputs: vec![out_port("result", ValueType::Any, "Chosen values")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["condition", "if_true", "if_false"], "result", |row| {
+            Ok(if row[0].as_bool()? { row[1].clone() } else { row[2].clone() })
+        })
+    }
+}
+
+struct DispatchNode;
+impl NodeOp for DispatchNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "dispatch".into(),
+            category: "logic".into(),
+            description: "Split a list in two by a true/false pattern: items where the pattern is true go to `a`, the rest to `b`. A shorter pattern repeats (the default `[true, false]` splits alternate items). Wire a comparison's `result` (flattened like `values`) to filter by a test.".into(),
+            inputs: vec![
+                port("values", ValueType::Any, ParamAccess::List, None, "Items to split"),
+                port("pattern", ValueType::Bool, ParamAccess::List, Some(json!([true, false])), "True/false per item, repeated if shorter"),
+            ],
+            outputs: vec![
+                out_port("a", ValueType::Any, "Items where the pattern is true"),
+                out_port("b", ValueType::Any, "Items where the pattern is false"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        let trees = [require_input(inputs, "values")?, require_input(inputs, "pattern")?];
+        let mut out_a = DataTree::new();
+        let mut out_b = DataTree::new();
+        for (path, slices) in DataTree::match_branches(&trees) {
+            let (values, pattern) = (slices[0], slices[1]);
+            if pattern.is_empty() && !values.is_empty() {
+                return Err(CoreError::InvalidParameter("dispatch pattern is empty".into()));
+            }
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for (i, v) in values.iter().enumerate() {
+                if pattern[i % pattern.len()].as_bool()? {
+                    a.push(v.clone());
+                } else {
+                    b.push(v.clone());
+                }
+            }
+            out_a.insert_branch(path.clone(), a);
+            out_b.insert_branch(path, b);
+        }
+        let mut out = BTreeMap::new();
+        out.insert("a".to_string(), out_a);
+        out.insert("b".to_string(), out_b);
+        Ok(out)
     }
 }
 
@@ -944,6 +1313,105 @@ impl NodeOp for ScaleCurveNode {
                 row[1].as_point()?,
                 DVec3::splat(factor),
             )?))
+        })
+    }
+}
+
+struct CurveLengthNode;
+impl NodeOp for CurveLengthNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "curve_length".into(),
+            category: "curve".into(),
+            description: "Total length of a curve (the closing segment of a closed curve included).".into(),
+            inputs: vec![port("curve", ValueType::Curve, ParamAccess::Item, None, "Curve to measure")],
+            outputs: vec![out_port("length", ValueType::Number, "Arc length")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["curve"], "length", |row| Ok(Value::Number(row[0].as_curve()?.length()?)))
+    }
+}
+
+struct DivideCurveNode;
+impl NodeOp for DivideCurveNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "divide_curve".into(),
+            category: "curve".into(),
+            description: "Divide a curve into `count` segments of equal length. An open curve gives `count + 1` points (both ends); a closed curve gives `count` points (its end is its start). Several curves give one branch each.".into(),
+            inputs: vec![
+                port("curve", ValueType::Curve, ParamAccess::Item, None, "Curve to divide"),
+                port("count", ValueType::Int, ParamAccess::Item, Some(json!(10)), "Number of segments (>= 1)"),
+            ],
+            outputs: vec![
+                out_port("points", ValueType::Point, "Division points in order along the curve"),
+                out_port("t", ValueType::Number, "Normalized length parameter of each point (0 = start, 1 = end)"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_generator_node_multi(inputs, &["curve", "count"], &["points", "t"], |row| {
+            let curve = row[0].as_curve()?;
+            let count = require_non_negative_usize(row[1].as_int()?, "divide_curve count")?;
+            let count = require_bounded_count(count, "divide_curve count")?;
+            let (points, ts): (Vec<Value>, Vec<Value>) = curve
+                .divide(count)?
+                .into_iter()
+                .map(|(p, t)| (Value::Point(p), Value::Number(t)))
+                .unzip();
+            Ok(vec![points, ts])
+        })
+    }
+}
+
+struct PointOnCurveNode;
+impl NodeOp for PointOnCurveNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "point_on_curve".into(),
+            category: "curve".into(),
+            description: "Point at a fraction `t` of a curve's length (0 = start, 0.5 = halfway, 1 = end).".into(),
+            inputs: vec![
+                port("curve", ValueType::Curve, ParamAccess::Item, None, "Curve to evaluate"),
+                port("t", ValueType::Number, ParamAccess::Item, Some(json!(0.5)), "Normalized length parameter in [0, 1]"),
+            ],
+            outputs: vec![out_port("point", ValueType::Point, "Point on the curve")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["curve", "t"], "point", |row| {
+            Ok(Value::Point(row[0].as_curve()?.point_at(row[1].as_number()?)?))
+        })
+    }
+}
+
+struct CurveClosestPointNode;
+impl NodeOp for CurveClosestPointNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "curve_closest_point".into(),
+            category: "curve".into(),
+            description: "Closest point on a curve to a test point, with its normalized length parameter and distance (e.g. for attractor curves).".into(),
+            inputs: vec![
+                port("curve", ValueType::Curve, ParamAccess::Item, None, "Curve to search"),
+                port("point", ValueType::Point, ParamAccess::Item, None, "Test point"),
+            ],
+            outputs: vec![
+                out_port("point", ValueType::Point, "Closest point on the curve"),
+                out_port("t", ValueType::Number, "Normalized length parameter of that point in [0, 1]"),
+                out_port("distance", ValueType::Number, "Distance from the test point"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node_multi(inputs, &["curve", "point"], &["point", "t", "distance"], |row| {
+            let (p, t, d) = row[0].as_curve()?.closest_point(row[1].as_point()?)?;
+            Ok(vec![Value::Point(p), Value::Number(t), Value::Number(d)])
         })
     }
 }
@@ -1770,5 +2238,207 @@ impl NodeOp for BrepToMeshNode {
         eval_item_node(inputs, &["brep", "tolerance"], "mesh", |row| {
             Ok(Value::Mesh(row[0].as_brep()?.to_mesh(row[1].as_number()?)?))
         })
+    }
+}
+
+// ============================================================================
+// Structural Analysis
+// ============================================================================
+
+/// Expand a branch slice that holds either one value for everything or one value per item.
+fn one_or_each<T: Clone>(values: Vec<T>, count: usize, label: &str) -> Result<Vec<T>, CoreError> {
+    match values.len() {
+        1 => Ok(vec![values[0].clone(); count]),
+        n if n == count => Ok(values),
+        n => Err(CoreError::InvalidParameter(format!(
+            "{label} has {n} values for {count} items; give one value for all or one per item"
+        ))),
+    }
+}
+
+/// Read the single value of an item port within one branch.
+fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreError> {
+    match slice {
+        [v] => Ok(v),
+        [] => Err(CoreError::InvalidParameter(format!("{label} has no value"))),
+        _ => Err(CoreError::InvalidParameter(format!(
+            "{label} takes one value per analysis, got {}",
+            slice.len()
+        ))),
+    }
+}
+
+fn numbers(slice: &[Value]) -> Result<Vec<f64>, CoreError> {
+    slice.iter().map(Value::as_number).collect()
+}
+
+struct TrussAnalysisNode;
+impl NodeOp for TrussAnalysisNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "truss_analysis".into(),
+            category: "structure".into(),
+            description: "Linear-elastic 3D truss analysis (Karamba-style, direct stiffness method). Every curve segment is a pin-ended bar carrying axial force only. End points within `tolerance` merge into nodes, and members are split where another node lies on them. Supports and loads must sit on nodes. Directions no member stiffens, in any orientation (e.g. out of plane for a planar truss), are restrained automatically when unloaded; a load along one, or any other unstable structure, fails with the node and direction that can move. Each branch is one analysis. Units: geometry in model units (`model_unit_m` metres each), loads in kN, section properties in mm, stresses in MPa, displacements in mm.".into(),
+            inputs: vec![
+                port("elements", ValueType::Curve, ParamAccess::List, None, "Member centre lines; each segment of each curve becomes a bar (e.g. from `line`)"),
+                port("supports", ValueType::Point, ParamAccess::List, None, "Support points, each on a member end"),
+                port("support_fixity", ValueType::Vector, ParamAccess::List, Some(json!([1.0, 1.0, 1.0])), "Restrained global directions per support as [x, y, z], 1 = fixed, 0 = free; one for all supports or one per support"),
+                port("load_points", ValueType::Point, ParamAccess::List, Some(json!([])), "Points where loads act, each on a member end"),
+                port("loads_kn", ValueType::Vector, ParamAccess::List, Some(json!([])), "Point load vectors in kN; one for all load points or one per load point"),
+                port("area_mm2", ValueType::Number, ParamAccess::List, None, "Cross-section area in mm²; one for all curves or one per curve"),
+                port("e_modulus_mpa", ValueType::Number, ParamAccess::List, Some(json!(210000.0)), "Young's modulus in MPa (N/mm²); steel 210000, aluminium 70000; one for all or one per curve"),
+                port("yield_mpa", ValueType::Number, ParamAccess::List, Some(json!(235.0)), "Yield (design) stress in MPa used for utilization; one for all or one per curve"),
+                port("inertia_mm4", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "Second moment of area in mm⁴ for an Euler buckling check of members in compression (pin-ended); 0 skips it; one for all or one per curve"),
+                port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(7850.0)), "Material density in kg/m³ for self-weight; one for all or one per curve"),
+                port("self_weight", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Add member self-weight acting in -Z"),
+                port("model_unit_m", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Length of one model unit in metres: 1 for metres, 0.001 for millimetres"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Node merge distance in model units (> 0)"),
+                port("split_at_nodes", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Split members where another node lies on them, so braces ending mid-span connect"),
+                port("deform_scale", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Scale factor for the `deformed` curves; 0 picks one so the largest displacement shows as 5% of the model size"),
+                port("display_radius", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Radius in model units of the members in `mesh`; 0 picks 0.6% of the model size"),
+            ],
+            outputs: vec![
+                out_port("members", ValueType::Curve, "Analysed members as 2-point lines, in result order (after splitting)"),
+                out_port("deformed", ValueType::Curve, "Members on the displaced nodes, displacements scaled by `deform_scale`"),
+                out_port("axial_force_kn", ValueType::Number, "Axial force per member in kN, tension positive"),
+                out_port("stress_mpa", ValueType::Number, "Axial stress per member in MPa, tension positive"),
+                out_port("utilization", ValueType::Number, "Per member: max(|stress| / yield, compression / Euler load); above 1 means overloaded"),
+                out_port("nodes", ValueType::Point, "Node positions in model units"),
+                out_port("displacement_mm", ValueType::Vector, "Displacement per node in mm"),
+                out_port("reactions_kn", ValueType::Vector, "Reaction force per support in kN, in the order of `supports`"),
+                out_port("max_displacement_mm", ValueType::Number, "Largest node displacement in mm"),
+                out_port("max_utilization", ValueType::Number, "Largest member utilization"),
+                out_port("mesh", ValueType::Mesh, "Members as prisms coloured by utilization: blue 0, green 0.5, yellow 0.75, red 1, magenta above 1"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        const PORTS: [&str; 16] = [
+            "elements", "supports", "support_fixity", "load_points", "loads_kn", "area_mm2",
+            "e_modulus_mpa", "yield_mpa", "inertia_mm4", "density_kg_m3", "self_weight",
+            "model_unit_m", "tolerance", "split_at_nodes", "deform_scale", "display_radius",
+        ];
+        const OUTS: [&str; 11] = [
+            "members", "deformed", "axial_force_kn", "stress_mpa", "utilization", "nodes",
+            "displacement_mm", "reactions_kn", "max_displacement_mm", "max_utilization", "mesh",
+        ];
+        let trees: Vec<&DataTree<Value>> = PORTS
+            .iter()
+            .map(|name| require_input(inputs, name))
+            .collect::<Result<_, _>>()?;
+
+        let mut out_trees: Vec<DataTree<Value>> = OUTS.iter().map(|_| DataTree::new()).collect();
+        for (path, s) in DataTree::match_branches(&trees) {
+            let unit = require_finite(single_item(s[11], "model_unit_m")?.as_number()?, "model_unit_m")?;
+            if unit <= 0.0 {
+                return Err(CoreError::InvalidParameter(format!("model_unit_m must be > 0, got {unit}")));
+            }
+            let tolerance = single_item(s[12], "tolerance")?.as_number()?;
+            if !(tolerance.is_finite() && tolerance > 0.0) {
+                return Err(CoreError::InvalidParameter(format!("tolerance must be > 0, got {tolerance}")));
+            }
+
+            // Members: every segment of every curve, with that curve's section.
+            let curves: Vec<&Polyline> = s[0].iter().map(Value::as_curve).collect::<Result<_, _>>()?;
+            let n_curves = curves.len();
+            let area = one_or_each(numbers(s[5])?, n_curves, "area_mm2")?;
+            let e_mod = one_or_each(numbers(s[6])?, n_curves, "e_modulus_mpa")?;
+            let fy = one_or_each(numbers(s[7])?, n_curves, "yield_mpa")?;
+            let inertia = one_or_each(numbers(s[8])?, n_curves, "inertia_mm4")?;
+            let density = one_or_each(numbers(s[9])?, n_curves, "density_kg_m3")?;
+            let mut segments = Vec::new();
+            let mut sections = Vec::new();
+            for (ci, curve) in curves.iter().enumerate() {
+                let pts = curve.points();
+                let mut pairs: Vec<[DVec3; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
+                if curve.is_closed() {
+                    pairs.push([pts[pts.len() - 1], pts[0]]);
+                }
+                let section = TrussSection {
+                    area_m2: area[ci] * 1e-6,
+                    e_modulus_pa: e_mod[ci] * 1e6,
+                    yield_pa: fy[ci] * 1e6,
+                    inertia_m4: inertia[ci] * 1e-12,
+                    density_kg_m3: density[ci],
+                };
+                for [a, b] in pairs {
+                    segments.push([a * unit, b * unit]);
+                    sections.push(section);
+                }
+            }
+
+            let support_pts: Vec<DVec3> = s[1].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let fixity: Vec<DVec3> = s[2].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            let fixity = one_or_each(fixity, support_pts.len(), "support_fixity")?;
+            let supports = support_pts
+                .iter()
+                .zip(&fixity)
+                .map(|(p, f)| (*p * unit, [f.x != 0.0, f.y != 0.0, f.z != 0.0]))
+                .collect();
+
+            let load_pts: Vec<DVec3> = s[3].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let load_vecs: Vec<DVec3> = s[4].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            if load_pts.is_empty() && !load_vecs.is_empty() {
+                return Err(CoreError::InvalidParameter(
+                    "loads_kn is set but load_points is empty; add the points where the loads act".into(),
+                ));
+            }
+            let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads_kn")?;
+            let loads = load_pts.iter().zip(&load_vecs).map(|(p, f)| (*p * unit, *f * 1e3)).collect();
+
+            let result = analyze_truss(&TrussInput {
+                segments,
+                sections,
+                supports,
+                loads,
+                self_weight: single_item(s[10], "self_weight")?.as_bool()?,
+                tolerance_m: tolerance * unit,
+                split_at_nodes: single_item(s[13], "split_at_nodes")?.as_bool()?,
+            })?;
+
+            // Back to model units for geometry.
+            let nodes: Vec<DVec3> = result.nodes.iter().map(|p| *p / unit).collect();
+            let disp_model: Vec<DVec3> = result.displacements.iter().map(|d| *d / unit).collect();
+            let bbox = algo_core::BBox::from_points(&nodes)
+                .ok_or_else(|| CoreError::InvalidParameter("truss has no nodes".into()))?;
+            let size = DVec3::from_array(bbox.size()).length();
+            let max_disp_model = disp_model.iter().map(|d| d.length()).fold(0.0, f64::max);
+            let mut scale = require_finite(single_item(s[14], "deform_scale")?.as_number()?, "deform_scale")?;
+            if scale == 0.0 && max_disp_model > 0.0 {
+                scale = 0.05 * size / max_disp_model;
+            }
+            let mut radius = require_finite(single_item(s[15], "display_radius")?.as_number()?, "display_radius")?;
+            if radius == 0.0 {
+                radius = 0.006 * size;
+            }
+
+            let member_lines: Vec<[DVec3; 2]> =
+                result.members.iter().map(|&[a, b]| [nodes[a], nodes[b]]).collect();
+            let mut branch: Vec<Vec<Value>> = vec![Vec::new(); OUTS.len()];
+            for &[a, b] in &member_lines {
+                branch[0].push(Value::Curve(Polyline::new(vec![a, b], false)?));
+            }
+            for &[a, b] in &result.members {
+                branch[1].push(Value::Curve(Polyline::new(
+                    vec![nodes[a] + disp_model[a] * scale, nodes[b] + disp_model[b] * scale],
+                    false,
+                )?));
+            }
+            branch[2] = result.axial_forces_n.iter().map(|n| Value::Number(n * 1e-3)).collect();
+            branch[3] = result.stresses_pa.iter().map(|p| Value::Number(p * 1e-6)).collect();
+            branch[4] = result.utilization.iter().map(|&u| Value::Number(u)).collect();
+            branch[5] = nodes.iter().map(|&p| Value::Point(p)).collect();
+            branch[6] = result.displacements.iter().map(|&d| Value::Vector(d * 1e3)).collect();
+            branch[7] = result.reactions_n.iter().map(|&r| Value::Vector(r * 1e-3)).collect();
+            branch[8] = vec![Value::Number(result.max_displacement_m() * 1e3)];
+            branch[9] = vec![Value::Number(result.max_utilization())];
+            branch[10] = vec![Value::Mesh(member_mesh(&member_lines, &result.utilization, radius)?)];
+            for (tree, items) in out_trees.iter_mut().zip(branch) {
+                tree.insert_branch(path.clone(), items);
+            }
+        }
+
+        Ok(OUTS.iter().map(|n| n.to_string()).zip(out_trees).collect())
     }
 }

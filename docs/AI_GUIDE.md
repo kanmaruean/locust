@@ -8,7 +8,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 
 1. **Discover operators** (once per session):
    - CLI: `locust catalog --json`
-   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`)
+   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`)
 2. **Validate statically** before expensive ops (`multipipe`, `brep_*`):
    - CLI: `locust validate graph.json --json` (or pipe via stdin: `locust validate - --json`)
    - MCP: `validate_graph`
@@ -67,7 +67,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - **Branch matching**: A single-branch tree `{0}` broadcasts across every branch of a multi-branch tree (e.g. `grid_2d` columns `{0;0}..{0;N}`).
 - **Access modes** (shown in `catalog --json`):
   - `item`: runs per matched item across branches (e.g. `distance`, `rotate_curve`, `box`).
-  - `list`: consumes an entire branch at once (e.g. `loft`, `remap`, `merge_mesh`, `multipipe`, `brep_pipe`).
+  - `list`: consumes an entire branch at once (e.g. `loft`, `remap`, `merge_mesh`, `multipipe`, `brep_pipe`, `dispatch`).
   - `tree`: transforms branch topology (`flatten`, `graft`).
 
 ### Common Pitfalls & Best Practices
@@ -76,6 +76,9 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - **Per-floor scaling/rotation**: When scaling or rotating a stack of curves at different Z heights, wire each curve's center point into `origin` — otherwise scaling around `[0, 0, 0]` scales Z heights too.
 - **B-Rep booleans (`brep_union`, `brep_difference`, `brep_intersection`)**: Avoid exact coplanar overlapping faces between solids. Extend cutters slightly past the base solid (e.g. bore `z = -0.5` through a plate at `z = 0..2`) and extend unioned bosses slightly inside the base.
 - **`loft` / `brep_loft`**: All input curves must have identical vertex counts and matching `closed` state.
+- **Curve parameters are normalized by length**: `t` on `divide_curve`, `point_on_curve` and `curve_closest_point` runs from 0 (start) to 1 (end) along the curve's length, not a raw spline parameter. `divide_curve` gives `count + 1` points on an open curve but `count` on a closed one (no repeated start).
+- **True/false logic**: `greater_than`, `less_than` and `equals` output `bool`, which wires into `logic_and` / `logic_or` / `logic_not`, `if_else.condition` or `dispatch.pattern`. A `number` cannot be wired into a `bool` port. Use `equals` (with its `tolerance`) instead of exact float comparison. `math_div` and `math_mod` reject a zero divisor.
+- **Filtering a list by a test**: wire the list into `dispatch.values` and a comparison of the same list into `dispatch.pattern`; `a` holds the items that passed, `b` the rest.
 - **Trusses (many separate struts)**: wire a list of start points and a list of end points into `line` (one strut per pair), then into `multipipe`. `multipipe.radius` takes one value for every curve, or one per curve in the same order (e.g. legs thicker than braces); any other count is an error.
 
 ## 4. Choosing Mesh vs. B-Rep & Export Formats
@@ -91,18 +94,31 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-## 5. Operator Quick Reference (56 Operators)
+## 5. Operator Quick Reference (76 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
-- **Math**: `math_add`, `math_mul`, `math_sin`, `math_cos`, `remap`
+- **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
+- **Logic**: `greater_than`, `less_than`, `equals`, `logic_and`, `logic_or`, `logic_not`, `if_else`, `dispatch`
 - **Point & Vector**: `point`, `vector`, `grid_2d`, `distance`, `point_offset`
-- **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `space_truss_dish`
+- **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `space_truss_dish`, `curve_length`, `divide_curve`, `point_on_curve`, `curve_closest_point`
 - **Transform**: `move_curve`, `rotate_curve`, `scale_curve`, `move_mesh`, `rotate_mesh`, `scale_mesh`, `move_brep`, `rotate_brep`, `scale_brep`
 - **Mesh**: `box`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
+- **Structure**: `truss_analysis`
 
 Run `locust catalog --json` for exact port names, types, access modes, and defaults.
+
+### Structural Analysis (`truss_analysis`)
+
+`truss_analysis` is a Karamba-style linear-elastic check of a pin-jointed 3D truss (direct stiffness method, pure Rust):
+
+- **Inputs**: `elements` (curves, usually from `line`; every segment is a bar), `supports` + `support_fixity` (`[x, y, z]`, 1 = fixed), `load_points` + `loads_kn`, and per-curve sections `area_mm2`, `e_modulus_mpa` (default steel 210000), `yield_mpa` (default 235), `inertia_mm4` (0 skips the Euler buckling check), `density_kg_m3` with `self_weight`.
+- **Units**: geometry stays in model units; set `model_unit_m` (`0.001` for a model drawn in mm). Loads are kN, sections mm, stresses MPa, displacements mm.
+- **Outputs**: `members` (after splitting), `axial_force_kn` (tension +), `stress_mpa`, `utilization` (per member, above 1 is overloaded), `nodes`, `displacement_mm`, `reactions_kn` (in `supports` order), `max_displacement_mm`, `max_utilization`, `deformed` curves and a `mesh` coloured by utilization (blue 0 → green → yellow → red at 1, magenta above 1) to `render` or export as `.glb`.
+- **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
+- **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
+- Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
 
 ## 6. MCP Tool Reference (`locust mcp`)
 
@@ -120,6 +136,7 @@ See `examples/` for complete working graphs:
 - `examples/space_frame_basket_cad.json` — Exact NURBS space-truss basket (`brep_pipe` → `.step`)
 - `examples/space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone colors (`multipipe` + `color_by_curves` → `.glb` / `.png`)
 - `examples/pipe_truss_tower.json` — Four-leg pipe truss: 16 struts from `line`, one `multipipe` radius per strut
+- `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
