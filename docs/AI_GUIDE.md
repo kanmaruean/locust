@@ -8,7 +8,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 
 1. **Discover operators** (once per session):
    - CLI: `locust catalog --json`
-   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`)
+   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`)
 2. **Validate statically** before expensive ops (`multipipe`, `brep_*`):
    - CLI: `locust validate graph.json --json` (or pipe via stdin: `locust validate - --json`)
    - MCP: `validate_graph`
@@ -94,7 +94,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-## 5. Operator Quick Reference (75 Operators)
+## 5. Operator Quick Reference (76 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
@@ -105,8 +105,20 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - **Mesh**: `box`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
+- **Structure**: `truss_analysis`
 
 Run `locust catalog --json` for exact port names, types, access modes, and defaults.
+
+### Structural Analysis (`truss_analysis`)
+
+`truss_analysis` is a Karamba-style linear-elastic check of a pin-jointed 3D truss (direct stiffness method, pure Rust):
+
+- **Inputs**: `elements` (curves, usually from `line`; every segment is a bar), `supports` + `support_fixity` (`[x, y, z]`, 1 = fixed), `load_points` + `loads_kn`, and per-curve sections `area_mm2`, `e_modulus_mpa` (default steel 210000), `yield_mpa` (default 235), `inertia_mm4` (0 skips the Euler buckling check), `density_kg_m3` with `self_weight`.
+- **Units**: geometry stays in model units; set `model_unit_m` (`0.001` for a model drawn in mm). Loads are kN, sections mm, stresses MPa, displacements mm.
+- **Outputs**: `members` (after splitting), `axial_force_kn` (tension +), `stress_mpa`, `utilization` (per member, above 1 is overloaded), `nodes`, `displacement_mm`, `reactions_kn` (in `supports` order), `max_displacement_mm`, `max_utilization`, `deformed` curves and a `mesh` coloured by utilization (blue 0 → green → yellow → red at 1, magenta above 1) to `render` or export as `.glb`.
+- **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
+- **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
+- Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
 
 ## 6. MCP Tool Reference (`locust mcp`)
 
@@ -124,6 +136,7 @@ See `examples/` for complete working graphs:
 - `examples/space_frame_basket_cad.json` — Exact NURBS space-truss basket (`brep_pipe` → `.step`)
 - `examples/space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone colors (`multipipe` + `color_by_curves` → `.glb` / `.png`)
 - `examples/pipe_truss_tower.json` — Four-leg pipe truss: 16 struts from `line`, one `multipipe` radius per strut
+- `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use algo_core::{
-    Brep, CoreError, CsgOp, DataPath, DataTree, Mesh, Polyline, SpaceTrussSpec, Value, ValueType,
-    color_mesh_by_curves, csg, multipipe_radii, space_truss_dish, zip_longest,
+    Brep, CoreError, CsgOp, DataPath, DataTree, Mesh, Polyline, SpaceTrussSpec, TrussInput,
+    TrussSection, Value, ValueType, analyze_truss, color_mesh_by_curves, csg, member_mesh,
+    multipipe_radii, space_truss_dish, zip_longest,
 };
 use glam::DVec3;
 use serde_json::json;
@@ -104,6 +105,9 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(BrepDifferenceNode);
     reg.register(BrepIntersectionNode);
     reg.register(BrepToMeshNode);
+
+    // Structural analysis (Karamba-style)
+    reg.register(TrussAnalysisNode);
 
     reg
 }
@@ -2210,5 +2214,207 @@ impl NodeOp for BrepToMeshNode {
         eval_item_node(inputs, &["brep", "tolerance"], "mesh", |row| {
             Ok(Value::Mesh(row[0].as_brep()?.to_mesh(row[1].as_number()?)?))
         })
+    }
+}
+
+// ============================================================================
+// Structural Analysis
+// ============================================================================
+
+/// Expand a branch slice that holds either one value for everything or one value per item.
+fn one_or_each<T: Clone>(values: Vec<T>, count: usize, label: &str) -> Result<Vec<T>, CoreError> {
+    match values.len() {
+        1 => Ok(vec![values[0].clone(); count]),
+        n if n == count => Ok(values),
+        n => Err(CoreError::InvalidParameter(format!(
+            "{label} has {n} values for {count} items; give one value for all or one per item"
+        ))),
+    }
+}
+
+/// Read the single value of an item port within one branch.
+fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreError> {
+    match slice {
+        [v] => Ok(v),
+        [] => Err(CoreError::InvalidParameter(format!("{label} has no value"))),
+        _ => Err(CoreError::InvalidParameter(format!(
+            "{label} takes one value per analysis, got {}",
+            slice.len()
+        ))),
+    }
+}
+
+fn numbers(slice: &[Value]) -> Result<Vec<f64>, CoreError> {
+    slice.iter().map(Value::as_number).collect()
+}
+
+struct TrussAnalysisNode;
+impl NodeOp for TrussAnalysisNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "truss_analysis".into(),
+            category: "structure".into(),
+            description: "Linear-elastic 3D truss analysis (Karamba-style, direct stiffness method). Every curve segment is a pin-ended bar carrying axial force only. End points within `tolerance` merge into nodes, and members are split where another node lies on them. Supports and loads must sit on nodes. Directions no member stiffens, in any orientation (e.g. out of plane for a planar truss), are restrained automatically when unloaded; a load along one, or any other unstable structure, fails with the node and direction that can move. Each branch is one analysis. Units: geometry in model units (`model_unit_m` metres each), loads in kN, section properties in mm, stresses in MPa, displacements in mm.".into(),
+            inputs: vec![
+                port("elements", ValueType::Curve, ParamAccess::List, None, "Member centre lines; each segment of each curve becomes a bar (e.g. from `line`)"),
+                port("supports", ValueType::Point, ParamAccess::List, None, "Support points, each on a member end"),
+                port("support_fixity", ValueType::Vector, ParamAccess::List, Some(json!([1.0, 1.0, 1.0])), "Restrained global directions per support as [x, y, z], 1 = fixed, 0 = free; one for all supports or one per support"),
+                port("load_points", ValueType::Point, ParamAccess::List, Some(json!([])), "Points where loads act, each on a member end"),
+                port("loads_kn", ValueType::Vector, ParamAccess::List, Some(json!([])), "Point load vectors in kN; one for all load points or one per load point"),
+                port("area_mm2", ValueType::Number, ParamAccess::List, None, "Cross-section area in mm²; one for all curves or one per curve"),
+                port("e_modulus_mpa", ValueType::Number, ParamAccess::List, Some(json!(210000.0)), "Young's modulus in MPa (N/mm²); steel 210000, aluminium 70000; one for all or one per curve"),
+                port("yield_mpa", ValueType::Number, ParamAccess::List, Some(json!(235.0)), "Yield (design) stress in MPa used for utilization; one for all or one per curve"),
+                port("inertia_mm4", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "Second moment of area in mm⁴ for an Euler buckling check of members in compression (pin-ended); 0 skips it; one for all or one per curve"),
+                port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(7850.0)), "Material density in kg/m³ for self-weight; one for all or one per curve"),
+                port("self_weight", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Add member self-weight acting in -Z"),
+                port("model_unit_m", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Length of one model unit in metres: 1 for metres, 0.001 for millimetres"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Node merge distance in model units (> 0)"),
+                port("split_at_nodes", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Split members where another node lies on them, so braces ending mid-span connect"),
+                port("deform_scale", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Scale factor for the `deformed` curves; 0 picks one so the largest displacement shows as 5% of the model size"),
+                port("display_radius", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Radius in model units of the members in `mesh`; 0 picks 0.6% of the model size"),
+            ],
+            outputs: vec![
+                out_port("members", ValueType::Curve, "Analysed members as 2-point lines, in result order (after splitting)"),
+                out_port("deformed", ValueType::Curve, "Members on the displaced nodes, displacements scaled by `deform_scale`"),
+                out_port("axial_force_kn", ValueType::Number, "Axial force per member in kN, tension positive"),
+                out_port("stress_mpa", ValueType::Number, "Axial stress per member in MPa, tension positive"),
+                out_port("utilization", ValueType::Number, "Per member: max(|stress| / yield, compression / Euler load); above 1 means overloaded"),
+                out_port("nodes", ValueType::Point, "Node positions in model units"),
+                out_port("displacement_mm", ValueType::Vector, "Displacement per node in mm"),
+                out_port("reactions_kn", ValueType::Vector, "Reaction force per support in kN, in the order of `supports`"),
+                out_port("max_displacement_mm", ValueType::Number, "Largest node displacement in mm"),
+                out_port("max_utilization", ValueType::Number, "Largest member utilization"),
+                out_port("mesh", ValueType::Mesh, "Members as prisms coloured by utilization: blue 0, green 0.5, yellow 0.75, red 1, magenta above 1"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        const PORTS: [&str; 16] = [
+            "elements", "supports", "support_fixity", "load_points", "loads_kn", "area_mm2",
+            "e_modulus_mpa", "yield_mpa", "inertia_mm4", "density_kg_m3", "self_weight",
+            "model_unit_m", "tolerance", "split_at_nodes", "deform_scale", "display_radius",
+        ];
+        const OUTS: [&str; 11] = [
+            "members", "deformed", "axial_force_kn", "stress_mpa", "utilization", "nodes",
+            "displacement_mm", "reactions_kn", "max_displacement_mm", "max_utilization", "mesh",
+        ];
+        let trees: Vec<&DataTree<Value>> = PORTS
+            .iter()
+            .map(|name| require_input(inputs, name))
+            .collect::<Result<_, _>>()?;
+
+        let mut out_trees: Vec<DataTree<Value>> = OUTS.iter().map(|_| DataTree::new()).collect();
+        for (path, s) in DataTree::match_branches(&trees) {
+            let unit = require_finite(single_item(s[11], "model_unit_m")?.as_number()?, "model_unit_m")?;
+            if unit <= 0.0 {
+                return Err(CoreError::InvalidParameter(format!("model_unit_m must be > 0, got {unit}")));
+            }
+            let tolerance = single_item(s[12], "tolerance")?.as_number()?;
+            if !(tolerance.is_finite() && tolerance > 0.0) {
+                return Err(CoreError::InvalidParameter(format!("tolerance must be > 0, got {tolerance}")));
+            }
+
+            // Members: every segment of every curve, with that curve's section.
+            let curves: Vec<&Polyline> = s[0].iter().map(Value::as_curve).collect::<Result<_, _>>()?;
+            let n_curves = curves.len();
+            let area = one_or_each(numbers(s[5])?, n_curves, "area_mm2")?;
+            let e_mod = one_or_each(numbers(s[6])?, n_curves, "e_modulus_mpa")?;
+            let fy = one_or_each(numbers(s[7])?, n_curves, "yield_mpa")?;
+            let inertia = one_or_each(numbers(s[8])?, n_curves, "inertia_mm4")?;
+            let density = one_or_each(numbers(s[9])?, n_curves, "density_kg_m3")?;
+            let mut segments = Vec::new();
+            let mut sections = Vec::new();
+            for (ci, curve) in curves.iter().enumerate() {
+                let pts = curve.points();
+                let mut pairs: Vec<[DVec3; 2]> = pts.windows(2).map(|w| [w[0], w[1]]).collect();
+                if curve.is_closed() {
+                    pairs.push([pts[pts.len() - 1], pts[0]]);
+                }
+                let section = TrussSection {
+                    area_m2: area[ci] * 1e-6,
+                    e_modulus_pa: e_mod[ci] * 1e6,
+                    yield_pa: fy[ci] * 1e6,
+                    inertia_m4: inertia[ci] * 1e-12,
+                    density_kg_m3: density[ci],
+                };
+                for [a, b] in pairs {
+                    segments.push([a * unit, b * unit]);
+                    sections.push(section);
+                }
+            }
+
+            let support_pts: Vec<DVec3> = s[1].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let fixity: Vec<DVec3> = s[2].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            let fixity = one_or_each(fixity, support_pts.len(), "support_fixity")?;
+            let supports = support_pts
+                .iter()
+                .zip(&fixity)
+                .map(|(p, f)| (*p * unit, [f.x != 0.0, f.y != 0.0, f.z != 0.0]))
+                .collect();
+
+            let load_pts: Vec<DVec3> = s[3].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let load_vecs: Vec<DVec3> = s[4].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            if load_pts.is_empty() && !load_vecs.is_empty() {
+                return Err(CoreError::InvalidParameter(
+                    "loads_kn is set but load_points is empty; add the points where the loads act".into(),
+                ));
+            }
+            let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads_kn")?;
+            let loads = load_pts.iter().zip(&load_vecs).map(|(p, f)| (*p * unit, *f * 1e3)).collect();
+
+            let result = analyze_truss(&TrussInput {
+                segments,
+                sections,
+                supports,
+                loads,
+                self_weight: single_item(s[10], "self_weight")?.as_bool()?,
+                tolerance_m: tolerance * unit,
+                split_at_nodes: single_item(s[13], "split_at_nodes")?.as_bool()?,
+            })?;
+
+            // Back to model units for geometry.
+            let nodes: Vec<DVec3> = result.nodes.iter().map(|p| *p / unit).collect();
+            let disp_model: Vec<DVec3> = result.displacements.iter().map(|d| *d / unit).collect();
+            let bbox = algo_core::BBox::from_points(&nodes)
+                .ok_or_else(|| CoreError::InvalidParameter("truss has no nodes".into()))?;
+            let size = DVec3::from_array(bbox.size()).length();
+            let max_disp_model = disp_model.iter().map(|d| d.length()).fold(0.0, f64::max);
+            let mut scale = require_finite(single_item(s[14], "deform_scale")?.as_number()?, "deform_scale")?;
+            if scale == 0.0 && max_disp_model > 0.0 {
+                scale = 0.05 * size / max_disp_model;
+            }
+            let mut radius = require_finite(single_item(s[15], "display_radius")?.as_number()?, "display_radius")?;
+            if radius == 0.0 {
+                radius = 0.006 * size;
+            }
+
+            let member_lines: Vec<[DVec3; 2]> =
+                result.members.iter().map(|&[a, b]| [nodes[a], nodes[b]]).collect();
+            let mut branch: Vec<Vec<Value>> = vec![Vec::new(); OUTS.len()];
+            for &[a, b] in &member_lines {
+                branch[0].push(Value::Curve(Polyline::new(vec![a, b], false)?));
+            }
+            for &[a, b] in &result.members {
+                branch[1].push(Value::Curve(Polyline::new(
+                    vec![nodes[a] + disp_model[a] * scale, nodes[b] + disp_model[b] * scale],
+                    false,
+                )?));
+            }
+            branch[2] = result.axial_forces_n.iter().map(|n| Value::Number(n * 1e-3)).collect();
+            branch[3] = result.stresses_pa.iter().map(|p| Value::Number(p * 1e-6)).collect();
+            branch[4] = result.utilization.iter().map(|&u| Value::Number(u)).collect();
+            branch[5] = nodes.iter().map(|&p| Value::Point(p)).collect();
+            branch[6] = result.displacements.iter().map(|&d| Value::Vector(d * 1e3)).collect();
+            branch[7] = result.reactions_n.iter().map(|&r| Value::Vector(r * 1e-3)).collect();
+            branch[8] = vec![Value::Number(result.max_displacement_m() * 1e3)];
+            branch[9] = vec![Value::Number(result.max_utilization())];
+            branch[10] = vec![Value::Mesh(member_mesh(&member_lines, &result.utilization, radius)?)];
+            for (tree, items) in out_trees.iter_mut().zip(branch) {
+                tree.insert_branch(path.clone(), items);
+            }
+        }
+
+        Ok(OUTS.iter().map(|n| n.to_string()).zip(out_trees).collect())
     }
 }
