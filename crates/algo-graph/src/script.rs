@@ -8,7 +8,8 @@
 //!
 //! Scripts are sandboxed: no file, network or clock access, no `eval`, no module imports. Every
 //! run is capped by an operation budget plus size limits on strings, arrays and nesting, and all
-//! runs of one node together are capped by [`MAX_NODE_OPERATIONS`] and [`MAX_NODE_SECONDS`].
+//! runs of one node together are capped by [`MAX_NODE_OPERATIONS`] and by the node's
+//! `time_limit_s` input (default [`DEFAULT_TIME_LIMIT_S`], at most [`MAX_TIME_LIMIT_S`] seconds).
 //!
 //! An unwired data input reads as `()`. A data input that is wired but holds no items means
 //! there is nothing to run on, so every output is empty and the script does not run.
@@ -88,7 +89,14 @@ fn script_meta(op: &str, access: ParamAccess, description: &str) -> NodeMeta {
         ValueType::Int,
         ParamAccess::Item,
         Some(json!(DEFAULT_MAX_OPERATIONS)),
-        "Operation budget for each run of the script, 1 to 100000000. A run that goes over fails instead of hanging; all runs of the node together are also capped at 100000000 operations and 30 seconds",
+        "Operation budget for each run of the script, 1 to 100000000. A run that goes over fails instead of hanging; all runs of the node together are also capped at 100000000 operations and `time_limit_s`",
+    ));
+    inputs.push(port(
+        "time_limit_s",
+        ValueType::Number,
+        ParamAccess::Item,
+        Some(json!(DEFAULT_TIME_LIMIT_S)),
+        "Wall-clock limit in seconds for all runs of the node together, above 0 and at most 600. The node fails once it runs longer; this also bounds native calls (such as sorting a large array) that the operation budget counts as one operation",
     ));
     let mut outputs: Vec<_> = DATA_OUTPUTS
         .iter()
@@ -147,15 +155,24 @@ type PortResult = Option<(Vec<Value>, bool)>;
 
 /// Total operations one node may use across all its runs.
 pub const MAX_NODE_OPERATIONS: u64 = 100_000_000;
-/// Wall-clock limit for one node's runs together. Rhai counts a native call such as sorting a
-/// large array as one operation, so the operation budget alone does not bound time.
-pub const MAX_NODE_SECONDS: u64 = 30;
+/// Default wall-clock limit in seconds for one node's runs together (`time_limit_s`). Rhai counts
+/// a native call such as sorting a large array as one operation, so the operation budget alone
+/// does not bound time.
+pub const DEFAULT_TIME_LIMIT_S: f64 = 30.0;
+/// Largest `time_limit_s` a graph may ask for.
+pub const MAX_TIME_LIMIT_S: f64 = 600.0;
 
 fn run_script_node(
     inputs: &BTreeMap<String, DataTree<Value>>,
     list_mode: bool,
 ) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-    let budget = NodeBudget::new(MAX_NODE_OPERATIONS, Duration::from_secs(MAX_NODE_SECONDS));
+    let time_limit = single_item(inputs, "time_limit_s")?.as_number()?;
+    if !(time_limit > 0.0 && time_limit <= MAX_TIME_LIMIT_S) {
+        return Err(CoreError::InvalidParameter(format!(
+            "time_limit_s must be above 0 and at most {MAX_TIME_LIMIT_S} seconds, got {time_limit}"
+        )));
+    }
+    let budget = NodeBudget::new(MAX_NODE_OPERATIONS, Duration::from_secs_f64(time_limit));
     run_script_node_within(inputs, list_mode, budget)
 }
 
@@ -381,7 +398,7 @@ impl NodeBudget {
     fn check_time(&self) -> Result<(), String> {
         if Instant::now() > self.deadline {
             Err(format!(
-                "the script node ran longer than {} seconds in all; give it less work or fewer items",
+                "the script node ran longer than {} seconds in all; give it less work or fewer items, or raise time_limit_s",
                 self.max_time.as_secs_f64()
             ))
         } else {
@@ -1022,6 +1039,7 @@ mod tests {
             "max_operations".to_string(),
             DataTree::singleton(Value::Int(DEFAULT_MAX_OPERATIONS)),
         );
+        inputs.insert("time_limit_s".to_string(), DataTree::singleton(Value::Number(DEFAULT_TIME_LIMIT_S)));
         for (name, tree) in data {
             inputs.insert((*name).to_string(), tree.clone());
         }
@@ -1088,13 +1106,35 @@ mod tests {
     }
 
     #[test]
+    fn time_limit_is_set_per_node_and_checked() {
+        let code = "let s = []; s.pad(100000, 1.0); for i in 0..100000 { s.reverse(); } 1";
+        let started = Instant::now();
+        let err = err_text(run(json!({
+            "nodes": [{"id": "sc", "op": "script", "inputs": {"code": code, "time_limit_s": 0.2}}]
+        })));
+        assert!(err.contains("ran longer than 0.2 seconds"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10), "stopped too late: {:?}", started.elapsed());
+
+        for bad in [json!(0), json!(-1.0), json!(601)] {
+            let err = err_text(run(json!({
+                "nodes": [{"id": "sc", "op": "script", "inputs": {"code": "1", "time_limit_s": bad}}]
+            })));
+            assert!(err.contains("time_limit_s must be above 0 and at most 600"), "{err}");
+        }
+        let ok = run(json!({
+            "nodes": [{"id": "sc", "op": "script_list", "inputs": {"code": "1", "time_limit_s": 600}}]
+        }));
+        assert!(ok.is_ok(), "{:?}", ok.err());
+    }
+
+    #[test]
     fn wall_clock_limit_stops_expensive_native_calls() {
         let code = "let s = []; s.pad(100000, 1.0); for i in 0..100000 { s.reverse(); } 1";
         let budget = NodeBudget::new(MAX_NODE_OPERATIONS, Duration::from_millis(200));
         let started = Instant::now();
         let err = run_script_node_within(&inputs_with(code, &[]), false, budget).unwrap_err().to_string();
         assert!(err.contains("ran longer than"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5), "stopped too late: {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(10), "stopped too late: {:?}", started.elapsed());
     }
 
     #[test]

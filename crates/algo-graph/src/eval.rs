@@ -4,6 +4,7 @@ use algo_core::{Brep, BrepStats, DataTree, Mesh, MeshStats, Value};
 use serde::Serialize;
 
 use crate::error::{GraphError, Result, ValidationIssue, ValidationReport};
+use crate::loops::{self, LOOP_END_OP, LoopPlan};
 use crate::registry::{NodeMeta, NodeRegistry, json_to_tree};
 use crate::schema::{Endpoint, GraphDoc, NodeSpecDoc};
 
@@ -529,6 +530,12 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
         });
     }
 
+    // 7. Loops: checked whenever the graph is acyclic, since their analysis walks its wiring.
+    if !issues.iter().any(|i| i.code == "GRAPH_CYCLE") {
+        let (_, loop_issues) = loops::analyze(doc);
+        issues.extend(loop_issues);
+    }
+
     let report = ValidationReport {
         valid: issues.is_empty(),
         issues,
@@ -538,7 +545,8 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
 
 /// Split a topological order into the nodes the declared outputs depend on (kept in order)
 /// and the rest. With no declared outputs every node is needed.
-fn split_needed(doc: &GraphDoc, order: Vec<String>) -> (Vec<String>, Vec<String>) {
+/// A node inside a loop body only runs as part of its loop, so it also needs that loop's end.
+fn split_needed(doc: &GraphDoc, plan: &LoopPlan, order: Vec<String>) -> (Vec<String>, Vec<String>) {
     if doc.outputs.is_empty() {
         return (order, Vec::new());
     }
@@ -547,6 +555,9 @@ fn split_needed(doc: &GraphDoc, order: Vec<String>) -> (Vec<String>, Vec<String>
         let src = Endpoint::parse(&wire.from).expect("validated");
         let dst = Endpoint::parse(&wire.to).expect("validated");
         sources.entry(dst.node_id).or_default().push(src.node_id);
+    }
+    for (node_id, end_id) in &plan.owner {
+        sources.entry(node_id.clone()).or_default().push(end_id.clone());
     }
     let mut needed: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<String> = doc
@@ -573,69 +584,31 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
     if !report.valid {
         return Err(GraphError::Validation(report));
     }
-    let (eval_order, skipped_nodes) = split_needed(doc, order);
+    let (plan, _) = loops::analyze(doc);
+    let (eval_order, skipped_nodes) = split_needed(doc, &plan, order);
 
-    let node_lookup: BTreeMap<&str, &NodeSpecDoc> =
-        doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut incoming: BTreeMap<(String, String), Endpoint> = BTreeMap::new();
     for wire in &doc.wires {
         let src = Endpoint::parse(&wire.from).expect("validated");
         let dst = Endpoint::parse(&wire.to).expect("validated");
         incoming.insert((dst.node_id, dst.port), src);
     }
+    let mut ev = Evaluator {
+        registry,
+        node_lookup: doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
+        incoming,
+        plan: &plan,
+        order: &eval_order,
+        passes: 0,
+    };
 
     let mut values: BTreeMap<(String, String), DataTree<Value>> = BTreeMap::new();
-
     for node_id in &eval_order {
-        let node = node_lookup[node_id.as_str()];
-        let op = registry.get(&node.op).expect("validated op");
-        let meta = op.meta();
-
-        let mut node_inputs = BTreeMap::new();
-        for port_spec in &meta.inputs {
-            let tree = if let Some(src) = incoming.get(&(node.id.clone(), port_spec.name.clone())) {
-                values
-                    .get(&(src.node_id.clone(), src.port.clone()))
-                    .cloned()
-                    .ok_or_else(|| GraphError::Eval {
-                        node_id: node.id.clone(),
-                        op: node.op.clone(),
-                        message: format!(
-                            "upstream output '{}.{}' was not produced",
-                            src.node_id, src.port
-                        ),
-                    })?
-            } else if let Some(literal) = node.inputs.get(&port_spec.name) {
-                json_to_tree(literal, port_spec.value_type).map_err(|msg| GraphError::Eval {
-                    node_id: node.id.clone(),
-                    op: node.op.clone(),
-                    message: msg,
-                })?
-            } else if let Some(default_val) = &port_spec.default {
-                json_to_tree(default_val, port_spec.value_type).map_err(|msg| GraphError::Eval {
-                    node_id: node.id.clone(),
-                    op: node.op.clone(),
-                    message: msg,
-                })?
-            } else if !port_spec.required {
-                // An optional port with no default is left out, so the operator can tell an
-                // unwired port apart from one wired to an empty list.
-                continue;
-            } else {
-                unreachable!("validation guarantees required inputs are present");
-            };
-            node_inputs.insert(port_spec.name.clone(), tree);
+        // Nodes inside a loop body run when their loop reaches its `loop_end`.
+        if plan.owner.contains_key(node_id) {
+            continue;
         }
-
-        let produced = op.eval(&node_inputs).map_err(|err| GraphError::Eval {
-            node_id: node.id.clone(),
-            op: node.op.clone(),
-            message: err.to_string(),
-        })?;
-
-        for (out_name, out_tree) in produced {
-            values.insert((node.id.clone(), out_name), out_tree);
-        }
+        ev.eval_node(node_id, &mut values)?;
     }
 
     // Resolve declared outputs, or fall back deterministically to all sink-node outputs
@@ -657,7 +630,11 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
             has_outgoing.insert(src.node_id);
         }
         for ((node_id, port_name), tree) in &values {
-            if !has_outgoing.contains(node_id) {
+            // A loop_end's history outputs are opt-in (they repeat its data outputs per pass),
+            // so they only appear when a graph declares them.
+            let is_history = port_name.starts_with("history_")
+                && ev.node_lookup.get(node_id.as_str()).is_some_and(|n| n.op == LOOP_END_OP);
+            if !has_outgoing.contains(node_id) && !is_history {
                 outputs.push((format!("{node_id}.{port_name}"), tree.clone()));
             }
         }
@@ -669,6 +646,86 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
         eval_order,
         skipped_nodes,
     })
+}
+
+/// Runs nodes for [`evaluate`], including the repeated passes of loops.
+pub(crate) struct Evaluator<'a> {
+    pub registry: &'a NodeRegistry,
+    pub node_lookup: BTreeMap<&'a str, &'a NodeSpecDoc>,
+    pub incoming: BTreeMap<(String, String), Endpoint>,
+    pub plan: &'a LoopPlan,
+    /// Topological order of the nodes that run.
+    pub order: &'a [String],
+    /// Loop passes run so far, over all loops.
+    pub passes: u64,
+}
+
+impl Evaluator<'_> {
+    fn eval_error(&self, node_id: &str, message: String) -> GraphError {
+        GraphError::Eval {
+            node_id: node_id.to_string(),
+            op: self.node_lookup[node_id].op.clone(),
+            message,
+        }
+    }
+
+    /// Collect a node's input trees from wires, inline literals and port defaults.
+    /// Unwired optional ports without a default are left out, so an operator can tell an
+    /// unwired port apart from one wired to an empty list.
+    pub fn gather_inputs(
+        &self,
+        node_id: &str,
+        values: &BTreeMap<(String, String), DataTree<Value>>,
+    ) -> Result<BTreeMap<String, DataTree<Value>>> {
+        let node = self.node_lookup[node_id];
+        let op = self.registry.get(&node.op).expect("validated op");
+        let mut node_inputs = BTreeMap::new();
+        for port_spec in &op.meta().inputs {
+            let tree = if let Some(src) = self.incoming.get(&(node.id.clone(), port_spec.name.clone())) {
+                values
+                    .get(&(src.node_id.clone(), src.port.clone()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        self.eval_error(
+                            node_id,
+                            format!("upstream output '{}.{}' was not produced", src.node_id, src.port),
+                        )
+                    })?
+            } else if let Some(literal) = node.inputs.get(&port_spec.name) {
+                json_to_tree(literal, port_spec.value_type).map_err(|msg| self.eval_error(node_id, msg))?
+            } else if let Some(default_val) = &port_spec.default {
+                json_to_tree(default_val, port_spec.value_type).map_err(|msg| self.eval_error(node_id, msg))?
+            } else if !port_spec.required {
+                continue;
+            } else {
+                // Validation rejects this before evaluation starts.
+                return Err(self.eval_error(node_id, format!("missing required input '{}'", port_spec.name)));
+            };
+            node_inputs.insert(port_spec.name.clone(), tree);
+        }
+        Ok(node_inputs)
+    }
+
+    pub fn is_wired(&self, node_id: &str, port: &str) -> bool {
+        self.incoming.contains_key(&(node_id.to_string(), port.to_string()))
+    }
+
+    /// Evaluate one node and store its outputs. A `loop_end` runs its whole loop.
+    pub fn eval_node(&mut self, node_id: &str, values: &mut BTreeMap<(String, String), DataTree<Value>>) -> Result<()> {
+        let node = self.node_lookup[node_id];
+        if node.op == LOOP_END_OP {
+            return loops::run_loop(self, node_id, values);
+        }
+        let node_inputs = self.gather_inputs(node_id, values)?;
+        let op = self.registry.get(&node.op).expect("validated op");
+        let produced = op
+            .eval(&node_inputs)
+            .map_err(|err| self.eval_error(node_id, err.to_string()))?;
+        for (out_name, out_tree) in produced {
+            values.insert((node.id.clone(), out_name), out_tree);
+        }
+        Ok(())
+    }
 }
 
 /// Simple Levenshtein distance helper to provide "did you mean?" hints for AI self-correction.
@@ -1355,5 +1412,469 @@ mod tests {
         .unwrap();
         let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
         assert!(err.contains("load_points"), "{err}");
+    }
+
+    // ------------------------------------------------------------------------
+    // Loops
+    // ------------------------------------------------------------------------
+
+    fn validation_codes(json: &str) -> Vec<&'static str> {
+        let doc: GraphDoc = serde_json::from_str(json).unwrap();
+        let (report, _) = validate(&doc, &default_registry());
+        report.issues.iter().map(|i| i.code).collect()
+    }
+
+    #[test]
+    fn loop_repeats_its_body_and_records_history() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "data_1": [7, 8], "iterations": 5 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "end", "op": "loop_end", "inputs": { "record": true } }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ],
+            "outputs": ["end.data_0", "end.data_1", "end.iterations", "end.history_0", "add.result"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "end", "data_0"), vec![6.0]);
+        // An unwired slot keeps its starting value.
+        assert_eq!(values(&out, "end", "data_1"), vec![Value::Int(7), Value::Int(8)]);
+        assert_eq!(values(&out, "end", "iterations"), vec![Value::Int(5)]);
+        let history = &out.values[&("end".to_string(), "history_0".to_string())];
+        assert_eq!(history.branch_count(), 5);
+        let rows: Vec<(Vec<usize>, f64)> = history
+            .branches()
+            .iter()
+            .map(|(p, items)| (p.0.clone(), items[0].as_number().unwrap()))
+            .collect();
+        assert_eq!(rows[0], (vec![0, 0], 2.0));
+        assert_eq!(rows[4], (vec![4, 0], 6.0));
+        // A body node shows its value from the last pass.
+        assert_eq!(numbers(&out, "add", "result"), vec![6.0]);
+        assert!(out.skipped_nodes.is_empty());
+    }
+
+    #[test]
+    fn loop_stop_ends_early_and_iteration_counts_passes() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 100 } },
+                { "id": "double", "op": "math_mul", "inputs": { "b": 2.0 } },
+                { "id": "big", "op": "greater_than", "inputs": { "b": 100.0 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "double.a" },
+                { "from": "double.result", "to": "big.a" },
+                { "from": "double.result", "to": "end.data_0" },
+                { "from": "big.result", "to": "end.stop" },
+                { "from": "start.iteration", "to": "end.data_1" }
+            ],
+            "outputs": ["end.data_0", "end.data_1", "end.iterations"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "end", "data_0"), vec![128.0]);
+        assert_eq!(values(&out, "end", "iterations"), vec![Value::Int(7)]);
+        // `iteration` was 6 during the last pass.
+        assert_eq!(values(&out, "end", "data_1"), vec![Value::Int(6)]);
+    }
+
+    #[test]
+    fn loop_with_zero_iterations_returns_its_start_values() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 3.0, "iterations": 0 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ],
+            "outputs": ["end.data_0", "end.iterations", "add.result"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "end", "data_0"), vec![3.0]);
+        assert_eq!(values(&out, "end", "iterations"), vec![Value::Int(0)]);
+        // With no passes, nodes inside the loop never run, so their outputs are empty.
+        assert!(!out.values.contains_key(&("add".to_string(), "result".to_string())));
+        let add = out.outputs.iter().find(|(name, _)| name == "add.result").unwrap();
+        assert_eq!(add.1.item_count(), 0);
+    }
+
+    #[test]
+    fn nested_loops_run_the_inner_loop_on_every_outer_pass() {
+        // Inner loop adds 1 four times, outer loop runs it three times: 0 -> 12.
+        let out = run(r#"{
+            "nodes": [
+                { "id": "outer", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 3 } },
+                { "id": "inner", "op": "loop_start", "inputs": { "iterations": 4 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "inner_end", "op": "loop_end" },
+                { "id": "outer_end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "outer.loop", "to": "outer_end.loop" },
+                { "from": "inner.loop", "to": "inner_end.loop" },
+                { "from": "outer.data_0", "to": "inner.data_0" },
+                { "from": "inner.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "inner_end.data_0" },
+                { "from": "inner_end.data_0", "to": "outer_end.data_0" }
+            ],
+            "outputs": ["outer_end.data_0", "outer_end.iterations", "inner_end.iterations"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "outer_end", "data_0"), vec![12.0]);
+        assert_eq!(values(&out, "outer_end", "iterations"), vec![Value::Int(3)]);
+        assert_eq!(values(&out, "inner_end", "iterations"), vec![Value::Int(4)]);
+    }
+
+    #[test]
+    fn inner_loop_restarts_from_its_own_start_values_each_outer_pass() {
+        // The inner loop starts at 0 every time and adds the outer value twice, so each outer
+        // pass doubles the outer value: 1 -> 2 -> 4 -> 8.
+        let out = run(r#"{
+            "nodes": [
+                { "id": "outer", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 3 } },
+                { "id": "inner", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 2 } },
+                { "id": "add", "op": "math_add" },
+                { "id": "inner_end", "op": "loop_end" },
+                { "id": "outer_end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "outer.loop", "to": "outer_end.loop" },
+                { "from": "inner.loop", "to": "inner_end.loop" },
+                { "from": "inner.data_0", "to": "add.a" },
+                { "from": "outer.data_0", "to": "add.b" },
+                { "from": "add.result", "to": "inner_end.data_0" },
+                { "from": "inner_end.data_0", "to": "outer_end.data_0" }
+            ],
+            "outputs": ["outer_end.data_0"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "outer_end", "data_0"), vec![8.0]);
+    }
+
+    #[test]
+    fn loop_errors_name_the_pass_they_happened_in() {
+        // Dividing by (iteration - 2) fails on the third pass.
+        let err = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 5 } },
+                { "id": "d", "op": "math_sub", "inputs": { "b": 2.0 } },
+                { "id": "div", "op": "math_div" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.iteration", "to": "d.a" },
+                { "from": "start.data_0", "to": "div.a" },
+                { "from": "d.result", "to": "div.b" },
+                { "from": "div.result", "to": "end.data_0" }
+            ]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("'div'") && err.contains("pass 2 of loop 'end'"), "{err}");
+    }
+
+    #[test]
+    fn loop_limits_return_errors() {
+        let too_many = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "iterations": 10001 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [{ "from": "start.loop", "to": "end.loop" }]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(too_many.contains("from 0 to 10000"), "{too_many}");
+
+        let nested = run(r#"{
+            "nodes": [
+                { "id": "outer", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 1000 } },
+                { "id": "inner", "op": "loop_start", "inputs": { "iterations": 1000 } },
+                { "id": "inner_end", "op": "loop_end" },
+                { "id": "outer_end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "outer.loop", "to": "outer_end.loop" },
+                { "from": "inner.loop", "to": "inner_end.loop" },
+                { "from": "outer.data_0", "to": "inner.data_0" },
+                { "from": "inner_end.data_0", "to": "outer_end.data_0" }
+            ]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(nested.contains("passes in total"), "{nested}");
+    }
+
+    #[test]
+    fn loop_wiring_mistakes_are_validation_errors() {
+        // A node that reads loop data but never feeds the loop_end.
+        let leak = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "add", "op": "math_add" },
+                { "id": "peek", "op": "math_mul" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" },
+                { "from": "add.result", "to": "peek.a" }
+            ]
+        }"#);
+        assert_eq!(leak, vec!["LOOP_BODY_LEAK"]);
+
+        // Reading the loop's result from loop_end is fine.
+        let after = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "end", "op": "loop_end" },
+                { "id": "after", "op": "math_mul" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "end.data_0", "to": "after.a" }
+            ]
+        }"#);
+        assert!(after.is_empty(), "{after:?}");
+
+        let miswired = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.loop", "to": "end.data_0" }
+            ]
+        }"#);
+        assert_eq!(miswired, vec!["LOOP_TOKEN_MISWIRED"]);
+
+        let wrong_source = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [{ "from": "start.data_0", "to": "end.loop" }]
+        }"#);
+        assert_eq!(wrong_source, vec!["LOOP_TOKEN_MISWIRED", "LOOP_START_UNPAIRED"]);
+
+        let literal_token = validation_codes(r#"{
+            "nodes": [{ "id": "end", "op": "loop_end", "inputs": { "loop": 1 } }]
+        }"#);
+        assert_eq!(literal_token, vec!["LOOP_TOKEN_MISWIRED"]);
+
+        let missing_token = validation_codes(r#"{ "nodes": [{ "id": "end", "op": "loop_end" }] }"#);
+        assert_eq!(missing_token, vec!["MISSING_REQUIRED_INPUT"]);
+
+        let two_ends = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "a", "op": "loop_end" },
+                { "id": "b", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "a.loop" },
+                { "from": "start.loop", "to": "b.loop" }
+            ]
+        }"#);
+        assert_eq!(two_ends, vec!["LOOP_START_MULTIPLE_ENDS"]);
+    }
+
+    #[test]
+    fn declared_outputs_inside_a_loop_still_run_the_loop() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 3 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 2.0 } },
+                { "id": "end", "op": "loop_end" },
+                { "id": "unused", "op": "series" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ],
+            "outputs": ["add.result"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "add", "result"), vec![6.0]);
+        assert_eq!(out.skipped_nodes, vec!["unused".to_string()]);
+    }
+
+    #[test]
+    fn loop_example_graph_evaluates() {
+        let json = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/loop_shrinking_spiral.json"
+        ))
+        .unwrap();
+        let out = run(&json).unwrap();
+        let passes = values(&out, "grow_end", "iterations")[0].as_int().unwrap();
+        assert!((10..100).contains(&passes), "{passes}");
+        let mesh = out.collect_merged_mesh().unwrap();
+        assert!(mesh.faces().len() > 100);
+    }
+
+    #[test]
+    fn literal_on_loop_end_data_sets_the_slot() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 2 } },
+                { "id": "end", "op": "loop_end", "inputs": { "data_0": 42.0 } }
+            ],
+            "wires": [{ "from": "start.loop", "to": "end.loop" }],
+            "outputs": ["end.data_0"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "end", "data_0"), vec![42.0]);
+    }
+
+    #[test]
+    fn iterations_accepts_whole_numbers_only() {
+        let graph = |iterations: &str| {
+            format!(
+                r#"{{
+                "nodes": [
+                    {{ "id": "start", "op": "loop_start", "inputs": {{ "iterations": {iterations} }} }},
+                    {{ "id": "end", "op": "loop_end" }}
+                ],
+                "wires": [{{ "from": "start.loop", "to": "end.loop" }}],
+                "outputs": ["end.iterations"]
+            }}"#
+            )
+        };
+        let out = run(&graph("3.0")).unwrap();
+        assert_eq!(values(&out, "end", "iterations"), vec![Value::Int(3)]);
+        let half = run(&graph("2.5")).unwrap_err().to_string();
+        assert!(half.contains("whole number"), "{half}");
+        let two = run(&graph("[2, 3]")).unwrap_err().to_string();
+        assert!(two.contains("single whole number"), "{two}");
+    }
+
+    #[test]
+    fn loop_flags_must_be_booleans() {
+        let stop = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 2 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "end.stop" }
+            ],
+            "outputs": ["end.iterations"]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(stop.contains("'stop'") && stop.contains("pass 0"), "{stop}");
+
+        let record = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": [true, false], "iterations": 2 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "end.record" }
+            ],
+            "outputs": ["end.iterations"]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(record.contains("single boolean"), "{record}");
+    }
+
+    #[test]
+    fn empty_slots_keep_history_branches_aligned() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 3 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "end", "op": "loop_end", "inputs": { "record": true } }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ],
+            "outputs": ["end.history_0", "end.history_1"]
+        }"#)
+        .unwrap();
+        let empty = &out.values[&("end".to_string(), "history_1".to_string())];
+        assert_eq!(empty.branch_count(), 3);
+        assert_eq!(empty.item_count(), 0);
+    }
+
+    #[test]
+    fn default_outputs_leave_out_loop_history() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 2 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "end", "op": "loop_end", "inputs": { "record": true } }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ]
+        }"#)
+        .unwrap();
+        let names: Vec<&str> = out.outputs.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"end.data_0"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("history_")), "{names:?}");
+    }
+
+    #[test]
+    fn loop_checks_run_alongside_other_validation_errors() {
+        let codes = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "peek", "op": "math_mul" },
+                { "id": "end", "op": "loop_end" },
+                { "id": "bad", "op": "no_such_op" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "peek.a" }
+            ]
+        }"#);
+        assert!(codes.contains(&"LOOP_BODY_LEAK"), "{codes:?}");
+        assert!(codes.len() >= 2, "{codes:?}");
+    }
+
+    #[test]
+    fn a_leaking_chain_is_reported_once() {
+        let codes = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "peek", "op": "math_mul" },
+                { "id": "then", "op": "math_add" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "peek.a" },
+                { "from": "peek.result", "to": "then.a" }
+            ]
+        }"#);
+        assert_eq!(codes, vec!["LOOP_BODY_LEAK"]);
+    }
+
+    #[test]
+    fn history_weight_counts_geometry_size() {
+        assert_eq!(loops::history_weight(&Value::Number(1.0)), 1);
     }
 }
