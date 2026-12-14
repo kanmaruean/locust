@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "climate_courtyard_radiation",
-  "description": "Ladybug-style courtyard study in Bangkok: four blocks of different heights around a 30 m courtyard, the yearly sunlight (kWh/m2) on the courtyard floor from a clear-sky weather year, December sun hours, and a sun path diagram. The render shows the yearly sunlight on the left and December sun hours 70 m to the right. For a real study, remove the wire from sky.weather and pass an EPW file: locust eval examples/climate_courtyard_radiation.json --text site.weather=bangkok.epw",
+  "description": "Ladybug-style courtyard study in Bangkok: four blocks of different heights around a 30 m courtyard, the yearly sunlight (kWh/m2) on the courtyard floor from a clear-sky weather year, December sun hours, and a sun path diagram. The render shows the yearly sunlight on the left and December sun hours 70 m to the right. For a real study, pass an EPW file, which replaces the clear-sky weather: locust eval examples/climate_courtyard_radiation.json --text site.weather=bangkok.epw",
   "nodes": [
     {
       "id": "sky",
@@ -232,5 +232,23 @@
       "from": "blocks.mesh",
       "to": "show_december_blocks.mesh"
     }
+  ],
+  "outputs": [
+    "site.name",
+    "site.annual_ghi_kwh_m2",
+    "radiation.mesh",
+    "radiation.mean_kwh_m2",
+    "radiation.total_kwh",
+    "radiation.legend_min",
+    "radiation.legend_max",
+    "december_sun.mean_hours",
+    "december_sun.possible_hours",
+    "show_blocks.mesh",
+    "show_december.mesh",
+    "show_december_blocks.mesh",
+    "sun_path.day_arcs",
+    "sun_path.hour_curves",
+    "sun_path.compass",
+    "sun_path.north"
   ]
 }

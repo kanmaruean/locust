@@ -1,12 +1,13 @@
-//! Text files passed into a graph's text inputs from outside (`--text NODE.PORT=FILE` on the CLI,
-//! `text_files` in MCP tools), e.g. an EPW weather file for `weather_data`. The text is set as
-//! that input's literal value for this run only; graphs written back out (by `optimize`) get the
-//! input's original value again, so they do not carry the whole file.
+//! Text files passed into a graph's inputs from the command line (`--text NODE.PORT=FILE`), e.g. an
+//! EPW weather file for `weather_data`. (MCP tools take no files: put the text in the input.) The
+//! text is set as that input's literal value for this run only, replacing a wire into the input
+//! if there is one; graphs written back out (by `optimize`) get the input's original value and
+//! wire again, so they do not carry the whole file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use algo_graph::{Endpoint, GraphDoc};
+use algo_graph::{Endpoint, GraphDoc, WireDoc};
 use serde_json::Value as JsonValue;
 
 /// Largest text file accepted, in bytes.
@@ -16,11 +17,20 @@ const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Default, Clone)]
 pub struct Injected {
     originals: Vec<(String, String, Option<JsonValue>)>,
+    /// Wires taken out because a file replaced the input they fed, with their index at removal.
+    removed_wires: Vec<(usize, WireDoc)>,
 }
 
 impl Injected {
     /// Put the original values back into a graph derived from the injected one.
     pub fn restore(&self, graph: &mut GraphDoc) {
+        // Put wires back in reverse order of removal, so each lands at its original index.
+        for (index, wire) in self.removed_wires.iter().rev() {
+            if !graph.wires.iter().any(|w| w.from == wire.from && w.to == wire.to) {
+                let at = (*index).min(graph.wires.len());
+                graph.wires.insert(at, wire.clone());
+            }
+        }
         for (node_id, port, original) in &self.originals {
             if let Some(node) = graph.nodes.iter_mut().find(|n| &n.id == node_id) {
                 match original {
@@ -53,7 +63,8 @@ pub fn parse_spec(raw: &str) -> Result<(String, PathBuf), String> {
     Ok((endpoint.to_string(), PathBuf::from(path)))
 }
 
-/// Read each file and set it as the literal value of its `node.port` input.
+/// Read each file and set it as the literal value of its `node.port` input, taking out any wire
+/// into that input for the run.
 pub fn inject(doc: &mut GraphDoc, specs: &[(String, PathBuf)]) -> Result<Injected, String> {
     let mut injected = Injected::default();
     for (endpoint, path) in specs {
@@ -66,6 +77,12 @@ pub fn inject(doc: &mut GraphDoc, specs: &[(String, PathBuf)]) -> Result<Injecte
             .find(|n| n.id == ep.node_id)
             .ok_or_else(|| format!("no node '{}' for text input '{endpoint}'", ep.node_id))?;
         let original = node.inputs.insert(ep.port.clone(), JsonValue::String(text));
+        while let Some(i) = doc.wires.iter().position(|w| {
+            Endpoint::parse(&w.to).is_some_and(|to| to.node_id == ep.node_id && to.port == ep.port)
+        }) {
+            let wire = doc.wires.remove(i);
+            injected.removed_wires.push((i, wire));
+        }
         // Keep the very first original when the same input is set twice.
         if !injected.originals.iter().any(|(n, p, _)| *n == ep.node_id && *p == ep.port) {
             injected.originals.push((ep.node_id, ep.port, original));
@@ -91,7 +108,17 @@ mod tests {
     #[test]
     fn inject_and_restore() {
         let mut doc: GraphDoc = serde_json::from_value(serde_json::json!({
-            "nodes": [{"id": "d", "op": "weather_data", "inputs": {"weather": "placeholder"}}, {"id": "x", "op": "point"}]
+            "nodes": [
+                {"id": "sky", "op": "weather_clear_sky"},
+                {"id": "d", "op": "weather_data", "inputs": {"weather": "placeholder"}},
+                {"id": "e", "op": "weather_data"},
+                {"id": "x", "op": "point"}
+            ],
+            "wires": [
+                {"from": "x.point", "to": "y.a"},
+                {"from": "sky.weather", "to": "e.weather"},
+                {"from": "x.point", "to": "y.b"}
+            ]
         }))
         .unwrap();
         let dir = std::env::temp_dir().join(format!("locust_text_inputs_{}", std::process::id()));
@@ -101,12 +128,19 @@ mod tests {
         let specs = vec![
             parse_spec(&format!("d.weather={}", file.display())).unwrap(),
             parse_spec(&format!("x.label={}", file.display())).unwrap(),
+            parse_spec(&format!("e.weather={}", file.display())).unwrap(),
         ];
+        let original_wires: Vec<String> = doc.wires.iter().map(|w| format!("{}>{}", w.from, w.to)).collect();
         let inj = inject(&mut doc, &specs).unwrap();
-        assert!(doc.nodes[0].inputs["weather"].as_str().unwrap().starts_with("LOCATION,Z"));
+        assert!(doc.nodes[1].inputs["weather"].as_str().unwrap().starts_with("LOCATION,Z"));
+        assert!(doc.nodes[2].inputs["weather"].as_str().unwrap().starts_with("LOCATION,Z"));
+        assert_eq!(doc.wires.len(), 2, "the wire into e.weather is replaced by the file");
         let back = inj.restored(&doc);
-        assert_eq!(back.nodes[0].inputs["weather"], "placeholder");
-        assert!(!back.nodes[1].inputs.contains_key("label"));
+        assert_eq!(back.nodes[1].inputs["weather"], "placeholder");
+        assert!(!back.nodes[2].inputs.contains_key("weather"));
+        assert!(!back.nodes[3].inputs.contains_key("label"));
+        let wires: Vec<String> = back.wires.iter().map(|w| format!("{}>{}", w.from, w.to)).collect();
+        assert_eq!(wires, original_wires);
 
         assert!(parse_spec("d.weather").is_err());
         assert!(inject(&mut doc, &[("nope.weather".into(), file.clone())]).is_err());
