@@ -1785,7 +1785,7 @@ impl NodeOp for MultiPipeNode {
                 port("radius", ValueType::Number, ParamAccess::List, Some(json!(0.14)), "Strut pipe radius (> 0): one value for every curve, or one value per curve in the same order"),
                 port("blend", ValueType::Number, ParamAccess::Item, Some(json!(0.09)), "Organic smooth junction blend radius (>= 0)"),
                 port("voxel_size", ValueType::Number, ParamAccess::Item, Some(json!(0.075)), "Surface Nets sampling resolution (> 0)"),
-                port("smooth_iters", ValueType::Int, ParamAccess::Item, Some(json!(2)), "Post-extraction Taubin smoothing iterations"),
+                port("smooth_iters", ValueType::Int, ParamAccess::Item, Some(json!(2)), "Post-extraction Taubin smoothing iterations (0..=1000)"),
             ],
             outputs: vec![out_port("mesh", ValueType::Mesh, "Seamless watertight MultiPipe mesh")],
         }
@@ -2019,7 +2019,7 @@ impl NodeOp for SmoothMeshNode {
             description: "Apply non-shrinking Taubin smoothing to a triangle mesh.".into(),
             inputs: vec![
                 port("mesh", ValueType::Mesh, ParamAccess::Item, None, "Input triangle mesh"),
-                port("iterations", ValueType::Int, ParamAccess::Item, Some(json!(2)), "Smoothing iterations (>= 0)"),
+                port("iterations", ValueType::Int, ParamAccess::Item, Some(json!(2)), "Smoothing iterations (0..=1000)"),
                 port("factor", ValueType::Number, ParamAccess::Item, Some(json!(0.5)), "Smoothing strength lambda in (0, 1)"),
             ],
             outputs: vec![out_port("mesh", ValueType::Mesh, "Smoothed mesh")],

@@ -90,6 +90,11 @@ impl Location {
         if !(-12.0..=14.0).contains(&time_zone_h) {
             return Err(invalid(format!("time_zone_h must be in -12..14, got {time_zone_h}")));
         }
+        // The same range EnergyPlus accepts in weather files; far outside it the clear-sky model
+        // overflows (it takes exp(-elevation / 1250)).
+        if !(-1000.0..=10_000.0).contains(&elevation_m) {
+            return Err(invalid(format!("elevation_m must be in -1000..10000 metres, got {elevation_m}")));
+        }
         Ok(Self {
             name: String::new(),
             latitude_deg,
@@ -1094,6 +1099,16 @@ pub fn color_meshes(meshes: &[&Mesh], values: &[f64], lo: f64, hi: f64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elevation_outside_the_earths_range_is_refused() {
+        assert!(Location::new(13.7, 100.5, 7.0, -430.0).is_ok(), "the Dead Sea shore");
+        assert!(Location::new(13.7, 100.5, 7.0, 8849.0).is_ok(), "Everest");
+        // Before, -1e300 m passed and the clear-sky irradiance came out as infinity.
+        let msg = Location::new(13.7, 100.5, 7.0, -1e300).unwrap_err().to_string();
+        assert!(msg.contains("elevation_m must be in -1000..10000"), "{msg}");
+        assert!(Location::new(13.7, 100.5, 7.0, 1e6).is_err());
+    }
 
     #[test]
     fn par_map_keeps_order_and_shares_the_thread_budget() {

@@ -253,7 +253,7 @@ impl NodeOp for WeatherClearSkyNode {
     fn meta(&self) -> NodeMeta {
         let mut inputs = location_ports();
         inputs.extend([
-            port("elevation_m", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Site elevation above sea level in metres"),
+            port("elevation_m", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Site elevation above sea level in metres (-1000..10000)"),
             port("monthly_mean_c", ValueType::Number, ParamAccess::List, Some(json!([2.0, 3.0, 7.0, 11.0, 15.0, 18.0, 20.0, 20.0, 16.0, 12.0, 7.0, 3.0])), "Twelve monthly mean dry bulb temperatures in °C, January first (default: a mild northern climate)"),
             port("daily_range_c", ValueType::Number, ParamAccess::Item, Some(json!(8.0)), "Daily temperature swing in °C, coolest near 03:00, warmest near 15:00"),
             port("linke_turbidity", ValueType::Number, ParamAccess::Item, Some(json!(3.0)), "Haze of the air: 2 very clean, 3 typical, 4-6 hazy or urban"),
