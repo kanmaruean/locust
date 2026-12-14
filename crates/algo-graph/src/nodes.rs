@@ -542,7 +542,9 @@ impl NodeOp for MathModNode {
             if b == 0.0 {
                 return Err(CoreError::InvalidParameter(format!("math_mod: cannot take {a} modulo zero")));
             }
-            Ok(a.rem_euclid(b))
+            // rem_euclid rounds up to |b| when `a` is a tiny negative number.
+            let r = a.rem_euclid(b);
+            Ok(if r >= b.abs() { 0.0 } else { r })
         })
     }
 }
