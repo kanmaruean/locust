@@ -1414,6 +1414,121 @@ mod tests {
         assert!(err.contains("load_points"), "{err}");
     }
 
+    fn endpoint_values(out: &EvalOutput, ep: &str) -> Vec<Value> {
+        out.outputs.iter().find(|(e, _)| e == ep).unwrap().1.iter_items().cloned().collect()
+    }
+
+    #[test]
+    fn form_find_hangs_a_chain_symmetrically() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "chain", "op": "polyline", "inputs": { "points": [
+                        [0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0], [5, 0, 0], [6, 0, 0]] } },
+                    { "id": "ff", "op": "form_find", "inputs": {
+                        "anchors": [[0, 0, 0], [6, 0, 0]], "load": [0, 0, -1], "strength": 50 } }
+                ],
+                "wires": [{ "from": "chain.curve", "to": "ff.curves" }],
+                "outputs": ["ff.curves", "ff.edges", "ff.edge_lengths", "ff.points", "ff.converged"]
+            }"#,
+        )
+        .unwrap();
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        assert_eq!(endpoint_values(&out, "ff.converged"), vec![Value::Bool(true)]);
+        assert_eq!(endpoint_values(&out, "ff.edges").len(), 6);
+        assert_eq!(endpoint_values(&out, "ff.points").len(), 7);
+        let curve = endpoint_values(&out, "ff.curves")[0].as_curve().unwrap().clone();
+        let z: Vec<f64> = curve.points().iter().map(|p| p.z).collect();
+        assert_eq!((z[0], z[6]), (0.0, 0.0));
+        assert!(z[3] < -0.5, "{z:?}");
+        for i in 0..7 {
+            assert!((z[i] - z[6 - i]).abs() < 1e-6, "{z:?}");
+        }
+        // Springs stretch under load, the middle ones least (the chain's tension is lowest there).
+        let lengths: Vec<f64> =
+            endpoint_values(&out, "ff.edge_lengths").iter().map(|v| v.as_number().unwrap()).collect();
+        assert!(lengths.iter().all(|&l| l > 1.0));
+        assert!(lengths[0] > lengths[3]);
+    }
+
+    #[test]
+    fn form_find_pushes_a_mesh_into_a_shell_that_truss_analysis_reads_as_compression() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "grid", "op": "mesh_plane", "inputs": { "width": 6, "depth": 6, "u_count": 6, "v_count": 6 } },
+                    { "id": "edge", "op": "mesh_boundary_points", "inputs": {} },
+                    { "id": "ff", "op": "form_find", "inputs": { "load": [0, 0, 1], "mesh_strength": 40 } },
+                    { "id": "fe", "op": "truss_analysis", "inputs": { "loads_kn": [0, 0, -1], "area_mm2": 500 } }
+                ],
+                "wires": [
+                    { "from": "grid.mesh", "to": "edge.meshes" },
+                    { "from": "grid.mesh", "to": "ff.meshes" },
+                    { "from": "edge.points", "to": "ff.anchors" },
+                    { "from": "ff.edges", "to": "fe.elements" },
+                    { "from": "ff.points", "to": "fe.load_points" },
+                    { "from": "edge.points", "to": "fe.supports" }
+                ],
+                "outputs": ["edge.points", "ff.meshes", "ff.converged", "fe.axial_force_kn"]
+            }"#,
+        )
+        .unwrap();
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        assert_eq!(endpoint_values(&out, "edge.points").len(), 24);
+        assert_eq!(endpoint_values(&out, "ff.converged"), vec![Value::Bool(true)]);
+        let mesh = endpoint_values(&out, "ff.meshes")[0].as_mesh().unwrap().clone();
+        assert_eq!(mesh.faces().len(), 72);
+        let top = mesh.vertices().iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        assert!(top > 0.5, "the shell should rise, top z {top}");
+        for v in mesh.vertices() {
+            if v.x.abs() > 2.999 || v.y.abs() > 2.999 {
+                assert_eq!(v.z, 0.0, "anchored boundary must not move: {v:?}");
+            }
+        }
+        // The form found under an upward load carries the same load downward in compression.
+        let forces: Vec<f64> =
+            endpoint_values(&out, "fe.axial_force_kn").iter().map(|v| v.as_number().unwrap()).collect();
+        let most_tension = forces.iter().copied().fold(f64::MIN, f64::max);
+        let most_compression = forces.iter().copied().fold(f64::MAX, f64::min);
+        assert!(most_compression < -1.0 && most_tension < 1e-6, "{most_compression} .. {most_tension}");
+    }
+
+    #[test]
+    fn form_find_reports_input_mistakes() {
+        let run = |inputs: &str| {
+            let doc: GraphDoc = serde_json::from_str(&format!(
+                r#"{{
+                    "nodes": [
+                        {{ "id": "bar", "op": "line", "inputs": {{ "start": [0, 0, 0], "end": [1, 0, 0] }} }},
+                        {{ "id": "ff", "op": "form_find", "inputs": {inputs} }}
+                    ],
+                    "wires": [{{ "from": "bar.curve", "to": "ff.curves" }}],
+                    "outputs": ["ff.points"]
+                }}"#
+            ))
+            .unwrap();
+            evaluate(&doc, &default_registry()).unwrap_err().to_string()
+        };
+        assert!(run(r#"{ "loads": [0, 0, -1] }"#).contains("load_points"));
+        assert!(run(r#"{ "load": [0, 0, -1] }"#).contains("anchor"));
+        assert!(run(r#"{ "anchors": [[3, 0, 0]] }"#).contains("anchor 0"));
+        assert!(run(r#"{ "strength": [1, 2] }"#).contains("strength"));
+        assert!(run(r#"{ "momentum": 1 }"#).contains("momentum"));
+    }
+
+    #[test]
+    fn form_finding_examples_converge() {
+        for src in [
+            include_str!("../../../examples/form_found_vault.json"),
+            include_str!("../../../examples/form_found_shell.json"),
+        ] {
+            let doc: GraphDoc = serde_json::from_str(src).unwrap();
+            let out = evaluate(&doc, &default_registry()).unwrap();
+            let ep = format!("{}.converged", doc.nodes.iter().find(|n| n.op == "form_find").unwrap().id);
+            assert_eq!(endpoint_values(&out, &ep), vec![Value::Bool(true)], "{:?}", doc.name);
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Loops
     // ------------------------------------------------------------------------

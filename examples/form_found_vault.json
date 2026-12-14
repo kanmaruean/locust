@@ -1,0 +1,14 @@
+{
+  "version": "0.1",
+  "name": "form_found_vault",
+  "description": "The classic Kangaroo form-finding demo: a flat 10 x 10 grid mesh pinned only at its four corners and pushed up by a uniform load on every vertex (`form_find` with `load` [0, 0, 1]). The free edges pull in into arches and the surface rises into a corner-supported vault, the inverted shape of a cloth hanging from four points. `mesh_strength` sets the rise: 400 gives about 3 m; lower values rise higher. Use `load` [0, 0, -1] instead to see the hanging cloth.",
+  "nodes": [
+    { "id": "grid", "op": "mesh_plane", "inputs": { "width": 10, "depth": 10, "u_count": 16, "v_count": 16 } },
+    { "id": "relax", "op": "form_find", "inputs": {
+        "anchors": [[-5, -5, 0], [5, -5, 0], [5, 5, 0], [-5, 5, 0]],
+        "load": [0, 0, 1],
+        "mesh_strength": 400 } }
+  ],
+  "wires": [{ "from": "grid.mesh", "to": "relax.meshes" }],
+  "outputs": ["relax.converged", "relax.iterations", "relax.meshes"]
+}

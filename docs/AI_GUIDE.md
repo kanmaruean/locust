@@ -91,6 +91,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 | --- | --- | --- |
 | CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
 | Organic lattices / MultiPipe / Voronoi frames | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
+| Form-finding / funicular shells / cable nets (Kangaroo-style) | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 
 **STEP export behavior**:
@@ -98,7 +99,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-## 5. Operator Quick Reference (80 Operators)
+## 5. Operator Quick Reference (83 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
@@ -107,10 +108,11 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - **Point & Vector**: `point`, `vector`, `grid_2d`, `distance`, `point_offset`
 - **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `space_truss_dish`, `curve_length`, `divide_curve`, `point_on_curve`, `curve_closest_point`
 - **Transform**: `move_curve`, `rotate_curve`, `scale_curve`, `move_mesh`, `rotate_mesh`, `scale_mesh`, `move_brep`, `rotate_brep`, `scale_brep`
-- **Mesh**: `box`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
+- **Mesh**: `box`, `mesh_plane`, `mesh_boundary_points`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
 - **Structure**: `truss_analysis`
+- **Physics**: `form_find`
 - **Script**: `script`, `script_list`
 
 Run `locust catalog --json` for exact port names, types, access modes, and defaults.
@@ -125,6 +127,17 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
 - **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
 - Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
+
+### Form-Finding (`form_find`)
+
+`form_find` is a Kangaroo-style particle solver (projection goals with momentum, pure Rust) that relaxes curves and meshes into equilibrium shapes:
+
+- **Particles**: curve points and mesh vertices within `tolerance` merge, so curves and meshes that share points act as one network. Two different points of one segment or face must be farther apart than `tolerance` (otherwise it is an error: lower `tolerance`); repeated points in a curve, such as a closing point equal to the first, are simply dropped.
+- **Goals**: every curve segment and mesh edge is a spring toward `rest_length_factor` x its starting length (`strength`, or `mesh_*` for meshes; 0 pulls toward zero length for a minimal net). `tension_only` makes cables that go slack. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, `load_points` + `loads` add point loads. `anchors` + `anchor_fixity` fix particles (e.g. `[0, 0, 1]` to slide on a floor). Springs on the same pair of particles (a curve along a mesh edge, two meshes sharing a seam) merge into one: strengths add, rest lengths average by strength.
+- **Scale**: a load of size f balances a spring of strength k stretched by 2 f / k **model units**, so a lower strength (or a bigger load) gives a deeper sag or a higher rise. Because the stretch is a length, the shape depends on the model's scale: the same settings on a model drawn in mm instead of m give a shape 1000 times flatter, relative to its size. Scale loads by 1000 (or strengths by 1/1000) when you work in mm. The default `converge_tolerance` (1e-7 x the model size) already follows the scale.
+- **Funicular shells**: anchor a flat `mesh_plane` (e.g. at `mesh_boundary_points`, which welds vertices within its own `tolerance` across the meshes of a branch and lists each boundary point once; or at its corners) and use `load` `[0, 0, 1]` to push it up into the compression form (the inverted hanging net); `[0, 0, -1]` gives the hanging tension form.
+- **Outputs**: relaxed `curves` and `meshes` (same order and faces), `edges` (each joined pair of particles once, as a line, ready for `truss_analysis`), `edge_lengths`, `points`, and `converged` / `iterations` / `max_move`. The run stops once no particle has moved more than `converge_tolerance` for 10 iterations in a row. Check `converged`; raise `max_iterations` or lower `momentum` if it is false. All branches of one `form_find` share a work budget of about 500 million iterations x (goals + particles), checked before each branch runs, so very fine meshes need a lower `max_iterations` or a coarser grid.
+- Every connected part of the network must be anchored along each axis its loads act on, or it is an error (the loads would carry that part away); the message names a point of the part. Points that no segment or edge uses take no load. Anchors and load points must sit on a particle.
 
 ### Loops (`loop_start` / `loop_end`)
 
@@ -199,6 +212,8 @@ See `examples/` for complete working graphs:
 - `examples/space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone colors (`multipipe` + `color_by_curves` → `.glb` / `.png`)
 - `examples/pipe_truss_tower.json` — Four-leg pipe truss: 16 struts from `line`, one `multipipe` radius per strut
 - `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
+- `examples/form_found_vault.json` — Corner-supported vault form-found from a flat grid mesh (`mesh_plane` + `form_find`)
+- `examples/form_found_shell.json` — Edge-supported shell form-found, then checked as a steel grid shell with `truss_analysis`
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)

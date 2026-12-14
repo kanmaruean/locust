@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 80-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 83-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -19,6 +19,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
 - **Loops (Anemone-style)**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Structural Analysis (Karamba-style)**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
+- **Form-Finding (Kangaroo-style)**: `form_find` relaxes curves and meshes with springs, cables, bending, anchors and loads into funicular shells, hanging nets and bending-active forms; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
 - **Scripting (GhPython-style)**: `script` and `script_list` run a sandboxed [Rhai](https://rhai.rs) script (pure Rust) with inputs `x`, `y`, `z` and outputs `a`, `b`, `c`, for logic no built-in operator covers: custom formulas, filters and generated points, curves and vectors. Printed lines come back on `out`; an operation budget stops runaway loops.
 - **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
@@ -42,7 +43,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 80 operators as JSON
+# Discover all 83 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -85,7 +86,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 80 built-in operators, deterministic topological evaluator with Anemone-style loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 83 built-in operators, deterministic topological evaluator with Anemone-style loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -94,6 +95,8 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
   - `space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone shading (→ `.glb` / `.png` / faceted `.step`)
   - `pipe_truss_tower.json` — Four-leg pipe truss from `line` struts, legs thicker than braces (per-curve `multipipe` radius)
   - `pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (axial forces, utilization-coloured mesh)
+  - `form_found_vault.json` — Corner-supported vault form-found from a flat grid mesh (`form_find`)
+  - `form_found_shell.json` — Edge-supported shell form-found, then checked with `truss_analysis`
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
   - `truss_tower_sizing.json` — The braced tower sized for minimum weight with `locust optimize` (tube diameter and wall as genes)
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower

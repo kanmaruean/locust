@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use algo_core::{
-    Brep, CoreError, CsgOp, DataPath, DataTree, Mesh, Polyline, SpaceTrussSpec, TrussInput,
-    TrussSection, Value, ValueType, analyze_truss, color_mesh_by_curves, csg, member_mesh,
-    multipipe_radii, space_truss_dish, zip_longest,
+    Brep, CoreError, CsgOp, DataPath, DataTree, EdgeGoals, FormCurve, FormFindInput, FormMesh,
+    Mesh, Polyline, SpaceTrussSpec, TrussInput, TrussSection, Value, ValueType, analyze_truss,
+    color_mesh_by_curves, csg, form_find, member_mesh, multipipe_radii, space_truss_dish,
+    zip_longest,
 };
 use glam::DVec3;
 use serde_json::json;
@@ -83,6 +84,8 @@ pub fn default_registry() -> NodeRegistry {
 
     // Meshes, Subdivision, MultiPipe & CSG Booleans
     reg.register(BoxNode);
+    reg.register(MeshPlaneNode);
+    reg.register(MeshBoundaryPointsNode);
     reg.register(CylinderNode);
     reg.register(SphereNode);
     reg.register(ExtrudeNode);
@@ -117,6 +120,9 @@ pub fn default_registry() -> NodeRegistry {
 
     // Structural analysis (Karamba-style)
     reg.register(TrussAnalysisNode);
+
+    // Physics & form-finding (Kangaroo-style)
+    reg.register(FormFindNode);
 
     // Scripting (GhPython-style, Rhai)
     reg.register(ScriptNode);
@@ -1585,6 +1591,58 @@ impl NodeOp for BoxNode {
     }
 }
 
+struct MeshPlaneNode;
+impl NodeOp for MeshPlaneNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "mesh_plane".into(),
+            category: "mesh".into(),
+            description: "Create a flat rectangular grid mesh in the XY plane centered at `center`, with `u_count` x `v_count` quads split into triangles (diagonals alternate in a checkerboard). A starting surface for `form_find`.".into(),
+            inputs: vec![
+                port("center", ValueType::Point, ParamAccess::Item, Some(json!([0.0, 0.0, 0.0])), "Plane center"),
+                port("width", ValueType::Number, ParamAccess::Item, Some(json!(10.0)), "Size along X (> 0)"),
+                port("depth", ValueType::Number, ParamAccess::Item, Some(json!(10.0)), "Size along Y (> 0)"),
+                port("u_count", ValueType::Int, ParamAccess::Item, Some(json!(10)), "Number of quads along X (>= 1)"),
+                port("v_count", ValueType::Int, ParamAccess::Item, Some(json!(10)), "Number of quads along Y (>= 1)"),
+            ],
+            outputs: vec![out_port("mesh", ValueType::Mesh, "Flat grid mesh, faces pointing +Z")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_item_node(inputs, &["center", "width", "depth", "u_count", "v_count"], "mesh", |row| {
+            let u = require_count(row[3].as_int()?, "u_count")?;
+            let v = require_count(row[4].as_int()?, "v_count")?;
+            require_bounded_product(u + 1, v + 1, "mesh_plane vertices")?;
+            Ok(Value::Mesh(Mesh::plane(row[0].as_point()?, row[1].as_number()?, row[2].as_number()?, u, v)?))
+        })
+    }
+}
+
+struct MeshBoundaryPointsNode;
+impl NodeOp for MeshBoundaryPointsNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "mesh_boundary_points".into(),
+            category: "mesh".into(),
+            description: "List the points on the open boundary of the meshes in each branch (naked vertices: on an edge used by only one face). Vertices closer than `tolerance` are welded first, across all meshes in the branch, so a seam shared by two meshes is not boundary and each point is listed once. Useful as anchors for `form_find` or supports for `truss_analysis`.".into(),
+            inputs: vec![
+                port("meshes", ValueType::Mesh, ParamAccess::List, None, "Meshes whose boundary points to list"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Weld distance in model units (> 0); use the same value as `form_find`"),
+            ],
+            outputs: vec![out_port("points", ValueType::Point, "Boundary points of the welded meshes in the branch, each once, in mesh then vertex order")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_list_node(inputs, "meshes", &["tolerance"], "points", |list, row| {
+            let meshes: Vec<&Mesh> = list.iter().map(Value::as_mesh).collect::<Result<_, _>>()?;
+            let points = algo_core::mesh_boundary_points(&meshes, row[0].as_number()?)?;
+            Ok(points.into_iter().map(Value::Point).collect())
+        })
+    }
+}
+
 struct CylinderNode;
 impl NodeOp for CylinderNode {
     fn meta(&self) -> NodeMeta {
@@ -2402,7 +2460,7 @@ fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreErr
         [v] => Ok(v),
         [] => Err(CoreError::InvalidParameter(format!("{label} has no value"))),
         _ => Err(CoreError::InvalidParameter(format!(
-            "{label} takes one value per analysis, got {}",
+            "{label} takes one value per branch, got {}",
             slice.len()
         ))),
     }
@@ -2582,6 +2640,170 @@ impl NodeOp for TrussAnalysisNode {
             branch[9] = vec![Value::Number(result.max_utilization())];
             branch[10] = vec![Value::Number(mass_kg)];
             branch[11] = vec![Value::Mesh(member_mesh(&member_lines, &result.utilization, radius)?)];
+            for (tree, items) in out_trees.iter_mut().zip(branch) {
+                tree.insert_branch(path.clone(), items);
+            }
+        }
+
+        Ok(OUTS.iter().map(|n| n.to_string()).zip(out_trees).collect())
+    }
+}
+
+// ============================================================================
+// Physics & Form-Finding
+// ============================================================================
+
+struct FormFindNode;
+impl NodeOp for FormFindNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "form_find".into(),
+            category: "physics".into(),
+            description: "Kangaroo-style form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
+            inputs: vec![
+                port("curves", ValueType::Curve, ParamAccess::List, Some(json!([])), "Curves to relax; each segment is a spring (e.g. from `line` or `polyline`)"),
+                port("meshes", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Meshes to relax; each unique edge is a spring (e.g. from `mesh_plane`)"),
+                port("anchors", ValueType::Point, ParamAccess::List, Some(json!([])), "Anchor points, each on a curve point or mesh vertex"),
+                port("anchor_fixity", ValueType::Vector, ParamAccess::List, Some(json!([1.0, 1.0, 1.0])), "Fixed global axes per anchor as [x, y, z], 1 = fixed, 0 = free (e.g. [0, 0, 1] slides on a floor); one for all anchors or one per anchor"),
+                port("load", ValueType::Vector, ParamAccess::Item, Some(json!([0.0, 0.0, 0.0])), "Force on every particle, e.g. [0, 0, -1] to hang under gravity"),
+                port("load_points", ValueType::Point, ParamAccess::List, Some(json!([])), "Points where extra loads act, each on a particle"),
+                port("loads", ValueType::Vector, ParamAccess::List, Some(json!([])), "Extra point loads; one for all load points or one per load point"),
+                port("rest_length_factor", ValueType::Number, ParamAccess::List, Some(json!(1.0)), "Curve springs: rest length as a factor of the starting length (1 keeps lengths, 0 pulls toward zero length for a minimal net); one for all curves or one per curve"),
+                port("strength", ValueType::Number, ParamAccess::List, Some(json!(100.0)), "Curve springs: strength (> 0); higher stretches less under load; one for all curves or one per curve"),
+                port("tension_only", ValueType::Bool, ParamAccess::List, Some(json!(false)), "Curve springs act only in tension (cables); one for all curves or one per curve"),
+                port("bending_strength", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "Curves: weight pulling consecutive points into line, 0 for none; one for all curves or one per curve"),
+                port("mesh_rest_length_factor", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Mesh edges: rest length as a factor of the starting length"),
+                port("mesh_strength", ValueType::Number, ParamAccess::Item, Some(json!(100.0)), "Mesh edges: spring strength (> 0)"),
+                port("mesh_tension_only", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Mesh edges act only in tension"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Particle merge distance in model units (> 0); points of one segment or face must be farther apart"),
+                port("converge_tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Stop once no particle has moved more than this per iteration for 10 iterations in a row, in model units; 0 picks 1e-7 x the model size"),
+                port("max_iterations", ValueType::Int, ParamAccess::Item, Some(json!(20000)), "Iteration limit; `converged` is false if it is reached first"),
+                port("momentum", ValueType::Number, ParamAccess::Item, Some(json!(0.9)), "Share of the previous move kept each iteration, in [0, 1); lower is slower but steadier"),
+            ],
+            outputs: vec![
+                out_port("curves", ValueType::Curve, "Relaxed curves, one per input curve"),
+                out_port("meshes", ValueType::Mesh, "Relaxed meshes, one per input mesh, same faces"),
+                out_port("edges", ValueType::Curve, "Every distinct pair of joined particles once, as a 2-point line (curve segments, then mesh edges; a curve along a mesh edge counts once); ready for `truss_analysis`"),
+                out_port("edge_lengths", ValueType::Number, "Final length of each edge in model units, in `edges` order"),
+                out_port("points", ValueType::Point, "Final particle positions"),
+                out_port("converged", ValueType::Bool, "True if the simulation settled within `max_iterations`"),
+                out_port("iterations", ValueType::Int, "Iterations run"),
+                out_port("max_move", ValueType::Number, "Largest particle move in the last iteration, in model units"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        const PORTS: [&str; 18] = [
+            "curves", "meshes", "anchors", "anchor_fixity", "load", "load_points", "loads",
+            "rest_length_factor", "strength", "tension_only", "bending_strength",
+            "mesh_rest_length_factor", "mesh_strength", "mesh_tension_only", "tolerance",
+            "converge_tolerance", "max_iterations", "momentum",
+        ];
+        const OUTS: [&str; 8] =
+            ["curves", "meshes", "edges", "edge_lengths", "points", "converged", "iterations", "max_move"];
+        let trees: Vec<&DataTree<Value>> = PORTS
+            .iter()
+            .map(|name| require_input(inputs, name))
+            .collect::<Result<_, _>>()?;
+
+        let mut out_trees: Vec<DataTree<Value>> = OUTS.iter().map(|_| DataTree::new()).collect();
+        let mut work_left = algo_core::DEFAULT_WORK_BUDGET;
+        for (path, s) in DataTree::match_branches(&trees) {
+            let curves: Vec<&Polyline> = s[0].iter().map(Value::as_curve).collect::<Result<_, _>>()?;
+            let meshes: Vec<&Mesh> = s[1].iter().map(Value::as_mesh).collect::<Result<_, _>>()?;
+            let n_curves = curves.len();
+            let rest = one_or_each(numbers(s[7])?, n_curves, "rest_length_factor")?;
+            let strength = one_or_each(numbers(s[8])?, n_curves, "strength")?;
+            let tension: Vec<bool> = s[9].iter().map(Value::as_bool).collect::<Result<_, _>>()?;
+            let tension = one_or_each(tension, n_curves, "tension_only")?;
+            let bending = one_or_each(numbers(s[10])?, n_curves, "bending_strength")?;
+            let form_curves = curves
+                .iter()
+                .enumerate()
+                .map(|(i, c)| FormCurve {
+                    points: c.points().to_vec(),
+                    closed: c.is_closed(),
+                    goals: EdgeGoals {
+                        rest_length_factor: rest[i],
+                        strength: strength[i],
+                        tension_only: tension[i],
+                        bending_strength: bending[i],
+                    },
+                })
+                .collect();
+            let mesh_goals = EdgeGoals {
+                rest_length_factor: single_item(s[11], "mesh_rest_length_factor")?.as_number()?,
+                strength: single_item(s[12], "mesh_strength")?.as_number()?,
+                tension_only: single_item(s[13], "mesh_tension_only")?.as_bool()?,
+                bending_strength: 0.0,
+            };
+            let form_meshes = meshes
+                .iter()
+                .map(|m| FormMesh { vertices: m.vertices().to_vec(), faces: m.faces().to_vec(), goals: mesh_goals })
+                .collect();
+
+            let anchor_pts: Vec<DVec3> = s[2].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let fixity: Vec<DVec3> = s[3].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            let fixity = one_or_each(fixity, anchor_pts.len(), "anchor_fixity")?;
+            let anchors = anchor_pts
+                .iter()
+                .zip(&fixity)
+                .map(|(p, f)| (*p, [f.x != 0.0, f.y != 0.0, f.z != 0.0]))
+                .collect();
+            let load_pts: Vec<DVec3> = s[5].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let load_vecs: Vec<DVec3> = s[6].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            if load_pts.is_empty() && !load_vecs.is_empty() {
+                return Err(CoreError::InvalidParameter(
+                    "loads is set but load_points is empty; add the points where the loads act".into(),
+                ));
+            }
+            let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads")?;
+
+            let all_points: Vec<DVec3> = curves
+                .iter()
+                .flat_map(|c| c.points().iter().copied())
+                .chain(meshes.iter().flat_map(|m| m.vertices().iter().copied()))
+                .collect();
+            let size = algo_core::BBox::from_points(&all_points)
+                .map(|b| DVec3::from_array(b.size()).length())
+                .unwrap_or(0.0);
+            let mut converge = single_item(s[15], "converge_tolerance")?.as_number()?;
+            if converge == 0.0 {
+                converge = if size > 0.0 { 1e-7 * size } else { 1e-9 };
+            }
+            let max_iterations = require_non_negative_usize(single_item(s[16], "max_iterations")?.as_int()?, "max_iterations")?;
+
+            let result = form_find(&FormFindInput {
+                curves: form_curves,
+                meshes: form_meshes,
+                anchors,
+                uniform_load: single_item(s[4], "load")?.as_vector()?,
+                point_loads: load_pts.into_iter().zip(load_vecs).collect(),
+                merge_tolerance: single_item(s[14], "tolerance")?.as_number()?,
+                converge_tolerance: converge,
+                max_iterations,
+                momentum: single_item(s[17], "momentum")?.as_number()?,
+                work_budget: work_left,
+            })?;
+            work_left = work_left.saturating_sub(result.work);
+
+            let p = &result.particles;
+            let mut branch: Vec<Vec<Value>> = vec![Vec::new(); OUTS.len()];
+            for (c, ids) in curves.iter().zip(&result.curve_particles) {
+                branch[0].push(Value::Curve(Polyline::new(ids.iter().map(|&i| p[i]).collect(), c.is_closed())?));
+            }
+            for (m, ids) in meshes.iter().zip(&result.mesh_particles) {
+                branch[1].push(Value::Mesh(m.with_vertices(ids.iter().map(|&i| p[i]).collect())?));
+            }
+            for e in &result.edges {
+                branch[2].push(Value::Curve(Polyline::new(vec![p[e[0]], p[e[1]]], false)?));
+                branch[3].push(Value::Number(result.edge_length(e)));
+            }
+            branch[4] = p.iter().map(|&q| Value::Point(q)).collect();
+            branch[5] = vec![Value::Bool(result.converged)];
+            branch[6] = vec![Value::Int(result.iterations as i64)];
+            branch[7] = vec![Value::Number(result.max_move)];
             for (tree, items) in out_trees.iter_mut().zip(branch) {
                 tree.insert_branch(path.clone(), items);
             }
