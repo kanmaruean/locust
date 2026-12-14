@@ -1,5 +1,6 @@
 mod export_io;
 mod mcp;
+mod text_inputs;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -39,6 +40,10 @@ enum Commands {
     Validate {
         /// Path to graph JSON file, or '-' to read from stdin.
         graph: PathBuf,
+        /// Load a text file into a node input for this run, as NODE.PORT=FILE (repeatable), e.g.
+        /// an EPW weather file: --text weather.weather=site.epw
+        #[arg(long = "text", value_name = "NODE.PORT=FILE")]
+        text: Vec<String>,
         /// Output structured JSON validation report.
         #[arg(long)]
         json: bool,
@@ -47,6 +52,10 @@ enum Commands {
     Eval {
         /// Path to graph JSON file, or '-' to read from stdin.
         graph: PathBuf,
+        /// Load a text file into a node input for this run, as NODE.PORT=FILE (repeatable), e.g.
+        /// an EPW weather file: --text weather.weather=site.epw
+        #[arg(long = "text", value_name = "NODE.PORT=FILE")]
+        text: Vec<String>,
         /// Output geometry path (.obj, .stl, .glb, or .step/.stp).
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -61,6 +70,10 @@ enum Commands {
     Render {
         /// Path to graph JSON file, or '-' to read from stdin.
         graph: PathBuf,
+        /// Load a text file into a node input for this run, as NODE.PORT=FILE (repeatable), e.g.
+        /// an EPW weather file: --text weather.weather=site.epw
+        #[arg(long = "text", value_name = "NODE.PORT=FILE")]
+        text: Vec<String>,
         /// Output PNG file path.
         #[arg(short, long)]
         out: PathBuf,
@@ -89,6 +102,10 @@ enum Commands {
     Optimize {
         /// Path to graph JSON file, or '-' to read from stdin.
         graph: PathBuf,
+        /// Load a text file into a node input for this run, as NODE.PORT=FILE (repeatable), e.g.
+        /// an EPW weather file: --text weather.weather=site.epw
+        #[arg(long = "text", value_name = "NODE.PORT=FILE")]
+        text: Vec<String>,
         /// Optimization setup JSON (overrides the graph's `optimize` block).
         #[arg(long)]
         spec: Option<PathBuf>,
@@ -196,6 +213,17 @@ fn read_graph_doc(path: &Path) -> Result<GraphDoc, String> {
     serde_json::from_str(&raw).map_err(|e| format!("failed to parse graph JSON: {e}"))
 }
 
+/// Read a graph and load any `--text NODE.PORT=FILE` files into its inputs.
+fn load_graph(path: &Path, text: &[String]) -> Result<(GraphDoc, text_inputs::Injected), String> {
+    let mut doc = read_graph_doc(path)?;
+    let specs = text
+        .iter()
+        .map(|raw| text_inputs::parse_spec(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let injected = text_inputs::inject(&mut doc, &specs)?;
+    Ok((doc, injected))
+}
+
 fn emit_error_msg(msg: &str, json: bool) {
     if json {
         let payload = serde_json::json!({
@@ -268,9 +296,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Commands::Validate { graph, json } => {
-            let doc = match read_graph_doc(&graph) {
-                Ok(doc) => doc,
+        Commands::Validate { graph, text, json } => {
+            let (doc, _injected) = match load_graph(&graph, &text) {
+                Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
@@ -311,12 +339,13 @@ fn main() -> ExitCode {
 
         Commands::Eval {
             graph,
+            text,
             out,
             format,
             json,
         } => {
-            let doc = match read_graph_doc(&graph) {
-                Ok(doc) => doc,
+            let (doc, _injected) = match load_graph(&graph, &text) {
+                Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
@@ -425,6 +454,7 @@ fn main() -> ExitCode {
 
         Commands::Render {
             graph,
+            text,
             out,
             width,
             height,
@@ -432,8 +462,8 @@ fn main() -> ExitCode {
             no_wireframe,
             json,
         } => {
-            let doc = match read_graph_doc(&graph) {
-                Ok(doc) => doc,
+            let (doc, _injected) = match load_graph(&graph, &text) {
+                Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
@@ -512,6 +542,7 @@ fn main() -> ExitCode {
 
         Commands::Optimize {
             graph,
+            text,
             spec,
             out,
             front_dir,
@@ -521,8 +552,8 @@ fn main() -> ExitCode {
             max_evaluations,
             json,
         } => {
-            let doc = match read_graph_doc(&graph) {
-                Ok(doc) => doc,
+            let (doc, injected) = match load_graph(&graph, &text) {
+                Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
                     return ExitCode::FAILURE;
@@ -564,7 +595,12 @@ fn main() -> ExitCode {
             }
 
             if spec.objectives.len() > 1 {
-                return run_pareto(&doc, &spec, &registry, out.as_deref(), front_dir.as_deref(), front_csv.as_deref(), json);
+                let files = ParetoFiles {
+                    out: out.as_deref(),
+                    front_dir: front_dir.as_deref(),
+                    front_csv: front_csv.as_deref(),
+                };
+                return run_pareto(&doc, &injected, &spec, &registry, files, json);
             }
             if front_dir.is_some() || front_csv.is_some() {
                 emit_error_msg(
@@ -584,7 +620,7 @@ fn main() -> ExitCode {
 
             let mut written: Option<String> = None;
             if let Some(path) = &out {
-                let mut best = outcome.best_graph.clone();
+                let mut best = injected.restored(&outcome.best_graph);
                 if best.optimize.is_none() {
                     best.optimize = Some(spec.clone());
                 }
@@ -758,15 +794,26 @@ fn pareto_csv(r: &ParetoReport) -> String {
     text
 }
 
+/// Where `optimize` writes a Pareto run's results.
+struct ParetoFiles<'a> {
+    out: Option<&'a Path>,
+    front_dir: Option<&'a Path>,
+    front_csv: Option<&'a Path>,
+}
+
 fn run_pareto(
     doc: &GraphDoc,
+    injected: &text_inputs::Injected,
     spec: &OptimizeSpec,
     registry: &NodeRegistry,
-    out: Option<&Path>,
-    front_dir: Option<&Path>,
-    front_csv: Option<&Path>,
+    files: ParetoFiles<'_>,
     json: bool,
 ) -> ExitCode {
+    let ParetoFiles {
+        out,
+        front_dir,
+        front_csv,
+    } = files;
     let outcome = match optimize_pareto(doc, spec, registry) {
         Ok(o) => o,
         Err(err) => {
@@ -786,7 +833,7 @@ fn run_pareto(
         // Without a feasible front, write the least-violating design so it can be inspected,
         // under its own name so it is never taken for a valid trade-off design.
         let i = r.balanced.unwrap_or(0);
-        if let Err(e) = write_graph(path, &outcome.front_graphs[i], spec) {
+        if let Err(e) = write_graph(path, &injected.restored(&outcome.front_graphs[i]), spec) {
             return fail(e);
         }
         let shown = Some(path.display().to_string());
@@ -810,7 +857,7 @@ fn run_pareto(
         let graphs = if r.feasible { &outcome.front_graphs[..] } else { &[] };
         for (i, g) in graphs.iter().enumerate() {
             let path = dir.join(format!("front_{:0width$}.json", i + 1));
-            if let Err(e) = write_graph(&path, g, spec) {
+            if let Err(e) = write_graph(&path, &injected.restored(g), spec) {
                 return fail(e);
             }
             front_files.push(path.display().to_string());

@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 83-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 90-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -20,6 +20,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **Loops (Anemone-style)**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Structural Analysis (Karamba-style)**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
 - **Form-Finding (Kangaroo-style)**: `form_find` relaxes curves and meshes with springs, cables, bending, anchors and loads into funicular shells, hanging nets and bending-active forms; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
+- **Climate & Energy Analysis (Ladybug / Honeybee-style)**: read EPW weather files (`weather_data`) or make a clear-sky weather year for any site (`weather_clear_sky`); `sun_position` and `sun_path` diagrams; `solar_radiation` (yearly or seasonal kWh/m² on every face from a cumulative sky, with shadows from context) and `sun_hours` (direct sun hours per face) with legend-coloured meshes; and `energy_balance`, a quick hourly heating and cooling model of a zone (ISO 13790 5R1C) with window solar gains shaded by context. All pure Rust, no EnergyPlus needed; pass a weather file in with `--text NODE.PORT=site.epw`.
 - **Scripting (GhPython-style)**: `script` and `script_list` run a sandboxed [Rhai](https://rhai.rs) script (pure Rust) with inputs `x`, `y`, `z` and outputs `a`, `b`, `c`, for logic no built-in operator covers: custom formulas, filters and generated points, curves and vectors. Printed lines come back on `out`; an operation budget stops runaway loops.
 - **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
 - **Multi-objective Optimization (Wallacei/Octopus-style)**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
@@ -44,7 +45,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 83 operators as JSON
+# Discover all 90 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -66,6 +67,12 @@ locust render out/tower_sized.json --out out/tower_sized.png --view hero
 
 # Weight against stiffness: the Pareto front of safe tube sizes, as graphs and a CSV table
 locust optimize examples/truss_tower_tradeoff.json --front-dir out/front --front-csv out/front.csv --out out/tower_balanced.json
+
+# Yearly sunlight and December sun hours in a Bangkok courtyard (clear-sky weather), and a quick office energy model
+locust render examples/climate_courtyard_radiation.json --out out/courtyard.png --view hero
+locust eval examples/climate_office_energy.json
+# With a real weather file (EPW) instead: remove the wire from sky.weather, then
+locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw
 
 # Render a 2x2 quad-view or perspective hero PNG preview
 locust render examples/spline_vase.json --out out/spline_vase.png --view quad
@@ -90,7 +97,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 83 built-in operators, deterministic topological evaluator with Anemone-style loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 90 built-in operators, deterministic topological evaluator with Anemone-style loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -104,6 +111,8 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
   - `truss_tower_sizing.json` — The braced tower sized for minimum weight with `locust optimize` (tube diameter and wall as genes)
   - `truss_tower_tradeoff.json` — The same tower with mass and top displacement as two objectives: the Pareto front of safe designs
+  - `climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor, shaded by four blocks, with a sun path (`solar_radiation`, `sun_hours`, `sun_path`)
+  - `climate_office_energy.json` — Quick heating and cooling loads of a three-storey Bangkok office block shaded by a neighbour (`energy_balance`)
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower
   - `attractor_grid.json` — Point-attractor DataTree facade
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore

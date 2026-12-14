@@ -17,6 +17,10 @@ use crate::registry::{
     NodeMeta, NodeOp, NodeRegistry, ParamAccess, PortSpec, eval_generator_node,
     eval_generator_node_multi, eval_item_node, eval_item_node_multi, eval_list_node, out_port, port,
 };
+use crate::climate::{
+    EnergyBalanceNode, SolarRadiationNode, SunHoursNode, SunPathNode, SunPositionNode, WeatherClearSkyNode,
+    WeatherDataNode,
+};
 use crate::script::{ScriptListNode, ScriptNode};
 
 /// Build the default node registry containing all standard Grasshopper-inspired operators.
@@ -128,6 +132,15 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(ScriptNode);
     reg.register(ScriptListNode);
 
+    // Climate & energy (Ladybug / Honeybee-style)
+    reg.register(WeatherClearSkyNode);
+    reg.register(WeatherDataNode);
+    reg.register(SunPositionNode);
+    reg.register(SunPathNode);
+    reg.register(SolarRadiationNode);
+    reg.register(SunHoursNode);
+    reg.register(EnergyBalanceNode);
+
     reg
 }
 
@@ -162,7 +175,7 @@ fn require_bounded_product(a: usize, b: usize, label: &str) -> Result<usize, Cor
     require_bounded_count(total, label)
 }
 
-fn require_input<'a>(
+pub(crate) fn require_input<'a>(
     inputs: &'a BTreeMap<String, DataTree<Value>>,
     name: &str,
 ) -> Result<&'a DataTree<Value>, CoreError> {
@@ -171,7 +184,7 @@ fn require_input<'a>(
         .ok_or_else(|| CoreError::InvalidParameter(format!("missing input port '{name}'")))
 }
 
-fn require_finite(val: f64, context: &'static str) -> Result<f64, CoreError> {
+pub(crate) fn require_finite(val: f64, context: &'static str) -> Result<f64, CoreError> {
     if !val.is_finite() {
         return Err(CoreError::NonFiniteCoordinate { context });
     }
@@ -2455,7 +2468,7 @@ fn one_or_each<T: Clone>(values: Vec<T>, count: usize, label: &str) -> Result<Ve
 }
 
 /// Read the single value of an item port within one branch.
-fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreError> {
+pub(crate) fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreError> {
     match slice {
         [v] => Ok(v),
         [] => Err(CoreError::InvalidParameter(format!("{label} has no value"))),
@@ -2466,7 +2479,7 @@ fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreErr
     }
 }
 
-fn numbers(slice: &[Value]) -> Result<Vec<f64>, CoreError> {
+pub(crate) fn numbers(slice: &[Value]) -> Result<Vec<f64>, CoreError> {
     slice.iter().map(Value::as_number).collect()
 }
 

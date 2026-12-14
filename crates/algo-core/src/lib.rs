@@ -1,5 +1,7 @@
 pub mod brep;
+pub mod climate;
 pub mod csg;
+pub mod energy;
 pub mod error;
 pub mod export;
 pub mod fea;
@@ -11,7 +13,13 @@ pub mod tree;
 pub mod value;
 
 pub use brep::{Brep, BrepStats, write_step};
+pub use climate::{
+    AnalysisPeriod, ClearSkySpec, CumulativeSky, Location, Occluder, SkyDome, SunPosition, TestFace, Weather,
+    clear_sky_weather, color_meshes, direct_sun_hours, incident_radiation, legend_color, sun_position, sun_vectors,
+    test_faces,
+};
 pub use csg::CsgOp;
+pub use energy::{EnergyResult, ZoneSpec, simulate_zone, thermal_mass_class};
 pub use error::{CoreError, Result};
 pub use fea::{
     TrussInput, TrussResult, TrussSection, analyze_truss, member_mesh, utilization_color,

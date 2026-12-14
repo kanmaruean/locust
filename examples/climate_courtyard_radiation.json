@@ -1,0 +1,236 @@
+{
+  "version": "0.1",
+  "name": "climate_courtyard_radiation",
+  "description": "Ladybug-style courtyard study in Bangkok: four blocks of different heights around a 30 m courtyard, the yearly sunlight (kWh/m2) on the courtyard floor from a clear-sky weather year, December sun hours, and a sun path diagram. The render shows the yearly sunlight on the left and December sun hours 70 m to the right. For a real study, remove the wire from sky.weather and pass an EPW file: locust eval examples/climate_courtyard_radiation.json --text site.weather=bangkok.epw",
+  "nodes": [
+    {
+      "id": "sky",
+      "op": "weather_clear_sky",
+      "inputs": {
+        "latitude_deg": 13.75,
+        "longitude_deg": 100.5,
+        "time_zone_h": 7.0,
+        "elevation_m": 2.0,
+        "monthly_mean_c": [
+          27.0,
+          28.3,
+          29.5,
+          30.5,
+          30.0,
+          29.5,
+          29.0,
+          28.8,
+          28.3,
+          28.0,
+          27.6,
+          26.5
+        ],
+        "daily_range_c": 8.0,
+        "linke_turbidity": 4.5,
+        "relative_humidity_pct": 75.0,
+        "name": "Bangkok clear sky"
+      }
+    },
+    {
+      "id": "site",
+      "op": "weather_data"
+    },
+    {
+      "id": "block_boxes",
+      "op": "box",
+      "inputs": {
+        "center": [
+          [
+            0.0,
+            21.0,
+            9.0
+          ],
+          [
+            0.0,
+            -21.0,
+            6.0
+          ],
+          [
+            21.0,
+            0.0,
+            12.0
+          ],
+          [
+            -21.0,
+            0.0,
+            4.5
+          ]
+        ],
+        "size_x": [
+          42.0,
+          42.0,
+          12.0,
+          12.0
+        ],
+        "size_y": [
+          12.0,
+          12.0,
+          30.0,
+          30.0
+        ],
+        "size_z": [
+          18.0,
+          12.0,
+          24.0,
+          9.0
+        ]
+      }
+    },
+    {
+      "id": "blocks",
+      "op": "merge_mesh"
+    },
+    {
+      "id": "courtyard",
+      "op": "mesh_plane",
+      "inputs": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "width": 30.0,
+        "depth": 30.0,
+        "u_count": 20,
+        "v_count": 20
+      }
+    },
+    {
+      "id": "radiation",
+      "op": "solar_radiation",
+      "inputs": {
+        "sky_density": 1,
+        "ground_reflectance": 0.2
+      }
+    },
+    {
+      "id": "december_sun",
+      "op": "sun_hours",
+      "inputs": {
+        "start_month": 12,
+        "start_day": 1,
+        "end_month": 12,
+        "end_day": 31,
+        "timestep": 2,
+        "legend_min": 0.0,
+        "legend_max": 360.0
+      }
+    },
+    {
+      "id": "sun_path",
+      "op": "sun_path",
+      "inputs": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 45.0
+      }
+    },
+    {
+      "id": "show_blocks",
+      "op": "move_mesh",
+      "inputs": {
+        "vector": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "show_december",
+      "op": "move_mesh",
+      "inputs": {
+        "vector": [
+          70.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    {
+      "id": "show_december_blocks",
+      "op": "move_mesh",
+      "inputs": {
+        "vector": [
+          70.0,
+          0.0,
+          0.0
+        ]
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "sky.weather",
+      "to": "site.weather"
+    },
+    {
+      "from": "block_boxes.mesh",
+      "to": "blocks.meshes"
+    },
+    {
+      "from": "courtyard.mesh",
+      "to": "radiation.meshes"
+    },
+    {
+      "from": "blocks.mesh",
+      "to": "radiation.context"
+    },
+    {
+      "from": "site.weather",
+      "to": "radiation.weather"
+    },
+    {
+      "from": "courtyard.mesh",
+      "to": "december_sun.meshes"
+    },
+    {
+      "from": "blocks.mesh",
+      "to": "december_sun.context"
+    },
+    {
+      "from": "site.latitude_deg",
+      "to": "december_sun.latitude_deg"
+    },
+    {
+      "from": "site.longitude_deg",
+      "to": "december_sun.longitude_deg"
+    },
+    {
+      "from": "site.time_zone_h",
+      "to": "december_sun.time_zone_h"
+    },
+    {
+      "from": "site.latitude_deg",
+      "to": "sun_path.latitude_deg"
+    },
+    {
+      "from": "site.longitude_deg",
+      "to": "sun_path.longitude_deg"
+    },
+    {
+      "from": "site.time_zone_h",
+      "to": "sun_path.time_zone_h"
+    },
+    {
+      "from": "blocks.mesh",
+      "to": "show_blocks.mesh"
+    },
+    {
+      "from": "december_sun.mesh",
+      "to": "show_december.mesh"
+    },
+    {
+      "from": "blocks.mesh",
+      "to": "show_december_blocks.mesh"
+    }
+  ]
+}
