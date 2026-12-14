@@ -331,6 +331,9 @@ fn main() -> ExitCode {
                             bstats.vertex_count
                         );
                     }
+                    if let Some([lo, hi]) = out_sum.number_range {
+                        println!("    numbers: min {lo:.4}, max {hi:.4}");
+                    }
                     if let Some(stats) = &out_sum.combined_mesh_stats {
                         println!(
                             "    mesh: {} verts, {} tris, watertight={}, area={:.3}",

@@ -2,6 +2,7 @@ pub mod brep;
 pub mod csg;
 pub mod error;
 pub mod export;
+pub mod fea;
 pub mod geometry;
 pub mod multipipe;
 pub mod render;
@@ -11,6 +12,9 @@ pub mod value;
 pub use brep::{Brep, BrepStats, write_step};
 pub use csg::CsgOp;
 pub use error::{CoreError, Result};
+pub use fea::{
+    TrussInput, TrussResult, TrussSection, analyze_truss, member_mesh, utilization_color,
+};
 pub use geometry::{BBox, Mesh, MeshStats, Polyline};
 pub use multipipe::{
     SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, multipipe_radii,
