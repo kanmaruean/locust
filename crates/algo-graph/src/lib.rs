@@ -1,3 +1,4 @@
+pub mod climate;
 pub mod error;
 pub mod eval;
 pub mod loops;

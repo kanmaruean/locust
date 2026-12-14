@@ -93,6 +93,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 | CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
 | Organic lattices / MultiPipe / Voronoi frames | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Form-finding / funicular shells / cable nets (Kangaroo-style) | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
+| Sunlight, shading and energy studies (Ladybug / Honeybee-style) | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 
 **STEP export behavior**:
@@ -100,7 +101,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-## 5. Operator Quick Reference (83 Operators)
+## 5. Operator Quick Reference (90 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
@@ -115,6 +116,8 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - **Structure**: `truss_analysis`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
+- **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
+- **Energy**: `energy_balance`
 
 Run `locust catalog --json` for exact port names, types, access modes, and defaults.
 
@@ -139,6 +142,20 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Funicular shells**: anchor a flat `mesh_plane` (e.g. at `mesh_boundary_points`, which welds vertices within its own `tolerance` across the meshes of a branch and lists each boundary point once; or at its corners) and use `load` `[0, 0, 1]` to push it up into the compression form (the inverted hanging net); `[0, 0, -1]` gives the hanging tension form.
 - **Outputs**: relaxed `curves` and `meshes` (same order and faces), `edges` (each joined pair of particles once, as a line, ready for `truss_analysis`), `edge_lengths`, `points`, and `converged` / `iterations` / `max_move`. The run stops once no particle has moved more than `converge_tolerance` for 10 iterations in a row. Check `converged`; raise `max_iterations` or lower `momentum` if it is false. All branches of one `form_find` share a work budget of about 500 million iterations x (goals + particles), checked before each branch runs, so very fine meshes need a lower `max_iterations` or a coarser grid.
 - Every connected part of the network must be anchored along each axis its loads act on, or it is an error (the loads would carry that part away); the message names a point of the part. Points that no segment or edge uses take no load. Anchors and load points must sit on a particle.
+
+### Climate & Energy Analysis (Ladybug / Honeybee-style)
+
+All pure Rust and deterministic; no EnergyPlus or Radiance is needed.
+
+- **Weather**: weather travels between nodes as EPW text on a `text` wire. `weather_data` reads an EnergyPlus `.epw` file and outputs the site (`latitude_deg`, `longitude_deg`, `time_zone_h`, `elevation_m`, `name`) and 8760 hourly lists (non-leap year from 1 January 00:00-01:00; leap-year files drop 29 February; missing values are filled and counted in `missing_values`). Load the file with `--text NODE.PORT=FILE` on `locust validate`, `eval`, `render` or `optimize`, e.g. `locust eval site.json --text site.weather=bangkok.epw`; a wire into that input is set aside for the run, so a graph can keep a `weather_clear_sky` fallback wired in. Graphs that `optimize` writes keep the input's original value and wire, not the whole file. Declare `outputs` so a set-aside source node does not still run. Over MCP, put the file's text in the input as a string. `weather_clear_sky` makes a synthetic year (cloudless Ineichen-Perez sky, temperatures from twelve `monthly_mean_c` with a `daily_range_c` swing) for quick studies; it overstates sunlight, so use a real EPW file for decisions.
+- **Orientation**: +Y is north and +X east; `north_deg` turns north counter-clockwise. Azimuths are clockwise from north. Times are local standard time (no daylight saving).
+- **Sun**: `sun_position` (item-wise over `month`, `day`, `hour`) gives `altitude_deg`, `azimuth_deg`, a unit `to_sun` vector and `is_up`. `sun_path` gives curves for a dome diagram: `day_arcs` on the 21st of each month, `hour_curves` (analemmas), `compass` and `north` (pipe them with `multipipe` to render).
+- **Analysis periods**: `start_month/day/hour` to `end_month/day/hour`, hours 0-23 with hour 9 meaning 9:00-10:00. An end month before the start wraps past New Year (Dec-Feb); an end hour below the start hour wraps past midnight.
+- **`solar_radiation`**: incident sunlight in kWh/m² per triangle of `meshes` over the period, from a cumulative sky (`sky_density` 1 = 145 Tregenza patches, 2 = 577 Reinhart patches) with exact hourly sun directions for the direct part and a uniform diffuse sky, plus unshaded ground reflection (`ground_reflectance`). Faces shade each other and are shaded by `context`. Outputs `radiation_kwh_m2` (one per triangle, in face order), a legend-coloured `mesh`, `face_centers`, `total_kwh`, `mean_kwh_m2` (area-weighted) and the `legend_min`/`legend_max` used. Mesh resolution is the analysis grid: subdivide or use `mesh_plane` with more cells for finer results. Good as an `optimize` objective (e.g. maximize roof PV sunlight or minimize facade gains).
+- **`sun_hours`**: hours per triangle when the sun is up, in front of the face and unblocked, over the period (geometry only, no weather or clouds; `timestep` sun positions per hour). Also outputs `possible_hours` (sun above the horizon) and `mean_hours`.
+- **Legends**: colours run dark blue → cyan → green → yellow → red. With `legend_max <= legend_min` (the default) the result's own range is used; set both to compare several runs on one scale.
+- **Units**: geometry in model units; set `model_unit_m` (`0.001` for mm) so areas come out in m². `offset` lifts test points off their faces (0 = 0.1% of the analysed meshes' size).
+- **`energy_balance`**: hourly heating and cooling loads of one thermal zone over the weather year (ISO 13790 simple hourly method, 5R1C network, after a warm-up year, ideal loads). The `zone` must be a closed mesh: faces turned up more than 45° are roof, down more than 45° ground floor (to the ground at the year's mean air temperature), the rest walls with `window_to_wall` glazing each. Window solar gains use the window U-value and `window_shgc`, with the direct sun shaded by the zone itself and `context`. `floors` multiplies the ground floor area into floor area; internal gains (W/m² of floor) and `air_changes_per_hour` are constant at all hours (no schedules yet), and `thermal_mass` is an ISO 13790 class (`very_light` to `very_heavy`). Outputs `heating_kwh`, `cooling_kwh`, `eui_kwh_m2` (both per m² floor), monthly lists, peaks in kW, `floor_area_m2`, `window_area_m2`, `solar_gains_kwh`, `heat_loss_w_k`, hourly `air_temp_c` and `operative_temp_c`. Loads are sensible heat delivered to the air, not fuel or electricity (divide by efficiency or COP), and it is an early-design comparison tool, not a compliance simulation. Branches of `zone` give one model each.
 
 ### Loops (`loop_start` / `loop_end`)
 
@@ -238,6 +255,8 @@ See `examples/` for complete working graphs:
 - `examples/form_found_shell.json` — Edge-supported shell form-found, then checked as a steel grid shell with `truss_analysis`
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/truss_tower_tradeoff.json` — The same tower with two objectives, mass and top displacement: `locust optimize` returns the weight-against-stiffness Pareto front of safe designs
+- `examples/climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor shaded by four blocks, with a sun path (`weather_clear_sky` → `weather_data` → `solar_radiation`, `sun_hours`, `sun_path`)
+- `examples/climate_office_energy.json` — Heating and cooling loads of a three-storey office block shaded by a neighbour (`energy_balance`)
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy

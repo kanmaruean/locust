@@ -1,0 +1,117 @@
+{
+  "version": "0.1",
+  "name": "climate_office_energy",
+  "description": "Honeybee-style quick energy model of a three-storey office block in Bangkok (30 x 15 x 12 m, 40% glazing, shaded on the west by a taller neighbour), over a clear-sky weather year. Outputs yearly and monthly cooling and heating loads, peak loads and energy use intensity. Try a lower window_shgc, a smaller window_to_wall, or a real EPW file, which replaces the clear-sky weather: locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw",
+  "nodes": [
+    {
+      "id": "sky",
+      "op": "weather_clear_sky",
+      "inputs": {
+        "latitude_deg": 13.75,
+        "longitude_deg": 100.5,
+        "time_zone_h": 7.0,
+        "elevation_m": 2.0,
+        "monthly_mean_c": [
+          27.0,
+          28.3,
+          29.5,
+          30.5,
+          30.0,
+          29.5,
+          29.0,
+          28.8,
+          28.3,
+          28.0,
+          27.6,
+          26.5
+        ],
+        "daily_range_c": 8.0,
+        "linke_turbidity": 4.5,
+        "relative_humidity_pct": 75.0,
+        "name": "Bangkok clear sky"
+      }
+    },
+    {
+      "id": "site",
+      "op": "weather_data"
+    },
+    {
+      "id": "office",
+      "op": "box",
+      "inputs": {
+        "center": [
+          0.0,
+          0.0,
+          6.0
+        ],
+        "size_x": 30.0,
+        "size_y": 15.0,
+        "size_z": 12.0
+      }
+    },
+    {
+      "id": "neighbour",
+      "op": "box",
+      "inputs": {
+        "center": [
+          -30.0,
+          0.0,
+          15.0
+        ],
+        "size_x": 15.0,
+        "size_y": 25.0,
+        "size_z": 30.0
+      }
+    },
+    {
+      "id": "energy",
+      "op": "energy_balance",
+      "inputs": {
+        "wall_u_w_m2k": 0.6,
+        "roof_u_w_m2k": 0.4,
+        "floor_u_w_m2k": 0.6,
+        "window_u_w_m2k": 2.8,
+        "window_shgc": 0.35,
+        "window_to_wall": 0.4,
+        "floors": 3,
+        "heating_setpoint_c": 18.0,
+        "cooling_setpoint_c": 25.0,
+        "internal_gains_w_m2": 12.0,
+        "air_changes_per_hour": 0.8,
+        "thermal_mass": "heavy"
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "sky.weather",
+      "to": "site.weather"
+    },
+    {
+      "from": "office.mesh",
+      "to": "energy.zone"
+    },
+    {
+      "from": "neighbour.mesh",
+      "to": "energy.context"
+    },
+    {
+      "from": "site.weather",
+      "to": "energy.weather"
+    }
+  ],
+  "outputs": [
+    "site.name",
+    "energy.cooling_kwh",
+    "energy.heating_kwh",
+    "energy.eui_kwh_m2",
+    "energy.monthly_cooling_kwh",
+    "energy.monthly_heating_kwh",
+    "energy.peak_cooling_kw",
+    "energy.peak_heating_kw",
+    "energy.floor_area_m2",
+    "energy.window_area_m2",
+    "energy.solar_gains_kwh",
+    "energy.heat_loss_w_k"
+  ]
+}
