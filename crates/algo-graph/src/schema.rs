@@ -19,7 +19,8 @@ pub struct GraphDoc {
     #[serde(default)]
     pub outputs: Vec<String>,
     /// Optional optimization setup used by `locust optimize` (genes, objective, constraints,
-    /// solver). Ignored by plain evaluation.
+    /// solver). Plain evaluation does not run it, but it is parsed with the graph, so a malformed
+    /// block or an unknown key in it is a parse error for every command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimize: Option<crate::optimize::OptimizeSpec>,
 }

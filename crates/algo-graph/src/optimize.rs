@@ -229,6 +229,9 @@ pub struct OptimizeReport {
     pub initial: SolutionSummary,
     pub best: SolutionSummary,
     pub history: Vec<HistoryEntry>,
+    /// Things to know about the run, e.g. start values moved into range or onto the step grid.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Result of [`optimize`]: the report and the graph rewritten to the best genes.
@@ -298,7 +301,6 @@ impl Dim {
     }
 }
 
-
 struct Problem<'a> {
     doc: GraphDoc,
     registry: &'a NodeRegistry,
@@ -306,6 +308,8 @@ struct Problem<'a> {
     dims: Vec<Dim>,
     objective: ObjectiveSpec,
     constraints: Vec<ConstraintSpec>,
+    /// Start values that had to be moved into range or onto the step grid, and the like.
+    notes: Vec<String>,
 }
 
 fn issue(code: &'static str, message: String, suggestion: Option<String>) -> ValidationIssue {
@@ -329,12 +333,28 @@ fn pointer_of(raw: &Option<String>) -> String {
     raw.clone().unwrap_or_default()
 }
 
-fn literal_number_at(doc: &GraphDoc, t: &Target, index: Option<usize>) -> Option<f64> {
-    let lit = doc.nodes[t.node_index].inputs.get(&t.port)?;
-    let at = lit.pointer(&t.pointer)?;
-    match index {
-        Some(i) => at.as_array()?.get(i)?.as_f64(),
-        None => at.as_f64(),
+/// What the graph currently feeds a target: its literal, or with no literal the port's default.
+fn current_value(doc: &GraphDoc, registry: &NodeRegistry, t: &Target) -> Option<JsonValue> {
+    let node = &doc.nodes[t.node_index];
+    match node.inputs.get(&t.port) {
+        Some(lit) => lit.pointer(&t.pointer).cloned(),
+        None if t.pointer.is_empty() => registry
+            .get(&node.op)?
+            .meta()
+            .inputs
+            .into_iter()
+            .find(|p| p.name == t.port)?
+            .default,
+        None => None,
+    }
+}
+
+/// Item `index` of a list (a single number counts for every item), or the number itself.
+fn number_at(value: &JsonValue, index: Option<usize>) -> Option<f64> {
+    match (index, value) {
+        (Some(i), JsonValue::Array(xs)) => xs.get(i)?.as_f64(),
+        (None, JsonValue::Array(xs)) if xs.len() == 1 => xs[0].as_f64(),
+        _ => value.as_f64(),
     }
 }
 
@@ -368,6 +388,7 @@ impl<'a> Problem<'a> {
 
         let mut groups = Vec::new();
         let mut dims = Vec::new();
+        let mut notes = Vec::new();
         let mut doc = doc.clone();
         for (gi, gene) in spec.genes.iter().enumerate() {
             let label = format!("optimize.genes[{gi}]");
@@ -482,19 +503,22 @@ impl<'a> Problem<'a> {
                         .inputs
                         .get(&ep.port)
                         .and_then(|lit| lit.pointer(&pointer));
-                    let fits = match found {
-                        Some(v) if gene.count.is_some() => v.is_array() || v.is_number(),
-                        Some(v) => v.is_number(),
-                        None => false,
+                    // With `count` the gene writes a list, so the pointer must reach a list
+                    // (e.g. "/2" for all coordinates of the third point), never a single number.
+                    let (fits, wanted) = match (found, gene.count) {
+                        (Some(v), Some(_)) => (v.is_array(), "a list"),
+                        (Some(v), None) => (v.is_number(), "a number"),
+                        (None, Some(_)) => (false, "a list"),
+                        (None, None) => (false, "a number"),
                     };
                     if !fits {
                         issues.push(issue(
                             "optimize_bad_pointer",
                             format!(
-                                "{label}: pointer '{pointer}' does not reach a number in the literal of '{}'",
+                                "{label}: pointer '{pointer}' does not reach {wanted} in the literal of '{}'",
                                 t.input
                             ),
-                            Some("pointers index the literal JSON as written, e.g. \"/3/0\" = x of the 4th point".into()),
+                            Some("pointers index the literal JSON as written, e.g. \"/3/0\" = x of the 4th point, \"/3\" = the whole 4th point (with `count`)".into()),
                         ));
                         ok = false;
                         continue;
@@ -520,9 +544,10 @@ impl<'a> Problem<'a> {
                 }
             });
             let n = gene.count.unwrap_or(1);
+            let current = current_value(&doc, registry, &targets[0]);
             let initials: Vec<Option<f64>> = match &gene.initial {
                 None => (0..n)
-                    .map(|i| literal_number_at(&doc, &targets[0], gene.count.map(|_| i)))
+                    .map(|i| current.as_ref().and_then(|v| number_at(v, gene.count.map(|_| i))))
                     .collect(),
                 Some(JsonValue::Number(x)) => vec![x.as_f64(); n],
                 Some(JsonValue::Array(xs)) if xs.len() == n => xs.iter().map(JsonValue::as_f64).collect(),
@@ -536,6 +561,8 @@ impl<'a> Problem<'a> {
                 }
             };
             let first_dim = dims.len();
+            let source = if gene.initial.is_some() { "`initial`" } else { "the graph" };
+            let mut gene_notes = Vec::new();
             for (i, init) in initials.into_iter().enumerate() {
                 let mut dim = Dim {
                     name: if gene.count.is_some() {
@@ -549,12 +576,44 @@ impl<'a> Problem<'a> {
                     integer,
                     initial: 0.5 * (gene.min + gene.max),
                 };
-                if let Some(v) = init.filter(|v| v.is_finite() && *v >= gene.min && *v <= gene.max) {
-                    dim.initial = v;
+                // Start from the current design, moved to the nearest allowed value if needed, so
+                // the report's `initial` is as close to it as the gene range allows.
+                match init.filter(|v| v.is_finite()) {
+                    Some(v) => {
+                        dim.initial = dim.snap(v);
+                        let tol = 1e-9 * (1.0 + v.abs()) + step.map_or(0.0, |s| 1e-6 * s);
+                        if v < gene.min || v > gene.max {
+                            gene_notes.push(format!(
+                                "{}: {source} has {v}, outside [{}, {}]; starting from {}",
+                                dim.name, gene.min, gene.max, dim.initial
+                            ));
+                        } else if (dim.initial - v).abs() > tol {
+                            gene_notes.push(format!(
+                                "{}: {source} has {v}, off the step {} grid from {}; starting from {}",
+                                dim.name,
+                                step.unwrap_or_default(),
+                                gene.min,
+                                dim.initial
+                            ));
+                        }
+                    }
+                    None => {
+                        dim.initial = dim.snap(dim.initial);
+                        gene_notes.push(format!(
+                            "{}: no number in {source}; starting from the middle of the range, {}",
+                            dim.name, dim.initial
+                        ));
+                    }
                 }
-                dim.initial = dim.snap(dim.initial);
                 dims.push(dim);
             }
+            const MAX_NOTES_PER_GENE: usize = 3;
+            if gene_notes.len() > MAX_NOTES_PER_GENE {
+                let more = gene_notes.len() - MAX_NOTES_PER_GENE;
+                gene_notes.truncate(MAX_NOTES_PER_GENE);
+                gene_notes.push(format!("{base_name}: {more} more start values were changed"));
+            }
+            notes.extend(gene_notes);
             groups.push(GeneGroup {
                 targets,
                 count: gene.count,
@@ -577,12 +636,31 @@ impl<'a> Problem<'a> {
             };
             let node = &doc.nodes[ni];
             let meta = registry.get(&node.op).expect("validated").meta();
-            if !meta.outputs.iter().any(|p| p.name == ep.port) {
+            let numeric = |t: ValueType| matches!(t, ValueType::Number | ValueType::Int | ValueType::Any);
+            let Some(port) = meta.outputs.iter().find(|p| p.name == ep.port) else {
                 let names: Vec<&str> = meta.outputs.iter().map(|p| p.name.as_str()).collect();
                 issues.push(issue(
                     "optimize_unknown_port",
                     format!("{what}: op '{}' has no output '{}'", node.op, ep.port),
                     Some(format!("outputs: {}", names.join(", "))),
+                ));
+                return;
+            };
+            if !numeric(port.value_type) {
+                let names: Vec<&str> = meta
+                    .outputs
+                    .iter()
+                    .filter(|p| numeric(p.value_type))
+                    .map(|p| p.name.as_str())
+                    .collect();
+                issues.push(issue(
+                    "optimize_not_numeric",
+                    format!("{what}: '{raw}' gives {}, not numbers", port.value_type),
+                    Some(if names.is_empty() {
+                        format!("op '{}' has no number outputs; measure it with another node", node.op)
+                    } else {
+                        format!("number outputs of op '{}': {}", node.op, names.join(", "))
+                    }),
                 ));
             }
         };
@@ -641,6 +719,7 @@ impl<'a> Problem<'a> {
             dims,
             objective: spec.objective.clone(),
             constraints: spec.constraints.clone(),
+            notes,
         })
     }
 
@@ -945,7 +1024,7 @@ impl<'p, 'r> Evaluator<'p, 'r> {
 pub fn optimize(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegistry) -> Result<OptimizeOutcome> {
     let problem = Problem::compile(doc, spec, registry)?;
     let s = &spec.solver;
-    let budget = s.max_evaluations.unwrap_or(s.population * s.generations).max(1);
+    let budget = s.max_evaluations.unwrap_or(s.population.saturating_mul(s.generations)).max(1);
     let threads = if s.threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
     } else {
@@ -972,10 +1051,8 @@ pub fn optimize(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegistry) ->
         Method::Annealing => annealing(&problem, s, &mut ev, &mut rng, &initial_genes, &initial_eval),
     };
 
-    let mut best_graph = problem.apply(doc, &run.best_genes);
-    if best_graph.optimize.is_none() && doc.optimize.is_some() {
-        best_graph.optimize = doc.optimize.clone();
-    }
+    // `apply` copies `doc`, so the best graph keeps its `optimize` block.
+    let best_graph = problem.apply(doc, &run.best_genes);
     let report = OptimizeReport {
         method: s.method,
         seed: s.seed,
@@ -989,6 +1066,7 @@ pub fn optimize(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegistry) ->
         initial: problem.summary(&initial_genes, &initial_eval),
         best: problem.summary(&run.best_genes, &run.best_eval),
         history: run.history,
+        notes: problem.notes.clone(),
     };
     Ok(OptimizeOutcome { report, best_graph })
 }
@@ -1009,7 +1087,7 @@ fn history_entry(problem: &Problem, generation: usize, evaluations: usize, best:
     }
 }
 
-/// Differential evolution (DE/rand/1/bin with dithered F) under feasibility-first selection:
+/// Differential evolution (DE/current-to-best/1/bin with dithered F) under feasibility-first selection:
 /// each individual competes only against its own trial vector, so the population stays diverse
 /// and follows ridges between correlated genes (e.g. tube diameter against wall thickness).
 fn evolutionary(
@@ -1169,7 +1247,8 @@ fn annealing(
     let t_end: f64 = 1e-3;
     let mut step = 0;
     let mut tries = 0;
-    while step < steps && ev.remaining() > 0 && tries < steps * 20 {
+    let max_tries = steps.saturating_mul(20);
+    while step < steps && ev.remaining() > 0 && tries < max_tries {
         tries += 1;
         let frac = step as f64 / steps as f64;
         let temp = t_start * (t_end / t_start).powf(frac);
@@ -1242,7 +1321,7 @@ fn annealing(
     if history.last().is_none_or(|h| h.evaluations != ev.evaluations) {
         history.push(history_entry(problem, history.len(), ev.evaluations, &best_eval));
     }
-    if tries >= steps * 20 && step < steps {
+    if tries >= max_tries && step < steps {
         stop_reason = "could not find new candidates (the gene grid is exhausted)".into();
     }
 
@@ -1464,5 +1543,140 @@ mod tests {
         let check = evaluate(&out.best_graph, &reg).unwrap();
         let mass = check.outputs.iter().find(|(e, _)| e == "fe.mass_kg").unwrap().1.iter_items().next().unwrap();
         assert!((mass.as_number().unwrap() - r.best.objective.unwrap()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn start_values_move_into_range_and_onto_the_grid_with_notes() {
+        let reg = default_registry();
+        // dx.a = 0 lies below the range [2, 10]; dy.a = 0.3 lies between 0.5 steps.
+        let mut doc = bowl();
+        doc.nodes[1].inputs.insert("a".into(), serde_json::json!(0.3));
+        let spec: OptimizeSpec = serde_json::from_value(serde_json::json!({
+            "genes": [
+                { "name": "x", "input": "dx.a", "min": 2, "max": 10 },
+                { "name": "y", "input": "dy.a", "min": -10, "max": 10, "step": 0.5 }
+            ],
+            "objective": { "output": "f.result" },
+            "solver": { "population": 4, "generations": 1 }
+        }))
+        .unwrap();
+        let r = optimize(&doc, &spec, &reg).unwrap().report;
+        assert_eq!(r.initial.genes[0].value, 2.0);
+        assert_eq!(r.initial.genes[1].value, 0.5);
+        assert_eq!(r.notes.len(), 2, "{:?}", r.notes);
+        assert!(r.notes[0].contains("has 0, outside [2, 10]; starting from 2"), "{}", r.notes[0]);
+        assert!(r.notes[1].contains("has 0.3, off the step 0.5 grid"), "{}", r.notes[1]);
+
+        // A start value in range and on the grid leaves no note.
+        let mut spec = bowl_spec(Method::Evolutionary);
+        spec.solver.generations = 1;
+        assert!(optimize(&bowl(), &spec, &reg).unwrap().report.notes.is_empty());
+    }
+
+    #[test]
+    fn integer_port_gene_starts_from_the_port_default_and_writes_integers() {
+        // Maximize 1 + 2 + ... + n under a sum of at most 20: n = 5 (sum 15). `count` has no
+        // literal, so the gene starts from the port default, 10 (sum 55, infeasible).
+        let reg = default_registry();
+        let doc: GraphDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [{ "id": "s", "op": "series", "inputs": { "start": 1, "step": 1 } }],
+            "outputs": ["s.values"]
+        }))
+        .unwrap();
+        let spec = |gene: JsonValue| -> OptimizeSpec {
+            serde_json::from_value(serde_json::json!({
+                "genes": [gene],
+                "objective": { "output": "s.values", "reduce": "sum", "goal": "maximize" },
+                "constraints": [{ "output": "s.values", "reduce": "sum", "max": 20 }],
+                "solver": { "population": 6, "generations": 10, "seed": 1, "max_stagnant": 0 }
+            }))
+            .unwrap()
+        };
+        let out = optimize(&doc, &spec(serde_json::json!({ "input": "s.count", "min": 1, "max": 10, "step": 1 })), &reg)
+            .unwrap();
+        let r = &out.report;
+        assert_eq!(r.initial.genes[0].value, 10.0);
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+        assert!(!r.initial.feasible);
+        assert!(r.best.feasible);
+        assert_eq!(r.best.objective, Some(15.0));
+        assert_eq!(out.best_graph.nodes[0].inputs["count"], serde_json::json!(5));
+
+        // Without an integer step the int port is refused before any evaluation.
+        let Err(GraphError::Validation(report)) =
+            optimize(&doc, &spec(serde_json::json!({ "input": "s.count", "min": 1, "max": 10 })), &reg)
+        else {
+            panic!("expected validation error");
+        };
+        assert_eq!(report.issues[0].code, "optimize_int_port");
+    }
+
+    #[test]
+    fn count_pointer_to_a_number_and_non_numeric_outputs_are_rejected_up_front() {
+        let reg = default_registry();
+        let doc: GraphDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                { "id": "pts", "op": "polyline", "inputs": { "points": [[0, 0, 0], [5, 0, 0], [5, 5, 0]] } },
+                { "id": "len", "op": "curve_length" }
+            ],
+            "wires": [{ "from": "pts.curve", "to": "len.curve" }],
+            "outputs": ["len.length"]
+        }))
+        .unwrap();
+        let spec: OptimizeSpec = serde_json::from_value(serde_json::json!({
+            "genes": [{ "input": "pts.points", "pointer": "/2/1", "count": 3, "min": 0, "max": 5 }],
+            "objective": { "output": "pts.curve" },
+            "constraints": [{ "output": "len.length", "max": 100 }]
+        }))
+        .unwrap();
+        let Err(GraphError::Validation(report)) = optimize(&doc, &spec, &reg) else {
+            panic!("expected validation error");
+        };
+        let codes: Vec<&str> = report.issues.iter().map(|i| i.code).collect();
+        assert_eq!(codes, ["optimize_bad_pointer", "optimize_not_numeric"]);
+
+        // A pointer to the whole point with `count: 3` is the way to move all its coordinates.
+        let spec: OptimizeSpec = serde_json::from_value(serde_json::json!({
+            "genes": [{ "input": "pts.points", "pointer": "/2", "count": 3, "min": -5, "max": 5 }],
+            "objective": { "output": "len.length" },
+            "solver": { "population": 10, "generations": 20, "seed": 1 }
+        }))
+        .unwrap();
+        let out = optimize(&doc, &spec, &reg).unwrap();
+        assert!(out.report.best.objective.unwrap() < out.report.initial.objective.unwrap());
+        let pts = &out.best_graph.nodes[0].inputs["points"];
+        assert_eq!(pts[2].as_array().unwrap().len(), 3);
+        assert!(pts[2].as_array().unwrap().iter().all(JsonValue::is_number));
+    }
+
+    #[test]
+    fn budget_smaller_than_one_population_stops_cleanly() {
+        let reg = default_registry();
+        for method in [Method::Evolutionary, Method::Annealing] {
+            let mut spec = bowl_spec(method);
+            spec.solver.max_evaluations = Some(10);
+            let r = optimize(&bowl(), &spec, &reg).unwrap().report;
+            assert_eq!(r.evaluations, 10, "{method:?}");
+            assert!(r.best.feasible);
+        }
+    }
+
+    #[test]
+    fn huge_budgets_do_not_overflow() {
+        // `population * generations` and the annealing try limit would overflow `usize`; the run
+        // must instead stop on stagnation.
+        let reg = default_registry();
+        for method in [Method::Evolutionary, Method::Annealing] {
+            let mut spec = bowl_spec(method);
+            spec.genes.iter_mut().for_each(|g| g.step = Some(1.0));
+            spec.solver.population = 4;
+            spec.solver.generations = usize::MAX;
+            spec.solver.max_stagnant = 3;
+            if method == Method::Annealing {
+                spec.solver.max_evaluations = Some(usize::MAX);
+            }
+            let r = optimize(&bowl(), &spec, &reg).unwrap().report;
+            assert!(r.stop_reason.starts_with("no improvement"), "{method:?}: {}", r.stop_reason);
+        }
     }
 }

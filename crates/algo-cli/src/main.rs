@@ -624,6 +624,9 @@ fn print_optimize_report(name: Option<&str>, r: &OptimizeReport) {
         r.failed_evaluations,
         r.stop_reason
     );
+    for note in &r.notes {
+        println!("  note: {note}");
+    }
     let goal = match r.goal {
         algo_graph::optimize::Goal::Minimize => "minimize",
         algo_graph::optimize::Goal::Maximize => "maximize",
