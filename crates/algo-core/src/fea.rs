@@ -120,7 +120,11 @@ impl NodeIndex {
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    if let Some(list) = self.cells.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
+                    if let Some(list) = self.cells.get(&[
+                        c[0].saturating_add(dx),
+                        c[1].saturating_add(dy),
+                        c[2].saturating_add(dz),
+                    ]) {
                         for &i in list {
                             let d = self.nodes[i].distance(p);
                             if d <= self.tol && best.is_none_or(|(_, bd)| d < bd) {

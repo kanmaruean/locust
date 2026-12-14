@@ -564,11 +564,17 @@ impl Mesh {
                 "plane needs at least 1 x 1 faces, got {u_count} x {v_count}"
             )));
         }
-        let cols = u_count + 1;
-        let vertex_count = cols
-            .checked_mul(v_count + 1)
+        let too_many = || CoreError::InvalidParameter("plane has too many vertices".into());
+        let cols = u_count.checked_add(1).ok_or_else(too_many)?;
+        let vertex_count = v_count
+            .checked_add(1)
+            .and_then(|rows| cols.checked_mul(rows))
             .filter(|&c| c <= u32::MAX as usize)
-            .ok_or_else(|| CoreError::InvalidParameter("plane has too many vertices".into()))?;
+            .ok_or_else(too_many)?;
+        let face_count = u_count
+            .checked_mul(v_count)
+            .and_then(|q| q.checked_mul(2))
+            .ok_or_else(too_many)?;
         let mut vertices = Vec::with_capacity(vertex_count);
         for j in 0..=v_count {
             for i in 0..=u_count {
@@ -582,7 +588,7 @@ impl Mesh {
                 );
             }
         }
-        let mut faces = Vec::with_capacity(2 * u_count * v_count);
+        let mut faces = Vec::with_capacity(face_count);
         for j in 0..v_count {
             for i in 0..u_count {
                 let a = (j * cols + i) as u32;
@@ -1346,6 +1352,8 @@ mod tests {
 
     #[test]
     fn plane_grid_has_alternating_diagonals_and_a_boundary() {
+        assert!(Mesh::plane(DVec3::ZERO, 1.0, 1.0, usize::MAX, 1).is_err());
+        assert!(Mesh::plane(DVec3::ZERO, 1.0, 1.0, 1 << 40, 1 << 40).is_err());
         let m = Mesh::plane(DVec3::new(1.0, 2.0, 3.0), 4.0, 2.0, 4, 2).unwrap();
         assert_eq!(m.vertices().len(), 15);
         assert_eq!(m.faces().len(), 16);

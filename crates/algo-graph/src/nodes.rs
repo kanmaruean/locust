@@ -1487,20 +1487,20 @@ impl NodeOp for MeshBoundaryPointsNode {
         NodeMeta {
             op: "mesh_boundary_points".into(),
             category: "mesh".into(),
-            description: "List the vertices on the open boundary of each mesh (naked vertices: on an edge used by only one face), in vertex order. Useful as anchors for `form_find` or supports for `truss_analysis`.".into(),
-            inputs: vec![port("meshes", ValueType::Mesh, ParamAccess::List, None, "Meshes whose boundary vertices to list")],
-            outputs: vec![out_port("points", ValueType::Point, "Boundary vertices of all meshes in the branch")],
+            description: "List the points on the open boundary of the meshes in each branch (naked vertices: on an edge used by only one face). Vertices closer than `tolerance` are welded first, across all meshes in the branch, so a seam shared by two meshes is not boundary and each point is listed once. Useful as anchors for `form_find` or supports for `truss_analysis`.".into(),
+            inputs: vec![
+                port("meshes", ValueType::Mesh, ParamAccess::List, None, "Meshes whose boundary points to list"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Weld distance in model units (> 0); use the same value as `form_find`"),
+            ],
+            outputs: vec![out_port("points", ValueType::Point, "Boundary points of the welded meshes in the branch, each once, in mesh then vertex order")],
         }
     }
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-        eval_list_node(inputs, "meshes", &[], "points", |list, _| {
-            let mut out = Vec::new();
-            for v in list {
-                let m = v.as_mesh()?;
-                out.extend(m.boundary_vertex_indices().into_iter().map(|i| Value::Point(m.vertices()[i])));
-            }
-            Ok(out)
+        eval_list_node(inputs, "meshes", &["tolerance"], "points", |list, row| {
+            let meshes: Vec<&Mesh> = list.iter().map(Value::as_mesh).collect::<Result<_, _>>()?;
+            let points = algo_core::mesh_boundary_points(&meshes, row[0].as_number()?)?;
+            Ok(points.into_iter().map(Value::Point).collect())
         })
     }
 }
@@ -2322,7 +2322,7 @@ fn single_item<'a>(slice: &'a [Value], label: &str) -> Result<&'a Value, CoreErr
         [v] => Ok(v),
         [] => Err(CoreError::InvalidParameter(format!("{label} has no value"))),
         _ => Err(CoreError::InvalidParameter(format!(
-            "{label} takes one value per analysis, got {}",
+            "{label} takes one value per branch, got {}",
             slice.len()
         ))),
     }
@@ -2521,7 +2521,7 @@ impl NodeOp for FormFindNode {
         NodeMeta {
             op: "form_find".into(),
             category: "physics".into(),
-            description: "Kangaroo-style form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. Strengths and loads are relative, unitless weights: a unit load balances a spring of strength k stretched by 2 / k. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation.".into(),
+            description: "Kangaroo-style form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, Some(json!([])), "Curves to relax; each segment is a spring (e.g. from `line` or `polyline`)"),
                 port("meshes", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Meshes to relax; each unique edge is a spring (e.g. from `mesh_plane`)"),
@@ -2537,15 +2537,15 @@ impl NodeOp for FormFindNode {
                 port("mesh_rest_length_factor", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Mesh edges: rest length as a factor of the starting length"),
                 port("mesh_strength", ValueType::Number, ParamAccess::Item, Some(json!(100.0)), "Mesh edges: spring strength (> 0)"),
                 port("mesh_tension_only", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Mesh edges act only in tension"),
-                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Particle merge distance in model units (> 0)"),
-                port("converge_tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Stop once no particle moves more than this per iteration, in model units; 0 picks 1e-7 x the model size"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.001)), "Particle merge distance in model units (> 0); points of one segment or face must be farther apart"),
+                port("converge_tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Stop once no particle has moved more than this per iteration for 10 iterations in a row, in model units; 0 picks 1e-7 x the model size"),
                 port("max_iterations", ValueType::Int, ParamAccess::Item, Some(json!(20000)), "Iteration limit; `converged` is false if it is reached first"),
                 port("momentum", ValueType::Number, ParamAccess::Item, Some(json!(0.9)), "Share of the previous move kept each iteration, in [0, 1); lower is slower but steadier"),
             ],
             outputs: vec![
                 out_port("curves", ValueType::Curve, "Relaxed curves, one per input curve"),
                 out_port("meshes", ValueType::Mesh, "Relaxed meshes, one per input mesh, same faces"),
-                out_port("edges", ValueType::Curve, "Every spring as a 2-point line (curve segments, then unique mesh edges); ready for `truss_analysis`"),
+                out_port("edges", ValueType::Curve, "Every distinct pair of joined particles once, as a 2-point line (curve segments, then mesh edges; a curve along a mesh edge counts once); ready for `truss_analysis`"),
                 out_port("edge_lengths", ValueType::Number, "Final length of each edge in model units, in `edges` order"),
                 out_port("points", ValueType::Point, "Final particle positions"),
                 out_port("converged", ValueType::Bool, "True if the simulation settled within `max_iterations`"),
@@ -2570,6 +2570,7 @@ impl NodeOp for FormFindNode {
             .collect::<Result<_, _>>()?;
 
         let mut out_trees: Vec<DataTree<Value>> = OUTS.iter().map(|_| DataTree::new()).collect();
+        let mut work_left = algo_core::DEFAULT_WORK_BUDGET;
         for (path, s) in DataTree::match_branches(&trees) {
             let curves: Vec<&Polyline> = s[0].iter().map(Value::as_curve).collect::<Result<_, _>>()?;
             let meshes: Vec<&Mesh> = s[1].iter().map(Value::as_mesh).collect::<Result<_, _>>()?;
@@ -2645,7 +2646,9 @@ impl NodeOp for FormFindNode {
                 converge_tolerance: converge,
                 max_iterations,
                 momentum: single_item(s[17], "momentum")?.as_number()?,
+                work_budget: work_left,
             })?;
+            work_left = work_left.saturating_sub(result.work);
 
             let p = &result.particles;
             let mut branch: Vec<Vec<Value>> = vec![Vec::new(); OUTS.len()];
@@ -2655,9 +2658,9 @@ impl NodeOp for FormFindNode {
             for (m, ids) in meshes.iter().zip(&result.mesh_particles) {
                 branch[1].push(Value::Mesh(m.with_vertices(ids.iter().map(|&i| p[i]).collect())?));
             }
-            for sp in &result.springs {
-                branch[2].push(Value::Curve(Polyline::new(vec![p[sp.a], p[sp.b]], false)?));
-                branch[3].push(Value::Number(result.spring_length(sp)));
+            for e in &result.edges {
+                branch[2].push(Value::Curve(Polyline::new(vec![p[e[0]], p[e[1]]], false)?));
+                branch[3].push(Value::Number(result.edge_length(e)));
             }
             branch[4] = p.iter().map(|&q| Value::Point(q)).collect();
             branch[5] = vec![Value::Bool(result.converged)];
