@@ -128,7 +128,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "category": {
                         "type": "string",
-                        "description": "Optional category filter (e.g. list, tree, math, logic, point, vector, curve, transform, mesh, boolean, brep, structure)."
+                        "description": "Optional category filter (e.g. list, tree, math, logic, point, vector, curve, transform, mesh, boolean, brep, structure, script)."
                     }
                 }
             }

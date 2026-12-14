@@ -1,0 +1,41 @@
+{
+  "version": "0.1",
+  "name": "loop_shrinking_spiral",
+  "description": "Anemone-style loop: an octagon is twisted 6 degrees and shrunk 7% per pass until its perimeter drops below 20, and each pass's ring is stacked 1.5 units higher. The recorded rings are lofted into a tapering spiral.",
+  "nodes": [
+    { "id": "base_ring", "op": "polygon", "inputs": { "radius": 10.0, "sides": 8 } },
+    { "id": "grow", "op": "loop_start", "inputs": { "iterations": 100 } },
+    { "id": "twist", "op": "rotate_curve", "inputs": { "axis": [0.0, 0.0, 1.0], "angle_deg": 6.0 } },
+    { "id": "shrink", "op": "scale_curve", "inputs": { "origin": [0.0, 0.0, 0.0], "factor": 0.93 } },
+    { "id": "level_height", "op": "math_mul", "inputs": { "b": 1.5 } },
+    { "id": "level_offset", "op": "vector", "inputs": { "x": 0.0, "y": 0.0 } },
+    { "id": "stacked_ring", "op": "move_curve" },
+    { "id": "perimeter", "op": "curve_length" },
+    { "id": "small_enough", "op": "less_than", "inputs": { "b": 20.0 } },
+    { "id": "grow_end", "op": "loop_end", "inputs": { "record": true } },
+    { "id": "rings", "op": "flatten" },
+    { "id": "spiral", "op": "loft", "inputs": { "cap": true } }
+  ],
+  "wires": [
+    { "from": "base_ring.curve", "to": "grow.data_0" },
+    { "from": "grow.loop", "to": "grow_end.loop" },
+
+    { "from": "grow.data_0", "to": "twist.curve" },
+    { "from": "twist.curve", "to": "shrink.curve" },
+    { "from": "shrink.curve", "to": "grow_end.data_0" },
+
+    { "from": "grow.iteration", "to": "level_height.a" },
+    { "from": "level_height.result", "to": "level_offset.z" },
+    { "from": "grow.data_0", "to": "stacked_ring.curve" },
+    { "from": "level_offset.vector", "to": "stacked_ring.vector" },
+    { "from": "stacked_ring.curve", "to": "grow_end.data_1" },
+
+    { "from": "shrink.curve", "to": "perimeter.curve" },
+    { "from": "perimeter.length", "to": "small_enough.a" },
+    { "from": "small_enough.result", "to": "grow_end.stop" },
+
+    { "from": "grow_end.history_1", "to": "rings.data" },
+    { "from": "rings.data", "to": "spiral.curves" }
+  ],
+  "outputs": ["spiral.mesh", "grow_end.iterations"]
+}

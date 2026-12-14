@@ -23,5 +23,8 @@ truck-modeling = "0.6"
 truck-meshalgo = "0.4"
 truck-shapeops = "0.4"
 truck-stepio = "0.3"
+# Pure-Rust embedded scripting for the `script` nodes. No default features: no random hash
+# seeds, no clock, no file-module imports, so scripts stay deterministic and sandboxed.
+rhai = { version = "1.27", default-features = false, features = ["std", "no_time", "no_module", "no_custom_syntax", "only_i64"] }
 algo-core = { path = "crates/algo-core" }
 algo-graph = { path = "crates/algo-graph" }

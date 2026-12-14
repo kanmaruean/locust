@@ -389,6 +389,12 @@ fn main() -> ExitCode {
                     if let Some([lo, hi]) = out_sum.number_range {
                         println!("    numbers: min {lo:.4}, max {hi:.4}");
                     }
+                    // Text outputs, such as a script's `out` log; the summary already cut long text.
+                    for text in out_sum.values.iter().flatten().filter_map(|v| v.as_str()) {
+                        for line in text.lines() {
+                            println!("    | {line}");
+                        }
+                    }
                     if let Some(stats) = &out_sum.combined_mesh_stats {
                         println!(
                             "    mesh: {} verts, {} tris, watertight={}, area={:.3}",

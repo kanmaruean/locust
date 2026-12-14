@@ -8,7 +8,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 
 1. **Discover operators** (once per session):
    - CLI: `locust catalog --json`
-   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`)
+   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`, `script`)
 2. **Validate statically** before expensive ops (`multipipe`, `brep_*`):
    - CLI: `locust validate graph.json --json` (or pipe via stdin: `locust validate - --json`)
    - MCP: `validate_graph`
@@ -55,12 +55,13 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 - Endpoints use `"node_id.port_name"`.
 - A port **cannot** have both an inline literal in `inputs` AND an incoming wire in `wires`.
 - A port **cannot** receive two incoming wires (use `merge_lists` or `merge_mesh` to combine).
-- The graph must be a DAG (no cycles).
+- The graph must be a DAG (no cycles). To repeat part of a graph, use a `loop_start` / `loop_end` pair (see **Loops** below) instead of a wire back.
 - Inline literal types:
   - `number`: JSON float/int (ints coerce to `number`)
   - `int`: JSON integer
   - `bool`: `true` / `false`
   - `point` / `vector`: `[x, y, z]` (or `[[x, y, z], ...]` for a list)
+  - `text`: JSON string (e.g. a script's `code`). Only text ports take strings: write numbers without quotes everywhere else.
   - `curve`, `mesh`, `brep`: cannot be written inline; wire from a node.
 
 ## 3. DataTrees & List Matching (Grasshopper Semantics)
@@ -91,6 +92,7 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 | --- | --- | --- |
 | CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
 | Organic lattices / MultiPipe / Voronoi frames | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
+| Form-finding / funicular shells / cable nets (Kangaroo-style) | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 
 **STEP export behavior**:
@@ -98,18 +100,21 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-## 5. Operator Quick Reference (76 Operators)
+## 5. Operator Quick Reference (83 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
+- **Loop**: `loop_start`, `loop_end`
 - **Logic**: `greater_than`, `less_than`, `equals`, `logic_and`, `logic_or`, `logic_not`, `if_else`, `dispatch`
 - **Point & Vector**: `point`, `vector`, `grid_2d`, `distance`, `point_offset`
 - **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `space_truss_dish`, `curve_length`, `divide_curve`, `point_on_curve`, `curve_closest_point`
 - **Transform**: `move_curve`, `rotate_curve`, `scale_curve`, `move_mesh`, `rotate_mesh`, `scale_mesh`, `move_brep`, `rotate_brep`, `scale_brep`
-- **Mesh**: `box`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
+- **Mesh**: `box`, `mesh_plane`, `mesh_boundary_points`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
 - **Structure**: `truss_analysis`
+- **Physics**: `form_find`
+- **Script**: `script`, `script_list`
 
 Run `locust catalog --json` for exact port names, types, access modes, and defaults.
 
@@ -123,6 +128,45 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
 - **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
 - Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
+
+### Form-Finding (`form_find`)
+
+`form_find` is a Kangaroo-style particle solver (projection goals with momentum, pure Rust) that relaxes curves and meshes into equilibrium shapes:
+
+- **Particles**: curve points and mesh vertices within `tolerance` merge, so curves and meshes that share points act as one network. Two different points of one segment or face must be farther apart than `tolerance` (otherwise it is an error: lower `tolerance`); repeated points in a curve, such as a closing point equal to the first, are simply dropped.
+- **Goals**: every curve segment and mesh edge is a spring toward `rest_length_factor` x its starting length (`strength`, or `mesh_*` for meshes; 0 pulls toward zero length for a minimal net). `tension_only` makes cables that go slack. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, `load_points` + `loads` add point loads. `anchors` + `anchor_fixity` fix particles (e.g. `[0, 0, 1]` to slide on a floor). Springs on the same pair of particles (a curve along a mesh edge, two meshes sharing a seam) merge into one: strengths add, rest lengths average by strength.
+- **Scale**: a load of size f balances a spring of strength k stretched by 2 f / k **model units**, so a lower strength (or a bigger load) gives a deeper sag or a higher rise. Because the stretch is a length, the shape depends on the model's scale: the same settings on a model drawn in mm instead of m give a shape 1000 times flatter, relative to its size. Scale loads by 1000 (or strengths by 1/1000) when you work in mm. The default `converge_tolerance` (1e-7 x the model size) already follows the scale.
+- **Funicular shells**: anchor a flat `mesh_plane` (e.g. at `mesh_boundary_points`, which welds vertices within its own `tolerance` across the meshes of a branch and lists each boundary point once; or at its corners) and use `load` `[0, 0, 1]` to push it up into the compression form (the inverted hanging net); `[0, 0, -1]` gives the hanging tension form.
+- **Outputs**: relaxed `curves` and `meshes` (same order and faces), `edges` (each joined pair of particles once, as a line, ready for `truss_analysis`), `edge_lengths`, `points`, and `converged` / `iterations` / `max_move`. The run stops once no particle has moved more than `converge_tolerance` for 10 iterations in a row. Check `converged`; raise `max_iterations` or lower `momentum` if it is false. All branches of one `form_find` share a work budget of about 500 million iterations x (goals + particles), checked before each branch runs, so very fine meshes need a lower `max_iterations` or a coarser grid.
+- Every connected part of the network must be anchored along each axis its loads act on, or it is an error (the loads would carry that part away); the message names a point of the part. Points that no segment or edge uses take no load. Anchors and load points must sit on a particle.
+
+### Loops (`loop_start` / `loop_end`)
+
+An Anemone-style loop repeats the nodes between a `loop_start` and its `loop_end` while the graph stays a DAG:
+
+- **Pairing**: wire `loop_start.loop` to `loop_end.loop`. That wire only pairs the two; data goes through the slots.
+- **State slots**: `data_0` … `data_3` (any type, whole trees). `loop_start.data_k` gives the slot's value as a pass begins (the literal or wired value on the first pass); `loop_end.data_k` is its value for the next pass. A `loop_end.data_k` with neither a wire nor a literal keeps the slot unchanged; a literal there sets the slot to that value after every pass. Write a literal point as `[[x,y,z]]`: a bare `[x,y,z]` is a list of three numbers.
+- **Passes**: `loop_start.iterations` (a single whole number, default 10, at most 10000; `3.0` from a math node is fine) sets how many passes run; `loop_start.iteration` is the current pass, from 0. `loop_end.stop` ends the loop after a pass in which any of its items is true (its items must be booleans). `loop_end.iterations` reports how many passes ran. With 0 passes, nodes inside the loop never run and their outputs are empty.
+- **Results**: `loop_end.data_k` holds each slot after the last pass. With `record: true` (one boolean), `loop_end.history_k` keeps every pass's value, pass `i` in branches `{i;...}`, with an empty `{i}` branch when the slot was empty (`flatten` it for a list, e.g. to `loft` the rings of each pass). Recording stops with an error past 5,000,000 items, where a curve counts its points and a mesh its vertices plus faces. When a graph declares no `outputs`, the `history_k` ports are left out of the default sink outputs; list them to get them.
+- **Body rule**: every node that uses a `loop_start` output must feed its `loop_end` (`LOOP_BODY_LEAK` otherwise). To use a loop's result, read it from `loop_end`. A body node listed in `outputs` shows its value from the last pass.
+- **Nesting**: put a whole inner pair inside an outer loop's body; the inner loop restarts from its own `loop_start` values on every outer pass. All loops in one evaluation share a limit of 100000 passes.
+- Errors inside a loop name the pass, e.g. `(pass 2 of loop 'grow_end')`.
+
+### Scripting (`script`, `script_list`)
+
+When no operator does what you need, write a few lines of [Rhai](https://rhai.rs) (a small Rust-like language) in a `script` node, the way GhPython is used in Grasshopper:
+
+- **Ports**: `code` (text), data inputs `x`, `y`, `z` (any type, all optional), data outputs `a`, `b`, `c` (any type), and `out` (text) with every line the script printed.
+- **`script`** runs once per matched `(x, y, z)` item (longest-list matching). **`script_list`** runs once per branch with `x`, `y`, `z` as arrays. An unwired input is `()`; an input that is wired (or given a literal) but holds no items makes every output empty without running the script.
+- **Results**: assign `a`, `b`, `c`. If `a` is never assigned, the value of the last expression goes to `a`, so `"code": "x * 2"` is a whole script; `a = ()` leaves it empty. An array gives several items; in `script`, when any output gives an array and the node runs more than once, every output puts each run in its own child branch `{path;run}`, so `a` and `b` stay paired. `()` gives none; nested arrays and maps are errors.
+- **Geometry in scripts**: `point(x, y, z)`, `vector(x, y, z)` with `.x/.y/.z`; `point ± vector`, `point - point`, `vector * number`, `dot`, `cross`, `length`, `unit`, `angle_deg`, `distance`, `to_vector`, `to_point`; curves from `polyline(points)`, `polyline(points, closed)`, `line(p, q)` with `length`, `points`, `point_at(t)` (t from 0 to 1 along the length), `closest_point(p)`, `is_closed`; meshes have `vertices`, `vertex_count`, `face_count`; B-Reps pass through. Rhai's own `sin`, `cos`, `sqrt`, `PI()`, `to_float()`, arrays (`push`, `len`, `filter`, `map`) and `for i in 0..n` loops all work.
+- **Integers and floats**: `x / 2` on an int input is integer division; use `x.to_float()` or `2.0` for real division.
+- **Errors and limits**: syntax errors and unknown variables fail before anything runs, with line and position. Each run has an operation budget (`max_operations`, default 1,000,000), and all runs of one node together are capped at 100,000,000 operations and at `time_limit_s` seconds of wall-clock time (default 30, at most 600), so an endless loop or a huge batch fails instead of hanging. Raise `time_limit_s` for heavy scripts; lower it to fail fast. Long text outputs are cut in evaluation summaries (16,000 bytes per output). Scripts cannot read files, use the network or the clock, call `eval` or import modules, and results must be finite.
+- **Output types**: `a`, `b`, `c` are typed `any`, so they wire into any port; a wrong type (e.g. a number into `loft.curves`) fails at evaluation with the port named.
+
+```json
+{ "id": "sections", "op": "script_list", "inputs": { "x": [24, 30.0, 18.0], "code": "let curves = []; for r in 0..x[0] { /* ... */ } a = curves;" } }
+```
 
 ### Optimization (`locust optimize`, Galapagos-style)
 
@@ -190,9 +234,13 @@ See `examples/` for complete working graphs:
 - `examples/space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone colors (`multipipe` + `color_by_curves` → `.glb` / `.png`)
 - `examples/pipe_truss_tower.json` — Four-leg pipe truss: 16 struts from `line`, one `multipipe` radius per strut
 - `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
+- `examples/form_found_vault.json` — Corner-supported vault form-found from a flat grid mesh (`mesh_plane` + `form_find`)
+- `examples/form_found_shell.json` — Edge-supported shell form-found, then checked as a steel grid shell with `truss_analysis`
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/truss_tower_tradeoff.json` — The same tower with two objectives, mass and top displacement: `locust optimize` returns the weight-against-stiffness Pareto front of safe designs
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
+- `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
+- `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision
