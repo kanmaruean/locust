@@ -893,12 +893,18 @@ pub(crate) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
         return (0..n).map(f).collect();
     }
     let budget = cores - 1;
-    let got = EXTRA_THREADS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |busy| {
-            let free = budget.saturating_sub(busy);
-            (free > 0).then(|| busy + wanted.min(free))
-        })
-        .map_or(0, |busy| wanted.min(budget - busy));
+    // Claim up to `wanted` helpers from what is left of the budget (a compare-exchange loop).
+    let mut busy = EXTRA_THREADS.load(Ordering::Acquire);
+    let got = loop {
+        let take = wanted.min(budget.saturating_sub(busy));
+        if take == 0 {
+            break 0;
+        }
+        match EXTRA_THREADS.compare_exchange_weak(busy, busy + take, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break take,
+            Err(now) => busy = now,
+        }
+    };
     if got == 0 {
         return (0..n).map(f).collect();
     }
