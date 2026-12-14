@@ -14,14 +14,14 @@ Generates parametric meshes and exact NURBS B-Rep CAD solids from declarative JS
 
 - `crates/algo-core`: Pure geometry & data structures (no CLI/graph concerns).
   - `tree.rs`: Grasshopper-style `DataTree<T>`, `DataPath`, `flatten`, `graft`, branch & longest-list matching.
-  - `geometry.rs`: Double-precision (`f64`) `Polyline` (polygon, rectangle, Bezier, B-Spline) and `Mesh` (primitives, loft, extrude, Loop subdivision, Taubin smoothing, `MeshStats` watertightness diagnostics).
+  - `geometry.rs`: Double-precision (`f64`) `Polyline` (polygon, rectangle, Bezier, B-Spline, arc-length `length` / `divide` / `point_at` / `closest_point`) and `Mesh` (primitives, loft, extrude, Loop subdivision, Taubin smoothing, `MeshStats` watertightness diagnostics).
   - `csg.rs`: Double-precision BSP-tree mesh CSG booleans (`Union`, `Difference`, `Intersection`) with vertex welding & T-junction stitching.
   - `multipipe.rs`: Sparse smooth-min (`smin`) capsule SDF + Naive Surface Nets + Taubin smoothing (`multipipe`, per-curve radii via `multipipe_radii`), `space_truss_dish`, `color_mesh_by_curves`.
   - `brep.rs`: Exact NURBS B-Rep CAD solids via `truck` (`box`, `cylinder`, `sphere`, `extrude`, `revolve`, `loft`, `pipe_network`, booleans, welded tessellation, `write_step`).
   - `export.rs`: Wavefront OBJ, binary STL, binary glTF 2.0 (`.glb` with `COLOR_0`), and ISO 10303-21 AP214 `FACETED_BREP` STEP.
   - `fea.rs`: Linear-elastic 3D truss analysis (direct stiffness, dense Cholesky): node merging, member splitting, supports, loads, self-weight, axial forces, Euler buckling utilization, reactions, mechanism diagnostics, utilization-coloured member mesh.
   - `render.rs`: Pure-Rust Z-buffer software rasterizer (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) outputting RGB PNGs.
-- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 57 operators (`nodes.rs`), static validator & deterministic evaluator that runs only what the declared outputs need (`eval.rs`).
+- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 76 operators (`nodes.rs`), static validator & deterministic evaluator that runs only what the declared outputs need (`eval.rs`).
 - `crates/algo-cli`: `clap` CLI (`main.rs`) and stdio JSON-RPC 2.0 MCP server (`mcp.rs`).
 - `examples/`: Reference parametric graphs covering lofts, attractors, CSG, splines, MultiPipe space frames and pipe trusses, and NURBS STEP CAD.
 

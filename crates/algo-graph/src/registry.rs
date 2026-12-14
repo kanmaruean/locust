@@ -250,6 +250,90 @@ where
     Ok(out)
 }
 
+/// Like [`eval_item_node`], but each matched item tuple yields one value per output port
+/// (in `out_ports` order), and every output tree keeps the same branch paths.
+pub fn eval_item_node_multi<F>(
+    inputs: &BTreeMap<String, DataTree<Value>>,
+    in_ports: &[&str],
+    out_ports: &[&str],
+    mut f: F,
+) -> std::result::Result<BTreeMap<String, DataTree<Value>>, CoreError>
+where
+    F: FnMut(&[&Value]) -> std::result::Result<Vec<Value>, CoreError>,
+{
+    let trees = collect_input_trees(inputs, in_ports)?;
+    let mut out_trees: Vec<DataTree<Value>> = out_ports.iter().map(|_| DataTree::new()).collect();
+    for (path, slices) in DataTree::match_branches(&trees) {
+        let rows = zip_longest(&slices);
+        let mut columns: Vec<Vec<Value>> = out_ports.iter().map(|_| Vec::with_capacity(rows.len())).collect();
+        for row in rows {
+            let values = f(&row)?;
+            if values.len() != out_ports.len() {
+                return Err(CoreError::InvalidParameter(format!(
+                    "node produced {} values for {} output ports",
+                    values.len(),
+                    out_ports.len()
+                )));
+            }
+            for (col, v) in columns.iter_mut().zip(values) {
+                col.push(v);
+            }
+        }
+        for (tree, col) in out_trees.iter_mut().zip(columns) {
+            tree.insert_branch(path.clone(), col);
+        }
+    }
+    Ok(out_ports.iter().map(|p| p.to_string()).zip(out_trees).collect())
+}
+
+/// Like [`eval_generator_node`], but each matched item tuple yields one list per output port
+/// (in `out_ports` order). Branch placement follows [`eval_generator_node`] for every output.
+pub fn eval_generator_node_multi<F>(
+    inputs: &BTreeMap<String, DataTree<Value>>,
+    in_ports: &[&str],
+    out_ports: &[&str],
+    mut f: F,
+) -> std::result::Result<BTreeMap<String, DataTree<Value>>, CoreError>
+where
+    F: FnMut(&[&Value]) -> std::result::Result<Vec<Vec<Value>>, CoreError>,
+{
+    let trees = collect_input_trees(inputs, in_ports)?;
+    let mut out_trees: Vec<DataTree<Value>> = out_ports.iter().map(|_| DataTree::new()).collect();
+    for (path, slices) in DataTree::match_branches(&trees) {
+        let rows = zip_longest(&slices);
+        let single = rows.len() == 1;
+        for (idx, row) in rows.iter().enumerate() {
+            let lists = f(row)?;
+            if lists.len() != out_ports.len() {
+                return Err(CoreError::InvalidParameter(format!(
+                    "node produced {} lists for {} output ports",
+                    lists.len(),
+                    out_ports.len()
+                )));
+            }
+            let out_path = if single { path.clone() } else { path.child(idx) };
+            for (tree, list) in out_trees.iter_mut().zip(lists) {
+                tree.insert_branch(out_path.clone(), list);
+            }
+        }
+    }
+    Ok(out_ports.iter().map(|p| p.to_string()).zip(out_trees).collect())
+}
+
+fn collect_input_trees<'a>(
+    inputs: &'a BTreeMap<String, DataTree<Value>>,
+    in_ports: &[&str],
+) -> std::result::Result<Vec<&'a DataTree<Value>>, CoreError> {
+    in_ports
+        .iter()
+        .map(|name| {
+            inputs.get(*name).ok_or_else(|| {
+                CoreError::InvalidParameter(format!("missing input port '{name}'"))
+            })
+        })
+        .collect()
+}
+
 /// Evaluate a node with one `List` input port and zero or more `Item` parameter ports.
 /// The closure receives `(list_slice, matched_item_row)` and returns zero or more output values for that branch.
 pub fn eval_list_node<F>(

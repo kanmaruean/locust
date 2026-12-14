@@ -2,12 +2,13 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 57-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 76-operator reference, and MCP workflow.
 
 ## Highlights
 
 - **Bug resistance by construction**: Double-precision (`f64`) geometry, validated mesh indices, finite-coordinate checks, outward-normal verification, deterministic evaluation, and static type/port/cycle validation before evaluation.
 - **Grasshopper-style DataTrees**: Every wire carries a deterministic `DataTree<Value>` (`{0}`, `{0;1}`, …) with longest-list matching, `flatten`, `graft`, and `Item` / `List` / `Tree` port access modes.
+- **Grasshopper-style basics**: arithmetic (`math_sub`, `math_div`, `math_mod`, `math_pow`, …), comparisons and true/false logic (`greater_than`, `equals`, `logic_and`, `if_else`, `dispatch`), and curve queries (`divide_curve`, `point_on_curve`, `curve_closest_point`, `curve_length`).
 - **Pure-Rust Geometry & CAD (Zero C++ FFI)**:
   - Primitives, lofting, extrusions, transforms
   - Bezier (`bezier_curve`) and clamped/periodic B-Spline (`bspline_curve`) curves
@@ -38,7 +39,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 57 operators as JSON
+# Discover all 76 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -77,7 +78,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 57 built-in operators, and deterministic topological evaluator.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 76 built-in operators, and deterministic topological evaluator.
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:

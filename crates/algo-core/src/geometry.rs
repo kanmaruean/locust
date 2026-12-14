@@ -298,6 +298,117 @@ impl Polyline {
     pub fn bbox(&self) -> Option<BBox> {
         BBox::from_points(&self.points)
     }
+
+    /// Straight segments `(start, end)` in order, including the closing segment of a closed polyline.
+    pub fn segments(&self) -> impl Iterator<Item = (DVec3, DVec3)> + '_ {
+        let n = self.points.len();
+        let seg_count = if self.closed { n } else { n - 1 };
+        (0..seg_count).map(move |i| (self.points[i], self.points[(i + 1) % n]))
+    }
+
+    /// Total arc length: the sum of segment lengths, closing segment included when closed.
+    pub fn length(&self) -> Result<f64> {
+        let len: f64 = self.segments().map(|(a, b)| a.distance(b)).sum();
+        check_finite_f64(len, "curve length")?;
+        Ok(len)
+    }
+
+    fn require_length(&self) -> Result<f64> {
+        let total = self.length()?;
+        if total <= 1e-12 {
+            return Err(CoreError::InvalidParameter("curve has zero length".into()));
+        }
+        Ok(total)
+    }
+
+    /// Point at normalized arc-length parameter `t` in `[0, 1]`
+    /// (0 = start, 1 = end; on a closed curve 1 is back at the start).
+    pub fn point_at(&self, t: f64) -> Result<DVec3> {
+        check_finite_f64(t, "curve parameter t")?;
+        if !(0.0..=1.0).contains(&t) {
+            return Err(CoreError::InvalidParameter(format!(
+                "curve parameter t must be in [0, 1], got {t}"
+            )));
+        }
+        Ok(self.points_at(&[t])?[0])
+    }
+
+    /// Divide the curve into `count` segments of equal arc length.
+    /// Returns `(point, t)` pairs, `t` being the normalized arc-length parameter:
+    /// `count + 1` pairs for an open curve (both ends included), `count` for a closed one
+    /// (its end coincides with its start).
+    pub fn divide(&self, count: usize) -> Result<Vec<(DVec3, f64)>> {
+        if count == 0 {
+            return Err(CoreError::InvalidParameter("divide count must be >= 1".into()));
+        }
+        let n_points = if self.closed { count } else { count + 1 };
+        let ts: Vec<f64> = (0..n_points).map(|k| k as f64 / count as f64).collect();
+        let points = self.points_at(&ts)?;
+        Ok(points.into_iter().zip(ts).collect())
+    }
+
+    /// Points at ascending normalized arc-length parameters, walking the curve once.
+    fn points_at(&self, ts: &[f64]) -> Result<Vec<DVec3>> {
+        let total = self.require_length()?;
+        let segs: Vec<(DVec3, DVec3, f64)> =
+            self.segments().map(|(a, b)| (a, b, a.distance(b))).collect();
+        let end = if self.closed { self.points[0] } else { self.points[self.points.len() - 1] };
+        let mut out = Vec::with_capacity(ts.len());
+        let mut seg_idx = 0;
+        let mut walked = 0.0;
+        for &t in ts {
+            if t >= 1.0 {
+                out.push(end);
+                continue;
+            }
+            let target = t * total;
+            while seg_idx + 1 < segs.len() && walked + segs[seg_idx].2 <= target {
+                walked += segs[seg_idx].2;
+                seg_idx += 1;
+            }
+            let (a, b, len) = segs[seg_idx];
+            let p = if len > 0.0 {
+                a.lerp(b, ((target - walked) / len).clamp(0.0, 1.0))
+            } else {
+                a
+            };
+            check_finite(p, "curve point")?;
+            out.push(p);
+        }
+        Ok(out)
+    }
+
+    /// Closest point on the curve to `query`.
+    /// Returns `(point, t, distance)`, `t` being the normalized arc-length parameter in `[0, 1]`.
+    /// Ties resolve to the earliest point along the curve.
+    pub fn closest_point(&self, query: DVec3) -> Result<(DVec3, f64, f64)> {
+        check_finite(query, "closest point query")?;
+        let total = self.length()?;
+        let mut best = (self.points[0], 0.0, f64::INFINITY);
+        let mut walked = 0.0;
+        for (a, b) in self.segments() {
+            let ab = b - a;
+            let len_sq = ab.length_squared();
+            let f = if len_sq > 0.0 {
+                ((query - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let p = a + ab * f;
+            let d_sq = p.distance_squared(query);
+            let len = len_sq.sqrt();
+            if d_sq < best.2 {
+                best = (p, walked + f * len, d_sq);
+            }
+            walked += len;
+        }
+        let (point, along, _) = best;
+        let distance = point.distance(query);
+        check_finite(point, "closest point")?;
+        check_finite_f64(distance, "closest point distance")?;
+        let t = if total > 1e-12 { (along / total).clamp(0.0, 1.0) } else { 0.0 };
+        Ok((point, t, distance))
+    }
 }
 
 /// Diagnostic summary of a mesh for AI self-inspection.
@@ -1074,5 +1185,74 @@ mod tests {
     fn mesh_rejects_out_of_bounds_face() {
         let err = Mesh::new(vec![DVec3::ZERO, DVec3::X], vec![[0, 1, 2]]).unwrap_err();
         assert!(matches!(err, CoreError::MeshIndexOutOfBounds { .. }));
+    }
+
+    fn near(a: DVec3, b: DVec3) -> bool {
+        a.distance(b) < 1e-9
+    }
+
+    #[test]
+    fn polyline_length_divide_and_point_at_follow_arc_length() {
+        // L-shaped open polyline: 3 along X, then 1 along Y (length 4).
+        let l = Polyline::new(
+            vec![DVec3::ZERO, DVec3::new(3.0, 0.0, 0.0), DVec3::new(3.0, 1.0, 0.0)],
+            false,
+        )
+        .unwrap();
+        assert!((l.length().unwrap() - 4.0).abs() < 1e-12);
+
+        let pts = l.divide(4).unwrap();
+        assert_eq!(pts.len(), 5);
+        let expected = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [3.0, 1.0]];
+        for (k, ((p, t), [x, y])) in pts.iter().zip(expected).enumerate() {
+            assert!(near(*p, DVec3::new(x, y, 0.0)), "point {k} = {p}");
+            assert!((t - k as f64 / 4.0).abs() < 1e-12);
+        }
+        assert!(near(l.point_at(0.875).unwrap(), DVec3::new(3.0, 0.5, 0.0)));
+        assert!(l.point_at(1.5).is_err());
+        assert!(l.divide(0).is_err());
+
+        // Closed unit square: perimeter 4, divide(4) gives the 4 corners without repeating the start.
+        let sq = Polyline::rectangle(DVec3::new(0.5, 0.5, 0.0), 1.0, 1.0).unwrap();
+        assert!((sq.length().unwrap() - 4.0).abs() < 1e-12);
+        let corners = sq.divide(4).unwrap();
+        assert_eq!(corners.len(), 4);
+        for ((p, _), corner) in corners.iter().zip(sq.points()) {
+            assert!(near(*p, *corner), "{p} != {corner}");
+        }
+        assert!(near(sq.point_at(1.0).unwrap(), sq.points()[0]));
+
+        let dot = Polyline::new(vec![DVec3::ONE, DVec3::ONE], false).unwrap();
+        assert!(dot.divide(3).is_err());
+    }
+
+    #[test]
+    fn polyline_closest_point_projects_onto_nearest_segment() {
+        let l = Polyline::new(
+            vec![DVec3::ZERO, DVec3::new(3.0, 0.0, 0.0), DVec3::new(3.0, 1.0, 0.0)],
+            false,
+        )
+        .unwrap();
+        let (p, t, d) = l.closest_point(DVec3::new(1.5, -2.0, 0.0)).unwrap();
+        assert!(near(p, DVec3::new(1.5, 0.0, 0.0)));
+        assert!((t - 1.5 / 4.0).abs() < 1e-12);
+        assert!((d - 2.0).abs() < 1e-12);
+
+        // Past the end clamps to the end point.
+        let (p, t, _) = l.closest_point(DVec3::new(5.0, 3.0, 0.0)).unwrap();
+        assert!(near(p, DVec3::new(3.0, 1.0, 0.0)));
+        assert!((t - 1.0).abs() < 1e-12);
+
+        // Closing segment of a closed curve counts too.
+        let tri = Polyline::new(
+            vec![DVec3::ZERO, DVec3::new(2.0, 0.0, 0.0), DVec3::new(0.0, 2.0, 0.0)],
+            true,
+        )
+        .unwrap();
+        let (p, _, d) = tri.closest_point(DVec3::new(-1.0, 1.0, 0.0)).unwrap();
+        assert!(near(p, DVec3::new(0.0, 1.0, 0.0)));
+        assert!((d - 1.0).abs() < 1e-12);
+
+        assert!(l.closest_point(DVec3::new(f64::NAN, 0.0, 0.0)).is_err());
     }
 }
