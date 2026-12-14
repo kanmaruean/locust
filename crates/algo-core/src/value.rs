@@ -19,6 +19,8 @@ pub enum ValueType {
     Curve,
     Mesh,
     Brep,
+    /// A UTF-8 string, e.g. a script's source code or its printed log.
+    Text,
     Any,
 }
 
@@ -43,6 +45,7 @@ impl fmt::Display for ValueType {
             ValueType::Curve => "curve",
             ValueType::Mesh => "mesh",
             ValueType::Brep => "brep",
+            ValueType::Text => "text",
             ValueType::Any => "any",
         };
         f.write_str(s)
@@ -60,6 +63,7 @@ pub enum Value {
     Curve(Polyline),
     Mesh(Mesh),
     Brep(Brep),
+    Text(String),
 }
 
 impl Value {
@@ -73,6 +77,7 @@ impl Value {
             Value::Curve(_) => ValueType::Curve,
             Value::Mesh(_) => ValueType::Mesh,
             Value::Brep(_) => ValueType::Brep,
+            Value::Text(_) => ValueType::Text,
         }
     }
 
@@ -152,6 +157,16 @@ impl Value {
             Value::Brep(b) => Ok(b),
             other => Err(CoreError::TypeMismatch {
                 expected: "brep".into(),
+                actual: other.value_type().to_string(),
+            }),
+        }
+    }
+
+    pub fn as_text(&self) -> Result<&str> {
+        match self {
+            Value::Text(t) => Ok(t),
+            other => Err(CoreError::TypeMismatch {
+                expected: "text".into(),
                 actual: other.value_type().to_string(),
             }),
         }

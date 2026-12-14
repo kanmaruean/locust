@@ -47,23 +47,44 @@ pub struct OutputSummary {
     /// `[min, max]` over the output's numbers, when it has any (e.g. member forces).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_range: Option<[f64; 2]>,
-    /// The output's items in tree order, when all are numbers, ints, bools, points or vectors
+    /// The output's items in tree order, when all are numbers, ints, bools, points, vectors or text
     /// and there are at most [`MAX_INLINE_VALUES`] of them. Points and vectors are `[x, y, z]`.
+    /// Text shares a budget of [`MAX_INLINE_TEXT_BYTES`]: longer strings are cut, with a note
+    /// giving their full length.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<serde_json::Value>>,
 }
 
-/// Largest number of scalar or vector items an [`OutputSummary`] lists inline.
+/// Largest number of scalar, vector or text items an [`OutputSummary`] lists inline.
 pub const MAX_INLINE_VALUES: usize = 200;
 
-fn inline_value(v: &Value) -> Option<serde_json::Value> {
+/// Total bytes of text one [`OutputSummary`] lists inline, across all its text items.
+pub const MAX_INLINE_TEXT_BYTES: usize = 16_000;
+
+/// Inline form of one item; `text_budget` is the text bytes still allowed for this output.
+fn inline_value(v: &Value, text_budget: &mut usize) -> Option<serde_json::Value> {
     match v {
         Value::Number(n) => Some(serde_json::json!(n)),
         Value::Int(i) => Some(serde_json::json!(i)),
         Value::Bool(b) => Some(serde_json::json!(b)),
         Value::Point(p) | Value::Vector(p) => Some(serde_json::json!([p.x, p.y, p.z])),
+        Value::Text(t) => Some(serde_json::json!(clip_text(t, text_budget))),
         _ => None,
     }
+}
+
+/// Cut `text` to the bytes left in `budget` (at a char boundary), noting the full length.
+fn clip_text(text: &str, budget: &mut usize) -> String {
+    if text.len() <= *budget {
+        *budget -= text.len();
+        return text.to_string();
+    }
+    let mut end = *budget;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    *budget = 0;
+    format!("{}... [cut: {} bytes in all]", &text[..end], text.len())
 }
 
 /// Default chord-error tolerance when auto-tessellating B-Rep solids for export, preview, or metrics.
@@ -164,7 +185,10 @@ impl EvalOutput {
                         Some(acc.map_or([n, n], |[lo, hi]| [lo.min(n), hi.max(n)]))
                     });
                 let values = if tree.item_count() <= MAX_INLINE_VALUES {
-                    tree.iter_items().map(inline_value).collect::<Option<Vec<_>>>()
+                    let mut text_budget = MAX_INLINE_TEXT_BYTES;
+                    tree.iter_items()
+                        .map(|v| inline_value(v, &mut text_budget))
+                        .collect::<Option<Vec<_>>>()
                 } else {
                     None
                 };
@@ -646,7 +670,8 @@ impl Evaluator<'_> {
     }
 
     /// Collect a node's input trees from wires, inline literals and port defaults.
-    /// Unwired optional ports without a default get an empty tree.
+    /// Unwired optional ports without a default are left out, so an operator can tell an
+    /// unwired port apart from one wired to an empty list.
     pub fn gather_inputs(
         &self,
         node_id: &str,
@@ -670,9 +695,11 @@ impl Evaluator<'_> {
                 json_to_tree(literal, port_spec.value_type).map_err(|msg| self.eval_error(node_id, msg))?
             } else if let Some(default_val) = &port_spec.default {
                 json_to_tree(default_val, port_spec.value_type).map_err(|msg| self.eval_error(node_id, msg))?
+            } else if !port_spec.required {
+                continue;
             } else {
-                // Validation guarantees required inputs are present; optional ones start empty.
-                DataTree::new()
+                // Validation rejects this before evaluation starts.
+                return Err(self.eval_error(node_id, format!("missing required input '{}'", port_spec.name)));
             };
             node_inputs.insert(port_spec.name.clone(), tree);
         }

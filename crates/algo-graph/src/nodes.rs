@@ -16,6 +16,7 @@ use crate::registry::{
     NodeMeta, NodeOp, NodeRegistry, ParamAccess, PortSpec, eval_generator_node,
     eval_generator_node_multi, eval_item_node, eval_item_node_multi, eval_list_node, out_port, port,
 };
+use crate::script::{ScriptListNode, ScriptNode};
 
 /// Build the default node registry containing all standard Grasshopper-inspired operators.
 pub fn default_registry() -> NodeRegistry {
@@ -116,6 +117,10 @@ pub fn default_registry() -> NodeRegistry {
 
     // Structural analysis (Karamba-style)
     reg.register(TrussAnalysisNode);
+
+    // Scripting (GhPython-style, Rhai)
+    reg.register(ScriptNode);
+    reg.register(ScriptListNode);
 
     reg
 }

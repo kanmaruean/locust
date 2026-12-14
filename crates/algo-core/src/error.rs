@@ -21,6 +21,9 @@ pub enum CoreError {
     #[error("type mismatch: expected {expected}, got {actual}")]
     TypeMismatch { expected: String, actual: String },
 
+    #[error("script error: {0}")]
+    Script(String),
+
     #[error("I/O error during export: {0}")]
     Io(#[from] std::io::Error),
 }
