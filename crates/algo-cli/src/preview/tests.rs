@@ -203,9 +203,14 @@ fn saves_text_as_given_and_guards_against_changes_on_disk() {
     assert_eq!(fs::read_to_string(&state.graph_path).unwrap(), edited);
     let new_stamp = body_json(&r)["stamp"].as_str().unwrap().to_string();
 
-    // A save based on the old stamp is refused, unless forced.
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(&state.graph_path, GRAPH.replace("6 }", "7 }")).unwrap();
+    // A save based on the old stamp is refused, unless forced. The outside edit keeps the size
+    // and the modified time (as on a file system with coarse times), so only the content differs.
+    let modified = fs::metadata(&state.graph_path).unwrap().modified().unwrap();
+    let outside = edited.replace("6 }", "7 }");
+    assert_eq!(outside.len(), edited.len());
+    fs::write(&state.graph_path, &outside).unwrap();
+    fs::File::options().write(true).open(&state.graph_path).unwrap().set_modified(modified).unwrap();
+    assert_eq!(fs::metadata(&state.graph_path).unwrap().modified().unwrap(), modified);
     let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": new_stamp })));
     assert_eq!(r.status, 409);
     let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": new_stamp, "force": true })));
@@ -322,6 +327,17 @@ fn text_files_are_injected_but_never_saved() {
     assert_eq!(r["report"]["outputs"][0]["values"], json!([42]));
     let st = body_json(&handle(&state, get("/api/state")));
     assert_eq!(st["text_inputs"], json!([{ "endpoint": "s.code", "bytes": 10 }]));
+    // The page's state and a save round trip keep the graph's own value, not the file's text.
+    assert!(!st["text"].as_str().unwrap().contains("6 * 7"));
+    let edited = graph.replace("\"outputs\": [\"s.a\"]", "\"outputs\": [\"s.a\", \"s.out\"]");
+    let stamp = st["stamp"].as_str().unwrap();
+    let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": stamp })));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let saved = fs::read_to_string(&state.graph_path).unwrap();
+    assert_eq!(saved, edited);
+    assert!(saved.contains("\"code\": \"a = 0;\"") && !saved.contains("6 * 7"));
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": serde_json::from_str::<JsonValue>(&saved).unwrap() }))));
+    assert_eq!(r["report"]["outputs"][0]["values"], json!([42]), "the file is still injected after the save");
 }
 
 #[test]
@@ -351,4 +367,24 @@ fn serves_over_tcp_and_refuses_foreign_hosts() {
     assert!(ok.contains("\"ok\":true"));
     let refused = exchange(format!("GET /api/state HTTP/1.1\r\nHost: attacker.example:{port}\r\n\r\n"));
     assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+
+    // A POST from another origin is refused from its head: the 60 MB it declares is never
+    // waited for (the exchange would hang for the read timeout otherwise).
+    let started = std::time::Instant::now();
+    let refused = exchange(format!(
+        "POST /api/save HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://attacker.example\r\nContent-Type: application/json\r\nContent-Length: 60000000\r\n\r\n{{"
+    ));
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+    // A body over the limit gets its 413, though the client is still sending.
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    s.write_all(
+        format!("POST /api/eval HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 70000000\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
+    let _ = s.write_all(&vec![b' '; 256 * 1024]);
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 413"), "{out}");
 }

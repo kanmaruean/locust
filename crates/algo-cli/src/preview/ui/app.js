@@ -11,6 +11,9 @@ function escapePointer(key) {
   return String(key).replace(/~/g, '~0').replace(/\//g, '~1');
 }
 
+// A JSON number at a position (sticky), with no length limit, as serde reads it.
+const NUMBER = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
+
 function parseJsonTracked(text) {
   const floats = new Set();
   let i = 0;
@@ -31,7 +34,13 @@ function parseJsonTracked(text) {
         ws();
         if (text[i] !== ':') fail('expected ":"');
         i++;
-        obj[key] = value(`${ptr}/${escapePointer(key)}`);
+        // defineProperty keeps a `__proto__` key as an own key instead of changing the prototype.
+        Object.defineProperty(obj, key, {
+          value: value(`${ptr}/${escapePointer(key)}`),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         ws();
         if (text[i] === ',') { i++; continue; }
         if (text[i] === '}') { i++; return obj; }
@@ -55,7 +64,8 @@ function parseJsonTracked(text) {
     if (text.startsWith('true', i)) { i += 4; return true; }
     if (text.startsWith('false', i)) { i += 5; return false; }
     if (text.startsWith('null', i)) { i += 4; return null; }
-    const m = /^-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i, i + 64));
+    NUMBER.lastIndex = i;
+    const m = NUMBER.exec(text);
     if (!m) fail('unexpected token');
     i += m[0].length;
     const n = Number(m[0]);
@@ -182,6 +192,8 @@ const S = {
   stamp: null,          // file stamp the page loaded or last saved
   ignoredStamp: null,   // a newer stamp the user chose not to load
   savedText: '',
+  saving: 0,            // saves in flight
+  saveGen: 0,           // counts saves started, so a file check that overlapped one is ignored
   undo: [],
   redo: [],
   lastEditAt: -Infinity,
@@ -1349,6 +1361,18 @@ async function reloadFromDisk() {
 }
 
 async function save(force) {
+  // While a save is in flight the file's stamp changes before this window learns it, so the file
+  // watcher skips its check (see watchFile).
+  S.saving++;
+  S.saveGen++;
+  try {
+    await saveNow(force);
+  } finally {
+    S.saving--;
+  }
+}
+
+async function saveNow(force) {
   const text = graphText();
   let res;
   let body;
@@ -1405,9 +1429,11 @@ async function exportAs(format) {
 
 async function watchFile() {
   try {
+    const gen = S.saveGen;
     const res = await api('GET', '/api/stamp');
     const { stamp } = await res.json();
-    if (stamp && stamp !== S.stamp && stamp !== S.ignoredStamp) {
+    const saveOverlapped = S.saving > 0 || S.saveGen !== gen;
+    if (!saveOverlapped && stamp && stamp !== S.stamp && stamp !== S.ignoredStamp) {
       if (!isDirty()) {
         await reloadFromDisk();
       } else {

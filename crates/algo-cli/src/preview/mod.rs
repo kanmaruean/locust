@@ -9,10 +9,11 @@ pub mod http;
 pub mod scene;
 
 use std::fs::{self, File, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -33,6 +34,8 @@ const STYLE_CSS: &str = include_str!("ui/style.css");
 /// The port tried first when none is given; the next few are tried if it is taken.
 pub const DEFAULT_PORT: u16 = 7878;
 const PORTS_TO_TRY: u16 = 20;
+/// Most connections answered at once; more are closed straight away.
+const MAX_CONNECTIONS: usize = 64;
 /// Most node outputs a client may ask to preview on top of the declared outputs.
 const MAX_PREVIEW_ENDPOINTS: usize = 256;
 
@@ -103,16 +106,30 @@ fn bind(port: Option<u16>) -> Result<TcpListener, String> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("cannot listen on 127.0.0.1: {e}"))
 }
 
-/// Accept connections forever, answering each on its own thread.
+/// Accept connections forever, answering each on its own thread, at most
+/// [`MAX_CONNECTIONS`] at a time.
 pub fn serve(listener: TcpListener, state: Arc<PreviewState>) {
+    let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            open.fetch_sub(1, Ordering::SeqCst);
+            drop(stream);
+            continue;
+        }
         let state = Arc::clone(&state);
+        let open = Arc::clone(&open);
         std::thread::spawn(move || {
             let port = state.port;
-            http::serve_connection(stream, port, |req| handle(&state, req));
+            http::serve_connection(stream, port, |req| guard(&state, req), |req| handle(&state, req));
+            open.fetch_sub(1, Ordering::SeqCst);
         });
     }
+}
+
+/// Checks made from a request's head, before its body is read.
+fn guard(state: &PreviewState, req: &Request) -> Result<(), Response> {
+    if req.method == "POST" { check_post(state, req) } else { Ok(()) }
 }
 
 fn open_browser(url: &str) {
@@ -179,9 +196,10 @@ fn check_post(state: &PreviewState, req: &Request) -> Result<(), Response> {
         return Err(Response::error(415, "requests must be sent as application/json"));
     }
     if let Some(origin) = req.header("origin") {
-        let ok = ["127.0.0.1", "localhost", "[::1]"]
-            .iter()
-            .any(|h| origin == format!("http://{h}:{}", state.port));
+        // Browsers leave out port 80 in the origin.
+        let ok = ["127.0.0.1", "localhost", "[::1]"].iter().any(|h| {
+            origin == format!("http://{h}:{}", state.port) || (state.port == 80 && origin == format!("http://{h}"))
+        });
         if !ok {
             return Err(Response::error(403, "requests must come from the preview page"));
         }
@@ -189,7 +207,9 @@ fn check_post(state: &PreviewState, req: &Request) -> Result<(), Response> {
     Ok(())
 }
 
-/// Identifies the file's current contents (modified time and size), to notice changes on disk.
+/// Identifies the file's current contents (modified time, size and a hash of the bytes), to
+/// notice changes on disk. The hash catches an edit that keeps the size within a coarse
+/// modified-time step (2 s on FAT, 1 s on some network shares).
 pub fn file_stamp(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta
@@ -197,7 +217,10 @@ pub fn file_stamp(path: &Path) -> Option<String> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    Some(format!("{modified}-{}", meta.len()))
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&bytes);
+    Some(format!("{modified}-{}-{:016x}", bytes.len(), hasher.finish()))
 }
 
 fn api_state(state: &PreviewState) -> Response {

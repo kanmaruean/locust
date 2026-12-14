@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{Shutdown, TcpStream};
+use std::time::{Duration, Instant};
 
 /// Largest request head (request line and headers) accepted, in bytes.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -81,6 +81,7 @@ fn reason(status: u16) -> &'static str {
         415 => "Unsupported Media Type",
         422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -91,10 +92,23 @@ pub enum ReadError {
     Closed,
     Io,
     Bad(u16, String),
+    /// The guard turned the request down from its head, before its body was read.
+    Refused(Response),
 }
 
 /// Read one request from the stream.
+#[cfg(test)]
 pub fn read_request<R: Read>(stream: R) -> Result<Request, ReadError> {
+    read_request_guarded(stream, |_| Ok(()))
+}
+
+/// Read one request from the stream. `guard` sees the request line and headers (with an empty
+/// body) first, so a request it refuses never has its body allocated or read.
+pub fn read_request_guarded<R, G>(stream: R, guard: G) -> Result<Request, ReadError>
+where
+    R: Read,
+    G: FnOnce(&Request) -> Result<(), Response>,
+{
     let mut reader = BufReader::new(stream);
     let mut head = Vec::new();
     loop {
@@ -150,8 +164,6 @@ pub fn read_request<R: Read>(stream: R) -> Result<Request, ReadError> {
     if length > MAX_BODY_BYTES {
         return Err(ReadError::Bad(413, format!("request body is larger than {} MB", MAX_BODY_BYTES >> 20)));
     }
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body).map_err(|_| ReadError::Io)?;
 
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     let query = query_str
@@ -159,37 +171,40 @@ pub fn read_request<R: Read>(stream: R) -> Result<Request, ReadError> {
         .filter(|kv| !kv.is_empty())
         .map(|kv| {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            (percent_decode(k), percent_decode(v))
+            (percent_decode(k, true), percent_decode(v, true))
         })
         .collect();
-    Ok(Request {
+    let mut request = Request {
         method: method.to_string(),
-        path: percent_decode(path),
+        path: percent_decode(path, false),
         query,
         headers,
-        body,
-    })
+        body: Vec::new(),
+    };
+    guard(&request).map_err(ReadError::Refused)?;
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).map_err(|_| ReadError::Io)?;
+    request.body = body;
+    Ok(request)
 }
 
-/// Decode `%XX` escapes and `+` (as a space, the form encoding used in query strings).
-fn percent_decode(raw: &str) -> String {
+/// Decode `%XX` escapes (two hex digits) and, in a query string (`plus_is_space`), `+` as a space.
+fn percent_decode(raw: &str, plus_is_space: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                    Some(b) => {
-                        out.push(b);
-                        i += 3;
-                        continue;
-                    }
-                    None => out.push(b'%'),
-                }
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).expect("ASCII hex digits");
+                out.push(u8::from_str_radix(hex, 16).expect("two hex digits"));
+                i += 3;
+                continue;
             }
-            b'+' => out.push(b' '),
+            b'+' if plus_is_space => out.push(b' '),
             b => out.push(b),
         }
         i += 1;
@@ -215,40 +230,75 @@ pub fn write_response<W: Write>(mut stream: W, response: &Response) -> io::Resul
     stream.flush()
 }
 
-/// True when `host` (a `Host` header) names this machine on `port`.
+/// True when `host` (a `Host` header) names this machine on `port`. Browsers leave out port 80,
+/// so a bare name (`localhost`, `[::1]`) counts as port 80.
 pub fn is_local_host(host: &str, port: u16) -> bool {
-    let Some((name, raw_port)) = host.rsplit_once(':') else {
-        return false;
-    };
-    let Ok(host_port) = raw_port.parse::<u16>() else {
-        return false;
+    let (name, host_port) = if host.ends_with(']') || !host.contains(':') {
+        (host, 80)
+    } else {
+        let Some((name, raw_port)) = host.rsplit_once(':') else {
+            return false;
+        };
+        let Ok(p) = raw_port.parse::<u16>() else {
+            return false;
+        };
+        (name, p)
     };
     host_port == port && matches!(name, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Handle one connection: read a request, answer it with `handler`, close.
-pub fn serve_connection<F>(stream: TcpStream, port: u16, handler: F)
+/// Most bytes read and thrown away after answering a request whose body was not read.
+const MAX_DRAIN_BYTES: u64 = MAX_BODY_BYTES as u64;
+/// Longest time spent on that.
+const DRAIN_TIME: Duration = Duration::from_secs(2);
+
+/// Handle one connection: read a request, check its `Host` and then `guard` before reading its
+/// body, answer it with `handler`, close.
+pub fn serve_connection<G, F>(stream: TcpStream, port: u16, guard: G, handler: F)
 where
+    G: FnOnce(&Request) -> Result<(), Response>,
     F: FnOnce(Request) -> Response,
 {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let reader = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     };
-    let response = match read_request(reader) {
-        Ok(request) => {
-            let host = request.header("host").unwrap_or_default();
-            if !is_local_host(host, port) {
-                Response::error(403, "this preview server only answers requests addressed to this machine")
-            } else {
-                handler(request)
-            }
+    let checked = |request: &Request| {
+        let host = request.header("host").unwrap_or_default();
+        if !is_local_host(host, port) {
+            return Err(Response::error(403, "this preview server only answers requests addressed to this machine"));
         }
+        guard(request)
+    };
+    let (response, unread_body) = match read_request_guarded(reader, checked) {
+        Ok(request) => (handler(request), false),
         Err(ReadError::Closed) | Err(ReadError::Io) => return,
-        Err(ReadError::Bad(status, message)) => Response::error(status, &message),
+        Err(ReadError::Bad(status, message)) => (Response::error(status, &message), true),
+        Err(ReadError::Refused(response)) => (response, true),
     };
     let _ = write_response(&stream, &response);
+    if unread_body {
+        drain(&stream);
+    }
+}
+
+/// After answering early, close the sending side and read what the client still sends for a
+/// short while: closing with unread data makes the system reset the connection, which can
+/// throw away the answer before the client reads it.
+fn drain(mut stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let started = Instant::now();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    while started.elapsed() < DRAIN_TIME && total < MAX_DRAIN_BYTES {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n as u64,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +330,22 @@ mod tests {
     }
 
     #[test]
+    fn guard_refuses_before_the_body_is_read() {
+        // The body is declared but never sent: reading it would fail, so a refusal shows that
+        // the guard ran first.
+        let raw = b"POST /a+b HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 1000000\r\n\r\n";
+        let seen = std::cell::RefCell::new(String::new());
+        let result = read_request_guarded(&raw[..], |req| {
+            *seen.borrow_mut() = req.path.clone();
+            assert!(req.body.is_empty());
+            Err(Response::error(403, "no"))
+        });
+        assert!(matches!(result, Err(ReadError::Refused(r)) if r.status == 403));
+        assert_eq!(*seen.borrow(), "/a+b");
+        assert!(matches!(read_request(&raw[..]), Err(ReadError::Io)));
+    }
+
+    #[test]
     fn local_host_check() {
         assert!(is_local_host("127.0.0.1:7878", 7878));
         assert!(is_local_host("localhost:7878", 7878));
@@ -288,13 +354,26 @@ mod tests {
         assert!(!is_local_host("evil.example:7878", 7878));
         assert!(!is_local_host("127.0.0.1", 7878));
         assert!(!is_local_host("", 7878));
+        assert!(!is_local_host("[::1]", 7878));
+        // Browsers leave out the default port.
+        assert!(is_local_host("127.0.0.1", 80));
+        assert!(is_local_host("localhost", 80));
+        assert!(is_local_host("[::1]", 80));
+        assert!(is_local_host("[::1]:80", 80));
+        assert!(!is_local_host("evil.example", 80));
     }
 
     #[test]
     fn percent_decoding() {
-        assert_eq!(percent_decode("a%2Fb"), "a/b");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("%zz"), "%zz");
-        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("a%2Fb", false), "a/b");
+        assert_eq!(percent_decode("a%2f", false), "a/");
+        assert_eq!(percent_decode("100%", false), "100%");
+        assert_eq!(percent_decode("%zz", false), "%zz");
+        assert_eq!(percent_decode("%4", false), "%4");
+        assert_eq!(percent_decode("%+F", false), "%+F");
+        assert_eq!(percent_decode("%-1", false), "%-1");
+        // `+` is a space only in a query string.
+        assert_eq!(percent_decode("a+b", false), "a+b");
+        assert_eq!(percent_decode("a+b", true), "a b");
     }
 }
