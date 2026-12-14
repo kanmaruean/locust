@@ -977,6 +977,17 @@ mod tests {
     }
 
     #[test]
+    fn space_truss_dish_limit_counts_struts_not_bays() {
+        // 354 x 354 is only 125,316 bays, but they build 8 struts each.
+        let err = run(
+            r#"{ "nodes": [{ "id": "n", "op": "space_truss_dish", "inputs": { "bays_x": 354, "bays_y": 354 } }] }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("strut count (1002528) exceeds safety limit"), "{err}");
+    }
+
+    #[test]
     fn merge_lists_keeps_other_list_when_one_side_has_no_branches() {
         let reg = default_registry();
         // `graft` of an empty series has no branches at all.

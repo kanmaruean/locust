@@ -1208,7 +1208,9 @@ impl NodeOp for SpaceTrussDishNode {
         };
         let bays_x = require_count(first("bays_x")?.as_int()?, "bays_x")?;
         let bays_y = require_count(first("bays_y")?.as_int()?, "bays_y")?;
-        require_bounded_product(bays_x, bays_y, "bays_x * bays_y")?;
+        let bays = require_bounded_product(bays_x, bays_y, "bays_x * bays_y")?;
+        // The frame has exactly 8 struts per bay (4 chords and 4 webs).
+        require_bounded_product(bays, 8, "space_truss_dish strut count")?;
         let top_x = first("top_size_x")?.as_number()?;
         let top_y = first("top_size_y")?.as_number()?;
         let bot_x = first("bottom_size_x")?.as_number()?;
