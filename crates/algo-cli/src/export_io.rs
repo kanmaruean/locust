@@ -48,47 +48,59 @@ pub fn export_eval_output(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create output directory: {e}"))?;
     }
+    // Collect the geometry before creating the file, so a graph without any leaves no empty file.
+    let geometry = ExportGeometry::collect(eval_output, kind)?;
+    let file = File::create(out_path)
+        .map_err(|e| format!("failed to create '{}': {e}", out_path.display()))?;
+    let mut writer = BufWriter::new(file);
+    let mode = geometry.write(kind, &mut writer)?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush '{}': {e}", out_path.display()))?;
+    Ok(mode)
+}
 
-    match kind {
-        ExportKind::Step => {
-            if let Ok(breps) = eval_output.collect_breps() {
-                let file = File::create(out_path)
-                    .map_err(|e| format!("failed to create '{}': {e}", out_path.display()))?;
-                let mut writer = BufWriter::new(file);
-                write_step(&breps, &mut writer).map_err(|e| format!("export failed: {e}"))?;
-                writer
-                    .flush()
-                    .map_err(|e| format!("failed to flush '{}': {e}", out_path.display()))?;
+/// Export an evaluated graph's geometry into memory (used by the preview window's downloads).
+pub fn export_eval_output_bytes(
+    eval_output: &EvalOutput,
+    kind: ExportKind,
+) -> Result<(Vec<u8>, Option<&'static str>), String> {
+    let geometry = ExportGeometry::collect(eval_output, kind)?;
+    let mut bytes = Vec::new();
+    let mode = geometry.write(kind, &mut bytes)?;
+    Ok((bytes, mode))
+}
+
+/// The geometry one export writes: exact solids for STEP when there are any, otherwise one mesh.
+enum ExportGeometry<'a> {
+    Breps(Vec<&'a algo_core::Brep>),
+    Mesh(algo_core::Mesh),
+}
+
+impl<'a> ExportGeometry<'a> {
+    fn collect(eval_output: &'a EvalOutput, kind: ExportKind) -> Result<Self, String> {
+        if kind == ExportKind::Step
+            && let Ok(breps) = eval_output.collect_breps()
+        {
+            return Ok(Self::Breps(breps));
+        }
+        Ok(Self::Mesh(eval_output.collect_merged_mesh()?))
+    }
+
+    fn write<W: Write>(&self, kind: ExportKind, writer: &mut W) -> Result<Option<&'static str>, String> {
+        let fail = |e: algo_core::CoreError| format!("export failed: {e}");
+        match (self, kind) {
+            (Self::Breps(breps), _) => {
+                write_step(breps, writer).map_err(fail)?;
                 Ok(Some("advanced_nurbs_brep"))
-            } else {
-                let mesh = eval_output.collect_merged_mesh()?;
-                let file = File::create(out_path)
-                    .map_err(|e| format!("failed to create '{}': {e}", out_path.display()))?;
-                let mut writer = BufWriter::new(file);
-                write_mesh_step_faceted(&mesh, &mut writer)
-                    .map_err(|e| format!("export failed: {e}"))?;
-                writer
-                    .flush()
-                    .map_err(|e| format!("failed to flush '{}': {e}", out_path.display()))?;
+            }
+            (Self::Mesh(mesh), ExportKind::Step) => {
+                write_mesh_step_faceted(mesh, writer).map_err(fail)?;
                 Ok(Some("faceted_brep"))
             }
-        }
-        ExportKind::Obj | ExportKind::Stl | ExportKind::Glb => {
-            let mesh = eval_output.collect_merged_mesh()?;
-            let file = File::create(out_path)
-                .map_err(|e| format!("failed to create '{}': {e}", out_path.display()))?;
-            let mut writer = BufWriter::new(file);
-            let res = match kind {
-                ExportKind::Obj => write_obj(&mesh, &mut writer),
-                ExportKind::Stl => write_stl_binary(&mesh, &mut writer),
-                ExportKind::Glb => write_glb(&mesh, &mut writer),
-                ExportKind::Step => unreachable!(),
-            };
-            res.map_err(|e| format!("export failed: {e}"))?;
-            writer
-                .flush()
-                .map_err(|e| format!("failed to flush '{}': {e}", out_path.display()))?;
-            Ok(None)
+            (Self::Mesh(mesh), ExportKind::Obj) => write_obj(mesh, writer).map_err(fail).map(|_| None),
+            (Self::Mesh(mesh), ExportKind::Stl) => write_stl_binary(mesh, writer).map_err(fail).map(|_| None),
+            (Self::Mesh(mesh), ExportKind::Glb) => write_glb(mesh, writer).map_err(fail).map(|_| None),
         }
     }
 }

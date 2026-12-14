@@ -1,0 +1,300 @@
+//! A small HTTP/1.1 server for the preview window, on the standard library alone.
+//!
+//! It only ever listens on the loopback interface, answers one request per connection
+//! (`Connection: close`), and refuses requests whose `Host` is not this machine, so a web page
+//! elsewhere cannot reach it through DNS rebinding.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+/// Largest request head (request line and headers) accepted, in bytes.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Largest request body accepted, in bytes (a graph with inline script or text inputs).
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String,
+    /// The path without the query string.
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    /// Header names in lower case.
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl Response {
+    pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type: content_type.to_string(),
+            body: body.into(),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    pub fn json(status: u16, value: &serde_json::Value) -> Self {
+        Self::new(status, "application/json; charset=utf-8", serde_json::to_vec(value).unwrap_or_default())
+    }
+
+    pub fn error(status: u16, message: &str) -> Self {
+        Self::json(status, &serde_json::json!({ "ok": false, "error": message }))
+    }
+
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.extra_headers.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+/// Why a request could not be read. Each maps to an error response, except a closed connection.
+#[derive(Debug)]
+pub enum ReadError {
+    Closed,
+    Io,
+    Bad(u16, String),
+}
+
+/// Read one request from the stream.
+pub fn read_request<R: Read>(stream: R) -> Result<Request, ReadError> {
+    let mut reader = BufReader::new(stream);
+    let mut head = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_HEAD_BYTES + 1 - head.len().min(MAX_HEAD_BYTES)) as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| ReadError::Io)?;
+        if n == 0 {
+            if head.is_empty() {
+                return Err(ReadError::Closed);
+            }
+            return Err(ReadError::Bad(400, "request ended inside its headers".into()));
+        }
+        head.extend_from_slice(&line);
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(ReadError::Bad(431, "request headers are too large".into()));
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+    }
+    let head = String::from_utf8(head).map_err(|_| ReadError::Bad(400, "request headers are not UTF-8".into()))?;
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ReadError::Bad(400, format!("malformed request line '{request_line}'")));
+    };
+    if !version.starts_with("HTTP/1.") {
+        return Err(ReadError::Bad(400, format!("unsupported protocol '{version}'")));
+    }
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(ReadError::Bad(400, format!("malformed header line '{line}'")));
+        };
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+    if headers.contains_key("transfer-encoding") {
+        return Err(ReadError::Bad(400, "chunked request bodies are not supported".into()));
+    }
+    let length = match headers.get("content-length") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ReadError::Bad(400, format!("bad Content-Length '{raw}'")))?,
+        None => 0,
+    };
+    if length > MAX_BODY_BYTES {
+        return Err(ReadError::Bad(413, format!("request body is larger than {} MB", MAX_BODY_BYTES >> 20)));
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).map_err(|_| ReadError::Io)?;
+
+    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+    let query = query_str
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect();
+    Ok(Request {
+        method: method.to_string(),
+        path: percent_decode(path),
+        query,
+        headers,
+        body,
+    })
+}
+
+/// Decode `%XX` escapes and `+` (as a space, the form encoding used in query strings).
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Write a response and close the exchange.
+pub fn write_response<W: Write>(mut stream: W, response: &Response) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
+        response.status,
+        reason(response.status),
+        response.content_type,
+        response.body.len()
+    );
+    for (name, value) in &response.extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&response.body)?;
+    stream.flush()
+}
+
+/// True when `host` (a `Host` header) names this machine on `port`.
+pub fn is_local_host(host: &str, port: u16) -> bool {
+    let Some((name, raw_port)) = host.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(host_port) = raw_port.parse::<u16>() else {
+        return false;
+    };
+    host_port == port && matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Handle one connection: read a request, answer it with `handler`, close.
+pub fn serve_connection<F>(stream: TcpStream, port: u16, handler: F)
+where
+    F: FnOnce(Request) -> Response,
+{
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let reader = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let response = match read_request(reader) {
+        Ok(request) => {
+            let host = request.header("host").unwrap_or_default();
+            if !is_local_host(host, port) {
+                Response::error(403, "this preview server only answers requests addressed to this machine")
+            } else {
+                handler(request)
+            }
+        }
+        Err(ReadError::Closed) | Err(ReadError::Io) => return,
+        Err(ReadError::Bad(status, message)) => Response::error(status, &message),
+    };
+    let _ = write_response(&stream, &response);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_request_with_body_and_query() {
+        let raw = b"POST /api/export?format=glb&name=a%20b+c HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{}\n\nEXTRA";
+        let req = read_request(&raw[..]).unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/export");
+        assert_eq!(req.query["format"], "glb");
+        assert_eq!(req.query["name"], "a b c");
+        assert_eq!(req.header("content-type"), Some("application/json"));
+        assert_eq!(req.body, b"{}\n\n");
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        assert!(matches!(read_request(&b""[..]), Err(ReadError::Closed)));
+        assert!(matches!(read_request(&b"GET\r\n\r\n"[..]), Err(ReadError::Bad(400, _))));
+        let huge = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
+        assert!(matches!(read_request(huge.as_bytes()), Err(ReadError::Bad(413, _))));
+        let long_head = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD_BYTES));
+        assert!(matches!(read_request(long_head.as_bytes()), Err(ReadError::Bad(431, _))));
+        let chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(matches!(read_request(&chunked[..]), Err(ReadError::Bad(400, _))));
+    }
+
+    #[test]
+    fn local_host_check() {
+        assert!(is_local_host("127.0.0.1:7878", 7878));
+        assert!(is_local_host("localhost:7878", 7878));
+        assert!(is_local_host("[::1]:7878", 7878));
+        assert!(!is_local_host("127.0.0.1:7879", 7878));
+        assert!(!is_local_host("evil.example:7878", 7878));
+        assert!(!is_local_host("127.0.0.1", 7878));
+        assert!(!is_local_host("", 7878));
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("a%2Fb"), "a/b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%4"), "%4");
+    }
+}

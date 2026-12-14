@@ -1,0 +1,1481 @@
+// Locust preview window: look over a graph's model and edit its inputs with live re-evaluation.
+// Plain JavaScript and WebGL2, nothing loaded from the internet. Served by `locust preview`.
+'use strict';
+
+// ---------------------------------------------------------------------------------------------
+// JSON that keeps track of floats written as whole numbers (e.g. `2.0`), so saving does not turn
+// them into integers: for `any`-typed ports (scripts, loops, lists) 2 and 2.0 run differently.
+// ---------------------------------------------------------------------------------------------
+
+function escapePointer(key) {
+  return String(key).replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function parseJsonTracked(text) {
+  const floats = new Set();
+  let i = 0;
+  const fail = (msg) => { throw new SyntaxError(`${msg} at character ${i}`); };
+  const ws = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i++; };
+  function value(ptr) {
+    ws();
+    const c = text[i];
+    if (c === '{') {
+      i++;
+      const obj = {};
+      ws();
+      if (text[i] === '}') { i++; return obj; }
+      for (;;) {
+        ws();
+        if (text[i] !== '"') fail('expected a key');
+        const key = string();
+        ws();
+        if (text[i] !== ':') fail('expected ":"');
+        i++;
+        obj[key] = value(`${ptr}/${escapePointer(key)}`);
+        ws();
+        if (text[i] === ',') { i++; continue; }
+        if (text[i] === '}') { i++; return obj; }
+        fail('expected "," or "}"');
+      }
+    }
+    if (c === '[') {
+      i++;
+      const arr = [];
+      ws();
+      if (text[i] === ']') { i++; return arr; }
+      for (;;) {
+        arr.push(value(`${ptr}/${arr.length}`));
+        ws();
+        if (text[i] === ',') { i++; continue; }
+        if (text[i] === ']') { i++; return arr; }
+        fail('expected "," or "]"');
+      }
+    }
+    if (c === '"') return string();
+    if (text.startsWith('true', i)) { i += 4; return true; }
+    if (text.startsWith('false', i)) { i += 5; return false; }
+    if (text.startsWith('null', i)) { i += 4; return null; }
+    const m = /^-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i, i + 64));
+    if (!m) fail('unexpected token');
+    i += m[0].length;
+    const n = Number(m[0]);
+    if ((m[1] || m[2]) && Number.isInteger(n)) floats.add(ptr);
+    return n;
+  }
+  function string() {
+    const start = i;
+    i++;
+    while (i < text.length && text[i] !== '"') {
+      if (text[i] === '\\') i++;
+      i++;
+    }
+    if (i >= text.length) fail('unterminated string');
+    i++;
+    return JSON.parse(text.slice(start, i));
+  }
+  const v = value('');
+  ws();
+  if (i < text.length) fail('unexpected text after the graph');
+  return { value: v, floats };
+}
+
+// Write JSON with 2-space indents, short arrays and objects on one line.
+function stringifyTracked(root, isFloat) {
+  const INLINE_MAX = 96;
+  function num(n, ptr) {
+    if (!Number.isFinite(n)) return '0';
+    if (Number.isInteger(n) && Math.abs(n) < 1e15 && isFloat(ptr)) return `${n}.0`;
+    return String(n);
+  }
+  function compact(v, ptr) {
+    if (v === null || typeof v === 'boolean') return String(v);
+    if (typeof v === 'number') return num(v, ptr);
+    if (typeof v === 'string') return JSON.stringify(v);
+    if (Array.isArray(v)) return `[${v.map((x, k) => compact(x, `${ptr}/${k}`)).join(', ')}]`;
+    const keys = Object.keys(v);
+    if (!keys.length) return '{}';
+    return `{ ${keys.map((k) => `${JSON.stringify(k)}: ${compact(v[k], `${ptr}/${escapePointer(k)}`)}`).join(', ')} }`;
+  }
+  function pretty(v, ptr, indent) {
+    if (v === null || typeof v !== 'object') return compact(v, ptr);
+    const c = compact(v, ptr);
+    if (ptr !== '' && c.length + indent.length <= INLINE_MAX && !c.includes('\\n')) return c;
+    const inner = `${indent}  `;
+    if (Array.isArray(v)) {
+      if (!v.length) return '[]';
+      return `[\n${v.map((x, k) => inner + pretty(x, `${ptr}/${k}`, inner)).join(',\n')}\n${indent}]`;
+    }
+    const keys = Object.keys(v);
+    if (!keys.length) return '{}';
+    return `{\n${keys
+      .map((k) => `${inner}${JSON.stringify(k)}: ${pretty(v[k], `${ptr}/${escapePointer(k)}`, inner)}`)
+      .join(',\n')}\n${indent}}`;
+  }
+  return `${pretty(root, '', '')}\n`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') node.className = v;
+    else if (k === 'text') node.textContent = v;
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+function fmt(n, digits = 4) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return String(n);
+  if (Number.isInteger(n)) return String(n);
+  const a = Math.abs(n);
+  if (a !== 0 && (a >= 1e6 || a < 1e-3)) return n.toExponential(3);
+  return String(Number(n.toFixed(digits)));
+}
+
+function niceStep(raw) {
+  if (!(raw > 0)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / p;
+  return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * p;
+}
+
+function niceCeil(v) {
+  if (v <= 0) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= v) return f * p;
+  return 10 * p;
+}
+
+async function api(method, path, body) {
+  const init = { method, headers: {} };
+  if (body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, init);
+  return res;
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+const S = {
+  path: '',
+  doc: null,            // the graph as plain JSON
+  floats: new Set(),    // JSON pointers of whole numbers written as floats
+  catalog: new Map(),   // op -> meta
+  textInputs: new Map(),// "node.port" -> bytes, loaded from files with --text
+  stamp: null,          // file stamp the page loaded or last saved
+  ignoredStamp: null,   // a newer stamp the user chose not to load
+  savedText: '',
+  undo: [],
+  redo: [],
+  lastEditAt: -Infinity,
+  ranges: new Map(),    // slider ranges by JSON pointer, kept while editing
+  preview: new Set(),   // node outputs shown on top of the declared outputs
+  collapsed: new Set(),
+  hiddenLayers: new Set(),
+  evalInFlight: false,
+  evalPending: false,
+  evalTimer: 0,
+  fittedOnce: false,
+  lastResult: null,
+};
+
+function graphText() {
+  return stringifyTracked(S.doc, (ptr) => S.floats.has(ptr) || isNumberPortPointer(ptr));
+}
+
+// A pointer inside a literal input of a `number`-typed port: whole numbers there are written as
+// floats, like the examples do.
+function isNumberPortPointer(ptr) {
+  const m = /^\/nodes\/(\d+)\/inputs\/([^/]+)/.exec(ptr);
+  if (!m) return false;
+  const node = S.doc.nodes[Number(m[1])];
+  const port = portSpec(node, m[2].replace(/~1/g, '/').replace(/~0/g, '~'));
+  return !!port && port.value_type === 'number';
+}
+
+function portSpec(node, name) {
+  const meta = node && S.catalog.get(node.op);
+  return meta ? meta.inputs.find((p) => p.name === name) : undefined;
+}
+
+function nodeIndex(id) {
+  return S.doc.nodes.findIndex((n) => n.id === id);
+}
+
+function incomingWires() {
+  const map = new Map();
+  for (const w of S.doc.wires || []) map.set(w.to, w.from);
+  return map;
+}
+
+// Slider ranges from the optimize block's genes: "pointer" -> {min, max, step}.
+function geneRanges() {
+  const out = new Map();
+  const genes = (S.doc.optimize && S.doc.optimize.genes) || [];
+  for (const g of genes) {
+    const targets = [];
+    if (g.input) targets.push({ input: g.input, pointer: g.pointer || '' });
+    for (const t of g.targets || []) targets.push({ input: t.input, pointer: t.pointer || '' });
+    for (const t of targets) {
+      const dot = t.input.indexOf('.');
+      if (dot < 0) continue;
+      const idx = nodeIndex(t.input.slice(0, dot));
+      if (idx < 0) continue;
+      const base = `/nodes/${idx}/inputs/${escapePointer(t.input.slice(dot + 1))}${t.pointer}`;
+      const range = { min: g.min, max: g.max, step: g.step, gene: g.name || g.input || t.input };
+      if (g.count) for (let k = 0; k < g.count; k++) out.set(`${base}/${k}`, range);
+      else out.set(base, range);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editing
+// ---------------------------------------------------------------------------------------------
+
+function snapshot() {
+  return { doc: JSON.stringify(S.doc), floats: [...S.floats] };
+}
+
+function restore(snap) {
+  S.doc = JSON.parse(snap.doc);
+  S.floats = new Set(snap.floats);
+}
+
+// Record an undo step before a change; edits within half a second (a slider drag) are one step.
+function beginEdit(force) {
+  const now = performance.now();
+  if (force || now - S.lastEditAt > 500) {
+    S.undo.push(snapshot());
+    if (S.undo.length > 200) S.undo.shift();
+    S.redo = [];
+  }
+  S.lastEditAt = now;
+}
+
+function afterEdit(rerender) {
+  if (rerender) renderNodes();
+  updateDirty();
+  updateUndoButtons();
+  scheduleEval();
+}
+
+function setLiteral(nodeIdx, port, value) {
+  const node = S.doc.nodes[nodeIdx];
+  if (!node.inputs) node.inputs = {};
+  node.inputs[port] = value;
+}
+
+function setAtPointer(root, ptr, value) {
+  const parts = ptr.split('/').slice(1).map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let obj = root;
+  for (let k = 0; k < parts.length - 1; k++) obj = obj[parts[k]];
+  obj[parts[parts.length - 1]] = value;
+}
+
+// Keep float marks in line when a list item is added or removed at `index` in the list at `ptr`.
+function shiftFloats(ptr, index, delta) {
+  const next = new Set();
+  const prefix = `${ptr}/`;
+  for (const f of S.floats) {
+    if (!f.startsWith(prefix)) { next.add(f); continue; }
+    const rest = f.slice(prefix.length);
+    const slash = rest.indexOf('/');
+    const k = Number(slash < 0 ? rest : rest.slice(0, slash));
+    const tail = slash < 0 ? '' : rest.slice(slash);
+    if (k < index) next.add(f);
+    else if (delta < 0 && k === index) continue;
+    else next.add(`${prefix}${k + delta}${tail}`);
+  }
+  S.floats = next;
+}
+
+function undo() {
+  if (!S.undo.length) return;
+  S.redo.push(snapshot());
+  restore(S.undo.pop());
+  S.lastEditAt = -Infinity;
+  afterEdit(true);
+}
+
+function redo() {
+  if (!S.redo.length) return;
+  S.undo.push(snapshot());
+  restore(S.redo.pop());
+  S.lastEditAt = -Infinity;
+  afterEdit(true);
+}
+
+function updateUndoButtons() {
+  $('undo').disabled = !S.undo.length;
+  $('redo').disabled = !S.redo.length;
+}
+
+function isDirty() {
+  return S.doc && graphText() !== S.savedText;
+}
+
+function updateDirty() {
+  $('dirty').hidden = !isDirty();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node panel
+// ---------------------------------------------------------------------------------------------
+
+const GEOMETRY_TYPES = new Set(['point', 'curve', 'mesh', 'brep', 'any']);
+
+function geometryOutputs(node) {
+  const meta = S.catalog.get(node.op);
+  if (!meta) return [];
+  return meta.outputs.filter((o) => GEOMETRY_TYPES.has(o.value_type)).map((o) => `${node.id}.${o.name}`);
+}
+
+function renderNodes() {
+  const host = $('nodes');
+  const scroll = $('nodes-panel').scrollTop;
+  host.replaceChildren();
+  const wires = incomingWires();
+  const genes = geneRanges();
+  const filter = $('filter').value.trim().toLowerCase();
+  const errors = nodeErrors();
+  S.doc.nodes.forEach((node, idx) => {
+    if (filter && !node.id.toLowerCase().includes(filter) && !String(node.op).toLowerCase().includes(filter)) return;
+    host.append(renderNode(node, idx, wires, genes, errors.get(node.id)));
+  });
+  if (!host.children.length) host.append(el('p', { class: 'empty', text: filter ? 'No node matches the filter.' : 'This graph has no nodes.' }));
+  $('nodes-panel').scrollTop = scroll;
+}
+
+function nodeErrors() {
+  const map = new Map();
+  const r = S.lastResult;
+  if (!r || r.ok) return map;
+  for (const issue of r.issues || []) {
+    if (!issue.node_id) continue;
+    const prev = map.get(issue.node_id) || [];
+    prev.push(issue.port ? `${issue.port}: ${issue.message}` : issue.message);
+    map.set(issue.node_id, prev);
+  }
+  if (r.node_id) map.set(r.node_id, [r.message || r.error]);
+  return map;
+}
+
+function renderNode(node, idx, wires, genes, errors) {
+  const meta = S.catalog.get(node.op);
+  const outs = geometryOutputs(node);
+  const shown = outs.some((ep) => S.preview.has(ep));
+  const collapsed = S.collapsed.has(node.id);
+  const card = el('div', { class: `node${collapsed ? ' collapsed' : ''}${errors ? ' error' : ''}`, id: `node-${idx}` });
+  const head = el(
+    'div',
+    { class: 'node-head', title: meta ? meta.description : `unknown operator '${node.op}'` },
+    el('span', { class: 'caret', text: collapsed ? '▸' : '▾' }),
+    el('span', { class: 'id', text: node.id }),
+    el('span', { class: 'op', text: node.op }),
+    el('span', { class: 'spacer' }),
+    outs.length
+      ? el('button', {
+          type: 'button',
+          class: `eye${shown ? ' on' : ''}`,
+          title: shown ? 'Stop showing this node in the view' : "Show this node's geometry in the view",
+          text: shown ? 'Shown' : 'Show',
+          onclick: (e) => {
+            e.stopPropagation();
+            for (const ep of outs) shown ? S.preview.delete(ep) : S.preview.add(ep);
+            renderNodes();
+            scheduleEval(true);
+          },
+        })
+      : null,
+  );
+  head.addEventListener('click', () => {
+    collapsed ? S.collapsed.delete(node.id) : S.collapsed.add(node.id);
+    renderNodes();
+  });
+  card.append(head);
+  const body = el('div', { class: 'node-body' });
+  if (errors) body.append(el('div', { class: 'node-error', text: errors.join('\n') }));
+  if (!meta) {
+    body.append(el('div', { class: 'node-error', text: `Locust has no operator '${node.op}'.` }));
+    card.append(body);
+    return card;
+  }
+  const inputs = node.inputs || {};
+  for (const port of meta.inputs) body.append(renderPort(node, idx, port, inputs, wires, genes));
+  for (const key of Object.keys(inputs)) {
+    if (meta.inputs.some((p) => p.name === key)) continue;
+    body.append(
+      el('div', { class: 'port missing' },
+        el('div', { class: 'port-head' },
+          el('span', { class: 'port-name', text: key }),
+          el('span', { class: 'port-type', text: `not an input of ${node.op}` })),
+        jsonEditor(idx, key, inputs[key])),
+    );
+  }
+  if (!meta.inputs.length && !Object.keys(inputs).length) body.append(el('div', { class: 'default-note', text: 'No inputs.' }));
+  card.append(body);
+  return card;
+}
+
+function jumpToNode(id) {
+  const idx = nodeIndex(id);
+  if (idx < 0) return;
+  if (S.collapsed.delete(id) || $('filter').value) {
+    $('filter').value = '';
+    renderNodes();
+  }
+  const card = $(`node-${idx}`);
+  if (!card) return;
+  card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  card.classList.add('flash');
+  setTimeout(() => card.classList.remove('flash'), 900);
+}
+
+function renderPort(node, idx, port, inputs, wires, genes) {
+  const ep = `${node.id}.${port.name}`;
+  const ptr = `/nodes/${idx}/inputs/${escapePointer(port.name)}`;
+  const has = Object.prototype.hasOwnProperty.call(inputs, port.name);
+  const from = wires.get(ep);
+  const typeLabel = `${port.value_type}${port.access === 'item' ? '' : ` ${port.access}`}`;
+  const isGene = [...genes.keys()].some((k) => k === ptr || k.startsWith(`${ptr}/`));
+  const row = el('div', { class: 'port', title: port.description });
+  const headParts = [
+    el('span', { class: 'port-name', text: port.name }),
+    el('span', { class: 'port-type', text: typeLabel }),
+    isGene ? el('span', { class: 'badge gene', title: 'An optimizer gene: the slider uses its range', text: 'gene' }) : null,
+    el('span', { class: 'spacer' }),
+  ];
+
+  if (S.textInputs.has(ep)) {
+    row.append(el('div', { class: 'port-head' }, ...headParts));
+    const kb = Math.max(1, Math.round(S.textInputs.get(ep) / 1024));
+    row.append(el('div', { class: 'wire', text: `Loaded from a file given with --text (${kb} KB).` }));
+    return row;
+  }
+  if (from) {
+    row.append(el('div', { class: 'port-head' }, ...headParts));
+    const fromNode = from.split('.')[0];
+    row.append(el('div', { class: 'wire' }, '← ', el('a', { text: from, onclick: () => jumpToNode(fromNode) })));
+    return row;
+  }
+  const literalable = !['curve', 'mesh', 'brep'].includes(port.value_type);
+  if (!has) {
+    const hasDefault = port.default !== undefined;
+    row.classList.add(hasDefault ? 'default' : port.required ? 'missing' : 'default');
+    const startValue = hasDefault ? port.default : blankValue(port);
+    headParts.push(
+      literalable && startValue !== undefined
+        ? el('button', {
+            type: 'button',
+            title: hasDefault ? 'Set a value instead of the default' : 'Give this input a value',
+            text: hasDefault ? 'Change' : 'Set',
+            onclick: () => {
+              beginEdit(true);
+              setLiteral(idx, port.name, JSON.parse(JSON.stringify(startValue)));
+              afterEdit(true);
+            },
+          })
+        : null,
+    );
+    row.append(el('div', { class: 'port-head' }, ...headParts));
+    const note = hasDefault
+      ? `Default: ${JSON.stringify(port.default)}`
+      : port.required
+        ? 'Required: wire it from another node or give it a value.'
+        : 'Not set.';
+    row.append(el('div', { class: 'default-note', text: note }));
+    return row;
+  }
+  headParts.push(
+    el('button', {
+      type: 'button',
+      title: 'Edit as JSON (lists, trees)',
+      text: '{ }',
+      onclick: () => {
+        S.rawJson = S.rawJson || new Set();
+        S.rawJson.has(ptr) ? S.rawJson.delete(ptr) : S.rawJson.add(ptr);
+        renderNodes();
+      },
+    }),
+  );
+  if (!port.required || port.default !== undefined) {
+    headParts.push(
+      el('button', {
+        type: 'button',
+        title: port.default !== undefined ? 'Go back to the default' : 'Remove this value',
+        text: port.default !== undefined ? 'Default' : 'Clear',
+        onclick: () => {
+          beginEdit(true);
+          delete S.doc.nodes[idx].inputs[port.name];
+          afterEdit(true);
+        },
+      }),
+    );
+  }
+  row.append(el('div', { class: 'port-head' }, ...headParts));
+  const value = inputs[port.name];
+  if (S.rawJson && S.rawJson.has(ptr)) row.append(jsonEditor(idx, port.name, value));
+  else row.append(valueEditor(idx, port, value, ptr, genes));
+  return row;
+}
+
+function blankValue(port) {
+  switch (port.value_type) {
+    case 'number': return 0;
+    case 'int': return 0;
+    case 'bool': return false;
+    case 'point': case 'vector': return [0, 0, 0];
+    case 'text': return '';
+    case 'any': return 0;
+    default: return undefined;
+  }
+}
+
+function isVec3(v) {
+  return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number');
+}
+
+// The editor for a literal value, by port type and the value's shape.
+function valueEditor(idx, port, value, ptr, genes) {
+  const t = port.value_type;
+  const wrap = el('div');
+  const asInt = (p, v) => t === 'int' || (t === 'any' && Number.isInteger(v) && !S.floats.has(p));
+  if (typeof value === 'number' && ['number', 'int', 'any'].includes(t)) {
+    wrap.append(slider(ptr, value, asInt(ptr, value), port.name, genes.get(ptr), null));
+    return wrap;
+  }
+  if (typeof value === 'boolean' && ['bool', 'any'].includes(t)) {
+    wrap.append(el('label', { class: 'check' },
+      el('input', { type: 'checkbox', checked: value, onchange: (e) => { beginEdit(true); setAtPointer(S.doc, ptr, e.target.checked); afterEdit(false); } }),
+      value ? 'true' : 'false'));
+    wrap.querySelector('input').addEventListener('change', (e) => { e.target.parentNode.lastChild.textContent = e.target.checked ? 'true' : 'false'; });
+    return wrap;
+  }
+  if (typeof value === 'string' && ['text', 'any'].includes(t)) {
+    const ta = el('textarea', { spellcheck: 'false', rows: Math.min(18, Math.max(2, value.split('\n').length + 1)) });
+    ta.value = value;
+    ta.addEventListener('input', () => { beginEdit(false); setAtPointer(S.doc, ptr, ta.value); afterEdit(false); });
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab' && !e.shiftKey) {
+        e.preventDefault();
+        ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end');
+        ta.dispatchEvent(new Event('input'));
+      }
+    });
+    wrap.append(ta);
+    return wrap;
+  }
+  if (isVec3(value) && ['point', 'vector', 'any'].includes(t)) {
+    wrap.append(xyzRow(ptr, value, null));
+    return wrap;
+  }
+  if (Array.isArray(value)) {
+    const allNums = value.every((x) => typeof x === 'number') && ['number', 'int', 'any'].includes(t);
+    const allVecs = value.every(isVec3) && ['point', 'vector', 'any'].includes(t);
+    if ((allNums || allVecs) && value.length <= 200) {
+      value.forEach((item, k) => {
+        const p = `${ptr}/${k}`;
+        wrap.append(allNums ? slider(p, item, asInt(p, item), port.name, genes.get(p), k) : xyzRow(p, item, k));
+      });
+      wrap.append(listTools(ptr, value, allNums ? 0 : [0, 0, 0]));
+      return wrap;
+    }
+  }
+  return jsonEditor(idx, port.name, value);
+}
+
+function listTools(ptr, list, blank) {
+  return el('div', { class: 'list-tools' },
+    el('button', {
+      type: 'button', title: 'Add an item at the end (a copy of the last)', text: '+ item',
+      onclick: () => {
+        beginEdit(true);
+        const last = list.length ? list[list.length - 1] : blank;
+        list.push(JSON.parse(JSON.stringify(last)));
+        for (const f of [...S.floats]) {
+          const prefix = `${ptr}/${list.length - 2}`;
+          if (list.length >= 2 && (f === prefix || f.startsWith(`${prefix}/`))) S.floats.add(`${ptr}/${list.length - 1}${f.slice(prefix.length)}`);
+        }
+        afterEdit(true);
+      },
+    }),
+    list.length > 1
+      ? el('button', {
+          type: 'button', title: 'Remove the last item', text: '− item',
+          onclick: () => {
+            beginEdit(true);
+            list.pop();
+            shiftFloats(ptr, list.length, -1);
+            afterEdit(true);
+          },
+        })
+      : null);
+}
+
+function sliderRange(ptr, value, isInt, name, gene) {
+  if (gene) {
+    const step = gene.step || (isInt ? 1 : niceStep((gene.max - gene.min) / 1000));
+    return { min: gene.min, max: gene.max, step, gene: true };
+  }
+  let r = S.ranges.get(ptr);
+  if (!r) {
+    let min;
+    let max;
+    if (/deg/.test(name)) { min = -360; max = 360; }
+    else if (value > 0) { min = 0; max = niceCeil(value * 2); }
+    else if (value < 0) { min = -niceCeil(-value * 2); max = 0; }
+    else { min = isInt ? 0 : -10; max = 10; }
+    if (isInt) { min = Math.floor(min); max = Math.max(Math.ceil(max), min + 10); }
+    r = { min, max };
+    S.ranges.set(ptr, r);
+  }
+  if (value < r.min) r.min = isInt ? Math.floor(value * 1.5 - 1) : -niceCeil(-value * 1.5);
+  if (value > r.max) r.max = isInt ? Math.ceil(value * 1.5 + 1) : niceCeil(value * 1.5);
+  return { min: r.min, max: r.max, step: isInt ? 1 : niceStep((r.max - r.min) / 1000) };
+}
+
+function slider(ptr, value, isInt, name, gene, index) {
+  const r = sliderRange(ptr, value, isInt, name, gene);
+  const range = el('input', { type: 'range', min: r.min, max: r.max, step: r.step });
+  const box = el('input', { type: 'number', step: isInt ? 1 : 'any' });
+  range.value = value;
+  box.value = value;
+  const apply = (raw, fromBox) => {
+    let v = Number(raw);
+    if (raw === '' || !Number.isFinite(v)) { box.classList.add('invalid'); return; }
+    box.classList.remove('invalid');
+    if (isInt) v = Math.round(v);
+    beginEdit(false);
+    setAtPointer(S.doc, ptr, v);
+    if (fromBox) {
+      const nr = sliderRange(ptr, v, isInt, name, gene);
+      range.min = nr.min;
+      range.max = nr.max;
+      range.step = nr.step;
+      range.value = v;
+    } else {
+      box.value = v;
+    }
+    afterEdit(false);
+  };
+  range.addEventListener('input', () => apply(range.value, false));
+  box.addEventListener('input', () => apply(box.value, true));
+  return el('div', { class: 'slider' }, index === null ? null : el('span', { class: 'idx', text: `[${index}]` }), range, box);
+}
+
+function xyzRow(ptr, vec, index) {
+  const row = el('div', { class: 'xyz' }, index === null ? null : el('span', { class: 'idx', text: `[${index}]` }));
+  ['x', 'y', 'z'].forEach((axis, k) => {
+    const box = el('input', { type: 'number', step: 'any', title: axis, placeholder: axis });
+    box.value = vec[k];
+    box.addEventListener('input', () => {
+      const v = Number(box.value);
+      if (box.value === '' || !Number.isFinite(v)) { box.classList.add('invalid'); return; }
+      box.classList.remove('invalid');
+      beginEdit(false);
+      setAtPointer(S.doc, `${ptr}/${k}`, v);
+      afterEdit(false);
+    });
+    row.append(box);
+  });
+  return row;
+}
+
+function jsonEditor(idx, port, value) {
+  const ta = el('textarea', { spellcheck: 'false' });
+  ta.value = JSON.stringify(value, null, value && typeof value === 'object' && JSON.stringify(value).length > 60 ? 2 : 0);
+  ta.rows = Math.min(14, Math.max(2, ta.value.split('\n').length));
+  ta.addEventListener('input', () => {
+    let parsed;
+    try {
+      parsed = parseJsonTracked(ta.value);
+    } catch {
+      ta.classList.add('invalid');
+      return;
+    }
+    ta.classList.remove('invalid');
+    beginEdit(false);
+    setLiteral(idx, port, parsed.value);
+    const base = `/nodes/${idx}/inputs/${escapePointer(port)}`;
+    for (const f of [...S.floats]) if (f === base || f.startsWith(`${base}/`)) S.floats.delete(f);
+    for (const f of parsed.floats) S.floats.add(base + f);
+    afterEdit(false);
+  });
+  return ta;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------------------------
+
+function scheduleEval(force) {
+  if (!force && !$('auto').checked) return;
+  clearTimeout(S.evalTimer);
+  S.evalTimer = setTimeout(runEval, 25);
+}
+
+async function runEval() {
+  if (S.evalInFlight) { S.evalPending = true; return; }
+  S.evalInFlight = true;
+  S.evalPending = false;
+  $('busy').hidden = false;
+  let result;
+  try {
+    const res = await api('POST', '/api/eval', { graph: S.doc, preview: [...S.preview] });
+    result = await res.json();
+  } catch (e) {
+    result = { ok: false, error: `The preview server did not answer (${e.message}). Is \`locust preview\` still running?` };
+  }
+  S.evalInFlight = false;
+  if (S.evalPending) { runEval(); return; }
+  $('busy').hidden = true;
+  showResult(result);
+}
+
+function showResult(r) {
+  const hadErrors = S.lastResult && !S.lastResult.ok;
+  S.lastResult = r;
+  if (r.ok) {
+    viewer.setLayers(r.layers);
+    if (!S.fittedOnce && r.layers.some((l) => l.bbox)) { viewer.fit(); S.fittedOnce = true; }
+    $('view').classList.remove('stale');
+  } else {
+    $('view').classList.add('stale');
+  }
+  if (hadErrors || !r.ok) renderNodes();
+  renderLayers(r.ok ? r.layers : null);
+  renderOutputs(r);
+  renderMessages(r);
+  renderStatus(r);
+  const msg = $('view-msg');
+  if (r.ok && !r.layers.some((l) => l.bbox)) {
+    msg.hidden = false;
+    msg.textContent = 'The outputs hold no geometry to draw. Their values are listed under Outputs. Press Show on a node to draw its geometry.';
+  } else {
+    msg.hidden = true;
+  }
+}
+
+const LAYER_COLORS = ['#4fa3d9', '#d9824f', '#9b6fd9', '#d94f7c', '#4fd9b5', '#c9d94f'];
+
+function layerColor(layer, k) {
+  if (layer.source === 'output') return '#2b2f35';
+  return LAYER_COLORS[k % LAYER_COLORS.length];
+}
+
+function renderLayers(layers) {
+  const host = $('layers');
+  host.replaceChildren();
+  if (!layers) { host.append(el('p', { class: 'empty', text: 'Fix the problems below to see the model.' })); return; }
+  const drawable = layers.filter((l) => l.mesh || l.lines || (l.points && l.points.length) || (l.notes && l.notes.length));
+  if (!drawable.length) { host.append(el('p', { class: 'empty', text: 'Nothing to draw.' })); return; }
+  layers.forEach((layer, k) => {
+    if (!drawable.includes(layer)) return;
+    const parts = [];
+    if (layer.mesh) parts.push(`${(layer.mesh.indices.length / 3).toLocaleString()} triangles`);
+    if (layer.lines) parts.push(`${(layer.lines.indices.length / 2).toLocaleString()} segments`);
+    if (layer.points && layer.points.length) parts.push(`${(layer.points.length / 3).toLocaleString()} points`);
+    const box = el('input', {
+      type: 'checkbox',
+      checked: !S.hiddenLayers.has(layer.endpoint),
+      onchange: (e) => {
+        e.target.checked ? S.hiddenLayers.delete(layer.endpoint) : S.hiddenLayers.add(layer.endpoint);
+        viewer.redraw();
+      },
+    });
+    const swatchColor = layer.source === 'output' ? (layer.mesh ? '#c9ccc8' : '#2b2f35') : layerColor(layer, k);
+    host.append(el('label', { class: 'layer' },
+      box,
+      el('span', { class: 'swatch', style: `background:${swatchColor}` }),
+      el('span', {},
+        el('div', { class: 'name', text: layer.endpoint }),
+        el('div', { class: 'meta', text: `${layer.source === 'preview' ? 'shown node · ' : ''}${parts.join(', ')}` }),
+        ...(layer.notes || []).map((n) => el('div', { class: 'note', text: n })))));
+  });
+}
+
+function renderOutputs(r) {
+  const host = $('outputs');
+  host.replaceChildren();
+  if (!r.ok) { host.append(el('p', { class: 'empty', text: 'No results while the graph has problems.' })); return; }
+  const all = [
+    ...r.report.outputs.map((o) => [o, false]),
+    ...(r.preview_report || []).map((o) => [o, true]),
+  ];
+  if (!all.length) { host.append(el('p', { class: 'empty', text: 'The graph declares no outputs.' })); return; }
+  for (const [o, shown] of all) {
+    const dl = el('dl');
+    const add = (k, v) => dl.append(el('dt', { text: k }), el('dd', { text: v }));
+    add('items', `${o.items} in ${o.branches} branch${o.branches === 1 ? '' : 'es'}`);
+    if (o.value_types.length) add('types', o.value_types.join(', '));
+    const m = o.combined_mesh_stats;
+    if (m) {
+      add('mesh', `${m.vertex_count.toLocaleString()} vertices, ${m.face_count.toLocaleString()} triangles`);
+      add('closed', m.is_watertight ? 'yes (watertight)' : 'no');
+      if (m.size) add('size', m.size.map((x) => fmt(x, 3)).join(' × '));
+      if (typeof m.surface_area === 'number') add('area', fmt(m.surface_area, 3));
+    }
+    const b = o.brep_stats;
+    if (b) add('solid', `${b.shell_count} shell(s), ${b.face_count} faces, ${b.edge_count} edges`);
+    if (o.number_range) add('range', `${fmt(o.number_range[0])} … ${fmt(o.number_range[1])}`);
+    const card = el('div', { class: 'output' },
+      el('div', { class: 'name' }, o.endpoint, shown ? el('span', { class: 'badge', text: 'shown node' }) : null),
+      dl);
+    if (o.values && o.values.length) {
+      const texts = o.values.filter((v) => typeof v === 'string');
+      if (texts.length === o.values.length) {
+        card.append(el('pre', { text: texts.join('\n') }));
+      } else {
+        const show = (n) => o.values.slice(0, n).map((v) => (Array.isArray(v) ? `[${v.map((x) => fmt(x)).join(', ')}]` : typeof v === 'number' ? fmt(v) : String(v))).join('\n');
+        const pre = el('pre', { text: show(12) });
+        card.append(pre);
+        if (o.values.length > 12) {
+          const more = el('button', { type: 'button', class: 'more', text: `Show all ${o.values.length}` });
+          more.addEventListener('click', () => { pre.textContent = show(o.values.length); more.remove(); });
+          card.append(more);
+        }
+      }
+    }
+    host.append(card);
+  }
+}
+
+function renderMessages(r) {
+  const host = $('messages');
+  host.replaceChildren();
+  const msg = (cls, text, nodeId) => {
+    const line = el('div', { class: `msg ${cls}` });
+    if (nodeId) {
+      line.append(el('a', { text: nodeId, onclick: () => jumpToNode(nodeId) }), ': ');
+    }
+    line.append(text);
+    host.append(line);
+  };
+  if (r.ok) {
+    msg('ok', `Ran in ${fmt(r.eval_ms, 1)} ms.`);
+    if (r.report.skipped_nodes && r.report.skipped_nodes.length) {
+      msg('ok', `Not run (no output needs them): ${r.report.skipped_nodes.join(', ')}.`);
+    }
+  } else {
+    msg('error', r.error);
+    for (const issue of r.issues || []) {
+      const where = issue.port ? `${issue.port}: ` : '';
+      msg('error', `${where}${issue.message}${issue.suggestion ? ` (${issue.suggestion})` : ''}`, issue.node_id);
+    }
+    if (r.node_id && r.message) msg('error', r.message, r.node_id);
+  }
+  for (const note of r.notes || []) msg('warn', note);
+}
+
+function renderStatus(r) {
+  const host = $('status');
+  host.replaceChildren();
+  host.append(el('span', { text: S.path }));
+  if (r && r.ok) {
+    host.append(el('span', { text: `${fmt(r.eval_ms, 1)} ms` }));
+    host.append(el('span', { text: `${r.triangles.toLocaleString()} triangles` }));
+  } else if (r) {
+    host.append(el('span', { class: 'error', text: 'The graph has problems: see Messages.' }));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Viewer (WebGL2, Z up like Rhino)
+// ---------------------------------------------------------------------------------------------
+
+const M4 = {
+  perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2);
+    const nf = 1 / (near - far);
+    return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+  },
+  lookAt(eye, target, up) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let l = Math.hypot(zx, zy, zz) || 1;
+    zx /= l; zy /= l; zz /= l;
+    let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    l = Math.hypot(xx, xy, xz) || 1;
+    xx /= l; xy /= l; xz /= l;
+    const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return [
+      xx, yx, zx, 0,
+      xy, yy, zy, 0,
+      xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+      1,
+    ];
+  },
+  mul(a, b) {
+    const o = new Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return o;
+  },
+};
+
+function hexToRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+const viewer = (() => {
+  const canvas = $('gl');
+  const gl = canvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: false });
+  const cam = { target: [0, 0, 0], dist: 30, yaw: -Math.PI / 3, pitch: 0.5 };
+  let sceneBox = null;
+  let objects = [];  // { endpoint, kind, vao, count, color, hasColors }
+  let grid = null;
+  let frame = 0;
+
+  if (!gl) {
+    const msg = $('view-msg');
+    msg.hidden = false;
+    msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node panel and outputs still work.';
+    return { setLayers() {}, fit() {}, redraw() {}, setView() {} };
+  }
+
+  function shader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function program(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, shader(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, 'aPos');
+    gl.bindAttribLocation(p, 1, 'aCol');
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {};
+    const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let k = 0; k < n; k++) {
+      const name = gl.getActiveUniform(p, k).name;
+      u[name] = gl.getUniformLocation(p, name);
+    }
+    return { p, u };
+  }
+
+  // Flat-shaded triangles: the face normal comes from screen-space derivatives of the position,
+  // and the edge overlay from barycentric coordinates made from gl_VertexID.
+  const meshProg = program(`#version 300 es
+    layout(location=0) in vec3 aPos;
+    layout(location=1) in vec3 aCol;
+    uniform mat4 uMvp;
+    out vec3 vPos;
+    out vec3 vCol;
+    out vec3 vBary;
+    void main() {
+      vPos = aPos;
+      vCol = aCol;
+      int k = gl_VertexID % 3;
+      vBary = k == 0 ? vec3(1.0, 0.0, 0.0) : (k == 1 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+      gl_Position = uMvp * vec4(aPos, 1.0);
+    }`, `#version 300 es
+    precision highp float;
+    in vec3 vPos;
+    in vec3 vCol;
+    in vec3 vBary;
+    uniform vec3 uEye;
+    uniform vec3 uLight;
+    uniform float uEdges;
+    out vec4 outColor;
+    void main() {
+      vec3 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
+      if (dot(n, uEye - vPos) < 0.0) n = -n;
+      float key = max(dot(n, normalize(uLight)), 0.0);
+      float fill = max(dot(n, normalize(uEye - vPos)), 0.0);
+      float sky = 0.5 + 0.5 * n.z;
+      vec3 c = vCol * (0.28 + 0.18 * sky + 0.42 * key + 0.22 * fill);
+      if (uEdges > 0.5) {
+        vec3 w = fwidth(vBary);
+        vec3 a = smoothstep(vec3(0.0), w * 1.2, vBary);
+        float edge = 1.0 - min(min(a.x, a.y), a.z);
+        c = mix(c, vec3(0.12, 0.13, 0.15), edge * 0.75);
+      }
+      outColor = vec4(c, 1.0);
+    }`);
+
+  const lineProg = program(`#version 300 es
+    layout(location=0) in vec3 aPos;
+    uniform mat4 uMvp;
+    uniform float uPointSize;
+    void main() {
+      gl_Position = uMvp * vec4(aPos, 1.0);
+      gl_PointSize = uPointSize;
+    }`, `#version 300 es
+    precision highp float;
+    uniform vec4 uColor;
+    uniform float uRound;
+    out vec4 outColor;
+    void main() {
+      if (uRound > 0.5) {
+        vec2 d = gl_PointCoord - vec2(0.5);
+        if (dot(d, d) > 0.25) discard;
+      }
+      outColor = uColor;
+    }`);
+
+  function freeObjects(list) {
+    for (const o of list) {
+      gl.deleteVertexArray(o.vao);
+      for (const b of o.buffers) gl.deleteBuffer(b);
+    }
+  }
+
+  function buffer(target, data) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(target, b);
+    gl.bufferData(target, data, gl.STATIC_DRAW);
+    return b;
+  }
+
+  function meshObject(layer, rgb) {
+    const pos = layer.mesh.positions;
+    const idx = layer.mesh.indices;
+    const cols = layer.mesh.colors;
+    const tris = idx.length / 3;
+    const p = new Float32Array(tris * 9);
+    const c = new Uint8Array(tris * 9);
+    const base = rgb.map((x) => Math.round(x * 255));
+    for (let t = 0; t < tris; t++) {
+      for (let k = 0; k < 3; k++) {
+        const v = idx[t * 3 + k] * 3;
+        const o = (t * 3 + k) * 3;
+        p[o] = pos[v]; p[o + 1] = pos[v + 1]; p[o + 2] = pos[v + 2];
+        if (cols) { c[o] = cols[t * 3]; c[o + 1] = cols[t * 3 + 1]; c[o + 2] = cols[t * 3 + 2]; }
+        else { c[o] = base[0]; c[o + 1] = base[1]; c[o + 2] = base[2]; }
+      }
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const pb = buffer(gl.ARRAY_BUFFER, p);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const cb = buffer(gl.ARRAY_BUFFER, c);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.bindVertexArray(null);
+    return { endpoint: layer.endpoint, kind: 'mesh', vao, count: tris * 3, buffers: [pb, cb] };
+  }
+
+  function lineObject(endpoint, positions, indices, rgba, kind) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const pb = buffer(gl.ARRAY_BUFFER, new Float32Array(positions));
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    const buffers = [pb];
+    let count = positions.length / 3;
+    if (indices) {
+      buffers.push(buffer(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices)));
+      count = indices.length;
+    }
+    gl.bindVertexArray(null);
+    return { endpoint, kind, vao, count, buffers, color: rgba, indexed: !!indices };
+  }
+
+  function setLayers(layers) {
+    const next = [];
+    let box = null;
+    layers.forEach((layer, k) => {
+      if (layer.bbox) {
+        const [lo, hi] = layer.bbox;
+        box = box ? [box[0].map((x, i) => Math.min(x, lo[i])), box[1].map((x, i) => Math.max(x, hi[i]))] : [lo.slice(), hi.slice()];
+      }
+      const preview = layer.source === 'preview';
+      const color = hexToRgb(layerColor(layer, k));
+      if (layer.mesh) next.push(meshObject(layer, preview ? color.map((x) => 0.35 + 0.65 * x) : [0.84, 0.85, 0.83]));
+      if (layer.lines) next.push(lineObject(layer.endpoint, layer.lines.positions, layer.lines.indices, [...color, 1], 'lines'));
+      if (layer.points && layer.points.length) next.push(lineObject(layer.endpoint, layer.points, null, [...color, 1], 'points'));
+    });
+    freeObjects(objects);
+    objects = next;
+    sceneBox = box;
+    buildGrid();
+    redraw();
+  }
+
+  function buildGrid() {
+    if (grid) freeObjects([grid.minor, grid.xAxis, grid.yAxis]);
+    const box = sceneBox || [[-10, -10, 0], [10, 10, 0]];
+    const size = Math.max(box[1][0] - box[0][0], box[1][1] - box[0][1], 1e-6);
+    const step = niceStep(size / 10);
+    const reach = Math.max(Math.abs(box[0][0]), Math.abs(box[1][0]), Math.abs(box[0][1]), Math.abs(box[1][1])) + step * 2;
+    const n = Math.min(200, Math.ceil(reach / step));
+    const ext = n * step;
+    const minor = [];
+    for (let k = -n; k <= n; k++) {
+      if (k === 0) continue;
+      minor.push(k * step, -ext, 0, k * step, ext, 0, -ext, k * step, 0, ext, k * step, 0);
+    }
+    grid = {
+      minor: lineObject('grid', minor, null, [0.45, 0.48, 0.52, 0.35], 'grid'),
+      xAxis: lineObject('grid', [-ext, 0, 0, ext, 0, 0], null, [0.78, 0.3, 0.27, 0.9], 'grid'),
+      yAxis: lineObject('grid', [0, -ext, 0, 0, ext, 0], null, [0.3, 0.62, 0.35, 0.9], 'grid'),
+    };
+  }
+
+  function eye() {
+    const cp = Math.cos(cam.pitch);
+    return [
+      cam.target[0] + cam.dist * cp * Math.cos(cam.yaw),
+      cam.target[1] + cam.dist * cp * Math.sin(cam.yaw),
+      cam.target[2] + cam.dist * Math.sin(cam.pitch),
+    ];
+  }
+
+  function sceneRadius() {
+    if (!sceneBox) return 10;
+    return Math.max(Math.hypot(sceneBox[1][0] - sceneBox[0][0], sceneBox[1][1] - sceneBox[0][1], sceneBox[1][2] - sceneBox[0][2]) / 2, 1e-3);
+  }
+
+  function draw() {
+    frame = 0;
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    const e = eye();
+    const up = Math.abs(Math.cos(cam.pitch)) < 1e-4 ? [-Math.cos(cam.yaw), -Math.sin(cam.yaw), 0] : [0, 0, 1];
+    // Clip planes around the scene (and the grid), wherever the camera has been moved to.
+    const radius = sceneRadius();
+    const center = sceneBox ? [0, 1, 2].map((k) => (sceneBox[0][k] + sceneBox[1][k]) / 2) : [0, 0, 0];
+    const toCenter = Math.hypot(e[0] - center[0], e[1] - center[1], e[2] - center[2]);
+    const far = toCenter + radius * 6 + cam.dist;
+    const near = Math.max(far / 5000, toCenter - radius * 3, 1e-4);
+    const mvp = M4.mul(M4.perspective((40 * Math.PI) / 180, w / h, near, far), M4.lookAt(e, cam.target, up));
+
+    const lineCall = (o, pointSize) => {
+      gl.uniform4fv(lineProg.u.uColor, o.color);
+      gl.uniform1f(lineProg.u.uRound, o.kind === 'points' ? 1 : 0);
+      gl.uniform1f(lineProg.u.uPointSize, pointSize);
+      gl.bindVertexArray(o.vao);
+      const mode = o.kind === 'points' ? gl.POINTS : gl.LINES;
+      if (o.indexed) gl.drawElements(mode, o.count, gl.UNSIGNED_INT, 0);
+      else gl.drawArrays(mode, 0, o.count);
+    };
+
+    if ($('grid').checked && grid) {
+      gl.useProgram(lineProg.p);
+      gl.uniformMatrix4fv(lineProg.u.uMvp, false, mvp);
+      gl.depthMask(false);
+      for (const o of [grid.minor, grid.xAxis, grid.yAxis]) lineCall(o, 1);
+      gl.depthMask(true);
+    }
+
+    const visible = objects.filter((o) => !S.hiddenLayers.has(o.endpoint));
+    gl.useProgram(meshProg.p);
+    gl.uniformMatrix4fv(meshProg.u.uMvp, false, mvp);
+    gl.uniform3fv(meshProg.u.uEye, e);
+    const ld = [e[0] - cam.target[0], e[1] - cam.target[1], e[2] - cam.target[2] + cam.dist * 0.8];
+    const ll = Math.hypot(...ld) || 1;
+    // Key light from above and a little to the side of the camera.
+    gl.uniform3fv(meshProg.u.uLight, [ld[0] / ll + 0.2, ld[1] / ll - 0.2, ld[2] / ll]);
+    gl.uniform1f(meshProg.u.uEdges, $('edges').checked ? 1 : 0);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1, 1);
+    for (const o of visible) {
+      if (o.kind !== 'mesh') continue;
+      gl.bindVertexArray(o.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, o.count);
+    }
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+
+    gl.useProgram(lineProg.p);
+    gl.uniformMatrix4fv(lineProg.u.uMvp, false, mvp);
+    for (const o of visible) if (o.kind === 'lines') lineCall(o, 1);
+    for (const o of visible) if (o.kind === 'points') lineCall(o, 7 * dpr);
+    gl.bindVertexArray(null);
+  }
+
+  function redraw() {
+    if (!frame) frame = requestAnimationFrame(draw);
+  }
+
+  function fit() {
+    if (!sceneBox) { cam.target = [0, 0, 0]; cam.dist = 30; redraw(); return; }
+    cam.target = [0, 1, 2].map((k) => (sceneBox[0][k] + sceneBox[1][k]) / 2);
+    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    const fov = ((40 * Math.PI) / 180) * Math.min(1, aspect);
+    cam.dist = (sceneRadius() / Math.sin(fov / 2)) * 1.05;
+    redraw();
+  }
+
+  function setView(name) {
+    if (name === 'fit') { fit(); return; }
+    const views = {
+      persp: [-Math.PI / 3, 0.5],
+      top: [-Math.PI / 2, Math.PI / 2],
+      front: [-Math.PI / 2, 0],
+      right: [0, 0],
+    };
+    [cam.yaw, cam.pitch] = views[name];
+    fit();
+  }
+
+  // Mouse: drag to orbit, right/shift/middle drag to pan, wheel to zoom.
+  let drag = null;
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.button === 1 || e.shiftKey };
+    canvas.classList.add('dragging');
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    const dy = e.clientY - drag.y;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    if (drag.pan) {
+      const s = (2 * cam.dist * Math.tan((20 * Math.PI) / 180)) / Math.max(1, canvas.clientHeight);
+      const sy = Math.sin(cam.yaw), cy = Math.cos(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
+      const right = [-sy, cy, 0];
+      const up = [-sp * cy, -sp * sy, cp];
+      for (let k = 0; k < 3; k++) cam.target[k] += (-dx * right[k] + dy * up[k]) * s;
+    } else {
+      cam.yaw -= dx * 0.008;
+      cam.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, cam.pitch + dy * 0.008));
+    }
+    redraw();
+  });
+  const endDrag = () => { drag = null; canvas.classList.remove('dragging'); };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    cam.dist = Math.max(1e-3, cam.dist * Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+    redraw();
+  }, { passive: false });
+  canvas.addEventListener('dblclick', fit);
+  new ResizeObserver(redraw).observe(canvas);
+
+  buildGrid();
+  redraw();
+  return { setLayers, fit, redraw, setView };
+})();
+
+// ---------------------------------------------------------------------------------------------
+// Loading, saving, exporting, watching the file
+// ---------------------------------------------------------------------------------------------
+
+function showBanner(text, actions) {
+  const b = $('banner');
+  b.replaceChildren(el('span', { text }), el('span', { class: 'spacer' }), ...actions.map(([label, fn, primary]) =>
+    el('button', { type: 'button', class: primary ? 'primary' : '', text: label, onclick: () => { b.hidden = true; fn(); } })));
+  b.hidden = false;
+}
+
+function loadText(text, stamp) {
+  let parsed;
+  try {
+    parsed = parseJsonTracked(text);
+  } catch (e) {
+    showBanner(`The graph file is not valid JSON: ${e.message}. Fix it in your editor; this window reloads it.`, [['OK', () => {}]]);
+    S.stamp = stamp;
+    return false;
+  }
+  S.doc = parsed.value;
+  if (!Array.isArray(S.doc.nodes)) S.doc.nodes = [];
+  S.floats = parsed.floats;
+  S.stamp = stamp;
+  S.savedText = graphText();
+  S.ranges = new Map();
+  $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');
+  document.title = `${S.doc.name || S.path} · Locust preview`;
+  renderNodes();
+  updateDirty();
+  updateUndoButtons();
+  return true;
+}
+
+async function loadState() {
+  const res = await api('GET', '/api/state');
+  const st = await res.json();
+  if (!st.ok) throw new Error(st.error);
+  S.path = st.path;
+  $('file-name').textContent = st.file_name;
+  S.catalog = new Map(st.catalog.map((m) => [m.op, m]));
+  S.textInputs = new Map(st.text_inputs.map((t) => [t.endpoint, t.bytes]));
+  return st;
+}
+
+async function reloadFromDisk() {
+  const st = await loadState();
+  if (loadText(st.text, st.stamp)) {
+    S.undo = [];
+    S.redo = [];
+    updateUndoButtons();
+    scheduleEval(true);
+  }
+}
+
+async function save(force) {
+  const text = graphText();
+  let res;
+  let body;
+  try {
+    res = await api('POST', '/api/save', { text, base_stamp: S.stamp, force: !!force });
+    body = await res.json();
+  } catch (e) {
+    showBanner(`Not saved: the preview server did not answer (${e.message}).`, [['OK', () => {}]]);
+    return;
+  }
+  if (res.status === 409) {
+    showBanner('The graph file changed on disk since this window loaded it.', [
+      ['Overwrite it with my edits', () => save(true), true],
+      ['Load the file instead', () => reloadFromDisk()],
+      ['Cancel', () => {}],
+    ]);
+    return;
+  }
+  if (!body.ok) {
+    showBanner(body.error, [['OK', () => {}]]);
+    return;
+  }
+  S.stamp = body.stamp;
+  S.ignoredStamp = null;
+  S.savedText = text;
+  updateDirty();
+  const btn = $('save');
+  btn.textContent = 'Saved';
+  setTimeout(() => { btn.textContent = 'Save'; }, 1200);
+}
+
+async function exportAs(format) {
+  $('busy').hidden = false;
+  try {
+    const res = await api('POST', `/api/export?format=${format}`, { graph: S.doc, preview: [] });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({ error: `export failed (${res.status})` }));
+      showBanner(`Export failed: ${body.error}${body.message ? `: ${body.message}` : ''}`, [['OK', () => {}]]);
+      return;
+    }
+    const blob = await res.blob();
+    const name = (/filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '') || [])[1] || `model.${format}`;
+    const a = el('a', { href: URL.createObjectURL(blob), download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (e) {
+    showBanner(`Export failed: ${e.message}`, [['OK', () => {}]]);
+  } finally {
+    $('busy').hidden = true;
+  }
+}
+
+async function watchFile() {
+  try {
+    const res = await api('GET', '/api/stamp');
+    const { stamp } = await res.json();
+    if (stamp && stamp !== S.stamp && stamp !== S.ignoredStamp) {
+      if (!isDirty()) {
+        await reloadFromDisk();
+      } else {
+        S.ignoredStamp = stamp;
+        showBanner('The graph file changed on disk, and this window has unsaved edits.', [
+          ['Load the file', () => reloadFromDisk(), true],
+          ['Keep my edits', () => {}],
+        ]);
+      }
+    }
+  } catch {
+    // The server stopped; the next eval says so.
+  }
+  setTimeout(watchFile, 1500);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wiring up
+// ---------------------------------------------------------------------------------------------
+
+function isTyping(e) {
+  const t = e.target;
+  return t && (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !['checkbox', 'range'].includes(t.type)));
+}
+
+document.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(false); return; }
+  if (mod && e.key.toLowerCase() === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if (mod && e.key.toLowerCase() === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
+  if (mod || e.altKey || isTyping(e)) return;
+  if (e.key === 'f' || e.key === 'F') viewer.fit();
+  if (e.key === 'e' || e.key === 'E') { $('edges').checked = !$('edges').checked; viewer.redraw(); }
+});
+
+$('undo').addEventListener('click', undo);
+$('redo').addEventListener('click', redo);
+$('run').addEventListener('click', () => scheduleEval(true));
+$('auto').addEventListener('change', () => { if ($('auto').checked) scheduleEval(true); });
+$('save').addEventListener('click', () => save(false));
+$('export').addEventListener('change', (e) => {
+  const f = e.target.value;
+  e.target.value = '';
+  if (f) exportAs(f);
+});
+$('filter').addEventListener('input', renderNodes);
+$('expand-all').addEventListener('click', () => { S.collapsed.clear(); renderNodes(); });
+$('collapse-all').addEventListener('click', () => { S.doc.nodes.forEach((n) => S.collapsed.add(n.id)); renderNodes(); });
+$('edges').addEventListener('change', viewer.redraw);
+$('grid').addEventListener('change', viewer.redraw);
+for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => viewer.setView(b.dataset.view));
+window.addEventListener('beforeunload', (e) => {
+  if (isDirty()) { e.preventDefault(); e.returnValue = ''; }
+});
+
+(async () => {
+  try {
+    const st = await loadState();
+    // Nodes with nothing to edit (every input wired) start closed, to keep the panel short.
+    const parsed = (() => { try { return parseJsonTracked(st.text).value; } catch { return null; } })();
+    if (parsed && Array.isArray(parsed.nodes)) {
+      const wired = new Set((parsed.wires || []).map((w) => w.to));
+      for (const n of parsed.nodes) {
+        const meta = S.catalog.get(n.op);
+        if (!meta) continue;
+        const editable = meta.inputs.some((p) => !wired.has(`${n.id}.${p.name}`) && !['curve', 'mesh', 'brep'].includes(p.value_type));
+        if (!editable) S.collapsed.add(n.id);
+      }
+    }
+    if (loadText(st.text, st.stamp)) scheduleEval(true);
+  } catch (e) {
+    showBanner(`Could not load the graph: ${e.message}`, [['Retry', () => location.reload(), true]]);
+  }
+  renderStatus(null);
+  setTimeout(watchFile, 1500);
+})();

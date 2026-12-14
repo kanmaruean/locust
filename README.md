@@ -25,6 +25,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
 - **Multi-objective Optimization (Wallacei/Octopus-style)**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
+- **Interactive Preview & Editing (`locust preview`)**: opens the graph in your browser on a local-only page: an orbit/pan/zoom 3D view of the outputs, a node panel with sliders (optimizer gene ranges included), checkboxes, point and list editors and a JSON editor for every input, live re-evaluation as you edit, any node's geometry shown on demand, undo and redo, export to GLB/STEP/STL/OBJ, and Save to write the reviewed design back to the graph file. Nothing is written until you press Save.
 - **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), and `optimize_graph`.
 
 ## Installation
@@ -73,6 +74,9 @@ locust render examples/climate_courtyard_radiation.json --out out/courtyard.png 
 locust eval examples/climate_office_energy.json
 # With a real weather file (EPW) instead of the clear-sky year (the file replaces the wire into site.weather)
 locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw
+
+# Look over and edit a graph in your browser (live 3D view, sliders, Save writes the file back)
+locust preview examples/twisted_tower.json
 
 # Render a 2x2 quad-view or perspective hero PNG preview
 locust render examples/spline_vase.json --out out/spline_vase.png --view quad

@@ -1,5 +1,6 @@
 mod export_io;
 mod mcp;
+mod preview;
 mod text_inputs;
 
 use std::fs::{self, File};
@@ -132,6 +133,26 @@ enum Commands {
         /// Output structured JSON report.
         #[arg(long)]
         json: bool,
+    },
+    /// Open an interactive preview window in the browser to look over the model and edit the
+    /// graph's inputs (sliders, toggles, points, text) with live re-evaluation, then save the
+    /// graph or export its geometry.
+    ///
+    /// The window is served from this machine only (127.0.0.1); nothing is fetched from the
+    /// internet. Edits reach the graph file only when Save is pressed.
+    Preview {
+        /// Path to the graph JSON file to look over and edit.
+        graph: PathBuf,
+        /// Load a text file into a node input for every run, as NODE.PORT=FILE (repeatable), e.g.
+        /// an EPW weather file: --text weather.weather=site.epw. Saving keeps the file out of the graph.
+        #[arg(long = "text", value_name = "NODE.PORT=FILE")]
+        text: Vec<String>,
+        /// Port to listen on (default: 7878, or the next free one).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Print the address without opening a browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Start an MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
     Mcp,
@@ -651,6 +672,25 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::FAILURE
             }
+        }
+
+        Commands::Preview {
+            graph,
+            text,
+            port,
+            no_open,
+        } => {
+            let options = preview::PreviewOptions {
+                graph,
+                text,
+                port,
+                open_browser: !no_open,
+            };
+            if let Err(e) = preview::run(options, registry) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
 
         Commands::Mcp => {

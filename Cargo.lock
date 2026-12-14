@@ -50,6 +50,7 @@ dependencies = [
  "algo-graph",
  "base64 0.22.1",
  "clap",
+ "glam",
  "serde",
  "serde_json",
 ]

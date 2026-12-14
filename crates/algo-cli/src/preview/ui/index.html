@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Locust preview</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header id="bar">
+  <span class="brand">Locust</span>
+  <span id="file-name" class="file-name"></span>
+  <span id="dirty" class="dirty" hidden>Unsaved edits</span>
+  <span class="spacer"></span>
+  <button id="undo" type="button" title="Undo (Ctrl+Z)" disabled>Undo</button>
+  <button id="redo" type="button" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
+  <label class="check" title="Run the graph again after every edit"><input type="checkbox" id="auto" checked> Live update</label>
+  <button id="run" type="button" title="Run the graph now">Run</button>
+  <select id="export" title="Download the declared outputs' geometry">
+    <option value="">Export…</option>
+    <option value="glb">GLB (mesh with colours)</option>
+    <option value="step">STEP (CAD)</option>
+    <option value="stl">STL</option>
+    <option value="obj">OBJ</option>
+  </select>
+  <button id="save" type="button" class="primary" title="Write the edits to the graph file (Ctrl+S)">Save</button>
+</header>
+<div id="banner" class="banner" hidden></div>
+<main>
+  <aside id="nodes-panel" class="panel">
+    <div class="panel-head">
+      <input id="filter" type="search" placeholder="Filter nodes" autocomplete="off" spellcheck="false">
+      <button id="expand-all" type="button" title="Open every node">Open all</button>
+      <button id="collapse-all" type="button" title="Close every node">Close all</button>
+    </div>
+    <p id="graph-desc" class="graph-desc"></p>
+    <div id="nodes"></div>
+  </aside>
+  <section id="view">
+    <canvas id="gl"></canvas>
+    <div class="view-tools">
+      <button type="button" data-view="fit" title="Fit the model in view (F)">Fit</button>
+      <button type="button" data-view="persp" title="Perspective view">Persp</button>
+      <button type="button" data-view="top" title="Top view">Top</button>
+      <button type="button" data-view="front" title="Front view">Front</button>
+      <button type="button" data-view="right" title="Right view">Right</button>
+      <label class="check" title="Show triangle edges (E)"><input type="checkbox" id="edges"> Edges</label>
+      <label class="check" title="Show the ground grid"><input type="checkbox" id="grid" checked> Grid</label>
+    </div>
+    <div id="busy" class="busy" hidden>Running…</div>
+    <div id="view-msg" class="view-msg" hidden></div>
+    <div class="view-help">Drag to orbit · Right-drag or Shift-drag to pan · Wheel to zoom · Double-click to fit</div>
+  </section>
+  <aside id="info-panel" class="panel">
+    <h2>Layers</h2>
+    <div id="layers" class="layers"></div>
+    <h2>Outputs</h2>
+    <div id="outputs" class="outputs"></div>
+    <h2>Messages</h2>
+    <div id="messages" class="messages"></div>
+  </aside>
+</main>
+<footer id="status" class="status"></footer>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,282 @@
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use super::*;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "locust_preview_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const GRAPH: &str = r#"{
+  "version": "0.1",
+  "name": "box_and_ring",
+  "nodes": [
+    { "id": "size", "op": "math_add", "inputs": { "a": 2.0 } },
+    { "id": "c", "op": "point", "inputs": { "x": 0.0, "y": 0.0, "z": 0.0 } },
+    { "id": "ring", "op": "polygon", "inputs": { "radius": 3.0, "sides": 6 } },
+    { "id": "solid", "op": "extrude", "inputs": { "vector": [0.0, 0.0, 1.0] } }
+  ],
+  "wires": [
+    { "from": "c.point", "to": "ring.center" },
+    { "from": "ring.curve", "to": "solid.curve" }
+  ],
+  "outputs": ["solid.mesh"]
+}
+"#;
+
+fn state_with(text: &str, tag: &str) -> (TempDir, PreviewState) {
+    let dir = TempDir::new(tag);
+    let path = dir.0.join("graph.json");
+    fs::write(&path, text).unwrap();
+    let state = PreviewState {
+        graph_path: path,
+        texts: Vec::new(),
+        registry: algo_graph::default_registry(),
+        port: 7878,
+    };
+    (dir, state)
+}
+
+fn post(path: &str, body: JsonValue) -> Request {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    headers.insert("host".to_string(), "127.0.0.1:7878".to_string());
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    Request {
+        method: "POST".into(),
+        path: path.into(),
+        query: query
+            .split('&')
+            .filter(|s| !s.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                (k.to_string(), v.to_string())
+            })
+            .collect(),
+        headers,
+        body: serde_json::to_vec(&body).unwrap(),
+    }
+}
+
+fn get(path: &str) -> Request {
+    Request {
+        method: "GET".into(),
+        path: path.into(),
+        query: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    }
+}
+
+fn body_json(resp: &Response) -> JsonValue {
+    serde_json::from_slice(&resp.body).unwrap()
+}
+
+/// The example graph's ops must exist, or the tests below test nothing.
+fn graph_json() -> JsonValue {
+    serde_json::from_str(GRAPH).unwrap()
+}
+
+#[test]
+fn serves_page_and_state() {
+    let (_dir, state) = state_with(GRAPH, "state");
+    let page = handle(&state, get("/"));
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("/app.js"));
+    assert!(page.extra_headers.iter().any(|(k, _)| k == "Content-Security-Policy"));
+    assert_eq!(handle(&state, get("/app.js")).status, 200);
+    assert_eq!(handle(&state, get("/style.css")).status, 200);
+    assert_eq!(handle(&state, get("/nope")).status, 404);
+    assert_eq!(handle(&state, get("/api/eval")).status, 405);
+
+    let st = body_json(&handle(&state, get("/api/state")));
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["file_name"], "graph.json");
+    assert_eq!(st["text"], GRAPH, "the page gets the file as written, to keep its layout");
+    assert!(st["stamp"].is_string());
+    assert!(st["catalog"].as_array().unwrap().len() >= 90);
+}
+
+#[test]
+fn evaluates_with_layers_and_previewed_nodes() {
+    let (_dir, state) = state_with(GRAPH, "eval");
+    let resp = handle(&state, post("/api/eval", json!({ "graph": graph_json(), "preview": ["ring.curve", "c.point", "nope.x"] })));
+    let r = body_json(&resp);
+    assert_eq!(r["ok"], true, "{r}");
+    let layers = r["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 3);
+    assert_eq!(layers[0]["endpoint"], "solid.mesh");
+    assert_eq!(layers[0]["source"], "output");
+    assert!(layers[0]["mesh"]["indices"].as_array().unwrap().len() >= 36);
+    assert_eq!(layers[1]["endpoint"], "ring.curve");
+    assert_eq!(layers[1]["source"], "preview");
+    assert_eq!(layers[1]["lines"]["indices"].as_array().unwrap().len(), 12, "closed hexagon");
+    assert_eq!(layers[2]["points"], json!([0.0, 0.0, 0.0]));
+    // The report covers the declared outputs only; the shown nodes get their own.
+    assert_eq!(r["report"]["outputs"].as_array().unwrap().len(), 1);
+    assert_eq!(r["preview_report"].as_array().unwrap().len(), 2);
+    assert_eq!(r["notes"].as_array().unwrap().len(), 1, "unknown node noted");
+    assert!(r["triangles"].as_u64().unwrap() > 0);
+    // `size` feeds nothing the outputs need.
+    assert_eq!(r["report"]["skipped_nodes"], json!(["size"]));
+}
+
+#[test]
+fn evaluates_graph_without_declared_outputs() {
+    let mut g = graph_json();
+    g.as_object_mut().unwrap().remove("outputs");
+    let (_dir, state) = state_with(GRAPH, "nooutputs");
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": g, "preview": ["ring.curve"] }))));
+    assert_eq!(r["ok"], true, "{r}");
+    let endpoints: Vec<&str> = r["layers"].as_array().unwrap().iter().map(|l| l["endpoint"].as_str().unwrap()).collect();
+    assert!(endpoints.contains(&"solid.mesh"));
+    assert!(endpoints.contains(&"size.result"));
+    assert_eq!(endpoints.last(), Some(&"ring.curve"));
+}
+
+#[test]
+fn reports_problems() {
+    let (_dir, state) = state_with(GRAPH, "problems");
+    let mut g = graph_json();
+    g["wires"].as_array_mut().unwrap().pop();
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": g }))));
+    assert_eq!(r["ok"], false);
+    let issues = r["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|i| i["node_id"] == "solid"), "{r}");
+
+    let mut g = graph_json();
+    g["nodes"][2]["inputs"]["sides"] = json!(1);
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": g }))));
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["node_id"], "ring", "{r}");
+
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": { "nodes": "x" } }))));
+    assert_eq!(r["ok"], false);
+    assert_eq!(handle(&state, post("/api/eval", json!("x"))).status, 400);
+}
+
+#[test]
+fn posts_need_json_from_this_page() {
+    let (_dir, state) = state_with(GRAPH, "post");
+    let mut req = post("/api/eval", json!({ "graph": graph_json() }));
+    req.headers.insert("content-type".into(), "text/plain".into());
+    assert_eq!(handle(&state, req).status, 415);
+    let mut req = post("/api/eval", json!({ "graph": graph_json() }));
+    req.headers.insert("origin".into(), "https://evil.example".into());
+    assert_eq!(handle(&state, req).status, 403);
+    let mut req = post("/api/eval", json!({ "graph": graph_json() }));
+    req.headers.insert("origin".into(), "http://localhost:7878".into());
+    assert_eq!(handle(&state, req).status, 200);
+}
+
+#[test]
+fn saves_text_as_given_and_guards_against_changes_on_disk() {
+    let (_dir, state) = state_with(GRAPH, "save");
+    let stamp = file_stamp(&state.graph_path).unwrap();
+    let edited = GRAPH.replace("\"radius\": 3.0", "\"radius\": 4.5");
+    let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": stamp })));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(fs::read_to_string(&state.graph_path).unwrap(), edited);
+    let new_stamp = body_json(&r)["stamp"].as_str().unwrap().to_string();
+
+    // A save based on the old stamp is refused, unless forced.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&state.graph_path, GRAPH.replace("6 }", "7 }")).unwrap();
+    let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": new_stamp })));
+    assert_eq!(r.status, 409);
+    let r = handle(&state, post("/api/save", json!({ "text": edited, "base_stamp": new_stamp, "force": true })));
+    assert_eq!(r.status, 200);
+    assert_eq!(fs::read_to_string(&state.graph_path).unwrap(), edited);
+
+    // Text that is not a graph is never written.
+    let stamp = body_json(&r)["stamp"].as_str().unwrap().to_string();
+    let r = handle(&state, post("/api/save", json!({ "text": "{ \"nodes\": 3 }", "base_stamp": stamp })));
+    assert_eq!(r.status, 422);
+    assert_eq!(fs::read_to_string(&state.graph_path).unwrap(), edited);
+    // No temporary files left behind.
+    let leftovers = fs::read_dir(state.graph_path.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1);
+}
+
+#[test]
+fn exports_geometry() {
+    let (_dir, state) = state_with(GRAPH, "export");
+    let r = handle(&state, post("/api/export?format=glb", json!({ "graph": graph_json() })));
+    assert_eq!(r.status, 200);
+    assert_eq!(&r.body[..4], b"glTF");
+    assert!(r.extra_headers.iter().any(|(k, v)| k == "Content-Disposition" && v.contains("graph.glb")));
+    let r = handle(&state, post("/api/export?format=step", json!({ "graph": graph_json() })));
+    assert_eq!(r.status, 200);
+    assert!(String::from_utf8_lossy(&r.body).starts_with("ISO-10303-21"));
+    assert!(r.extra_headers.iter().any(|(k, v)| k == "X-Locust-Step-Mode" && v == "faceted_brep"));
+    assert_eq!(handle(&state, post("/api/export?format=dwg", json!({ "graph": graph_json() }))).status, 400);
+    let mut g = graph_json();
+    g["outputs"] = json!(["size.result"]);
+    assert_eq!(handle(&state, post("/api/export?format=stl", json!({ "graph": g }))).status, 422);
+}
+
+#[test]
+fn text_files_are_injected_but_never_saved() {
+    let graph = r#"{
+  "nodes": [
+    { "id": "s", "op": "script", "inputs": { "code": "a = 0;" } }
+  ],
+  "outputs": ["s.a"]
+}
+"#;
+    let (_dir, mut state) = state_with(graph, "text");
+    state.texts = vec![("s.code".into(), "a = 6 * 7;".into())];
+    let g: JsonValue = serde_json::from_str(graph).unwrap();
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": g }))));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["report"]["outputs"][0]["values"], json!([42]));
+    let st = body_json(&handle(&state, get("/api/state")));
+    assert_eq!(st["text_inputs"], json!([{ "endpoint": "s.code", "bytes": 10 }]));
+}
+
+#[test]
+fn serves_over_tcp_and_refuses_foreign_hosts() {
+    let (_dir, mut state) = state_with(GRAPH, "tcp");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    state.port = listener.local_addr().unwrap().port();
+    let port = state.port;
+    std::thread::spawn(move || serve(listener, Arc::new(state)));
+
+    let exchange = |raw: String| {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let ok = exchange(format!("GET /api/stamp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+    assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+    assert!(ok.contains("\"stamp\""));
+    let body = serde_json::to_string(&json!({ "graph": graph_json() })).unwrap();
+    let ok = exchange(format!(
+        "POST /api/eval HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+    assert!(ok.contains("\"ok\":true"));
+    let refused = exchange(format!("GET /api/state HTTP/1.1\r\nHost: attacker.example:{port}\r\n\r\n"));
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+}

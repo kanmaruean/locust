@@ -66,17 +66,32 @@ pub fn parse_spec(raw: &str) -> Result<(String, PathBuf), String> {
 /// Read each file and set it as the literal value of its `node.port` input, taking out any wire
 /// into that input for the run.
 pub fn inject(doc: &mut GraphDoc, specs: &[(String, PathBuf)]) -> Result<Injected, String> {
+    let loaded = load_texts(specs)?;
+    inject_loaded(doc, &loaded)
+}
+
+/// Read every `NODE.PORT=FILE` file once, for graphs that are evaluated many times (the preview
+/// window). Returns `(endpoint, text)` pairs for [`inject_loaded`].
+pub fn load_texts(specs: &[(String, PathBuf)]) -> Result<Vec<(String, String)>, String> {
+    specs
+        .iter()
+        .map(|(endpoint, path)| Ok((endpoint.clone(), read_text(path)?)))
+        .collect()
+}
+
+/// Set already-read texts as the literal values of their `node.port` inputs, taking out any wire
+/// into those inputs for the run.
+pub fn inject_loaded(doc: &mut GraphDoc, texts: &[(String, String)]) -> Result<Injected, String> {
     let mut injected = Injected::default();
-    for (endpoint, path) in specs {
+    for (endpoint, text) in texts {
         let ep = Endpoint::parse(endpoint)
             .ok_or_else(|| format!("'{endpoint}' is not a NODE.PORT endpoint"))?;
-        let text = read_text(path)?;
         let node = doc
             .nodes
             .iter_mut()
             .find(|n| n.id == ep.node_id)
             .ok_or_else(|| format!("no node '{}' for text input '{endpoint}'", ep.node_id))?;
-        let original = node.inputs.insert(ep.port.clone(), JsonValue::String(text));
+        let original = node.inputs.insert(ep.port.clone(), JsonValue::String(text.clone()));
         while let Some(i) = doc.wires.iter().position(|w| {
             Endpoint::parse(&w.to).is_some_and(|to| to.node_id == ep.node_id && to.port == ep.port)
         }) {
