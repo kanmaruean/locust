@@ -1256,7 +1256,7 @@ mod tests {
                 ],
                 "wires": [{ "from": "bars.curve", "to": "fe.elements" }],
                 "outputs": ["fe.axial_force_kn", "fe.stress_mpa", "fe.max_displacement_mm",
-                            "fe.reactions_kn", "fe.utilization", "fe.mesh"]
+                            "fe.reactions_kn", "fe.utilization", "fe.mass_kg", "fe.mesh"]
             }"#,
         )
         .unwrap();
@@ -1278,6 +1278,8 @@ mod tests {
             assert!(close(r.as_vector().unwrap().z, 5.0));
         }
         assert!(close(get("fe.utilization")[0].as_number().unwrap(), -n * 10.0 / 235.0));
+        // Two bars of sqrt(2) m, 100 mm², steel 7850 kg/m³.
+        assert!(close(get("fe.mass_kg")[0].as_number().unwrap(), 2.0 * 2f64.sqrt() * 1e-4 * 7850.0));
 
         let report = out.inspection_report(&doc);
         let forces = report.outputs.iter().find(|o| o.endpoint == "fe.axial_force_kn").unwrap();
