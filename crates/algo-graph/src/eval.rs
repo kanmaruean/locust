@@ -1427,20 +1427,44 @@ mod tests {
         assert!(err.contains("node 'fe'") && err.contains("NaN or infinite"), "{err}");
     }
 
+    /// An operation that panics, standing in for a bug in a geometry kernel. (The CAD kernel used
+    /// to panic on an extrusion by 1e300; B-Rep inputs that large are now refused up front.)
+    struct PanickingOp;
+
+    impl crate::registry::NodeOp for PanickingOp {
+        fn meta(&self) -> NodeMeta {
+            NodeMeta {
+                op: "test_panic".into(),
+                category: "test".into(),
+                description: "Panics.".into(),
+                inputs: Vec::new(),
+                outputs: vec![crate::registry::OutputPortSpec {
+                    name: "value".into(),
+                    value_type: algo_core::ValueType::Number,
+                    description: String::new(),
+                }],
+            }
+        }
+
+        fn eval(
+            &self,
+            _inputs: &BTreeMap<String, DataTree<Value>>,
+        ) -> std::result::Result<BTreeMap<String, DataTree<Value>>, algo_core::CoreError> {
+            panic!("a geometry kernel bug");
+        }
+    }
+
     #[test]
     fn a_panicking_operation_is_an_error_on_its_node() {
-        // The CAD kernel panics on this extrusion; the evaluator reports it instead of crashing
-        // the process (the MCP server or the preview window with it).
-        let err = run(r#"{
-            "nodes": [
-                { "id": "c", "op": "polygon" },
-                { "id": "b", "op": "brep_extrude", "inputs": { "vector": [0, 0, 1e300] } }
-            ],
-            "wires": [{ "from": "c.curve", "to": "b.curve" }],
-            "outputs": ["b.brep"]
-        }"#)
-        .unwrap_err()
-        .to_string();
+        // The evaluator reports a panic instead of crashing the process (the MCP server or the
+        // preview window with it).
+        let mut registry = default_registry();
+        registry.register(PanickingOp);
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "b", "op": "test_panic" }], "wires": [], "outputs": ["b.value"] }"#,
+        )
+        .unwrap();
+        let err = evaluate(&doc, &registry).unwrap_err().to_string();
         assert!(err.contains("node 'b'") && err.contains("failed unexpectedly"), "{err}");
     }
 
