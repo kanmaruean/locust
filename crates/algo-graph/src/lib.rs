@@ -1,5 +1,6 @@
 pub mod error;
 pub mod eval;
+pub mod loops;
 pub mod nodes;
 pub mod registry;
 pub mod schema;
