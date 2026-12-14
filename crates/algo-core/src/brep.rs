@@ -5,8 +5,8 @@ use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape};
 use truck_modeling::{
-    BSplineSurface, Face, InnerSpace, KnotVec, Matrix4, Point3, Rad, Shell, Solid, Surface,
-    Vector3, Wire, builder,
+    BSplineCurve, BSplineSurface, Curve, Face, InnerSpace, KnotVec, Leader, Line, Matrix4,
+    Point3, PolylineCurve, Rad, Shell, Solid, Surface, Vector3, Wire, builder,
 };
 use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModels};
 
@@ -801,6 +801,64 @@ fn polyline_to_wire(curve: &Polyline) -> Result<Wire> {
     Ok(Wire::from(edges))
 }
 
+/// Replace every intersection curve (left on edges by the booleans) with its own leader curve.
+///
+/// truck-stepio 0.3.0 writes an `INTERSECTION_CURVE`'s second surface at the entity ids of its
+/// first surface, so the file gets duplicate ids and a reference to an id it never defines.
+/// Readers then drop or misplace those edges (OpenCascade reports "Unresolved Reference").
+/// truck fixed this upstream (ricosjp/truck e704a992ae) but has not released it.
+///
+/// A STEP reader takes an intersection curve's geometry from its 3D curve, which is the leader,
+/// so writing the leader itself gives the same edge. A straight leader (the seam of two planes)
+/// is written as a `LINE`; any other polyline as the degree-1 B-spline through its points.
+fn intersection_leaders_as_curves(solid: &Solid) -> Solid {
+    solid.mapped(
+        |p| *p,
+        |c| match c {
+            Curve::IntersectionCurve(ic) => match ic.leader() {
+                Leader::BSpline(bsp) => Curve::BSplineCurve(bsp.clone()),
+                Leader::Polyline(poly) => match straight_ends(poly) {
+                    Some((a, b)) => Curve::Line(Line(a, b)),
+                    None => Curve::BSplineCurve(polyline_as_bspline(poly)),
+                },
+            },
+            other => other.clone(),
+        },
+        |s| s.clone(),
+    )
+}
+
+/// The two ends of `poly` if all of its points run in order along the straight segment between them.
+fn straight_ends(poly: &PolylineCurve<Point3>) -> Option<(Point3, Point3)> {
+    let (a, b) = (*poly.first()?, *poly.last()?);
+    let chord = b - a;
+    let len = chord.magnitude();
+    let tol = 1e-8 * (1.0 + len);
+    if len <= tol {
+        return None;
+    }
+    let dir = chord / len;
+    let mut along = 0.0;
+    for p in poly.iter() {
+        let d = *p - a;
+        let t = d.dot(dir);
+        if t < along - tol || (d - dir * t).magnitude() > tol {
+            return None;
+        }
+        along = t;
+    }
+    Some((a, b))
+}
+
+/// The degree-1 B-spline that traces `poly` on the same parameters (`0..n-1`).
+fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
+    let pts: Vec<Point3> = poly.iter().copied().collect();
+    let mut knots = vec![0.0];
+    knots.extend((0..pts.len()).map(|i| i as f64));
+    knots.push(pts.len() as f64 - 1.0);
+    BSplineCurve::new(KnotVec::from(knots), pts)
+}
+
 /// Export one or more exact NURBS `Brep` solids to an ISO 10303-21 STEP file (`.step` / `.stp`).
 pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
     if breps.is_empty() {
@@ -809,7 +867,10 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
         ));
     }
 
-    let compressed: Vec<_> = breps.iter().map(|b| b.solid.compress()).collect();
+    let compressed: Vec<_> = breps
+        .iter()
+        .map(|b| intersection_leaders_as_curves(&b.solid).compress())
+        .collect();
     let header = StepHeaderDescriptor {
         file_name: "locust_model.step".to_string(),
         organization_system: "locust".to_string(),
@@ -1017,5 +1078,81 @@ mod tests {
         write_step(&[&drilled], &mut step).unwrap();
         let text = String::from_utf8(step).unwrap();
         assert!(text.contains("MANIFOLD_SOLID_BREP"));
+        assert_step_ids_consistent(&text);
+    }
+
+    /// Every `#n = ...` is defined once and every `#n` a record uses is defined.
+    fn assert_step_ids_consistent(text: &str) {
+        let data = text.split("DATA;").nth(1).unwrap();
+        let mut defined = std::collections::BTreeSet::new();
+        let mut used = std::collections::BTreeSet::new();
+        for record in data.split(';') {
+            let record = record.trim();
+            let Some((head, body)) = record.split_once('=') else {
+                continue;
+            };
+            if let Some(id) = head.trim().strip_prefix('#') {
+                assert!(defined.insert(id.trim().parse::<usize>().unwrap()), "duplicate STEP id #{id}");
+            }
+            for part in body.split('#').skip(1) {
+                let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(id) = digits.parse::<usize>() {
+                    used.insert(id);
+                }
+            }
+        }
+        let dangling: Vec<_> = used.difference(&defined).collect();
+        assert!(dangling.is_empty(), "STEP references undefined ids {dangling:?}");
+    }
+
+    #[test]
+    fn boolean_seams_export_with_unique_step_ids() {
+        // Plane-plane seams: a slot cut through a block leaves intersection-curve edges.
+        let block = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(6.0, 4.0, 2.0)).unwrap();
+        let slot = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 1.0, 4.0)).unwrap();
+        let slotted = block.difference(&slot, 0.01).unwrap();
+        let has_seams = slotted
+            .solid()
+            .edge_iter()
+            .any(|e| matches!(e.curve(), Curve::IntersectionCurve(_)));
+        assert!(has_seams, "the boolean should leave intersection curves for this test to mean anything");
+
+        let mut step = Vec::new();
+        write_step(&[&slotted], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(!text.contains("INTERSECTION_CURVE"));
+        // Every seam of two planes is straight, so it is written as a LINE, not a B-spline.
+        assert!(!text.contains("B_SPLINE_CURVE"));
+        assert_step_ids_consistent(&text);
+    }
+
+    #[test]
+    fn only_straight_polylines_count_as_lines() {
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let straight = PolylineCurve(vec![p(0.0, 0.0, 0.0), p(0.5, 1.0, 0.0), p(1.0, 2.0, 0.0), p(2.0, 4.0, 0.0)]);
+        assert_eq!(straight_ends(&straight), Some((p(0.0, 0.0, 0.0), p(2.0, 4.0, 0.0))));
+        let bent = PolylineCurve(vec![p(0.0, 0.0, 0.0), p(1.0, 0.1, 0.0), p(2.0, 0.0, 0.0)]);
+        assert_eq!(straight_ends(&bent), None);
+        let doubling_back = PolylineCurve(vec![p(0.0, 0.0, 0.0), p(3.0, 0.0, 0.0), p(2.0, 0.0, 0.0)]);
+        assert_eq!(straight_ends(&doubling_back), None);
+        let closed = PolylineCurve(vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.0, 0.0, 0.0)]);
+        assert_eq!(straight_ends(&closed), None);
+    }
+
+    #[test]
+    fn polyline_leader_becomes_the_same_degree_one_bspline() {
+        use truck_modeling::{BoundedCurve, ParametricCurve};
+        let poly = PolylineCurve(vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(3.0, 2.0, 1.0),
+        ]);
+        let bsp = polyline_as_bspline(&poly);
+        assert_eq!(bsp.range_tuple(), poly.range_tuple());
+        for k in 0..=30 {
+            let t = 3.0 * k as f64 / 30.0;
+            assert!((bsp.subs(t) - poly.subs(t)).magnitude() < 1e-12, "t = {t}");
+        }
     }
 }
