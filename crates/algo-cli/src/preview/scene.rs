@@ -8,6 +8,8 @@ use serde::Serialize;
 pub const MAX_PREVIEW_TRIANGLES: usize = 4_000_000;
 /// Most curve segments and points sent to the viewer over all layers.
 pub const MAX_PREVIEW_SEGMENTS: usize = 4_000_000;
+/// Most vertices (mesh vertices, curve vertices and points) sent to the viewer over all layers.
+pub const MAX_PREVIEW_VERTICES: usize = 2_000_000;
 
 /// Grey for faces without a colour, in a layer where other faces have one.
 const UNCOLORED_FACE: [u8; 3] = [205, 205, 200];
@@ -56,6 +58,13 @@ pub struct LineData {
 pub struct Budget {
     pub triangles: usize,
     pub segments: usize,
+    pub vertices: usize,
+}
+
+impl Budget {
+    fn vertices_fit(&self, n: usize) -> bool {
+        self.vertices + n <= MAX_PREVIEW_VERTICES
+    }
 }
 
 impl Layer {
@@ -93,6 +102,11 @@ pub fn build_layer(endpoint: &str, source: &'static str, tree: &DataTree<Value>,
     for value in tree.iter_items() {
         match value {
             Value::Mesh(_) | Value::Brep(_) => {
+                // Once the budget is spent, skip a solid before tessellating it.
+                if budget.triangles >= MAX_PREVIEW_TRIANGLES || !budget.vertices_fit(1) {
+                    cut_mesh = true;
+                    continue;
+                }
                 let tessellated;
                 let m = match value {
                     Value::Mesh(m) => m,
@@ -108,11 +122,14 @@ pub fn build_layer(endpoint: &str, source: &'static str, tree: &DataTree<Value>,
                     },
                     _ => unreachable!(),
                 };
-                if budget.triangles + m.faces().len() > MAX_PREVIEW_TRIANGLES {
+                if budget.triangles + m.faces().len() > MAX_PREVIEW_TRIANGLES
+                    || !budget.vertices_fit(m.vertices().len())
+                {
                     cut_mesh = true;
                     continue;
                 }
                 budget.triangles += m.faces().len();
+                budget.vertices += m.vertices().len();
                 let base = (mesh.positions.len() / 3) as u32;
                 for v in m.vertices() {
                     mesh.positions.extend([v.x as f32, v.y as f32, v.z as f32]);
@@ -129,11 +146,12 @@ pub fn build_layer(endpoint: &str, source: &'static str, tree: &DataTree<Value>,
             Value::Curve(c) => {
                 let pts = c.points();
                 let seg_count = if c.is_closed() { pts.len() } else { pts.len() - 1 };
-                if budget.segments + seg_count > MAX_PREVIEW_SEGMENTS {
+                if budget.segments + seg_count > MAX_PREVIEW_SEGMENTS || !budget.vertices_fit(pts.len()) {
                     cut_lines = true;
                     continue;
                 }
                 budget.segments += seg_count;
+                budget.vertices += pts.len();
                 let base = (lines.positions.len() / 3) as u32;
                 for p in pts {
                     lines.positions.extend([p.x as f32, p.y as f32, p.z as f32]);
@@ -145,11 +163,12 @@ pub fn build_layer(endpoint: &str, source: &'static str, tree: &DataTree<Value>,
                 }
             }
             Value::Point(p) => {
-                if budget.segments >= MAX_PREVIEW_SEGMENTS {
+                if budget.segments >= MAX_PREVIEW_SEGMENTS || !budget.vertices_fit(1) {
                     cut_lines = true;
                     continue;
                 }
                 budget.segments += 1;
+                budget.vertices += 1;
                 layer.points.extend([p.x as f32, p.y as f32, p.z as f32]);
                 grow(&mut layer.bbox, [p.x, p.y, p.z]);
             }
@@ -168,12 +187,12 @@ pub fn build_layer(endpoint: &str, source: &'static str, tree: &DataTree<Value>,
     }
     if cut_mesh {
         layer.notes.push(format!(
-            "some meshes were left out: the preview shows at most {MAX_PREVIEW_TRIANGLES} triangles in all"
+            "some meshes were left out: the preview shows at most {MAX_PREVIEW_TRIANGLES} triangles and {MAX_PREVIEW_VERTICES} vertices in all"
         ));
     }
     if cut_lines {
         layer.notes.push(format!(
-            "some curves or points were left out: the preview shows at most {MAX_PREVIEW_SEGMENTS} segments and points in all"
+            "some curves or points were left out: the preview shows at most {MAX_PREVIEW_SEGMENTS} segments and points and {MAX_PREVIEW_VERTICES} vertices in all"
         ));
     }
     layer
@@ -214,6 +233,7 @@ mod tests {
         assert_eq!(lo, [-1.0, -1.0, -1.0]);
         assert_eq!(hi, [1.0, 1.0, 5.0]);
         assert_eq!(budget.triangles, faces * 2);
+        assert_eq!(budget.vertices, mesh.vertices().len() * 2 + 3 + 1);
 
         mesh = Mesh::empty();
         let empty = build_layer("b.x", "preview", &DataTree::singleton(Value::Mesh(mesh)), &mut budget);
@@ -227,10 +247,29 @@ mod tests {
         let mesh = Mesh::box_centered(DVec3::ZERO, DVec3::ONE).unwrap();
         let mut budget = Budget {
             triangles: MAX_PREVIEW_TRIANGLES - 1,
-            segments: 0,
+            ..Budget::default()
         };
-        let layer = build_layer("a.mesh", "output", &DataTree::singleton(Value::Mesh(mesh)), &mut budget);
+        let layer = build_layer("a.mesh", "output", &DataTree::singleton(Value::Mesh(mesh.clone())), &mut budget);
         assert!(layer.mesh.is_none());
         assert_eq!(layer.notes.len(), 1);
+
+        // Vertices count too: a dense curve or a point cloud is cut once they run out.
+        let mut budget = Budget {
+            vertices: MAX_PREVIEW_VERTICES - 2,
+            ..Budget::default()
+        };
+        let tree = DataTree::from_list(vec![
+            Value::Curve(Polyline::new(vec![DVec3::ZERO, DVec3::X, DVec3::Y], false).unwrap()),
+            Value::Point(DVec3::Z),
+            Value::Point(DVec3::Z),
+            Value::Point(DVec3::Z),
+            Value::Mesh(mesh),
+        ]);
+        let layer = build_layer("b.x", "output", &tree, &mut budget);
+        assert!(layer.lines.is_none());
+        assert_eq!(layer.points.len(), 6, "two of the three points fit");
+        assert!(layer.mesh.is_none());
+        assert_eq!(budget.vertices, MAX_PREVIEW_VERTICES);
+        assert_eq!(layer.notes.len(), 2);
     }
 }
