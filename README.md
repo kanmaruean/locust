@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 76-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 79-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -18,6 +18,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
 - **Structural Analysis (Karamba-style)**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
+- **Form-Finding (Kangaroo-style)**: `form_find` relaxes curves and meshes with springs, cables, bending, anchors and loads into funicular shells, hanging nets and bending-active forms; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
 - **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, and `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents).
 
@@ -39,7 +40,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 76 operators as JSON
+# Discover all 79 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -78,7 +79,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 76 built-in operators, and deterministic topological evaluator.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 79 built-in operators, and deterministic topological evaluator.
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -87,6 +88,8 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
   - `space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone shading (→ `.glb` / `.png` / faceted `.step`)
   - `pipe_truss_tower.json` — Four-leg pipe truss from `line` struts, legs thicker than braces (per-curve `multipipe` radius)
   - `pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (axial forces, utilization-coloured mesh)
+  - `form_found_vault.json` — Corner-supported vault form-found from a flat grid mesh (`form_find`)
+  - `form_found_shell.json` — Edge-supported shell form-found, then checked with `truss_analysis`
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower
   - `attractor_grid.json` — Point-attractor DataTree facade
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore

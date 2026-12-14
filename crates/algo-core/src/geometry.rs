@@ -547,6 +547,94 @@ impl Mesh {
         Self::new(vertices, faces)
     }
 
+    /// Flat rectangular grid mesh in the XY plane centered at `center`: `u_count` x `v_count`
+    /// quads, each split into two triangles with the diagonal alternating in a checkerboard so
+    /// the grid has no preferred direction. Faces point +Z.
+    pub fn plane(center: DVec3, width: f64, depth: f64, u_count: usize, v_count: usize) -> Result<Self> {
+        check_finite(center, "plane center")?;
+        check_finite_f64(width, "plane width")?;
+        check_finite_f64(depth, "plane depth")?;
+        if width <= 0.0 || depth <= 0.0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "plane width and depth must be > 0, got width={width}, depth={depth}"
+            )));
+        }
+        if u_count == 0 || v_count == 0 {
+            return Err(CoreError::InvalidParameter(format!(
+                "plane needs at least 1 x 1 faces, got {u_count} x {v_count}"
+            )));
+        }
+        let cols = u_count + 1;
+        let vertex_count = cols
+            .checked_mul(v_count + 1)
+            .filter(|&c| c <= u32::MAX as usize)
+            .ok_or_else(|| CoreError::InvalidParameter("plane has too many vertices".into()))?;
+        let mut vertices = Vec::with_capacity(vertex_count);
+        for j in 0..=v_count {
+            for i in 0..=u_count {
+                vertices.push(
+                    center
+                        + DVec3::new(
+                            width * (i as f64 / u_count as f64 - 0.5),
+                            depth * (j as f64 / v_count as f64 - 0.5),
+                            0.0,
+                        ),
+                );
+            }
+        }
+        let mut faces = Vec::with_capacity(2 * u_count * v_count);
+        for j in 0..v_count {
+            for i in 0..u_count {
+                let a = (j * cols + i) as u32;
+                let b = a + 1;
+                let c = a + cols as u32 + 1;
+                let d = a + cols as u32;
+                if (i + j) % 2 == 0 {
+                    faces.push([a, b, c]);
+                    faces.push([a, c, d]);
+                } else {
+                    faces.push([a, b, d]);
+                    faces.push([b, c, d]);
+                }
+            }
+        }
+        Self::new(vertices, faces)
+    }
+
+    /// Indices of vertices on an open boundary (an edge used by exactly one face), ascending.
+    pub fn boundary_vertex_indices(&self) -> Vec<usize> {
+        let mut edge_use: std::collections::BTreeMap<(u32, u32), usize> = std::collections::BTreeMap::new();
+        for f in &self.faces {
+            for k in 0..3 {
+                let (a, b) = (f[k], f[(k + 1) % 3]);
+                *edge_use.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let mut on_boundary = vec![false; self.vertices.len()];
+        for ((a, b), n) in edge_use {
+            if n == 1 {
+                on_boundary[a as usize] = true;
+                on_boundary[b as usize] = true;
+            }
+        }
+        (0..self.vertices.len()).filter(|&i| on_boundary[i]).collect()
+    }
+
+    /// Return a copy with the same faces (and colours) on new vertex positions.
+    pub fn with_vertices(&self, vertices: Vec<DVec3>) -> Result<Self> {
+        if vertices.len() != self.vertices.len() {
+            return Err(CoreError::InvalidParameter(format!(
+                "mesh has {} vertices, got {} new positions",
+                self.vertices.len(),
+                vertices.len()
+            )));
+        }
+        for &v in &vertices {
+            check_finite(v, "mesh vertex")?;
+        }
+        Ok(Self { vertices, faces: self.faces.clone(), face_colors: self.face_colors.clone() })
+    }
+
     /// Watertight cylinder along the Z axis, base at `base_center`.
     pub fn cylinder(base_center: DVec3, radius: f64, height: f64, segments: usize) -> Result<Self> {
         check_finite(base_center, "cylinder base")?;
@@ -1254,5 +1342,30 @@ mod tests {
         assert!((d - 1.0).abs() < 1e-12);
 
         assert!(l.closest_point(DVec3::new(f64::NAN, 0.0, 0.0)).is_err());
+    }
+
+    #[test]
+    fn plane_grid_has_alternating_diagonals_and_a_boundary() {
+        let m = Mesh::plane(DVec3::new(1.0, 2.0, 3.0), 4.0, 2.0, 4, 2).unwrap();
+        assert_eq!(m.vertices().len(), 15);
+        assert_eq!(m.faces().len(), 16);
+        let stats = m.stats();
+        assert!((stats.surface_area - 8.0).abs() < 1e-12);
+        assert_eq!(stats.degenerate_faces, 0);
+        assert_eq!(stats.non_manifold_edges, 0);
+        assert_eq!(m.bbox().unwrap().size(), [4.0, 2.0, 0.0]);
+        // All 12 outer vertices are on the boundary; the 3 inner ones are not.
+        assert_eq!(m.boundary_vertex_indices().len(), 12);
+        assert!(!m.boundary_vertex_indices().contains(&6));
+        // Neighbouring quads use opposite diagonals.
+        assert_eq!(m.faces()[0], [0, 1, 6]);
+        assert_eq!(m.faces()[2], [1, 2, 6]);
+        for f in m.faces() {
+            let [a, b, c] = f.map(|i| m.vertices()[i as usize]);
+            assert!((b - a).cross(c - a).z > 0.0, "faces point +Z");
+        }
+        assert!(Mesh::plane(DVec3::ZERO, 1.0, 1.0, 0, 1).is_err());
+        assert!(Mesh::plane(DVec3::ZERO, -1.0, 1.0, 1, 1).is_err());
+        assert!(m.with_vertices(vec![DVec3::ZERO]).is_err());
     }
 }

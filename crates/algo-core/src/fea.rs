@@ -98,14 +98,14 @@ fn invalid(msg: impl Into<String>) -> CoreError {
 }
 
 /// Spatial hash that merges points closer than `tol` into one node.
-struct NodeIndex {
+pub(crate) struct NodeIndex {
     tol: f64,
     cells: HashMap<[i64; 3], Vec<usize>>,
-    nodes: Vec<DVec3>,
+    pub(crate) nodes: Vec<DVec3>,
 }
 
 impl NodeIndex {
-    fn new(tol: f64) -> Self {
+    pub(crate) fn new(tol: f64) -> Self {
         Self { tol, cells: HashMap::new(), nodes: Vec::new() }
     }
 
@@ -114,7 +114,7 @@ impl NodeIndex {
         [s.x.floor() as i64, s.y.floor() as i64, s.z.floor() as i64]
     }
 
-    fn find(&self, p: DVec3) -> Option<usize> {
+    pub(crate) fn find(&self, p: DVec3) -> Option<usize> {
         let c = self.cell(p);
         let mut best: Option<(usize, f64)> = None;
         for dx in -1..=1 {
@@ -134,7 +134,7 @@ impl NodeIndex {
         best.map(|(i, _)| i)
     }
 
-    fn insert(&mut self, p: DVec3) -> usize {
+    pub(crate) fn insert(&mut self, p: DVec3) -> usize {
         if let Some(i) = self.find(p) {
             return i;
         }

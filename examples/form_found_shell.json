@@ -1,0 +1,32 @@
+{
+  "version": "0.1",
+  "name": "form_found_shell",
+  "description": "Kangaroo-style form-finding of a compression shell, then a Karamba-style check. A flat 10 x 10 m grid (`mesh_plane`, 16 x 16 quads) is anchored along its whole boundary (`mesh_boundary_points`) and pushed up by a uniform load on every vertex in `form_find`: the funicular shape of a hanging net, flipped, so the shell carries an even load mainly in compression. `mesh_strength` sets the rise (60 gives about 2.7 m; higher is flatter). The relaxed edges then go straight into `truss_analysis` as steel tubes (CHS 60.3 x 4.0: A 707.5 mm², I 281700 mm⁴) with 1 kN down at every node plus self-weight, pinned along the boundary. Nearly every member is in compression and utilization stays low; flatten the shell (raise `mesh_strength`) and utilization rises.",
+  "nodes": [
+    { "id": "grid", "op": "mesh_plane", "inputs": { "width": 10, "depth": 10, "u_count": 16, "v_count": 16 } },
+    { "id": "edge", "op": "mesh_boundary_points", "inputs": {} },
+    { "id": "relax", "op": "form_find", "inputs": { "load": [0, 0, 1], "mesh_strength": 60 } },
+    { "id": "check", "op": "truss_analysis", "inputs": {
+        "loads_kn": [0, 0, -1],
+        "area_mm2": 707.5,
+        "inertia_mm4": 281700,
+        "self_weight": true,
+        "display_radius": 0.05 } }
+  ],
+  "wires": [
+    { "from": "grid.mesh", "to": "edge.meshes" },
+    { "from": "grid.mesh", "to": "relax.meshes" },
+    { "from": "edge.points", "to": "relax.anchors" },
+    { "from": "relax.edges", "to": "check.elements" },
+    { "from": "relax.points", "to": "check.load_points" },
+    { "from": "edge.points", "to": "check.supports" }
+  ],
+  "outputs": [
+    "relax.converged",
+    "relax.iterations",
+    "check.max_utilization",
+    "check.max_displacement_mm",
+    "check.axial_force_kn",
+    "check.mesh"
+  ]
+}

@@ -5,6 +5,7 @@ pub mod export;
 pub mod fea;
 pub mod geometry;
 pub mod multipipe;
+pub mod physics;
 pub mod render;
 pub mod tree;
 pub mod value;
@@ -20,6 +21,7 @@ pub use multipipe::{
     SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, multipipe_radii,
     space_truss_dish,
 };
+pub use physics::{EdgeGoals, FormCurve, FormFindInput, FormFindResult, FormMesh, Spring, form_find};
 pub use render::{CameraView, RenderOptions, render_mesh_png};
 pub use tree::{DataPath, DataTree, zip_longest};
 pub use value::{Value, ValueType};
