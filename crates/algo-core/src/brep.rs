@@ -298,8 +298,7 @@ impl Brep {
         if let Some(i) = holes.iter().position(|h| !h.is_closed()) {
             return Err(fail(format!("hole {i} must be a closed curve")));
         }
-        let raw = outline.points();
-        let size = raw.iter().map(|&p| (p - raw[0]).length()).fold(0.0, f64::max);
+        let size = extent(outline.points());
         let tol = 1e-9 * (1.0 + size);
         // A repeated corner would leave a zero-length edge, which the checks below would report
         // as the loop touching itself, so drop those corners first.
@@ -409,11 +408,27 @@ impl Brep {
                     "open profile brep_revolve requires a full 360-degree revolution".into(),
                 ));
             }
-            let wire = polyline_to_wire(curve)?;
-            let shell: Shell = builder::rsweep(&wire, to_pt3(origin), to_vec3(norm_axis), rad);
+            // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
+            // zero-length circle there, so the shell stays open; `builder::cone` drops it. Snap
+            // the ends onto the axis so that truck's own on-axis test sees them there.
+            let mut pts = curve.points().to_vec();
+            let tol = 1e-6 * (1.0 + extent(&pts));
+            let last = pts.len() - 1;
+            for (i, end) in [(0, "start"), (last, "end")] {
+                let on_axis = origin + norm_axis * (pts[i] - origin).dot(norm_axis);
+                let off = pts[i].distance(on_axis);
+                if off > tol {
+                    return Err(CoreError::InvalidParameter(format!(
+                        "open profile brep_revolve needs both ends on the axis; its {end} point is {off} away"
+                    )));
+                }
+                pts[i] = on_axis;
+            }
+            let wire = polyline_to_wire(&Polyline::new(pts, false)?)?;
+            let shell: Shell = builder::cone(&wire, to_vec3(norm_axis), rad);
             let solid = Solid::try_new(vec![shell]).map_err(|e| {
                 CoreError::InvalidParameter(format!(
-                    "open profile did not form a closed solid (ensure endpoints lie on axis): {e}"
+                    "open profile did not form a closed solid (only its ends may touch the axis): {e}"
                 ))
             })?;
             Ok(Self {
@@ -445,12 +460,36 @@ impl Brep {
             }
         }
 
+        // A point that repeats the one before it in every curve, such as each curve's first
+        // point drawn again at the end, would loft into a zero-area side face: leave it out. A
+        // point repeated in only some curves stays, so the curves still pair up point by point
+        // (its faces are triangles, as when a triangle is lofted into a square).
+        let tols: Vec<f64> = curves.iter().map(|c| 1e-9 * (1.0 + extent(c.points()))).collect();
+        let repeats = |a: usize, b: usize| {
+            curves.iter().zip(&tols).all(|(c, &tol)| c.points()[a].distance(c.points()[b]) <= tol)
+        };
+        let mut columns: Vec<usize> = Vec::with_capacity(n_pts);
+        for j in 0..n_pts {
+            if columns.last().is_none_or(|&k| !repeats(k, j)) {
+                columns.push(j);
+            }
+        }
+        while columns.len() > 1 && repeats(columns[columns.len() - 1], columns[0]) {
+            columns.pop();
+        }
+        if columns.len() < 3 {
+            return Err(CoreError::InvalidParameter(
+                "brep_loft curves need at least 3 distinct points".into(),
+            ));
+        }
+        let n_pts = columns.len();
+
         // Build shared vertices, horizontal section edges, and vertical seam edges so every
         // adjacent face in the shell shares exact topological Edge handles.
         let mut grid_verts: Vec<Vec<_>> = Vec::with_capacity(curves.len());
         let mut h_edges: Vec<Vec<_>> = Vec::with_capacity(curves.len());
         for c in curves {
-            let row_v: Vec<_> = c.points().iter().map(|&p| builder::vertex(to_pt3(p))).collect();
+            let row_v: Vec<_> = columns.iter().map(|&j| builder::vertex(to_pt3(c.points()[j]))).collect();
             let mut row_e = Vec::with_capacity(n_pts);
             for i in 0..n_pts {
                 row_e.push(builder::line(&row_v[i], &row_v[(i + 1) % n_pts]));
@@ -713,13 +752,21 @@ fn newell_normal(pts: &[DVec3]) -> Option<DVec3> {
     (len.is_finite() && len > 1e-12).then(|| n / len)
 }
 
-/// The closed loop through `curve`'s corners minus each corner within `tol` of the one before
-/// it, or `None` if fewer than three corners remain.
+/// `curve` minus each point within `tol` of the one before it (on a closed curve the last point
+/// comes before the first), or `None` if too few points remain to make a curve.
 fn without_repeated_corners(curve: &Polyline, tol: f64) -> Option<Polyline> {
-    let pts = curve.points();
+    let (pts, closed) = (curve.points(), curve.is_closed());
     let n = pts.len();
-    let kept: Vec<DVec3> = (0..n).filter(|&i| pts[i].distance(pts[(i + n - 1) % n]) > tol).map(|i| pts[i]).collect();
-    Polyline::new(kept, true).ok()
+    let kept: Vec<DVec3> = (0..n)
+        .filter(|&i| (i == 0 && !closed) || pts[i].distance(pts[(i + n - 1) % n]) > tol)
+        .map(|i| pts[i])
+        .collect();
+    Polyline::new(kept, closed).ok()
+}
+
+/// The largest distance from the first point to any other: the scale tolerances are set by.
+fn extent(pts: &[DVec3]) -> f64 {
+    pts.iter().map(|&p| (p - pts[0]).length()).fold(0.0, f64::max)
 }
 
 /// Signed area of a closed 2D polygon: positive when it winds counter-clockwise.
@@ -790,7 +837,14 @@ fn loop_crosses_itself(l: &[DVec2], tol: f64) -> bool {
     })
 }
 
+/// The wire of straight edges through `curve`'s points. A point that repeats the one before it,
+/// such as a closed curve's first point drawn again at the end, is skipped: its zero-length edge
+/// would sweep into a zero-area face.
 fn polyline_to_wire(curve: &Polyline) -> Result<Wire> {
+    let need = if curve.is_closed() { 3 } else { 2 };
+    let curve = without_repeated_corners(curve, 1e-9 * (1.0 + extent(curve.points()))).ok_or_else(|| {
+        CoreError::InvalidParameter(format!("curve needs at least {need} distinct points"))
+    })?;
     let pts = curve.points();
     let verts: Vec<_> = pts.iter().map(|&p| builder::vertex(to_pt3(p))).collect();
     let mut edges = Vec::with_capacity(pts.len());
@@ -1036,6 +1090,98 @@ mod tests {
         let mesh = plate.to_mesh(0.05).unwrap();
         assert!(mesh.stats().is_watertight);
         assert!((signed_volume(&mesh) - 96.0 * 4.0).abs() < 1e-9);
+    }
+
+    /// The curve through `pts`, given as `[x, z]`, in the y = 0 plane.
+    fn in_xz(pts: &[[f64; 2]], closed: bool) -> Polyline {
+        Polyline::new(pts.iter().map(|&[x, z]| DVec3::new(x, 0.0, z)).collect(), closed).unwrap()
+    }
+
+    #[test]
+    fn open_profile_with_ends_on_the_axis_revolves_into_a_closed_solid() {
+        // Three sides of a 2 x 2 square, both ends on the z axis: a cylinder of radius 2, height 2.
+        let turn = |pts: &[[f64; 2]]| Brep::revolve_curve(&in_xz(pts, false), DVec3::ZERO, DVec3::Z, 360.0);
+        let can = turn(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]).unwrap();
+        assert_eq!(can.stats().shell_count, 1);
+        let mesh = can.to_mesh(0.01).unwrap();
+        assert!(mesh.stats().is_watertight);
+        let exact = std::f64::consts::PI * 4.0 * 2.0;
+        assert!((signed_volume(&mesh) - exact).abs() < 0.01 * exact, "volume {}", signed_volume(&mesh));
+
+        // A cone with its tip on the axis, and ends a hair off the axis, close the same way.
+        assert!(turn(&[[0.0, 0.0], [3.0, 0.0], [0.0, 4.0]]).is_ok());
+        assert!(turn(&[[1e-9, 0.0], [2.0, 0.0], [2.0, 2.0], [-1e-9, 2.0]]).is_ok());
+
+        let err = turn(&[[0.5, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]).unwrap_err().to_string();
+        assert!(err.contains("its start point is 0.5 away"), "{err}");
+        let err = turn(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [1.0, 2.0]]).unwrap_err().to_string();
+        assert!(err.contains("its end point is 1 away"), "{err}");
+    }
+
+    #[test]
+    fn loft_leaves_out_points_that_every_curve_repeats() {
+        let loft = |curves: &[Polyline]| Brep::loft_curves(curves).unwrap();
+        let volume = |b: &Brep| signed_volume(&b.to_mesh(0.05).unwrap());
+        let closed_again = |c: &Polyline| {
+            let mut pts = c.points().to_vec();
+            pts.push(pts[0]);
+            Polyline::new(pts, true).unwrap()
+        };
+        // A 2 x 2 square up to a 4 x 4 square 3 above: a frustum of volume 3 (4 + 16 + 8) / 3 = 28.
+        let (low, high) = (square(0.0, 0.0, 1.0, 0.0), square(0.0, 0.0, 2.0, 3.0));
+        let plain = loft(&[low.clone(), high.clone()]);
+        let repeated = loft(&[closed_again(&low), closed_again(&high)]);
+        assert_eq!((plain.stats().face_count, repeated.stats().face_count), (2 + 4, 2 + 4));
+        assert!((volume(&repeated) - 28.0).abs() < 1e-9 && (volume(&plain) - 28.0).abs() < 1e-9);
+
+        // A point doubled in one curve only pairs a triangle's corners with a square's: it stays,
+        // and its side face is a triangle.
+        let triangle = Polyline::new(
+            vec![DVec3::new(-1.0, -1.0, 0.0), DVec3::new(1.0, -1.0, 0.0), DVec3::new(1.0, 1.0, 0.0), DVec3::new(1.0, 1.0, 0.0)],
+            true,
+        )
+        .unwrap();
+        assert_eq!(loft(&[triangle, high.clone()]).stats().face_count, 2 + 4);
+
+        // One curve's start repeated at its end no longer matches the other's count.
+        let err = Brep::loft_curves(&[closed_again(&low), high]).unwrap_err().to_string();
+        assert!(err.contains("matching vertex counts"), "{err}");
+    }
+
+    #[test]
+    fn repeated_points_add_no_degenerate_faces() {
+        // The same curve with a doubled corner and, when closed, its first point drawn again at
+        // the end. Each repeat used to become a zero-length edge and so a zero-area face.
+        let with_repeats = |c: &Polyline| {
+            let mut pts = c.points().to_vec();
+            pts.insert(1, pts[1]);
+            if c.is_closed() {
+                pts.push(pts[0]);
+            }
+            Polyline::new(pts, c.is_closed()).unwrap()
+        };
+        let same = |plain: Brep, repeated: Brep| {
+            assert_eq!(repeated.stats().face_count, plain.stats().face_count);
+            let volume = |b: &Brep| signed_volume(&b.to_mesh(0.05).unwrap());
+            assert!((volume(&repeated) - volume(&plain)).abs() < 1e-6);
+        };
+        let block = |c: &Polyline| Brep::extrude_curve(c, DVec3::new(0.0, 0.0, 3.0)).unwrap();
+        let turn = |c: &Polyline| Brep::revolve_curve(c, DVec3::ZERO, DVec3::Z, 360.0).unwrap();
+
+        let base = square(0.0, 0.0, 1.0, 0.0);
+        assert_eq!(block(&with_repeats(&base)).stats().face_count, 2 + 4);
+        same(block(&base), block(&with_repeats(&base)));
+        let ring = in_xz(&[[2.0, -1.0], [4.0, -1.0], [4.0, 1.0], [2.0, 1.0]], true);
+        same(turn(&ring), turn(&with_repeats(&ring)));
+        let can = in_xz(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]], false);
+        same(turn(&can), turn(&with_repeats(&can)));
+
+        // An open curve has no edge from its last point back to its first, so ends that meet
+        // both stay; only the doubled point goes.
+        let hook = in_xz(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]], false);
+        let kept = without_repeated_corners(&with_repeats(&hook), 1e-9).unwrap();
+        assert_eq!((kept.points(), kept.is_closed()), (hook.points(), false));
+        assert!(without_repeated_corners(&in_xz(&[[1.0, 1.0]; 3], true), 1e-9).is_none());
     }
 
     #[test]
