@@ -4,9 +4,9 @@
 //! (metres, newtons, pascals); callers convert from model units before building a [`TrussInput`].
 //!
 //! Pipeline: merge segment end points into nodes (within `tolerance`), split any member that
-//! passes through another node, map supports and point loads onto nodes, restrain degrees of
-//! freedom that no member stiffens (and that carry no load, e.g. the out-of-plane direction of
-//! a planar truss), assemble the stiffness matrix of the free degrees of freedom, solve
+//! passes through another node, map supports and point loads onto nodes, restrain directions
+//! that no member stiffens, in any orientation (and that carry no load, e.g. the out-of-plane
+//! direction of a planar truss), assemble the stiffness matrix of the free degrees of freedom, solve
 //! `K u = F` by Cholesky factorisation, then recover axial forces, stresses, utilisation and
 //! support reactions.
 
@@ -79,7 +79,7 @@ pub struct TrussResult {
     pub utilization: Vec<f64>,
     /// Reaction force at each input support, in newtons.
     pub reactions_n: Vec<DVec3>,
-    /// Degrees of freedom that no member stiffens and that were restrained automatically.
+    /// Node directions that no member stiffens and that were restrained automatically.
     pub auto_restrained_dofs: usize,
 }
 
@@ -319,19 +319,39 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
         }
     }
 
-    // 6. Restrain directions no member stiffens (unless loaded).
+    // 6. Restrain directions no member stiffens (unless loaded). One along an axis fixes that
+    // degree of freedom; an oblique one gets a spring along it.
     let max_diag = blocks.iter().flat_map(|b| [b[0][0], b[1][1], b[2][2]]).fold(0.0, f64::max);
     let mut auto_restrained = 0;
-    for i in 0..n_dof {
-        if !restrained[i] && blocks[i / 3][i % 3][i % 3] <= 1e-12 * max_diag {
-            if force[i] != 0.0 {
-                return Err(invalid(format!(
-                    "the load at node {} acts in {}, a direction no member can carry; add a member or a support",
-                    nodes[i / 3],
-                    axis_name(i % 3)
-                )));
+    let mut springs = Vec::new();
+    for node in 0..n_nodes {
+        let mut block = blocks[node];
+        for a in 0..3 {
+            if restrained[3 * node + a] {
+                block[a][a] += max_diag;
             }
-            restrained[i] = true;
+        }
+        let (vals, vecs) = symmetric_eigen3(block);
+        let load = DVec3::from_slice(&force[3 * node..3 * node + 3]);
+        for (val, vec) in vals.into_iter().zip(vecs) {
+            if val > 1e-12 * max_diag {
+                continue;
+            }
+            let dir = DVec3::from_array(vec).normalize();
+            // Relative: round-off in an oblique eigenvector would read as a load under an exact test.
+            if load.dot(dir).abs() > 1e-9 * load.length() {
+                return Err(planar_node_mechanism(nodes[node], dir));
+            }
+            if let Some(a) = (0..3).find(|&a| dir[a].abs() > 1.0 - 1e-12) {
+                restrained[3 * node + a] = true;
+            } else {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        blocks[node][i][j] += max_diag * dir[i] * dir[j];
+                    }
+                }
+                springs.push((node, dir));
+            }
             auto_restrained += 1;
         }
     }
@@ -365,6 +385,17 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
                 }
             }
         }
+        for &(node, dir) in &springs {
+            for i in 0..3 {
+                for j in 0..3 {
+                    if let (Some(r), Some(col)) = (slot[3 * node + i], slot[3 * node + j])
+                        && r >= col
+                    {
+                        l[r * nf + col] += max_diag * dir[i] * dir[j];
+                    }
+                }
+            }
+        }
         for j in 0..nf {
             let mut diag = l[j * nf + j];
             for p in 0..j {
@@ -374,17 +405,14 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
                 let g = free[j];
                 let node = g / 3;
                 let node_restrained = &restrained[3 * node..3 * node + 3];
-                return Err(invalid(match local_mechanism(blocks[node], node_restrained, max_diag) {
-                    Some(dir) => format!(
-                        "the truss is a mechanism: node {} can move along [{:.3}, {:.3}, {:.3}] because all its members lie in one plane or line; add a member out of that plane or a support",
-                        nodes[node], dir.x, dir.y, dir.z
-                    ),
-                    None => format!(
+                return Err(match local_mechanism(blocks[node], node_restrained, max_diag) {
+                    Some(dir) => planar_node_mechanism(nodes[node], dir),
+                    None => invalid(format!(
                         "the truss is a mechanism: it can move without stretching any member (first found at node {} in {}); add a brace or a support",
                         nodes[node],
                         axis_name(g % 3)
-                    ),
-                }));
+                    )),
+                });
             }
             let diag = diag.sqrt();
             l[j * nf + j] = diag;
@@ -470,6 +498,13 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
         reactions_n,
         auto_restrained_dofs: auto_restrained,
     })
+}
+
+fn planar_node_mechanism(node: DVec3, dir: DVec3) -> CoreError {
+    invalid(format!(
+        "the truss is a mechanism: node {node} can move along [{:.3}, {:.3}, {:.3}] because all its members lie in one plane or line; add a member out of that plane or a support",
+        dir.x, dir.y, dir.z
+    ))
 }
 
 /// If a node's own members (plus its supports) give it no stiffness in some direction, return
