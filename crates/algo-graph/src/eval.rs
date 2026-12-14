@@ -936,6 +936,85 @@ mod tests {
         assert!(evaluate(&ok, &reg).is_ok());
     }
 
+    #[test]
+    fn huge_counts_return_errors_instead_of_aborting() {
+        let reg = default_registry();
+        // Each of these used to request terabytes of memory and abort the process.
+        let too_big = [
+            r#"{ "nodes": [{ "id": "n", "op": "polygon", "inputs": { "sides": 1000000000000 } }] }"#,
+            r#"{ "nodes": [{ "id": "n", "op": "cylinder", "inputs": { "segments": 1000000000000 } }] }"#,
+            r#"{ "nodes": [{ "id": "n", "op": "sphere", "inputs": { "u_segments": 100000, "v_segments": 100000 } }] }"#,
+            r#"{ "nodes": [{ "id": "n", "op": "sphere", "inputs": { "u_segments": 1000000000000, "v_segments": 2 } }] }"#,
+            r#"{ "nodes": [{ "id": "n", "op": "space_truss_dish", "inputs": { "bays_x": 100000, "bays_y": 100000 } }] }"#,
+            r#"{ "nodes": [
+                { "id": "p", "op": "series", "inputs": { "count": 4 } },
+                { "id": "pts", "op": "point" },
+                { "id": "c", "op": "bezier_curve", "inputs": { "segments": 1000000000000 } }
+            ], "wires": [
+                { "from": "p.values", "to": "pts.x" },
+                { "from": "pts.point", "to": "c.points" }
+            ] }"#,
+            r#"{ "nodes": [
+                { "id": "p", "op": "series", "inputs": { "count": 4 } },
+                { "id": "pts", "op": "point" },
+                { "id": "c", "op": "bspline_curve", "inputs": { "segments": 1000000000000 } }
+            ], "wires": [
+                { "from": "p.values", "to": "pts.x" },
+                { "from": "pts.point", "to": "c.points" }
+            ] }"#,
+        ];
+        for json in too_big {
+            let doc: GraphDoc = serde_json::from_str(json).unwrap();
+            let err = evaluate(&doc, &reg).err().unwrap_or_else(|| panic!("expected error for {json}"));
+            assert!(err.to_string().contains("safety limit") || err.to_string().contains("overflowed"), "{err}");
+        }
+
+        let ok: GraphDoc = serde_json::from_str(
+            r#"{ "nodes": [{ "id": "n", "op": "sphere", "inputs": { "u_segments": 24, "v_segments": 16 } }] }"#,
+        )
+        .unwrap();
+        assert!(evaluate(&ok, &reg).is_ok());
+    }
+
+    #[test]
+    fn space_truss_dish_limit_counts_struts_not_bays() {
+        // 354 x 354 is only 125,316 bays, but they build 8 struts each.
+        let err = run(
+            r#"{ "nodes": [{ "id": "n", "op": "space_truss_dish", "inputs": { "bays_x": 354, "bays_y": 354 } }] }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("strut count (1002528) exceeds safety limit"), "{err}");
+    }
+
+    #[test]
+    fn merge_lists_keeps_other_list_when_one_side_has_no_branches() {
+        let reg = default_registry();
+        // `graft` of an empty series has no branches at all.
+        for (a_port, b_port) in [("m.a", "m.b"), ("m.b", "m.a")] {
+            let json = format!(
+                r#"{{
+                    "nodes": [
+                        {{ "id": "empty", "op": "series", "inputs": {{ "count": 0 }} }},
+                        {{ "id": "g", "op": "graft" }},
+                        {{ "id": "full", "op": "series", "inputs": {{ "start": 0.0, "step": 1.0, "count": 3 }} }},
+                        {{ "id": "m", "op": "merge_lists" }}
+                    ],
+                    "wires": [
+                        {{ "from": "empty.values", "to": "g.data" }},
+                        {{ "from": "g.data", "to": "{a_port}" }},
+                        {{ "from": "full.values", "to": "{b_port}" }}
+                    ],
+                    "outputs": ["m.list"]
+                }}"#
+            );
+            let doc: GraphDoc = serde_json::from_str(&json).unwrap();
+            let out = evaluate(&doc, &reg).unwrap();
+            assert_eq!(out.outputs.len(), 1);
+            assert_eq!(out.outputs[0].1.item_count(), 3, "empty side wired to {a_port}");
+        }
+    }
+
     fn run(json: &str) -> Result<EvalOutput> {
         let doc: GraphDoc = serde_json::from_str(json).unwrap();
         evaluate(&doc, &default_registry())

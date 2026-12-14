@@ -129,6 +129,20 @@ fn require_bounded_count(count: usize, label: &str) -> Result<usize, CoreError> 
     Ok(count)
 }
 
+/// A non-negative count that is also capped at `MAX_GENERATED_ITEMS`, so a huge input
+/// returns an error instead of aborting the process on allocation.
+fn require_count(val: i64, label: &str) -> Result<usize, CoreError> {
+    require_bounded_count(require_non_negative_usize(val, label)?, label)
+}
+
+/// Cap the product of two counts (e.g. a grid of `a * b` cells), rejecting overflow.
+fn require_bounded_product(a: usize, b: usize, label: &str) -> Result<usize, CoreError> {
+    let total = a
+        .checked_mul(b)
+        .ok_or_else(|| CoreError::InvalidParameter(format!("{label} overflowed ({a} x {b})")))?;
+    require_bounded_count(total, label)
+}
+
 fn require_input<'a>(
     inputs: &'a BTreeMap<String, DataTree<Value>>,
     name: &str,
@@ -321,6 +335,14 @@ impl NodeOp for MergeListsNode {
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         let a = require_input(inputs, "a")?;
         let b = require_input(inputs, "b")?;
+        // Branch matching yields nothing when either side has no branches at all
+        // (e.g. `graft` of an empty list), which would silently drop the other list.
+        if a.branch_count() == 0 || b.branch_count() == 0 {
+            let other = if a.branch_count() == 0 { b } else { a };
+            let mut out = BTreeMap::new();
+            out.insert("list".into(), other.clone());
+            return Ok(out);
+        }
         let mut out_tree = DataTree::new();
         for (path, slices) in DataTree::match_branches(&[a, b]) {
             let mut combined = Vec::with_capacity(slices[0].len() + slices[1].len());
@@ -1009,7 +1031,7 @@ impl NodeOp for PolygonNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["center", "radius", "sides"], "curve", |row| {
-            let sides = require_non_negative_usize(row[2].as_int()?, "polygon sides")?;
+            let sides = require_count(row[2].as_int()?, "polygon sides")?;
             Ok(Value::Curve(Polyline::polygon(
                 row[0].as_point()?,
                 row[1].as_number()?,
@@ -1117,7 +1139,7 @@ impl NodeOp for BezierCurveNode {
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_list_node(inputs, "points", &["segments", "closed"], "curve", |list, row| {
             let pts: Vec<DVec3> = list.iter().map(Value::as_point).collect::<Result<_, _>>()?;
-            let segments = require_non_negative_usize(row[0].as_int()?, "bezier segments")?;
+            let segments = require_count(row[0].as_int()?, "bezier segments")?;
             let closed = row[1].as_bool()?;
             Ok(vec![Value::Curve(Polyline::bezier(&pts, segments, closed)?)])
         })
@@ -1145,7 +1167,7 @@ impl NodeOp for BSplineCurveNode {
         eval_list_node(inputs, "points", &["degree", "segments", "closed"], "curve", |list, row| {
             let pts: Vec<DVec3> = list.iter().map(Value::as_point).collect::<Result<_, _>>()?;
             let degree = require_non_negative_usize(row[0].as_int()?, "bspline degree")?;
-            let segments = require_non_negative_usize(row[1].as_int()?, "bspline segments")?;
+            let segments = require_count(row[1].as_int()?, "bspline segments")?;
             let closed = row[2].as_bool()?;
             Ok(vec![Value::Curve(Polyline::bspline(&pts, degree, segments, closed)?)])
         })
@@ -1184,8 +1206,11 @@ impl NodeOp for SpaceTrussDishNode {
                 .next()
                 .ok_or_else(|| CoreError::InvalidParameter(format!("missing '{k}'")))
         };
-        let bays_x = require_non_negative_usize(first("bays_x")?.as_int()?, "bays_x")?;
-        let bays_y = require_non_negative_usize(first("bays_y")?.as_int()?, "bays_y")?;
+        let bays_x = require_count(first("bays_x")?.as_int()?, "bays_x")?;
+        let bays_y = require_count(first("bays_y")?.as_int()?, "bays_y")?;
+        let bays = require_bounded_product(bays_x, bays_y, "bays_x * bays_y")?;
+        // The frame has exactly 8 struts per bay (4 chords and 4 webs).
+        require_bounded_product(bays, 8, "space_truss_dish strut count")?;
         let top_x = first("top_size_x")?.as_number()?;
         let top_y = first("top_size_y")?.as_number()?;
         let bot_x = first("bottom_size_x")?.as_number()?;
@@ -1441,7 +1466,7 @@ impl NodeOp for CylinderNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["base", "radius", "height", "segments"], "mesh", |row| {
-            let segs = require_non_negative_usize(row[3].as_int()?, "cylinder segments")?;
+            let segs = require_count(row[3].as_int()?, "cylinder segments")?;
             Ok(Value::Mesh(Mesh::cylinder(
                 row[0].as_point()?,
                 row[1].as_number()?,
@@ -1471,8 +1496,9 @@ impl NodeOp for SphereNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["center", "radius", "u_segments", "v_segments"], "mesh", |row| {
-            let u = require_non_negative_usize(row[2].as_int()?, "sphere u_segments")?;
-            let v = require_non_negative_usize(row[3].as_int()?, "sphere v_segments")?;
+            let u = require_count(row[2].as_int()?, "sphere u_segments")?;
+            let v = require_count(row[3].as_int()?, "sphere v_segments")?;
+            require_bounded_product(u, v, "sphere u_segments * v_segments")?;
             Ok(Value::Mesh(Mesh::sphere(
                 row[0].as_point()?,
                 row[1].as_number()?,
