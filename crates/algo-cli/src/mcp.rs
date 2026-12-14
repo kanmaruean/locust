@@ -3,7 +3,9 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
 use algo_core::{CameraView, RenderOptions, render_mesh_png};
-use algo_graph::{GraphDoc, GraphError, NodeRegistry, default_registry, evaluate, validate};
+use algo_graph::{
+    GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, validate,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
@@ -202,6 +204,33 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["graph"]
             }
+        },
+        {
+            "name": "optimize_graph",
+            "description": "Galapagos-style optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph": {
+                        "description": "Declarative GraphDoc as a JSON object or JSON string; may carry the setup in an `optimize` block."
+                    },
+                    "spec": {
+                        "type": "object",
+                        "description": "Optimization setup {genes, objective, constraints, solver}; overrides the graph's `optimize` block."
+                    },
+                    "out_path": {
+                        "type": "string",
+                        "description": "Optional path to also write the best graph JSON."
+                    },
+                    "method": {
+                        "type": "string",
+                        "enum": ["evolutionary", "annealing"]
+                    },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "max_evaluations": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["graph"]
+            }
         }
     ])
 }
@@ -221,6 +250,7 @@ fn handle_tool_call(req_id: Value, params: &Value, registry: &NodeRegistry) -> V
         "validate_graph" => call_validate(&args, registry),
         "eval_graph" => call_eval(&args, registry),
         "render_graph" => call_render(&args, registry),
+        "optimize_graph" => call_optimize(&args, registry),
         other => {
             return json!({
                 "jsonrpc": "2.0",
@@ -439,6 +469,70 @@ fn call_render(args: &Value, registry: &NodeRegistry) -> Value {
     })
 }
 
+fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
+    let doc = match parse_graph_arg(args) {
+        Ok(d) => d,
+        Err(e) => return tool_error(e),
+    };
+    let mut spec = match args.get("spec") {
+        Some(raw) => match serde_json::from_value::<OptimizeSpec>(raw.clone()) {
+            Ok(s) => s,
+            Err(e) => return tool_error(json!({ "error": format!("failed to parse spec: {e}") })),
+        },
+        None => match &doc.optimize {
+            Some(s) => s.clone(),
+            None => {
+                return tool_error(json!({
+                    "error": "the graph has no `optimize` block; pass `spec` or add one (see docs/AI_GUIDE.md)"
+                }));
+            }
+        },
+    };
+    if let Some(m) = args.get("method") {
+        match serde_json::from_value(m.clone()) {
+            Ok(m) => spec.solver.method = m,
+            Err(_) => return tool_error(json!({ "error": "method must be 'evolutionary' or 'annealing'" })),
+        }
+    }
+    if let Some(seed) = args.get("seed").and_then(Value::as_u64) {
+        spec.solver.seed = seed;
+    }
+    if let Some(n) = args.get("max_evaluations").and_then(Value::as_u64) {
+        spec.solver.max_evaluations = Some(usize::try_from(n).unwrap_or(usize::MAX).max(1));
+    }
+
+    let outcome = match optimize(&doc, &spec, registry) {
+        Ok(o) => o,
+        Err(GraphError::Validation(report)) => {
+            return tool_error(json!({
+                "error": "validation_failed",
+                "issues": report.issues
+            }));
+        }
+        Err(other) => return tool_error(json!({ "error": other.to_string() })),
+    };
+    let mut best_graph = outcome.best_graph;
+    if best_graph.optimize.is_none() {
+        best_graph.optimize = Some(spec);
+    }
+
+    let mut written_to: Option<String> = None;
+    if let Some(out_str) = args.get("out_path").and_then(Value::as_str) {
+        let text = serde_json::to_string_pretty(&best_graph).expect("graph serialization");
+        if let Err(e) = fs::write(out_str, text + "\n") {
+            return tool_error(json!({ "error": format!("failed to write '{out_str}': {e}") }));
+        }
+        written_to = Some(out_str.to_string());
+    }
+
+    tool_text(json!({
+        "feasible": outcome.report.best.feasible,
+        "written_to": written_to,
+        "report": outcome.report,
+        "best_graph": best_graph
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,7 +559,7 @@ mod tests {
 
         let list =
             handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &reg).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
 
         let render_req = json!({
             "jsonrpc": "2.0",
@@ -497,5 +591,42 @@ mod tests {
             .decode(content[1]["data"].as_str().unwrap())
             .unwrap();
         assert_eq!(&decoded[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn mcp_optimize_tool_returns_best_graph() {
+        let reg = default_registry();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "optimize_graph",
+                "arguments": {
+                    "seed": 4,
+                    "graph": {
+                        "nodes": [
+                            { "id": "dx", "op": "math_sub", "inputs": { "a": 0.0, "b": 2.0 } },
+                            { "id": "sq", "op": "math_pow", "inputs": { "exponent": 2.0 } }
+                        ],
+                        "wires": [{ "from": "dx.result", "to": "sq.base" }],
+                        "outputs": ["sq.result"],
+                        "optimize": {
+                            "genes": [{ "input": "dx.a", "min": -5, "max": 5, "step": 0.5 }],
+                            "objective": { "output": "sq.result" },
+                            "solver": { "population": 8, "generations": 15 }
+                        }
+                    }
+                }
+            }
+        });
+        let res = handle_jsonrpc_line(&req.to_string(), &reg).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["feasible"], true);
+        assert_eq!(payload["report"]["best"]["objective"], 0.0);
+        assert_eq!(payload["best_graph"]["nodes"][0]["inputs"]["a"], 2.0);
+        assert!(payload["best_graph"]["optimize"].is_object());
     }
 }

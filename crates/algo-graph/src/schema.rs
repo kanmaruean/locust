@@ -18,6 +18,10 @@ pub struct GraphDoc {
     /// Output endpoints formatted as `"node_id.port_name"`.
     #[serde(default)]
     pub outputs: Vec<String>,
+    /// Optional optimization setup used by `locust optimize` (genes, objective, constraints,
+    /// solver). Ignored by plain evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimize: Option<crate::optimize::OptimizeSpec>,
 }
 
 fn default_version() -> String {
