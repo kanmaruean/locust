@@ -1,0 +1,29 @@
+{
+  "version": "0.1",
+  "name": "cad_perforated_plate",
+  "description": "Exact NURBS B-Rep round plate (Ø80 x 3) with a ring of 8 round windows and 4 bolt holes, made by brep_extrude_holes as one face with inner loops and one sweep, no booleans (→ .step).",
+  "nodes": [
+    { "id": "outline", "op": "polygon", "inputs": { "center": [0.0, 0.0, 0.0], "radius": 40.0, "sides": 96 } },
+    { "id": "window_angles", "op": "series", "inputs": { "start": 0.0, "step": 45.0, "count": 8 } },
+    { "id": "window_centers", "op": "point", "inputs": { "x": 25.0 } },
+    { "id": "ring", "op": "rotate_curve", "inputs": { "origin": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0] } },
+    { "id": "window", "op": "polygon", "inputs": { "radius": 7.0, "sides": 48 } },
+    { "id": "bolt_centers", "op": "grid_2d", "inputs": { "origin": [-8.0, -8.0, 0.0], "count_x": 2, "count_y": 2, "spacing_x": 16.0, "spacing_y": 16.0 } },
+    { "id": "bolt_list", "op": "flatten" },
+    { "id": "bolt", "op": "polygon", "inputs": { "radius": 1.7, "sides": 32 } },
+    { "id": "all_holes", "op": "merge_lists" },
+    { "id": "plate", "op": "brep_extrude_holes", "inputs": { "vector": [0.0, 0.0, 3.0] } }
+  ],
+  "wires": [
+    { "from": "bolt_centers.points", "to": "bolt_list.data" },
+    { "from": "bolt_list.data", "to": "bolt.center" },
+    { "from": "window_centers.point", "to": "window.center" },
+    { "from": "window.curve", "to": "ring.curve" },
+    { "from": "window_angles.values", "to": "ring.angle_deg" },
+    { "from": "ring.curve", "to": "all_holes.a" },
+    { "from": "bolt.curve", "to": "all_holes.b" },
+    { "from": "outline.curve", "to": "plate.curve" },
+    { "from": "all_holes.list", "to": "plate.holes" }
+  ],
+  "outputs": ["plate.brep"]
+}

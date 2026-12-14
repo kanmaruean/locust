@@ -837,6 +837,45 @@ mod tests {
     }
 
     #[test]
+    fn extrudes_an_outline_with_a_list_of_holes_into_one_plate() {
+        // grid_2d gives each point its own branch, so the windows are flattened into one list:
+        // every outline gets all the holes in its branch.
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "outline", "op": "rectangle", "inputs": { "width": 10.0, "depth": 10.0 } },
+                    { "id": "centers", "op": "grid_2d", "inputs": { "origin": [-2.5, 0.0, 0.0], "count_x": 2, "count_y": 1, "spacing_x": 5.0 } },
+                    { "id": "windows", "op": "rectangle", "inputs": { "width": 2.0, "depth": 2.0 } },
+                    { "id": "one_list", "op": "flatten" },
+                    { "id": "plate", "op": "brep_extrude_holes", "inputs": { "vector": [0.0, 0.0, 3.0] } }
+                ],
+                "wires": [
+                    { "from": "centers.points", "to": "windows.center" },
+                    { "from": "windows.curve", "to": "one_list.data" },
+                    { "from": "outline.curve", "to": "plate.curve" },
+                    { "from": "one_list.data", "to": "plate.holes" }
+                ],
+                "outputs": ["plate.brep"]
+            }"#,
+        )
+        .unwrap();
+
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let breps = out.collect_breps().unwrap();
+        assert_eq!(breps.len(), 1);
+        assert_eq!(breps[0].stats().face_count, 2 + 4 + 4 + 4);
+        let mesh = out.collect_merged_mesh().unwrap();
+        assert!(mesh.stats().is_watertight);
+        let v = mesh.vertices();
+        let volume: f64 = mesh
+            .faces()
+            .iter()
+            .map(|&[a, b, c]| v[a as usize].dot(v[b as usize].cross(v[c as usize])) / 6.0)
+            .sum();
+        assert!((volume - (100.0 - 8.0) * 3.0).abs() < 1e-9, "volume {volume}");
+    }
+
+    #[test]
     fn omitted_outputs_falls_back_to_sink_nodes_consistently() {
         let doc: GraphDoc = serde_json::from_str(
             r#"{

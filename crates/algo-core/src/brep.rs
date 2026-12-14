@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape};
 use truck_modeling::{
@@ -274,6 +274,95 @@ impl Brep {
         let face = builder::try_attach_plane(&[wire]).map_err(|e| {
             CoreError::InvalidParameter(format!("brep_extrude curve must be planar: {e}"))
         })?;
+        let solid = ensure_outward_solid(builder::tsweep(&face, to_vec3(vector)));
+        Ok(Self { solid })
+    }
+
+    /// Extrude a closed planar `outline` with closed `holes` along `vector` into one exact B-Rep
+    /// solid: a plate with windows or through-holes. The outline and holes become one planar face
+    /// with inner loops, swept once, so no boolean runs and every edge stays a straight line.
+    ///
+    /// Each hole must lie in the outline's plane, strictly inside it, and must not cross or touch
+    /// the outline, another hole, or itself, nor sit inside another hole. Windings do not matter,
+    /// and a corner that repeats the one before it (such as a first point drawn again at the end)
+    /// is dropped.
+    pub fn extrude_curve_with_holes(outline: &Polyline, holes: &[Polyline], vector: DVec3) -> Result<Self> {
+        let fail = |msg: String| CoreError::InvalidParameter(format!("brep_extrude_holes: {msg}"));
+        check_finite(vector, "brep extrude vector")?;
+        if vector.length_squared() <= 1e-24 {
+            return Err(fail("vector cannot be zero".into()));
+        }
+        if !outline.is_closed() {
+            return Err(fail("outline must be a closed curve".into()));
+        }
+        if let Some(i) = holes.iter().position(|h| !h.is_closed()) {
+            return Err(fail(format!("hole {i} must be a closed curve")));
+        }
+        let raw = outline.points();
+        let size = raw.iter().map(|&p| (p - raw[0]).length()).fold(0.0, f64::max);
+        let tol = 1e-9 * (1.0 + size);
+        // A repeated corner would leave a zero-length edge, which the checks below would report
+        // as the loop touching itself, so drop those corners first.
+        let outline = &without_repeated_corners(outline, tol).ok_or_else(|| fail("outline encloses no area".into()))?;
+        let holes = &holes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| without_repeated_corners(h, tol).ok_or_else(|| fail(format!("hole {i} encloses no area"))))
+            .collect::<Result<Vec<_>>>()?;
+        let pts = outline.points();
+        let normal = newell_normal(pts).ok_or_else(|| fail("outline encloses no area".into()))?;
+        if vector.normalize().dot(normal).abs() < 1e-9 {
+            return Err(fail("vector lies in the outline's plane".into()));
+        }
+
+        // 2D coordinates in the outline's plane; (u, v, normal) is right-handed, so the outline
+        // winds counter-clockwise in them.
+        let (origin, u) = (pts[0], normal.any_orthonormal_vector());
+        let v = normal.cross(u);
+        let to_2d = |c: &Polyline| -> Vec<DVec2> {
+            c.points().iter().map(|&p| DVec2::new((p - origin).dot(u), (p - origin).dot(v))).collect()
+        };
+        let outer = to_2d(outline);
+        let inner: Vec<Vec<DVec2>> = holes.iter().map(to_2d).collect();
+
+        let name = |i: usize| if i == 0 { "the outline".to_string() } else { format!("hole {}", i - 1) };
+        let loops: Vec<&[DVec2]> = std::iter::once(outer.as_slice()).chain(inner.iter().map(Vec::as_slice)).collect();
+        for (i, hole) in holes.iter().enumerate() {
+            if hole.points().iter().any(|&p| (p - origin).dot(normal).abs() > 1e-6 * (1.0 + size)) {
+                return Err(fail(format!("hole {i} is not in the outline's plane")));
+            }
+            if signed_area_2d(&inner[i]).abs() <= tol * tol {
+                return Err(fail(format!("hole {i} encloses no area")));
+            }
+            if !point_in_polygon_2d(inner[i][0], &outer) {
+                return Err(fail(format!("hole {i} is not inside the outline")));
+            }
+        }
+        for (a, la) in loops.iter().enumerate() {
+            if loop_crosses_itself(la, tol) {
+                return Err(fail(format!("{} crosses itself", name(a))));
+            }
+            for (b, lb) in loops.iter().enumerate().skip(a + 1) {
+                if loops_touch(la, lb, tol) {
+                    return Err(fail(format!("{} crosses or touches {}", name(b), name(a))));
+                }
+                if a > 0 && (point_in_polygon_2d(lb[0], la) || point_in_polygon_2d(la[0], lb)) {
+                    return Err(fail(format!("{} and {} lie one inside the other", name(a), name(b))));
+                }
+            }
+        }
+
+        // The outline winds counter-clockwise about `normal`; every hole must wind the other way.
+        let mut wires = vec![polyline_to_wire(outline)?];
+        for (hole, hole_2d) in holes.iter().zip(&inner) {
+            if signed_area_2d(hole_2d) > 0.0 {
+                let reversed: Vec<DVec3> = hole.points().iter().rev().copied().collect();
+                wires.push(polyline_to_wire(&Polyline::new(reversed, true)?)?);
+            } else {
+                wires.push(polyline_to_wire(hole)?);
+            }
+        }
+        let face = builder::try_attach_plane(&wires).map_err(|e| fail(format!("curves must be planar: {e}")))?;
         let solid = ensure_outward_solid(builder::tsweep(&face, to_vec3(vector)));
         Ok(Self { solid })
     }
@@ -609,6 +698,96 @@ fn ensure_outward_solid(mut solid: Solid) -> Solid {
     solid
 }
 
+/// Unit normal of a closed polygon by Newell's method (the polygon winds counter-clockwise about
+/// it), or `None` if the polygon encloses no area.
+fn newell_normal(pts: &[DVec3]) -> Option<DVec3> {
+    let n: DVec3 = (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            DVec3::new((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y))
+        })
+        .sum();
+    let len = n.length();
+    (len.is_finite() && len > 1e-12).then(|| n / len)
+}
+
+/// The closed loop through `curve`'s corners minus each corner within `tol` of the one before
+/// it, or `None` if fewer than three corners remain.
+fn without_repeated_corners(curve: &Polyline, tol: f64) -> Option<Polyline> {
+    let pts = curve.points();
+    let n = pts.len();
+    let kept: Vec<DVec3> = (0..n).filter(|&i| pts[i].distance(pts[(i + n - 1) % n]) > tol).map(|i| pts[i]).collect();
+    Polyline::new(kept, true).ok()
+}
+
+/// Signed area of a closed 2D polygon: positive when it winds counter-clockwise.
+fn signed_area_2d(pts: &[DVec2]) -> f64 {
+    0.5 * (0..pts.len()).map(|i| pts[i].perp_dot(pts[(i + 1) % pts.len()])).sum::<f64>()
+}
+
+/// Even-odd test: is `p` inside the closed polygon `poly`? (Points on the edge may go either way;
+/// callers rule those out with `loops_touch`.)
+fn point_in_polygon_2d(p: DVec2, poly: &[DVec2]) -> bool {
+    let mut inside = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn point_segment_distance_2d(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let t = if ab.length_squared() > 0.0 { ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    (p - (a + ab * t)).length()
+}
+
+/// Do segments `ab` and `cd` cross, or come within `tol` of each other?
+fn segments_touch_2d(a: DVec2, b: DVec2, c: DVec2, d: DVec2, tol: f64) -> bool {
+    let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+    let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return true;
+    }
+    point_segment_distance_2d(a, c, d) <= tol
+        || point_segment_distance_2d(b, c, d) <= tol
+        || point_segment_distance_2d(c, a, b) <= tol
+        || point_segment_distance_2d(d, a, b) <= tol
+}
+
+fn bbox_2d(pts: &[DVec2]) -> (DVec2, DVec2) {
+    pts.iter().fold((DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+}
+
+fn boxes_overlap_2d((alo, ahi): (DVec2, DVec2), (blo, bhi): (DVec2, DVec2), tol: f64) -> bool {
+    alo.x <= bhi.x + tol && blo.x <= ahi.x + tol && alo.y <= bhi.y + tol && blo.y <= ahi.y + tol
+}
+
+/// Does any edge of closed loop `a` cross or come within `tol` of an edge of closed loop `b`?
+fn loops_touch(a: &[DVec2], b: &[DVec2], tol: f64) -> bool {
+    if !boxes_overlap_2d(bbox_2d(a), bbox_2d(b), tol) {
+        return false;
+    }
+    let edges = |l: &[DVec2]| -> Vec<(DVec2, DVec2)> { (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()])).collect() };
+    let eb = edges(b);
+    edges(a).iter().any(|&(p, q)| {
+        let bp = bbox_2d(&[p, q]);
+        eb.iter().any(|&(r, s)| boxes_overlap_2d(bp, bbox_2d(&[r, s]), tol) && segments_touch_2d(p, q, r, s, tol))
+    })
+}
+
+/// Do two edges of the closed loop that do not share a corner cross or come within `tol`?
+fn loop_crosses_itself(l: &[DVec2], tol: f64) -> bool {
+    let n = l.len();
+    (0..n).any(|i| {
+        ((i + 2)..n)
+            .filter(|&j| !(i == 0 && j == n - 1))
+            .any(|j| segments_touch_2d(l[i], l[(i + 1) % n], l[j], l[(j + 1) % n], tol))
+    })
+}
+
 fn polyline_to_wire(curve: &Polyline) -> Result<Wire> {
     let pts = curve.points();
     let verts: Vec<_> = pts.iter().map(|&p| builder::vertex(to_pt3(p))).collect();
@@ -796,6 +975,94 @@ mod tests {
         let bot = Polyline::polygon(DVec3::ZERO, 1.0, 6).unwrap();
         let loft_down = Brep::loft_curves(&[top, bot]).unwrap();
         assert!(signed_volume(&loft_down.to_mesh(0.05).unwrap()) > 0.0);
+    }
+
+    fn square(cx: f64, cy: f64, half: f64, z: f64) -> Polyline {
+        let p = |x: f64, y: f64| DVec3::new(cx + x * half, cy + y * half, z);
+        Polyline::new(vec![p(-1.0, -1.0), p(1.0, -1.0), p(1.0, 1.0), p(-1.0, 1.0)], true).unwrap()
+    }
+
+    fn reversed(c: &Polyline) -> Polyline {
+        Polyline::new(c.points().iter().rev().copied().collect(), true).unwrap()
+    }
+
+    #[test]
+    fn extrude_with_holes_makes_one_solid_with_through_holes() {
+        // 10 x 10 plate with two 2 x 2 windows: (100 - 8) x 3 = 276.
+        let outline = square(0.0, 0.0, 5.0, 0.0);
+        let holes = [square(-2.5, 0.0, 1.0, 0.0), square(2.5, 0.0, 1.0, 0.0)];
+        let flipped = [reversed(&holes[0]), holes[1].clone()];
+        // A first point drawn again at the end, or a doubled point, adds no edge.
+        let repeating = |c: &Polyline, at: usize| {
+            let mut pts = c.points().to_vec();
+            pts.insert(at, pts[at % pts.len()]);
+            Polyline::new(pts, true).unwrap()
+        };
+        let doubled = [repeating(&holes[0], 4), repeating(&holes[1], 2)];
+        // Any winding of the outline and the holes, and either direction, gives the same plate.
+        for (outline, holes, dz) in [
+            (outline.clone(), &holes, 3.0),
+            (reversed(&outline), &flipped, 3.0),
+            (outline.clone(), &holes, -3.0),
+            (repeating(&outline, 4), &doubled, 3.0),
+        ] {
+            let plate = Brep::extrude_curve_with_holes(&outline, holes, DVec3::new(0.0, 0.0, dz)).unwrap();
+            let stats = plate.stats();
+            assert_eq!((stats.shell_count, stats.face_count), (1, 2 + 4 + 4 + 4));
+            let mesh = plate.to_mesh(0.05).unwrap();
+            assert!(mesh.stats().is_watertight);
+            assert!((signed_volume(&mesh) - 276.0).abs() < 1e-9, "volume {}", signed_volume(&mesh));
+
+            let mut step = Vec::new();
+            write_step(&[&plate], &mut step).unwrap();
+            let text = String::from_utf8(step).unwrap();
+            assert_eq!(text.matches("MANIFOLD_SOLID_BREP").count(), 1);
+            assert!(!text.contains("B_SPLINE_CURVE"));
+        }
+    }
+
+    #[test]
+    fn extrude_with_holes_works_in_a_tilted_plane() {
+        // The same 10 x 10 plate with one 2 x 2 window, drawn in the y = 0 plane and extruded along +y.
+        let xz = |c: Polyline| Polyline::new(c.points().iter().map(|p| DVec3::new(p.x, 0.0, p.y)).collect(), true).unwrap();
+        let plate = Brep::extrude_curve_with_holes(
+            &xz(square(0.0, 0.0, 5.0, 0.0)),
+            &[xz(square(1.0, 2.0, 1.0, 0.0))],
+            DVec3::new(0.0, 4.0, 0.0),
+        )
+        .unwrap();
+        let mesh = plate.to_mesh(0.05).unwrap();
+        assert!(mesh.stats().is_watertight);
+        assert!((signed_volume(&mesh) - 96.0 * 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extrude_with_holes_rejects_holes_that_would_break_the_face() {
+        let outline = square(0.0, 0.0, 5.0, 0.0);
+        let err = |holes: &[Polyline], v: DVec3| {
+            Brep::extrude_curve_with_holes(&outline, holes, v).unwrap_err().to_string()
+        };
+        let up = DVec3::Z;
+        let cases = [
+            (err(&[square(9.0, 0.0, 1.0, 0.0)], up), "hole 0 is not inside the outline"),
+            (err(&[square(4.5, 0.0, 1.0, 0.0)], up), "hole 0 crosses or touches the outline"),
+            (err(&[square(4.0, 0.0, 1.0, 0.0)], up), "hole 0 crosses or touches the outline"),
+            (err(&[square(-1.0, 0.0, 1.5, 0.0), square(1.0, 0.0, 1.5, 0.0)], up), "hole 1 crosses or touches hole 0"),
+            (err(&[square(0.0, 0.0, 3.0, 0.0), square(0.0, 0.0, 1.0, 0.0)], up), "hole 0 and hole 1 lie one inside the other"),
+            (err(&[square(0.0, 0.0, 1.0, 0.5)], up), "hole 0 is not in the outline's plane"),
+            (err(&[square(0.0, 0.0, 1.0, 0.0)], DVec3::X), "vector lies in the outline's plane"),
+            (err(&[Polyline::new(square(0.0, 0.0, 1.0, 0.0).points().to_vec(), false).unwrap()], up), "hole 0 must be a closed curve"),
+            (err(&[Polyline::new(vec![DVec3::new(1.0, 1.0, 0.0); 3], true).unwrap()], up), "hole 0 encloses no area"),
+        ];
+        for (got, want) in cases {
+            assert!(got.contains(want), "expected '{want}', got '{got}'");
+        }
+        let bowtie = Polyline::new(
+            vec![DVec3::new(-1.0, -1.0, 0.0), DVec3::new(2.0, -1.0, 0.0), DVec3::new(-1.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 0.0)],
+            true,
+        )
+        .unwrap();
+        assert!(err(&[bowtie], up).contains("hole 0 crosses itself"));
     }
 
     #[test]
