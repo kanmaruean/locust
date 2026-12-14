@@ -14,3 +14,4 @@ truck-modeling.workspace = true
 truck-meshalgo.workspace = true
 truck-shapeops.workspace = true
 truck-stepio.workspace = true
+truck-topology.workspace = true
