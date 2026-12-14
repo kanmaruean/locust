@@ -1008,4 +1008,25 @@ mod tests {
         let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
         assert!(err.contains("mechanism"), "{err}");
     }
+
+    #[test]
+    fn truss_analysis_rejects_loads_without_load_points() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "bars", "op": "line", "inputs": {
+                        "start": [[-1000, 0, 0], [1000, 0, 0]],
+                        "end": [[0, 0, 1000], [0, 0, 1000]] } },
+                    { "id": "fe", "op": "truss_analysis", "inputs": {
+                        "supports": [[-1000, 0, 0], [1000, 0, 0]],
+                        "loads_kn": [0, 0, -10], "area_mm2": 100, "model_unit_m": 0.001 } }
+                ],
+                "wires": [{ "from": "bars.curve", "to": "fe.elements" }],
+                "outputs": ["fe.axial_force_kn"]
+            }"#,
+        )
+        .unwrap();
+        let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
+        assert!(err.contains("load_points"), "{err}");
+    }
 }
