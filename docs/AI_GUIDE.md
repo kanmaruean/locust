@@ -17,6 +17,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `render_graph` (returns both `InspectionReport` JSON and an inline base64 `image/png` block)
    - Check proportions, orientation, unintended overlaps, and `combined_mesh_stats.bbox` / `size` / `is_watertight`.
    - For a person to review: `locust preview graph.json` opens a local browser page with a 3D view and editors for every input; their edits reach the file only when they press Save, so re-read the graph afterwards.
+   - While a preview window is open, `eval_graph` and `render_graph` also show each graph that runs without error in that window (pass `show_in_preview: false` for scratch graphs; the response's `preview` key says whether it was shown). `preview_show_graph` sends a graph there without running it here (it appears as an unsaved edit the person can undo), and `preview_get_graph` returns the graph on their screen, unsaved edits included; start from it when they ask you to change "what I'm looking at". Neither writes the file.
 4. **Optimize (optional)**: tune numeric inputs for an objective under constraints:
    - CLI: `locust optimize graph.json --out best.json --json`
    - MCP: `optimize_graph`

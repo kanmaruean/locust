@@ -4,9 +4,17 @@
 //! A small server on the loopback interface serves the page (HTML, CSS and a WebGL viewer, all
 //! compiled into the binary, nothing fetched from the internet) and a JSON API that evaluates the
 //! graph as the user edits it, saves it back to its file, and exports the geometry.
+//!
+//! The window also has terminals (shells on this machine, for AI command-line tools) and shows
+//! graphs an AI sends through Locust's MCP server as they arrive. Because a terminal runs any
+//! command, every API call needs the random access token printed with the window's address: a
+//! page on another site, or another user of this machine, cannot use the server without it.
 
 pub mod http;
+pub mod link;
+pub mod live;
 pub mod scene;
+pub mod terminal;
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
@@ -15,7 +23,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use algo_core::{DataTree, Value};
 use algo_graph::{Endpoint, EvalOutput, GraphDoc, GraphError, NodeRegistry, evaluate};
@@ -23,13 +31,23 @@ use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
 use self::http::{Request, Response};
+use self::link::{SessionFile, SessionInfo, TOKEN_HEADER};
+use self::live::{Live, Working};
 use self::scene::{Budget, Layer, build_layer};
+use self::terminal::{Spawn, Terminals};
 use crate::export_io::{ExportKind, export_eval_output_bytes};
 use crate::text_inputs;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
 const STYLE_CSS: &str = include_str!("ui/style.css");
+const TERMINAL_HTML: &str = include_str!("ui/terminal.html");
+const TERMINAL_JS: &str = include_str!("ui/terminal.js");
+// xterm.js and its fit add-on (MIT), vendored unchanged apart from their source-map comment; see
+// ui/vendor/README.md.
+const XTERM_JS: &str = include_str!("ui/vendor/xterm.js");
+const XTERM_CSS: &str = include_str!("ui/vendor/xterm.css");
+const XTERM_FIT_JS: &str = include_str!("ui/vendor/addon-fit.js");
 
 /// The port tried first when none is given; the next few are tried if it is taken.
 pub const DEFAULT_PORT: u16 = 7878;
@@ -38,6 +56,10 @@ const PORTS_TO_TRY: u16 = 20;
 const MAX_CONNECTIONS: usize = 64;
 /// Most node outputs a client may ask to preview on top of the declared outputs.
 const MAX_PREVIEW_ENDPOINTS: usize = 256;
+/// Longest a long poll (terminal output, live updates) waits before answering with nothing.
+const LONG_POLL: Duration = Duration::from_secs(25);
+/// Most bytes of keystrokes or pasted text taken in one request.
+const MAX_INPUT_BYTES: usize = 1024 * 1024;
 
 /// Everything the request handlers share.
 pub struct PreviewState {
@@ -46,14 +68,51 @@ pub struct PreviewState {
     pub texts: Vec<(String, String)>,
     pub registry: NodeRegistry,
     pub port: u16,
+    /// The access token every API call must carry (see [`TOKEN_HEADER`]).
+    pub token: String,
+    /// The terminals, or `None` when the preview was started with `--no-terminal`.
+    pub terminals: Option<Terminals>,
+    /// Graphs sent in from outside (MCP) and the graph the window shows.
+    pub live: Live,
     /// Held from a save's stamp check to its rename, so overlapping saves run one at a time.
     save_lock: Mutex<()>,
 }
 
 impl PreviewState {
     pub fn new(graph_path: PathBuf, texts: Vec<(String, String)>, registry: NodeRegistry, port: u16) -> Self {
-        Self { graph_path, texts, registry, port, save_lock: Mutex::new(()) }
+        Self {
+            graph_path,
+            texts,
+            registry,
+            port,
+            token: new_token(),
+            terminals: Some(Terminals::default()),
+            live: Live::default(),
+            save_lock: Mutex::new(()),
+        }
     }
+
+    /// Turn the terminals off.
+    pub fn without_terminals(mut self) -> Self {
+        self.terminals = None;
+        self
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+}
+
+/// 32 random bytes from the operating system, as hex.
+fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("the operating system gives random bytes");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compare without stopping at the first difference, so timing tells nothing about the token.
+fn same_token(given: &str, token: &str) -> bool {
+    given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 /// Options of the `preview` command.
@@ -62,6 +121,8 @@ pub struct PreviewOptions {
     pub text: Vec<String>,
     pub port: Option<u16>,
     pub open_browser: bool,
+    /// Offer terminals in the window.
+    pub terminal: bool,
 }
 
 /// Bind the server, print its address, open the browser and serve until the process stops.
@@ -82,10 +143,40 @@ pub fn run(options: PreviewOptions, registry: NodeRegistry) -> Result<(), String
 
     let listener = bind(options.port)?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let state = Arc::new(PreviewState::new(options.graph.clone(), texts, registry, port));
-    let url = format!("http://127.0.0.1:{port}/");
+    let mut state = PreviewState::new(options.graph.clone(), texts, registry, port);
+    if !options.terminal {
+        state = state.without_terminals();
+    }
+    let state = Arc::new(state);
+    // The token goes in the address the browser opens; the page keeps it and drops it from the
+    // address bar.
+    let url = format!("{}?token={}", state.url(), state.token);
     println!("Locust preview of '{}' at {url}", options.graph.display());
     println!("Edits are saved to the graph file only when you press Save. Press Ctrl+C to stop.");
+    if state.terminals.is_some() {
+        println!(
+            "The window has terminals that run commands on this machine as you; keep the address above to yourself (--no-terminal turns them off)."
+        );
+    }
+    // Lets Locust's MCP server, started by an AI tool anywhere on this machine, find this window
+    // and show the graphs it works on. Removed when the preview stops normally; a file left by a
+    // preview that was killed is removed by the next MCP server that finds nothing there.
+    let graph_path = fs::canonicalize(&options.graph).unwrap_or_else(|_| options.graph.clone());
+    let _session = link::sessions_dir().and_then(|dir| {
+        let info = SessionInfo {
+            url: state.url(),
+            token: state.token.clone(),
+            graph_path: graph_path.display().to_string(),
+            pid: std::process::id(),
+        };
+        match SessionFile::write(&dir, &info, port) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                println!("Note: could not write the session file in '{}' ({e}); only programs started in this window's terminals can reach it over MCP.", dir.display());
+                None
+            }
+        }
+    });
     if options.open_browser {
         open_browser(&url);
     }
@@ -139,7 +230,23 @@ impl Drop for ConnectionSlot {
 
 /// Checks made from a request's head, before its body is read.
 fn guard(state: &PreviewState, req: &Request) -> Result<(), Response> {
+    check_token(state, req)?;
     if req.method == "POST" { check_post(state, req) } else { Ok(()) }
+}
+
+/// Every API call carries the access token. The page itself and its scripts hold no secrets and
+/// are served without one.
+fn check_token(state: &PreviewState, req: &Request) -> Result<(), Response> {
+    if !req.path.starts_with("/api/") {
+        return Ok(());
+    }
+    match req.header(TOKEN_HEADER) {
+        Some(given) if same_token(given, &state.token) => Ok(()),
+        _ => Err(Response::error(
+            401,
+            "this needs the preview's access token: open the address `locust preview` printed, with its ?token=...",
+        )),
+    }
 }
 
 fn open_browser(url: &str) {
@@ -164,27 +271,62 @@ fn open_browser(url: &str) {
 
 /// Route one request.
 pub fn handle(state: &PreviewState, req: Request) -> Response {
+    if let Err(resp) = check_token(state, &req) {
+        return resp;
+    }
+    let js = "text/javascript; charset=utf-8";
+    let css = "text/css; charset=utf-8";
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => html_page(),
-        ("GET", "/app.js") => Response::new(200, "text/javascript; charset=utf-8", APP_JS),
-        ("GET", "/style.css") => Response::new(200, "text/css; charset=utf-8", STYLE_CSS),
+        ("GET", "/app.js") => Response::new(200, js, APP_JS),
+        ("GET", "/style.css") => Response::new(200, css, STYLE_CSS),
+        ("GET", "/terminal.html") => terminal_page(),
+        ("GET", "/terminal.js") => Response::new(200, js, TERMINAL_JS),
+        ("GET", "/vendor/xterm.js") => Response::new(200, js, XTERM_JS),
+        ("GET", "/vendor/xterm.css") => Response::new(200, css, XTERM_CSS),
+        ("GET", "/vendor/addon-fit.js") => Response::new(200, js, XTERM_FIT_JS),
         ("GET", "/favicon.ico") => Response::new(204, "text/plain", ""),
+        ("GET", "/api/ping") => Response::json(
+            200,
+            &json!({ "ok": true, "app": "locust-preview", "graph_path": state.graph_path.display().to_string() }),
+        ),
         ("GET", "/api/state") => api_state(state),
         ("GET", "/api/stamp") => Response::json(200, &json!({ "ok": true, "stamp": file_stamp(&state.graph_path) })),
-        ("POST", path @ ("/api/eval" | "/api/save" | "/api/export")) => {
+        ("GET", "/api/updates") => api_updates(state, &req),
+        ("GET", "/api/working") => api_working_get(state),
+        ("GET", "/api/term/list") => api_term_list(state),
+        ("GET", "/api/term/read") => api_term_read(state, &req),
+        (
+            "POST",
+            path @ ("/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/term/new"
+            | "/api/term/input" | "/api/term/resize" | "/api/term/close"),
+        ) => {
             if let Err(resp) = check_post(state, &req) {
                 return resp;
             }
             match path {
                 "/api/eval" => api_eval(state, &req),
                 "/api/save" => api_save(state, &req),
-                _ => api_export(state, &req),
+                "/api/export" => api_export(state, &req),
+                "/api/push" => api_push(state, &req),
+                "/api/working" => api_working_set(state, &req),
+                "/api/term/new" => api_term_new(state, &req),
+                "/api/term/input" => api_term_input(state, &req),
+                "/api/term/resize" => api_term_resize(state, &req),
+                _ => api_term_close(state, &req),
             }
         }
-        (_, "/" | "/index.html" | "/app.js" | "/style.css" | "/api/state" | "/api/stamp") => {
-            Response::error(405, "method not allowed")
-        }
-        (_, "/api/eval" | "/api/save" | "/api/export") => Response::error(405, "method not allowed"),
+        (
+            _,
+            "/" | "/index.html" | "/app.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
+            | "/vendor/xterm.css" | "/vendor/addon-fit.js" | "/api/ping" | "/api/state" | "/api/stamp"
+            | "/api/updates" | "/api/term/list" | "/api/term/read",
+        ) => Response::error(405, "method not allowed"),
+        (
+            _,
+            "/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/term/new"
+            | "/api/term/input" | "/api/term/resize" | "/api/term/close",
+        ) => Response::error(405, "method not allowed"),
         _ => Response::error(404, "not found"),
     }
 }
@@ -192,7 +334,18 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
 fn html_page() -> Response {
     Response::new(200, "text/html; charset=utf-8", INDEX_HTML).with_header(
         "Content-Security-Policy",
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    )
+}
+
+/// The terminal panel, framed by the main page. xterm.js adds `<style>` elements for its
+/// layout and colours, so this page alone allows inline styles; scripts stay limited to this
+/// server's own files. Being a separate page also keeps the main page's shortcuts (F, E,
+/// Ctrl+S, Ctrl+Z) out of the terminal.
+fn terminal_page() -> Response {
+    Response::new(200, "text/html; charset=utf-8", TERMINAL_HTML).with_header(
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
     )
 }
 
@@ -253,8 +406,270 @@ fn api_state(state: &PreviewState) -> Response {
             "stamp": file_stamp(&state.graph_path),
             "catalog": state.registry.catalog(),
             "text_inputs": state.texts.iter().map(|(ep, t)| json!({ "endpoint": ep, "bytes": t.len() })).collect::<Vec<_>>(),
+            "terminal": state.terminals.is_some(),
         }),
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live updates from MCP
+// ---------------------------------------------------------------------------------------------
+
+fn api_updates(state: &PreviewState, req: &Request) -> Response {
+    let since = match req.query.get("since") {
+        None => None,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return Response::error(400, &format!("bad 'since' {raw:?}")),
+        },
+    };
+    let (seq, update) = state.live.wait_after(since, LONG_POLL);
+    Response::json(200, &json!({ "ok": true, "seq": seq, "update": update }))
+}
+
+#[derive(Deserialize)]
+struct PushRequest {
+    /// The graph as JSON text (kept as written), or ...
+    #[serde(default)]
+    graph_text: Option<String>,
+    /// ... as a JSON object.
+    #[serde(default)]
+    graph: Option<JsonValue>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Show a graph in every open window (from Locust's MCP server).
+fn api_push(state: &PreviewState, req: &Request) -> Response {
+    let body: PushRequest = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    let text = match (body.graph_text, body.graph) {
+        (Some(text), _) => text,
+        (None, Some(graph)) => serde_json::to_string_pretty(&graph).unwrap_or_default(),
+        (None, None) => return Response::error(400, "send the graph as 'graph_text' or 'graph'"),
+    };
+    if let Err(e) = serde_json::from_str::<GraphDoc>(&text) {
+        return Response::error(422, &format!("not shown: the graph is not valid JSON for Locust: {e}"));
+    }
+    let clip = |s: String, n: usize| s.chars().take(n).collect::<String>();
+    let source = clip(body.source.unwrap_or_else(|| "mcp".into()), 40);
+    let note = body.note.map(|n| clip(n, 300)).filter(|n| !n.trim().is_empty());
+    let seq = state.live.push(text, source, note);
+    Response::json(
+        200,
+        &json!({
+            "ok": true,
+            "seq": seq,
+            "page_open": state.live.page_open(),
+            "graph_path": state.graph_path.display().to_string(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct WorkingRequest {
+    text: String,
+    #[serde(default)]
+    unsaved: bool,
+}
+
+/// The page reports the graph it shows after each change.
+fn api_working_set(state: &PreviewState, req: &Request) -> Response {
+    let body: WorkingRequest = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    state.live.set_working(Working { text: body.text, unsaved: body.unsaved });
+    Response::json(200, &json!({ "ok": true }))
+}
+
+/// The graph the window shows, or the file's when no window has reported one.
+fn api_working_get(state: &PreviewState) -> Response {
+    let path = state.graph_path.display().to_string();
+    if let Some(w) = state.live.working() {
+        return Response::json(
+            200,
+            &json!({ "ok": true, "source": "window", "text": w.text, "unsaved": w.unsaved, "graph_path": path }),
+        );
+    }
+    match fs::read_to_string(&state.graph_path) {
+        Ok(text) => Response::json(
+            200,
+            &json!({ "ok": true, "source": "file", "text": text, "unsaved": false, "graph_path": path }),
+        ),
+        Err(e) => Response::error(500, &format!("failed to read '{path}': {e}")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminals
+// ---------------------------------------------------------------------------------------------
+
+fn terminals(state: &PreviewState) -> Result<&Terminals, Response> {
+    state
+        .terminals
+        .as_ref()
+        .ok_or_else(|| Response::error(403, "terminals are off: this preview was started with --no-terminal"))
+}
+
+fn term_id(raw: Option<&String>) -> Result<u64, Response> {
+    raw.and_then(|s| s.parse().ok()).ok_or_else(|| Response::error(400, "missing or bad terminal 'id'"))
+}
+
+fn term_error(e: String) -> Response {
+    let status = if e.starts_with("there is no terminal") { 404 } else { 422 };
+    Response::error(status, &e)
+}
+
+fn api_term_list(state: &PreviewState) -> Response {
+    match terminals(state) {
+        Ok(t) => Response::json(200, &json!({ "ok": true, "terminals": t.list() })),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct TermSize {
+    #[serde(default)]
+    id: u64,
+    #[serde(default = "default_cols")]
+    cols: u16,
+    #[serde(default = "default_rows")]
+    rows: u16,
+}
+
+fn default_cols() -> u16 {
+    100
+}
+
+fn default_rows() -> u16 {
+    30
+}
+
+/// Start the user's shell in the graph's folder, with what an AI tool's MCP server needs to
+/// find this window in its environment.
+fn api_term_new(state: &PreviewState, req: &Request) -> Response {
+    let terms = match terminals(state) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let size: TermSize = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    let graph = fs::canonicalize(&state.graph_path).unwrap_or_else(|_| state.graph_path.clone());
+    let cwd = graph
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let spawn = Spawn {
+        program: None,
+        cwd,
+        env: vec![
+            (link::ENV_URL.into(), state.url()),
+            (link::ENV_TOKEN.into(), state.token.clone()),
+            ("LOCUST_GRAPH".into(), graph.display().to_string()),
+        ],
+        cols: size.cols,
+        rows: size.rows,
+    };
+    match terms.spawn(spawn) {
+        Ok(id) => Response::json(200, &json!({ "ok": true, "id": id, "terminals": terms.list() })),
+        Err(e) => Response::error(422, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TermInput {
+    id: u64,
+    data: String,
+}
+
+fn api_term_input(state: &PreviewState, req: &Request) -> Response {
+    let terms = match terminals(state) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let body: TermInput = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    if body.data.len() > MAX_INPUT_BYTES {
+        return Response::error(413, "too much input at once");
+    }
+    match terms.input(body.id, body.data.as_bytes()) {
+        Ok(()) => Response::json(200, &json!({ "ok": true })),
+        Err(e) => term_error(e),
+    }
+}
+
+fn api_term_resize(state: &PreviewState, req: &Request) -> Response {
+    let terms = match terminals(state) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let body: TermSize = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    match terms.resize(body.id, body.cols, body.rows) {
+        Ok(()) => Response::json(200, &json!({ "ok": true })),
+        Err(e) => term_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TermId {
+    id: u64,
+}
+
+fn api_term_close(state: &PreviewState, req: &Request) -> Response {
+    let terms = match terminals(state) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let body: TermId = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    match terms.close(body.id) {
+        Ok(()) => Response::json(200, &json!({ "ok": true, "terminals": terms.list() })),
+        Err(e) => term_error(e),
+    }
+}
+
+/// Output since `since`, as raw bytes; waits for some when there is none yet. Headers carry the
+/// next offset and, once the program ended and all its output was read, its exit code.
+fn api_term_read(state: &PreviewState, req: &Request) -> Response {
+    let terms = match terminals(state) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let id = match term_id(req.query.get("id")) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    match terms.read(id, since, LONG_POLL) {
+        Ok(chunk) => {
+            let mut resp = Response::new(200, "application/octet-stream", chunk.bytes)
+                .with_header("X-Locust-Offset", &chunk.next.to_string());
+            if chunk.dropped {
+                resp = resp.with_header("X-Locust-Dropped", "1");
+            }
+            if let Some(code) = chunk.exit_code {
+                resp = resp.with_header("X-Locust-Exit", &code.to_string());
+            }
+            resp
+        }
+        Err(e) => term_error(e),
+    }
 }
 
 #[derive(Deserialize)]
