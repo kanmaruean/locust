@@ -4,10 +4,11 @@
 //! (metres, newtons, pascals); callers convert from model units before building a [`TrussInput`].
 //!
 //! Pipeline: merge segment end points into nodes (within `tolerance`), split any member that
-//! passes through another node, map supports and point loads onto nodes, assemble the global
-//! stiffness matrix, restrain degrees of freedom that no member stiffens (and that carry no
-//! load, e.g. the out-of-plane direction of a planar truss), solve `K u = F` by Cholesky
-//! factorisation, then recover axial forces, stresses, utilisation and support reactions.
+//! passes through another node, map supports and point loads onto nodes, restrain degrees of
+//! freedom that no member stiffens (and that carry no load, e.g. the out-of-plane direction of
+//! a planar truss), assemble the stiffness matrix of the free degrees of freedom, solve
+//! `K u = F` by Cholesky factorisation, then recover axial forces, stresses, utilisation and
+//! support reactions.
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -299,8 +300,8 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
         }
     }
 
-    // 5. Assemble the global stiffness matrix (dense, symmetric).
-    let mut k = vec![0.0f64; n_dof * n_dof];
+    // 5. Member stiffnesses and each node's 3x3 diagonal block of the global stiffness matrix.
+    let mut blocks = vec![[[0.0f64; 3]; 3]; n_nodes];
     let mut member_k = Vec::with_capacity(members.len());
     for (mi, &[a, b]) in members.iter().enumerate() {
         let s = input.sections[member_source[mi]];
@@ -309,20 +310,20 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
         let c = d / len;
         let ea_l = s.e_modulus_pa * s.area_m2 / len;
         member_k.push((c, ea_l, len));
-        let dofs = [3 * a, 3 * a + 1, 3 * a + 2, 3 * b, 3 * b + 1, 3 * b + 2];
-        for i in 0..6 {
-            for j in 0..6 {
-                let sign = if (i < 3) == (j < 3) { 1.0 } else { -1.0 };
-                k[dofs[i] * n_dof + dofs[j]] += sign * ea_l * c[i % 3] * c[j % 3];
+        for node in [a, b] {
+            for i in 0..3 {
+                for j in 0..3 {
+                    blocks[node][i][j] += ea_l * c[i] * c[j];
+                }
             }
         }
     }
 
     // 6. Restrain directions no member stiffens (unless loaded).
-    let max_diag = (0..n_dof).map(|i| k[i * n_dof + i]).fold(0.0, f64::max);
+    let max_diag = blocks.iter().flat_map(|b| [b[0][0], b[1][1], b[2][2]]).fold(0.0, f64::max);
     let mut auto_restrained = 0;
     for i in 0..n_dof {
-        if !restrained[i] && k[i * n_dof + i] <= 1e-12 * max_diag {
+        if !restrained[i] && blocks[i / 3][i % 3][i % 3] <= 1e-12 * max_diag {
             if force[i] != 0.0 {
                 return Err(invalid(format!(
                     "the load at node {} acts in {}, a direction no member can carry; add a member or a support",
@@ -343,12 +344,25 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
             "truss has {nf} free degrees of freedom; the solver handles at most {MAX_FREE_DOFS}"
         )));
     }
+    let mut slot = vec![None; n_dof];
+    for (r, &g) in free.iter().enumerate() {
+        slot[g] = Some(r);
+    }
     let mut u = vec![0.0f64; n_dof];
     if nf > 0 {
         let mut l = vec![0.0f64; nf * nf];
-        for (r, &gi) in free.iter().enumerate() {
-            for (c, &gj) in free.iter().enumerate().take(r + 1) {
-                l[r * nf + c] = k[gi * n_dof + gj];
+        for (mi, &[a, b]) in members.iter().enumerate() {
+            let (c, ea_l, _) = member_k[mi];
+            let dofs = [3 * a, 3 * a + 1, 3 * a + 2, 3 * b, 3 * b + 1, 3 * b + 2];
+            for i in 0..6 {
+                for j in 0..6 {
+                    if let (Some(r), Some(col)) = (slot[dofs[i]], slot[dofs[j]])
+                        && r >= col
+                    {
+                        let sign = if (i < 3) == (j < 3) { 1.0 } else { -1.0 };
+                        l[r * nf + col] += sign * ea_l * c[i % 3] * c[j % 3];
+                    }
+                }
             }
         }
         for j in 0..nf {
@@ -359,7 +373,8 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
             if diag <= 1e-10 * max_diag {
                 let g = free[j];
                 let node = g / 3;
-                return Err(invalid(match local_mechanism(&k, n_dof, node, &restrained, max_diag) {
+                let node_restrained = &restrained[3 * node..3 * node + 3];
+                return Err(invalid(match local_mechanism(blocks[node], node_restrained, max_diag) {
                     Some(dir) => format!(
                         "the truss is a mechanism: node {} can move along [{:.3}, {:.3}, {:.3}] because all its members lie in one plane or line; add a member out of that plane or a support",
                         nodes[node], dir.x, dir.y, dir.z
@@ -459,23 +474,13 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
 
 /// If a node's own members (plus its supports) give it no stiffness in some direction, return
 /// that direction. This explains the most common mechanism: a node whose members are coplanar.
-fn local_mechanism(
-    k: &[f64],
-    n_dof: usize,
-    node: usize,
-    restrained: &[bool],
-    max_diag: f64,
-) -> Option<DVec3> {
-    let mut b = [[0.0f64; 3]; 3];
-    for (r, row) in b.iter_mut().enumerate() {
-        for (c, v) in row.iter_mut().enumerate() {
-            *v = k[(3 * node + r) * n_dof + 3 * node + c];
-        }
-        if restrained[3 * node + r] {
+fn local_mechanism(mut block: [[f64; 3]; 3], restrained: &[bool], max_diag: f64) -> Option<DVec3> {
+    for (r, row) in block.iter_mut().enumerate() {
+        if restrained[r] {
             row[r] += max_diag;
         }
     }
-    let (vals, vecs) = symmetric_eigen3(b);
+    let (vals, vecs) = symmetric_eigen3(block);
     let (i, &min) = vals.iter().enumerate().min_by(|x, y| x.1.total_cmp(y.1))?;
     (min <= 1e-9 * max_diag).then(|| DVec3::from_array(vecs[i]).normalize())
 }
