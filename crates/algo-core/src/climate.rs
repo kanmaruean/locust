@@ -870,19 +870,51 @@ impl Occluder {
     }
 }
 
-/// Run `f(i)` for `i` in `0..n` on all available cores; results in index order.
+/// Extra analysis threads running now, across every caller in the process.
+static EXTRA_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Gives back claimed extra threads when dropped, also on panic.
+struct ThreadClaim(usize);
+impl Drop for ThreadClaim {
+    fn drop(&mut self) {
+        EXTRA_THREADS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Run `f(i)` for `i` in `0..n`, results in index order. The calling thread works too, helped by
+/// extra threads from one process-wide budget of (cores - 1): when several analyses run at once,
+/// such as `solar_radiation` objectives evaluated by the optimizer's worker threads, later ones
+/// get fewer helpers or run on their own thread, so the machine is never oversubscribed.
 pub(crate) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).min(n.max(1));
-    if threads <= 1 || n < 64 {
+    use std::sync::atomic::Ordering;
+    let cores = std::thread::available_parallelism().map_or(1, |t| t.get());
+    let wanted = cores.min(n.max(1)).saturating_sub(1);
+    if wanted == 0 || n < 64 {
         return (0..n).map(f).collect();
     }
+    let budget = cores - 1;
+    let got = EXTRA_THREADS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |busy| {
+            let free = budget.saturating_sub(busy);
+            (free > 0).then(|| busy + wanted.min(free))
+        })
+        .map_or(0, |busy| wanted.min(budget - busy));
+    if got == 0 {
+        return (0..n).map(f).collect();
+    }
+    let _claim = ThreadClaim(got);
+    let threads = got + 1;
     let chunk = n.div_ceil(threads);
     let f = &f;
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
+        let handles: Vec<_> = (1..threads)
             .map(|k| scope.spawn(move || (k * chunk..((k + 1) * chunk).min(n)).map(f).collect::<Vec<T>>()))
             .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("analysis thread panicked")).collect()
+        let mut out: Vec<T> = (0..chunk.min(n)).map(f).collect();
+        for h in handles {
+            out.extend(h.join().expect("analysis thread panicked"));
+        }
+        out
     })
 }
 
@@ -1056,6 +1088,21 @@ pub fn color_meshes(meshes: &[&Mesh], values: &[f64], lo: f64, hi: f64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn par_map_keeps_order_and_shares_the_thread_budget() {
+        let serial: Vec<usize> = (0..5000).map(|i| i * 3).collect();
+        assert_eq!(par_map(5000, |i| i * 3), serial);
+        // Many callers at once (like optimizer workers) all finish with the right results.
+        std::thread::scope(|scope| {
+            let hs: Vec<_> = (0..8).map(|_| scope.spawn(|| par_map(5000, |i| i * 3))).collect();
+            for h in hs {
+                assert_eq!(h.join().unwrap(), serial);
+            }
+        });
+        assert_eq!(par_map(10, |i| i), (0..10).collect::<Vec<_>>());
+        assert!(par_map(0, |i| i).is_empty());
+    }
 
     fn loc(lat: f64, lon: f64, tz: f64) -> Location {
         Location::new(lat, lon, tz, 0.0).unwrap()

@@ -6,6 +6,7 @@
 //! node the same way.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use algo_core::climate::{DAYS_IN_MONTH, HOURS_PER_YEAR};
 use algo_core::{
@@ -206,8 +207,41 @@ fn finish_surface(s: &SurfaceSetup, values: &[f64], legend: (f64, f64)) -> Resul
     ])
 }
 
-fn parse_weather(text: &str) -> Result<Weather, CoreError> {
-    Weather::from_epw(text)
+/// Parsed weather, shared between the nodes of one evaluation and across optimizer candidates.
+/// The last few weather texts are kept with their parse; a text is matched by length, hash and
+/// then full comparison, so a hit never returns another file's weather.
+fn parse_weather(text: &str) -> Result<Arc<Weather>, CoreError> {
+    use std::hash::{Hash, Hasher};
+    struct Entry {
+        hash: u64,
+        text: Arc<str>,
+        weather: Arc<Weather>,
+    }
+    const KEEP: usize = 4;
+    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let hash = hasher.finish();
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = cache.iter().position(|e| e.hash == hash && *e.text == *text) {
+            let entry = cache.remove(i);
+            let weather = Arc::clone(&entry.weather);
+            cache.push(entry);
+            return Ok(weather);
+        }
+    }
+    // Parse outside the lock so other threads are not held up.
+    let weather = Arc::new(Weather::from_epw(text)?);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|e| e.hash == hash && *e.text == *text) {
+        if cache.len() >= KEEP {
+            cache.remove(0);
+        }
+        cache.push(Entry { hash, text: Arc::from(text), weather: Arc::clone(&weather) });
+    }
+    Ok(weather)
 }
 
 // ============================================================================
@@ -364,8 +398,12 @@ impl NodeOp for SunPositionNode {
         crate::registry::eval_item_node_multi(inputs, &P, &["altitude_deg", "azimuth_deg", "to_sun", "is_up"], |v| {
             let n = |i: usize| -> Result<f64, CoreError> { require_finite(v[i].as_number()?, "sun_position input") };
             let loc = Location::new(n(0)?, n(1)?, n(2)?, 0.0)?;
-            let month = usize::try_from(v[4].as_int()?).unwrap_or(0);
-            let day = usize::try_from(v[5].as_int()?).unwrap_or(0);
+            let whole = |i: usize, name: &str| -> Result<usize, CoreError> {
+                let x = v[i].as_int()?;
+                usize::try_from(x).map_err(|_| CoreError::InvalidParameter(format!("{name} must be >= 1, got {x}")))
+            };
+            let month = whole(4, "month")?;
+            let day = whole(5, "day")?;
             let doy = algo_core::climate::day_of_year(month, day)?;
             let hour = n(6)?;
             if !(0.0..=24.0).contains(&hour) {
@@ -791,5 +829,38 @@ mod tests {
         let doc: GraphDoc = serde_json::from_value(graph(json!([0.2, 0.6]))).unwrap();
         let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
         assert!(err.contains("one value per branch"), "{err}");
+    }
+    #[test]
+    fn negative_month_or_day_is_reported_as_given() {
+        for (month, day, needle) in [(-3, 21, "month must be >= 1, got -3"), (6, -1, "day must be >= 1, got -1")] {
+            let doc: GraphDoc = serde_json::from_value(json!({
+                "nodes": [{"id": "s", "op": "sun_position", "inputs": {"latitude_deg": 13.75, "longitude_deg": 100.5, "time_zone_h": 7, "month": month, "day": day, "hour": 12}}]
+            }))
+            .unwrap();
+            let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+    }
+
+    #[test]
+    fn weather_text_is_parsed_once_and_shared() {
+        let epw = |lat: f64| {
+            let spec = algo_core::ClearSkySpec {
+                location: algo_core::Location::new(lat, 100.5, 7.0, 2.0).unwrap(),
+                linke_turbidity: 3.0,
+                monthly_mean_c: [28.0; 12],
+                daily_range_c: 8.0,
+                relative_humidity_pct: 70.0,
+                wind_speed_m_s: 2.0,
+            };
+            algo_core::clear_sky_weather(&spec).unwrap().to_epw()
+        };
+        let text = epw(13.75);
+        let a = super::parse_weather(&text).unwrap();
+        let b = super::parse_weather(&text.clone()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        let c = super::parse_weather(&epw(14.0)).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        assert!((c.location.latitude_deg - 14.0).abs() < 1e-6);
     }
 }

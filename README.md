@@ -71,7 +71,7 @@ locust optimize examples/truss_tower_tradeoff.json --front-dir out/front --front
 # Yearly sunlight and December sun hours in a Bangkok courtyard (clear-sky weather), and a quick office energy model
 locust render examples/climate_courtyard_radiation.json --out out/courtyard.png --view hero
 locust eval examples/climate_office_energy.json
-# With a real weather file (EPW) instead: remove the wire from sky.weather, then
+# With a real weather file (EPW) instead of the clear-sky year (the file replaces the wire into site.weather)
 locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw
 
 # Render a 2x2 quad-view or perspective hero PNG preview
