@@ -659,6 +659,43 @@ mod tests {
     }
 
     #[test]
+    fn rotated_v_truss_matches_the_axis_aligned_one() {
+        // The V truss above turned 30° about z, so its out-of-plane direction is oblique.
+        let (cos, sin) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let apex = DVec3::new(0.0, 0.0, 1.0);
+        let (left, right) = (DVec3::new(-cos, -sin, 0.0), DVec3::new(cos, sin, 0.0));
+        let mut inp = input(vec![[left, apex], [right, apex]]);
+        inp.supports.push((left, [true; 3]));
+        inp.supports.push((right, [true; 3]));
+        inp.loads.push((apex, DVec3::new(0.0, 0.0, -10_000.0)));
+        let r = analyze_truss(&inp).unwrap();
+        let expected_n = -10_000.0 / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+        let expected_dz = -10_000.0 * 2f64.sqrt() / (2.0 * 200e9 * 1e-4 * 0.5);
+        for n in &r.axial_forces_n {
+            assert!(close(*n, expected_n, 1e-9), "N = {n}");
+        }
+        let apex_idx = r.nodes.iter().position(|p| *p == apex).unwrap();
+        let d = r.displacements[apex_idx];
+        assert!(close(d.z, expected_dz, 1e-9), "{d}");
+        assert!(d.x.abs() < 1e-12 && d.y.abs() < 1e-12, "{d}");
+    }
+
+    #[test]
+    fn oblique_single_bar_matches_pl_over_ea() {
+        // The bar of `single_bar_matches_pl_over_ea` along [1, 1, 1], loaded along its axis.
+        let axis = DVec3::ONE.normalize();
+        let end = axis * 2.0;
+        let mut inp = input(vec![[DVec3::ZERO, end]]);
+        inp.supports.push((DVec3::ZERO, [true; 3]));
+        inp.loads.push((end, axis * 10_000.0));
+        let r = analyze_truss(&inp).unwrap();
+        assert!(close(r.axial_forces_n[0], 10_000.0, 1e-9), "N = {}", r.axial_forces_n[0]);
+        let d = r.displacements[1];
+        assert!(d.distance(axis * 1e-3) < 1e-12, "{d}");
+        assert_eq!(r.auto_restrained_dofs, 2);
+    }
+
+    #[test]
     fn euler_buckling_raises_utilization_in_compression() {
         let apex = DVec3::new(0.0, 0.0, 1.0);
         let (left, right) = (DVec3::new(-1.0, 0.0, 0.0), DVec3::new(1.0, 0.0, 0.0));
