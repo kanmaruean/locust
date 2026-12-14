@@ -389,18 +389,42 @@ fn serves_over_tcp_and_refuses_foreign_hosts() {
     assert!(out.starts_with("HTTP/1.1 413"), "{out}");
 }
 
+/// An operation that panics, standing in for a bug in a geometry kernel.
+struct PanickingOp;
+
+impl algo_graph::NodeOp for PanickingOp {
+    fn meta(&self) -> algo_graph::NodeMeta {
+        algo_graph::NodeMeta {
+            op: "test_panic".into(),
+            category: "test".into(),
+            description: "Panics.".into(),
+            inputs: Vec::new(),
+            outputs: vec![algo_graph::OutputPortSpec {
+                name: "value".into(),
+                value_type: algo_core::ValueType::Number,
+                description: String::new(),
+            }],
+        }
+    }
+
+    fn eval(
+        &self,
+        _inputs: &BTreeMap<String, algo_core::DataTree<algo_core::Value>>,
+    ) -> Result<BTreeMap<String, algo_core::DataTree<algo_core::Value>>, algo_core::CoreError> {
+        panic!("a geometry kernel bug");
+    }
+}
+
 #[test]
 fn an_operation_that_panics_is_an_error_in_the_page_and_frees_its_connection_slot() {
-    // The CAD kernel panics on this extrusion. Before, the panic ended the connection's thread
-    // without a reply and kept its connection slot for good.
-    let (_dir, state) = state_with(GRAPH, "panic");
+    // Before, a panic ended the connection's thread without a reply and kept its connection
+    // slot for good.
+    let (_dir, mut state) = state_with(GRAPH, "panic");
+    state.registry.register(PanickingOp);
     let graph = json!({
-        "nodes": [
-            { "id": "c", "op": "polygon" },
-            { "id": "b", "op": "brep_extrude", "inputs": { "vector": [0, 0, 1e300] } }
-        ],
-        "wires": [{ "from": "c.curve", "to": "b.curve" }],
-        "outputs": ["b.brep"]
+        "nodes": [{ "id": "b", "op": "test_panic" }],
+        "wires": [],
+        "outputs": ["b.value"]
     });
     let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": graph }))));
     assert_eq!(r["ok"], false, "{r}");

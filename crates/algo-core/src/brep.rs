@@ -38,6 +38,123 @@ fn check_finite_f64(x: f64, context: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Largest distance from its own center that any point of a B-Rep solid, and any length given
+/// to a B-Rep operation, may have. truck works to a fixed absolute tolerance of 1e-6, so a bigger
+/// solid loses precision and its build can stall: a ring revolved around an axis 1e7 away
+/// tessellates into no triangles at all, and one revolved around an axis 1e12 away never finished
+/// building. Where the solid sits does not count: see `LOCAL_FRAME_DISTANCE`.
+pub const MAX_BREP_SIZE: f64 = 1e6;
+
+/// Largest distance from the origin any point of a B-Rep solid may have: past about 9e15 a double
+/// can no longer hold whole units, so a solid's details would be rounded away.
+pub const MAX_BREP_COORD: f64 = 1e15;
+
+/// A solid whose center lies farther than this from the origin is built and kept in a local frame
+/// around its own center (rounded to whole units, so moving points in and out of it is exact
+/// wherever doubles hold those points to a unit or finer), and moved back only for meshing and
+/// export. truck then works on coordinates of the solid's own size, as it does near the origin.
+const LOCAL_FRAME_DISTANCE: f64 = 1e4;
+
+fn too_big(context: &str, value: f64) -> CoreError {
+    CoreError::InvalidParameter(format!(
+        "{context} is {value:.3e}, more than the {MAX_BREP_SIZE:e} from a solid's own center that B-Rep solids support (the CAD kernel works to a fixed 1e-6 tolerance, so a bigger solid loses precision and can stall; how far the solid is from the origin does not matter)"
+    ))
+}
+
+fn too_far(context: &str, value: f64) -> CoreError {
+    CoreError::InvalidParameter(format!(
+        "{context} is {value:.3e}, more than the {MAX_BREP_COORD:e} from the origin that B-Rep solids support (a double can't hold a solid's details any farther out)"
+    ))
+}
+
+/// A point given to a B-Rep operation: finite and within ±`MAX_BREP_COORD` of the origin.
+fn check_coord(v: DVec3, context: &'static str) -> Result<()> {
+    check_finite(v, context)?;
+    let largest = v.abs().max_element();
+    if largest > MAX_BREP_COORD {
+        return Err(too_far(context, largest));
+    }
+    Ok(())
+}
+
+/// A vector, or a point in a solid's local frame: finite and within ±`MAX_BREP_SIZE`.
+fn check_local(v: DVec3, context: &'static str) -> Result<()> {
+    check_finite(v, context)?;
+    let largest = v.abs().max_element();
+    if largest > MAX_BREP_SIZE {
+        return Err(too_big(context, largest));
+    }
+    Ok(())
+}
+
+/// A length given to a B-Rep operation (radius, height): finite and at most `MAX_BREP_SIZE`.
+fn check_length(x: f64, context: &'static str) -> Result<()> {
+    check_finite_f64(x, context)?;
+    if x.abs() > MAX_BREP_SIZE {
+        return Err(too_big(context, x));
+    }
+    Ok(())
+}
+
+/// Every point of a curve given to a B-Rep operation, as `check_coord`.
+fn check_curve(curve: &Polyline, context: &'static str) -> Result<()> {
+    curve
+        .points()
+        .iter()
+        .try_for_each(|&p| check_coord(p, context))
+}
+
+/// The origin of the local frame for a solid around `points`: the origin itself when their center
+/// is within `LOCAL_FRAME_DISTANCE` of it, otherwise that center rounded to whole units.
+fn local_frame(points: &[DVec3]) -> DVec3 {
+    let (lo, hi) = points.iter().fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(lo, hi), &p| (lo.min(p), hi.max(p)),
+    );
+    let center = (lo + hi) * 0.5;
+    if !center.is_finite() || center.abs().max_element() <= LOCAL_FRAME_DISTANCE {
+        DVec3::ZERO
+    } else {
+        center.round()
+    }
+}
+
+/// `curve` moved into the local frame at `frame`, each point checked to lie within it.
+fn into_frame(curve: &Polyline, frame: DVec3, context: &'static str) -> Result<Polyline> {
+    if frame == DVec3::ZERO {
+        check_curve(curve, context)?;
+        curve
+            .points()
+            .iter()
+            .try_for_each(|&p| check_local(p, context))?;
+        return Ok(curve.clone());
+    }
+    let pts: Vec<DVec3> = curve.points().iter().map(|&p| p - frame).collect();
+    pts.iter().try_for_each(|&p| check_local(p, context))?;
+    Polyline::new(pts, curve.is_closed())
+}
+
+/// Smallest box around every vertex of `solid` (a NaN coordinate counts as infinite).
+fn vertex_bounds(solid: &Solid) -> (DVec3, DVec3) {
+    solid
+        .boundaries()
+        .iter()
+        .flat_map(|shell| shell.vertex_iter())
+        .map(|v| {
+            let p = v.point();
+            let p = DVec3::new(p.x, p.y, p.z);
+            if p.is_nan() {
+                DVec3::splat(f64::INFINITY)
+            } else {
+                p
+            }
+        })
+        .fold(
+            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+            |(lo, hi), p| (lo.min(p), hi.max(p)),
+        )
+}
+
 /// Summary metrics for an exact NURBS B-Rep solid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrepStats {
@@ -48,9 +165,14 @@ pub struct BrepStats {
 }
 
 /// Exact double-precision NURBS Boundary Representation (B-Rep) solid backed by `truck`.
+///
+/// The solid is kept in a local frame: its points are `origin` plus the points of `solid`. Near
+/// the origin `origin` is zero; far from it, it is the solid's rounded center (see
+/// `LOCAL_FRAME_DISTANCE`).
 #[derive(Debug, Clone)]
 pub struct Brep {
     solid: Solid,
+    origin: DVec3,
 }
 
 impl PartialEq for Brep {
@@ -68,17 +190,108 @@ impl PartialEq for Brep {
                 })
                 .collect()
         };
-        pts(&self.solid) == pts(&other.solid)
+        let world = |b: &Brep| -> Vec<[f64; 3]> {
+            pts(&b.solid)
+                .into_iter()
+                .map(|[x, y, z]| (DVec3::new(x, y, z) + b.origin).to_array())
+                .collect()
+        };
+        if self.origin == other.origin {
+            pts(&self.solid) == pts(&other.solid)
+        } else {
+            world(self) == world(other)
+        }
     }
 }
 
 impl Brep {
+    /// A solid given in world coordinates (moved into a local frame if it lies far from the origin).
     pub fn from_solid(solid: Solid) -> Self {
-        Self { solid }
+        let (lo, hi) = vertex_bounds(&solid);
+        let origin = local_frame(&[lo, hi]);
+        if origin == DVec3::ZERO {
+            return Self { solid, origin };
+        }
+        let solid = builder::transformed(&solid, Matrix4::from_translation(-to_vec3(origin)));
+        Self { solid, origin }
     }
 
+    /// The solid in its local frame: add `origin()` to its points for world coordinates.
     pub fn solid(&self) -> &Solid {
         &self.solid
+    }
+
+    /// Where the local frame of `solid()` sits in world coordinates.
+    pub fn origin(&self) -> DVec3 {
+        self.origin
+    }
+
+    /// The solid with points `origin + solid`, if every vertex lies within `MAX_BREP_SIZE` of
+    /// `origin` and within `MAX_BREP_COORD` of the world origin, so a solid that an operation
+    /// moved, scaled or grew past either is refused before anything tessellates it.
+    fn placed(solid: Solid, origin: DVec3, context: &str) -> Result<Self> {
+        let (lo, hi) = vertex_bounds(&solid);
+        let local = lo.abs().max(hi.abs()).max_element();
+        if local.is_nan() || local > MAX_BREP_SIZE {
+            return Err(too_big(
+                &format!("the {context} result's farthest point from its center"),
+                local,
+            ));
+        }
+        let world = (lo + origin).abs().max((hi + origin).abs()).max_element();
+        if world.is_nan() || world > MAX_BREP_COORD {
+            return Err(too_far(
+                &format!("the {context} result's farthest point from the origin"),
+                world,
+            ));
+        }
+        Ok(Self { solid, origin })
+    }
+
+    /// This solid mapped by `p -> linear(p - pivot) + pivot + delta`, where `matrix` is `linear`
+    /// as a matrix and `world_matrix` the whole map, used as is for a solid at the origin that
+    /// stays there (so those results don't change by a bit).
+    fn mapped(
+        &self,
+        linear: impl Fn(DVec3) -> DVec3,
+        matrix: Matrix4,
+        pivot: DVec3,
+        delta: DVec3,
+        world_matrix: Matrix4,
+        context: &str,
+    ) -> Result<Self> {
+        let (lo, hi) = vertex_bounds(&self.solid);
+        let center = linear(self.origin + (lo + hi) * 0.5 - pivot) + pivot + delta;
+        let origin = local_frame(&[center]);
+        if self.origin == DVec3::ZERO && origin == DVec3::ZERO {
+            return Self::placed(
+                builder::transformed(&self.solid, world_matrix),
+                origin,
+                context,
+            );
+        }
+        let shift = linear(self.origin - pivot) + pivot + delta - origin;
+        let local = Matrix4::from_translation(to_vec3(shift)) * matrix;
+        Self::placed(builder::transformed(&self.solid, local), origin, context)
+    }
+
+    /// `other`'s solid in this solid's local frame, for a boolean between the two.
+    fn in_my_frame(&self, other: &Self) -> Result<Solid> {
+        if other.origin == self.origin {
+            return Ok(other.solid.clone());
+        }
+        let shift = other.origin - self.origin;
+        let apart = shift.abs().max_element();
+        if apart.is_nan() || apart > 2.0 * MAX_BREP_SIZE {
+            return Err(too_big(
+                "the distance between the two solids of a B-Rep boolean",
+                apart,
+            ));
+        }
+        Ok(builder::transformed(
+            &other.solid,
+            Matrix4::from_translation(to_vec3(shift)),
+        ))
     }
 
     /// Topological summary (shells, NURBS faces, edges, vertices).
@@ -98,8 +311,10 @@ impl Brep {
 
     /// Exact 6-plane B-Rep box centered at `center` with dimensions `size`.
     pub fn box_centered(center: DVec3, size: DVec3) -> Result<Self> {
-        check_finite(center, "brep box center")?;
-        check_finite(size, "brep box size")?;
+        check_coord(center, "brep box center")?;
+        check_local(size * 0.5, "brep box half size")?;
+        let frame = local_frame(&[center]);
+        let center = center - frame;
         if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 {
             return Err(CoreError::InvalidParameter(format!(
                 "brep box dimensions must be > 0, got ({}, {}, {})",
@@ -111,14 +326,16 @@ impl Brep {
         let edge = builder::tsweep(&v, Vector3::new(size.x, 0.0, 0.0));
         let face = builder::tsweep(&edge, Vector3::new(0.0, size.y, 0.0));
         let solid = builder::tsweep(&face, Vector3::new(0.0, 0.0, size.z));
-        Ok(Self { solid })
+        Self::placed(solid, frame, "brep box")
     }
 
     /// Exact NURBS cylinder along +Z with circular base centered at `base_center`.
     pub fn cylinder(base_center: DVec3, radius: f64, height: f64) -> Result<Self> {
-        check_finite(base_center, "brep cylinder base")?;
-        check_finite_f64(radius, "brep cylinder radius")?;
-        check_finite_f64(height, "brep cylinder height")?;
+        check_coord(base_center, "brep cylinder base")?;
+        let frame = local_frame(&[base_center]);
+        let base_center = base_center - frame;
+        check_length(radius, "brep cylinder radius")?;
+        check_length(height, "brep cylinder height")?;
         if radius <= 0.0 || height <= 0.0 {
             return Err(CoreError::InvalidParameter(format!(
                 "brep cylinder radius and height must be > 0, got radius={radius}, height={height}"
@@ -131,13 +348,15 @@ impl Brep {
             CoreError::InvalidParameter(format!("failed to cap cylinder base: {e}"))
         })?;
         let solid = builder::tsweep(&disk, Vector3::new(0.0, 0.0, height));
-        Ok(Self { solid })
+        Self::placed(solid, frame, "brep cylinder")
     }
 
     /// Exact rational NURBS sphere centered at `center`.
     pub fn sphere(center: DVec3, radius: f64) -> Result<Self> {
-        check_finite(center, "brep sphere center")?;
-        check_finite_f64(radius, "brep sphere radius")?;
+        check_coord(center, "brep sphere center")?;
+        let frame = local_frame(&[center]);
+        let center = center - frame;
+        check_length(radius, "brep sphere radius")?;
         if radius <= 0.0 {
             return Err(CoreError::InvalidParameter(format!(
                 "brep sphere radius must be > 0, got {radius}"
@@ -168,7 +387,7 @@ impl Brep {
         let solid = Solid::try_new(vec![Shell::from(faces)]).map_err(|e| {
             CoreError::InvalidParameter(format!("failed to construct sphere solid: {e}"))
         })?;
-        Ok(Self { solid })
+        Self::placed(solid, frame, "brep sphere")
     }
 
     /// Build exact NURBS cylindrical struts along all segments of `curves`, optionally placing
@@ -178,8 +397,11 @@ impl Brep {
         radius: f64,
         node_radius: f64,
     ) -> Result<Vec<Self>> {
-        check_finite_f64(radius, "brep_pipe radius")?;
-        check_finite_f64(node_radius, "brep_pipe node_radius")?;
+        check_length(radius, "brep_pipe radius")?;
+        check_length(node_radius, "brep_pipe node_radius")?;
+        for curve in curves {
+            check_curve(curve, "brep_pipe curve point")?;
+        }
         if radius <= 0.0 {
             return Err(CoreError::InvalidParameter(format!(
                 "brep_pipe radius must be > 0, got {radius}"
@@ -192,16 +414,15 @@ impl Brep {
         }
 
         let mut breps = Vec::new();
-        let mut unique_nodes: HashMap<(i64, i64, i64), DVec3> = HashMap::new();
+        // Keyed by the bits of each rounded coordinate: an `i64` cast saturates past about 9e13,
+        // which would merge distinct nodes far from the origin.
+        let mut unique_nodes: HashMap<[u64; 3], (DVec3, DVec3)> = HashMap::new();
         const NODE_SCALE: f64 = 1e5;
 
         let mut record_node = |p: DVec3| {
-            let key = (
-                (p.x * NODE_SCALE).round() as i64,
-                (p.y * NODE_SCALE).round() as i64,
-                (p.z * NODE_SCALE).round() as i64,
-            );
-            unique_nodes.entry(key).or_insert(p);
+            let rounded = (p * NODE_SCALE).round() + DVec3::ZERO;
+            let key = rounded.to_array().map(f64::to_bits);
+            unique_nodes.entry(key).or_insert((rounded, p));
         };
 
         let mut add_segment = |a: DVec3, b: DVec3| -> Result<()> {
@@ -250,8 +471,12 @@ impl Brep {
 
         if node_radius > 0.0 {
             // Deterministic iteration order by sorted quantized key.
-            let mut entries: Vec<((i64, i64, i64), DVec3)> = unique_nodes.into_iter().collect();
-            entries.sort_by_key(|(k, _)| *k);
+            let mut entries: Vec<(DVec3, DVec3)> = unique_nodes.into_values().collect();
+            entries.sort_by(|(a, _), (b, _)| {
+                a.x.total_cmp(&b.x)
+                    .then(a.y.total_cmp(&b.y))
+                    .then(a.z.total_cmp(&b.z))
+            });
             for (_, center) in entries {
                 breps.push(Self::sphere(center, node_radius)?);
             }
@@ -262,7 +487,10 @@ impl Brep {
 
     /// Extrude a closed planar polyline curve along `vector` into an exact B-Rep solid.
     pub fn extrude_curve(curve: &Polyline, vector: DVec3) -> Result<Self> {
-        check_finite(vector, "brep extrude vector")?;
+        check_local(vector, "brep extrude vector")?;
+        check_curve(curve, "brep extrude curve point")?;
+        let frame = local_frame(curve.points());
+        let curve = &into_frame(curve, frame, "brep extrude curve point")?;
         if !curve.is_closed() {
             return Err(CoreError::InvalidParameter(
                 "brep_extrude requires a closed planar curve".into(),
@@ -278,7 +506,7 @@ impl Brep {
             CoreError::InvalidParameter(format!("brep_extrude curve must be planar: {e}"))
         })?;
         let solid = ensure_outward_solid(builder::tsweep(&face, to_vec3(vector)));
-        Ok(Self { solid })
+        Self::placed(solid, frame, "brep extrude")
     }
 
     /// Extrude a closed planar `outline` with closed `holes` along `vector` into one exact B-Rep
@@ -291,7 +519,17 @@ impl Brep {
     /// is dropped.
     pub fn extrude_curve_with_holes(outline: &Polyline, holes: &[Polyline], vector: DVec3) -> Result<Self> {
         let fail = |msg: String| CoreError::InvalidParameter(format!("brep_extrude_holes: {msg}"));
-        check_finite(vector, "brep extrude vector")?;
+        check_local(vector, "brep extrude vector")?;
+        check_curve(outline, "brep_extrude_holes outline point")?;
+        for hole in holes {
+            check_curve(hole, "brep_extrude_holes hole point")?;
+        }
+        let frame = local_frame(outline.points());
+        let outline = &into_frame(outline, frame, "brep_extrude_holes outline point")?;
+        let holes = &holes
+            .iter()
+            .map(|h| into_frame(h, frame, "brep_extrude_holes hole point"))
+            .collect::<Result<Vec<_>>>()?;
         if vector.length_squared() <= 1e-24 {
             return Err(fail("vector cannot be zero".into()));
         }
@@ -366,7 +604,7 @@ impl Brep {
         }
         let face = builder::try_attach_plane(&wires).map_err(|e| fail(format!("curves must be planar: {e}")))?;
         let solid = ensure_outward_solid(builder::tsweep(&face, to_vec3(vector)));
-        Ok(Self { solid })
+        Self::placed(solid, frame, "brep extrude")
     }
 
     /// Revolve a closed planar profile curve around `(origin, axis)` by `angle_deg` degrees
@@ -378,11 +616,35 @@ impl Brep {
         angle_deg: f64,
     ) -> Result<Self> {
         check_finite(origin, "brep revolve origin")?;
+        check_curve(curve, "brep revolve curve point")?;
         check_finite(axis, "brep revolve axis")?;
         check_finite_f64(angle_deg, "brep revolve angle")?;
         let norm_axis = axis.try_normalize().ok_or_else(|| {
             CoreError::InvalidParameter("brep_revolve axis cannot be zero".into())
         })?;
+        // Checked before truck sees them: an axis 1e12 or more from the profile sweeps a ring that
+        // size, and the sweep's orientation check never finished. Only the axis's distance from
+        // the profile counts, and the solid is built around the point of the axis nearest the
+        // profile (the center of a full revolution), so an axis point given far along the axis
+        // moves there too.
+        let (lo, hi) = curve.points().iter().fold(
+            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+            |(lo, hi), &p| (lo.min(p), hi.max(p)),
+        );
+        let to_profile = (lo + hi) * 0.5 - origin;
+        let off_axis = to_profile - norm_axis * to_profile.dot(norm_axis);
+        check_local(
+            off_axis,
+            "the distance from the profile to the brep revolve axis",
+        )?;
+        let pivot = (lo + hi) * 0.5 - off_axis;
+        let frame = local_frame(&[pivot]);
+        let curve = &into_frame(curve, frame, "brep revolve curve point (from the axis)")?;
+        let origin = if frame == DVec3::ZERO && origin.abs().max_element() <= MAX_BREP_SIZE {
+            origin
+        } else {
+            pivot - frame
+        };
         if angle_deg.abs() <= 1e-6 || angle_deg.abs() > 360.0 + 1e-6 {
             return Err(CoreError::InvalidParameter(format!(
                 "brep_revolve angle_deg must be in (-360, 0) or (0, 360], got {angle_deg}"
@@ -404,7 +666,7 @@ impl Brep {
             })?;
             let solid =
                 ensure_outward_solid(builder::rsweep(&face, to_pt3(origin), to_vec3(norm_axis), rad));
-            Ok(Self { solid })
+            Self::placed(solid, frame, "brep revolve")
         } else {
             if !is_full {
                 return Err(CoreError::InvalidParameter(
@@ -434,14 +696,24 @@ impl Brep {
                     "open profile did not form a closed solid (only its ends may touch the axis): {e}"
                 ))
             })?;
-            Ok(Self {
-                solid: ensure_outward_solid(solid),
-            })
+            Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
         }
     }
 
     /// Loft an ordered sequence of closed planar curves (matching point counts) into a ruled B-Rep solid.
     pub fn loft_curves(curves: &[Polyline]) -> Result<Self> {
+        for curve in curves {
+            check_curve(curve, "brep_loft curve point")?;
+        }
+        let all: Vec<DVec3> = curves
+            .iter()
+            .flat_map(|c| c.points().iter().copied())
+            .collect();
+        let frame = local_frame(&all);
+        let curves = &curves
+            .iter()
+            .map(|c| into_frame(c, frame, "brep_loft curve point"))
+            .collect::<Result<Vec<_>>>()?;
         if curves.len() < 2 {
             return Err(CoreError::InvalidParameter(format!(
                 "brep_loft requires at least 2 curves, got {}",
@@ -553,21 +825,18 @@ impl Brep {
         let solid = Solid::try_new(vec![shell]).map_err(|e| {
             CoreError::InvalidParameter(format!("brep_loft failed to close solid shell: {e}"))
         })?;
-        Ok(Self {
-            solid: ensure_outward_solid(solid),
-        })
+        Self::placed(ensure_outward_solid(solid), frame, "brep loft")
     }
 
     pub fn translate(&self, delta: DVec3) -> Result<Self> {
         check_finite(delta, "brep translate vector")?;
         let mat = Matrix4::from_translation(to_vec3(delta));
-        Ok(Self {
-            solid: builder::transformed(&self.solid, mat),
-        })
+        let identity = Matrix4::from_scale(1.0);
+        self.mapped(|v| v, identity, DVec3::ZERO, delta, mat, "brep translate")
     }
 
     pub fn rotate_axis(&self, origin: DVec3, axis: DVec3, angle_deg: f64) -> Result<Self> {
-        check_finite(origin, "brep rotate origin")?;
+        check_coord(origin, "brep rotate origin")?;
         check_finite(axis, "brep rotate axis")?;
         check_finite_f64(angle_deg, "brep rotate angle")?;
         let norm_axis = axis.try_normalize().ok_or_else(|| {
@@ -576,13 +845,19 @@ impl Brep {
         let to_origin = Matrix4::from_translation(-to_vec3(origin));
         let rot = Matrix4::from_axis_angle(to_vec3(norm_axis).normalize(), Rad(angle_deg.to_radians()));
         let back = Matrix4::from_translation(to_vec3(origin));
-        Ok(Self {
-            solid: builder::transformed(&self.solid, back * rot * to_origin),
-        })
+        let turn = glam::DQuat::from_axis_angle(norm_axis, angle_deg.to_radians());
+        self.mapped(
+            |v| turn * v,
+            rot,
+            origin,
+            DVec3::ZERO,
+            back * rot * to_origin,
+            "brep rotate",
+        )
     }
 
     pub fn scale_about(&self, origin: DVec3, factor: DVec3) -> Result<Self> {
-        check_finite(origin, "brep scale origin")?;
+        check_coord(origin, "brep scale origin")?;
         check_finite(factor, "brep scale factor")?;
         if factor.x <= 0.0 || factor.y <= 0.0 || factor.z <= 0.0 {
             return Err(CoreError::InvalidParameter(format!(
@@ -593,9 +868,14 @@ impl Brep {
         let to_origin = Matrix4::from_translation(-to_vec3(origin));
         let scale = Matrix4::from_nonuniform_scale(factor.x, factor.y, factor.z);
         let back = Matrix4::from_translation(to_vec3(origin));
-        Ok(Self {
-            solid: builder::transformed(&self.solid, back * scale * to_origin),
-        })
+        self.mapped(
+            |v| v * factor,
+            scale,
+            origin,
+            DVec3::ZERO,
+            back * scale * to_origin,
+            "brep scale",
+        )
     }
 
     /// Exact B-Rep solid boolean union (`a ∪ b`).
@@ -604,12 +884,16 @@ impl Brep {
         if tolerance <= 0.0 {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
-        let solid = truck_shapeops::or(&self.solid, &other.solid, tolerance).ok_or_else(|| {
+        let other = self.in_my_frame(other)?;
+        let solid = truck_shapeops::or(&self.solid, &other, tolerance).ok_or_else(|| {
             CoreError::InvalidParameter(
                 "brep_union failed (ensure solids intersect cleanly without tangent/coplanar degeneracy)".into(),
             )
         })?;
-        Ok(Self { solid })
+        Ok(Self {
+            solid,
+            origin: self.origin,
+        })
     }
 
     /// Exact B-Rep solid boolean intersection (`a ∩ b`).
@@ -618,12 +902,16 @@ impl Brep {
         if tolerance <= 0.0 {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
-        let solid = truck_shapeops::and(&self.solid, &other.solid, tolerance).ok_or_else(|| {
+        let other = self.in_my_frame(other)?;
+        let solid = truck_shapeops::and(&self.solid, &other, tolerance).ok_or_else(|| {
             CoreError::InvalidParameter(
                 "brep_intersection failed (ensure solids intersect cleanly without tangent/coplanar degeneracy)".into(),
             )
         })?;
-        Ok(Self { solid })
+        Ok(Self {
+            solid,
+            origin: self.origin,
+        })
     }
 
     /// Exact B-Rep solid boolean difference (`a \ b`).
@@ -632,14 +920,17 @@ impl Brep {
         if tolerance <= 0.0 {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
-        let mut neg_b = other.solid.clone();
+        let mut neg_b = self.in_my_frame(other)?;
         neg_b.not();
         let solid = truck_shapeops::and(&self.solid, &neg_b, tolerance).ok_or_else(|| {
             CoreError::InvalidParameter(
                 "brep_difference failed (ensure cutter intersects base cleanly without coplanar faces)".into(),
             )
         })?;
-        Ok(Self { solid })
+        Ok(Self {
+            solid,
+            origin: self.origin,
+        })
     }
 
     /// Tessellate this exact NURBS B-Rep into a triangle `Mesh` for preview rendering or OBJ/STL/GLB export.
@@ -706,6 +997,11 @@ impl Brep {
             }
         }
 
+        if self.origin != DVec3::ZERO {
+            for v in &mut vertices {
+                *v += self.origin;
+            }
+        }
         Mesh::new(vertices, faces)
     }
 }
@@ -713,10 +1009,17 @@ impl Brep {
 /// Invert a closed B-Rep solid if its coarse tessellation has negative signed volume,
 /// ensuring outward-facing surface normals regardless of profile winding or sweep sign.
 fn ensure_outward_solid(mut solid: Solid) -> Solid {
-    if volume6(&solid.triangulation(0.1).to_polygon()) < 0.0 {
+    if volume6(&solid.triangulation(coarse_tolerance(&solid)).to_polygon()) < 0.0 {
         solid.not();
     }
     solid
+}
+
+/// Tolerance for a tessellation that only needs the sign of a volume: 0.1, and coarser for a big
+/// solid so it still tessellates into a few thousand triangles at most.
+fn coarse_tolerance(solid: &Solid) -> f64 {
+    let (lo, hi) = vertex_bounds(solid);
+    (0.1f64).max((hi - lo).max_element() * 1e-3)
 }
 
 /// Six times the volume a closed polygon mesh encloses: positive when its faces point outward.
@@ -1023,20 +1326,31 @@ fn cmp_point_lists(a: &[Point3], b: &[Point3]) -> Ordering {
     a.iter().zip(b).map(|(p, q)| cmp_points(p, q)).find(|o| o.is_ne()).unwrap_or_else(|| a.len().cmp(&b.len()))
 }
 
-/// The solid compressed in an order that depends on its geometry alone (see [`canonical_shell`]).
+/// The solid of a local frame at `origin`, moved out to world coordinates and compressed in an
+/// order that depends on its geometry alone (see [`canonical_shell`]).
 ///
 /// truck-stepio writes the first shell as the outer one and the rest as voids, but truck's
 /// booleans list the shells of a result in hash order. So the shells that enclose a positive
 /// volume come first and the voids, whose faces point into the cavity, after them; within each
 /// group shells are sorted by their vertices.
-fn canonical_solid(solid: &Solid) -> CompressedSolid<Point3, Curve, Surface> {
+fn canonical_solid(solid: &Solid, origin: DVec3) -> CompressedSolid<Point3, Curve, Surface> {
     let shells = solid.boundaries();
+    // Measured in the local frame: far from the origin the signed volume of a small shell is lost
+    // in the rounding of its huge coordinates.
     let is_void: Vec<bool> = match shells.len() {
         1 => vec![false],
-        _ => shells.iter().map(|s| volume6(&s.triangulation(0.1).to_polygon()) < 0.0).collect(),
+        _ => {
+            let tolerance = coarse_tolerance(solid);
+            shells.iter().map(|s| volume6(&s.triangulation(tolerance).to_polygon()) < 0.0).collect()
+        }
+    };
+    let compressed = if origin == DVec3::ZERO {
+        solid.compress()
+    } else {
+        builder::transformed(solid, Matrix4::from_translation(to_vec3(origin))).compress()
     };
     let mut boundaries: Vec<(bool, StepShell)> =
-        is_void.into_iter().zip(solid.compress().boundaries.into_iter().map(canonical_shell)).collect();
+        is_void.into_iter().zip(compressed.boundaries.into_iter().map(canonical_shell)).collect();
     boundaries.sort_by(|(void_a, a), (void_b, b)| {
         void_a.cmp(void_b).then_with(|| cmp_point_lists(&a.vertices, &b.vertices))
     });
@@ -1053,7 +1367,7 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
 
     let compressed: Vec<_> = breps
         .iter()
-        .map(|b| canonical_solid(&intersection_leaders_as_curves(&b.solid)))
+        .map(|b| canonical_solid(&intersection_leaders_as_curves(&b.solid), b.origin))
         .collect();
     let header = StepHeaderDescriptor {
         file_name: "locust_model.step".to_string(),
@@ -1435,7 +1749,7 @@ mod tests {
         let disc = Brep::cylinder(DVec3::ZERO, 5.0, 2.0).unwrap();
         let hole = Brep::box_centered(DVec3::new(-2.5, 0.0, 1.0), DVec3::new(3.0, 1.0, 4.0)).unwrap();
         let ring = disc.difference(&hole, 0.01).unwrap();
-        let solid = canonical_solid(&intersection_leaders_as_curves(&ring.solid));
+        let solid = canonical_solid(&intersection_leaders_as_curves(&ring.solid), ring.origin);
         let shell = &solid.boundaries[0];
         let radius = |e: &CompressedEdgeIndex| {
             let p = shell.vertices[shell.edges[e.index].vertices.0];
@@ -1460,7 +1774,7 @@ mod tests {
         cavity.not();
         let hollow = Solid::new(vec![cavity.boundaries()[0].clone(), outer]);
 
-        let solid = canonical_solid(&hollow);
+        let solid = canonical_solid(&hollow, DVec3::ZERO);
         let on_cylinder = |s: &StepShell| s.vertices.iter().all(|p| (p.x.hypot(p.y) - 5.0).abs() < 1e-9);
         assert!(on_cylinder(&solid.boundaries[0]), "the outer shell comes first");
         assert!(!on_cylinder(&solid.boundaries[1]), "the cavity is the void");
@@ -1470,6 +1784,27 @@ mod tests {
         let text = String::from_utf8(step).unwrap();
         assert!(text.contains("BREP_WITH_VOIDS"));
         assert_step_ids_consistent(&text);
+    }
+
+    #[test]
+    fn step_finds_the_void_of_a_hollow_solid_far_from_the_origin() {
+        // Each shell's signed volume says whether it is a void. Measured in world coordinates
+        // 4e9 out, a shell this small has its volume lost in the rounding of its coordinates.
+        let offset = DVec3::new(-4.0e9, 7.0e8, 0.0);
+        let outer = Brep::cylinder(DVec3::ZERO, 5.0, 4.0).unwrap().solid.boundaries()[0].clone();
+        let mut cavity =
+            Brep::box_centered(DVec3::new(-2.5, 0.0, 2.0), DVec3::new(3.0, 1.0, 2.0)).unwrap().solid;
+        cavity.not();
+        let hollow = Brep::from_solid(Solid::new(vec![cavity.boundaries()[0].clone(), outer]));
+        let far = hollow.translate(offset).unwrap();
+        assert_ne!(far.origin(), DVec3::ZERO);
+
+        let solid = canonical_solid(&far.solid, far.origin);
+        let on_cylinder = |s: &StepShell| {
+            s.vertices.iter().all(|p| ((p.x - offset.x).hypot(p.y - offset.y) - 5.0).abs() < 1e-5)
+        };
+        assert!(on_cylinder(&solid.boundaries[0]), "the outer shell comes first");
+        assert!(!on_cylinder(&solid.boundaries[1]), "the cavity is the void");
     }
 
     #[test]
@@ -1500,5 +1835,271 @@ mod tests {
             let t = 3.0 * k as f64 / 30.0;
             assert!((bsp.subs(t) - poly.subs(t)).magnitude() < 1e-12, "t = {t}");
         }
+    }
+
+    #[test]
+    fn oversized_or_absurdly_distant_b_rep_inputs_are_refused_instead_of_hanging() {
+        // Run on another thread so a hang fails the test instead of stalling the whole run:
+        // revolving around an origin 1e12 or 1e300 away never finished.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ring = Polyline::polygon(DVec3::new(3.0, 0.0, 0.0), 1.0, 6).unwrap();
+            let unit = Brep::box_centered(DVec3::ZERO, DVec3::ONE).unwrap();
+            let errors = [
+                Brep::revolve_curve(&ring, DVec3::new(1e300, 0.0, 0.0), DVec3::Y, 360.0)
+                    .map(|_| ()),
+                Brep::revolve_curve(&ring, DVec3::new(1e12, 0.0, 0.0), DVec3::Y, 360.0).map(|_| ()),
+                Brep::revolve_curve(
+                    &ring.translate(DVec3::new(2e6, 0.0, 0.0)).unwrap(),
+                    DVec3::ZERO,
+                    DVec3::Y,
+                    90.0,
+                )
+                .map(|_| ()),
+                Brep::box_centered(DVec3::new(1e16, 0.0, 0.0), DVec3::ONE).map(|_| ()),
+                Brep::box_centered(DVec3::ZERO, DVec3::splat(3e6)).map(|_| ()),
+                Brep::sphere(DVec3::ZERO, 1e9).map(|_| ()),
+                Brep::cylinder(DVec3::ZERO, 1.0, 1e300).map(|_| ()),
+                Brep::extrude_curve(&ring, DVec3::new(0.0, 0.0, 1e7)).map(|_| ()),
+                unit.translate(DVec3::new(1e300, 0.0, 0.0)).map(|_| ()),
+                unit.scale_about(DVec3::ZERO, DVec3::splat(1e300))
+                    .map(|_| ()),
+                unit.rotate_axis(DVec3::new(1e16, 0.0, 0.0), DVec3::Z, 180.0)
+                    .map(|_| ()),
+                unit.union(&unit.translate(DVec3::new(1e7, 0.0, 0.0)).unwrap(), 0.01)
+                    .map(|_| ()),
+            ];
+            let _ = tx.send(errors.map(|r| r.map_err(|e| e.to_string())));
+        });
+        let results = rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("an oversized or far-off B-Rep operation hung");
+        for (i, result) in results.into_iter().enumerate() {
+            let msg = result.expect_err(&format!("case {i} was accepted"));
+            assert!(msg.contains("that B-Rep solids support"), "case {i}: {msg}");
+        }
+    }
+
+    /// `far`, moved back by `offset`, has the same B-Rep topology and tessellates into the same
+    /// mesh as `near`.
+    fn assert_same_shape(name: &str, near: &Brep, far: &Brep, offset: DVec3) {
+        assert_eq!(near.stats(), far.stats(), "{name}: topology");
+        let (a, b) = (near.to_mesh(0.01).unwrap(), far.to_mesh(0.01).unwrap());
+        let (sa, sb) = (a.stats(), b.stats());
+        assert_eq!(sa.vertex_count, sb.vertex_count, "{name}: vertex count");
+        assert_eq!(sa.face_count, sb.face_count, "{name}: face count");
+        assert_eq!(sa.is_watertight, sb.is_watertight, "{name}: watertight");
+        let rel = (sa.surface_area - sb.surface_area).abs() / sa.surface_area;
+        assert!(
+            rel < 1e-6,
+            "{name}: area {} vs {}",
+            sa.surface_area,
+            sb.surface_area
+        );
+        let (ba, bb) = (sa.bbox.unwrap(), sb.bbox.unwrap());
+        for (p, q) in [(ba.min, bb.min), (ba.max, bb.max)] {
+            let (p, q) = (DVec3::from_array(p), DVec3::from_array(q));
+            let gap = (q - offset - p).abs().max_element();
+            assert!(gap < 1e-6, "{name}: bounds differ by {gap}");
+        }
+        let (va, vb) = (
+            signed_volume(&a),
+            signed_volume(&b.translate(-offset).unwrap()),
+        );
+        assert!(
+            (va - vb).abs() / va.abs() < 1e-6,
+            "{name}: volume {va} vs {vb}"
+        );
+        // The same B-Rep corners. (Tessellations can start their samples around a curved face at
+        // another angle, so their vertices need not match one for one.)
+        let corners = |b: &Brep| -> Vec<DVec3> {
+            b.solid()
+                .boundaries()
+                .iter()
+                .flat_map(|sh| sh.vertex_iter())
+                .map(|v| {
+                    let p = v.point();
+                    DVec3::new(p.x, p.y, p.z) + b.origin()
+                })
+                .collect()
+        };
+        let (ca, cb) = (corners(near), corners(far));
+        let gap = cb
+            .iter()
+            .map(|&q| {
+                ca.iter()
+                    .map(|&p| (q - offset - p).abs().max_element())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max);
+        assert!(gap < 1e-6, "{name}: corners differ by {gap}");
+    }
+
+    #[test]
+    fn b_rep_solids_at_survey_coordinates_match_the_same_solids_at_the_origin() {
+        // Each solid is centered on the origin, so far out it is built around the offset itself
+        // and truck sees the same local coordinates. (truck's tessellation shifts with small
+        // moves even at the origin: a sphere moved by 0.5 meshes with another vertex count.)
+        let ring = Polyline::polygon(DVec3::ZERO, 1.0, 6).unwrap();
+        let axis = DVec3::new(-3.0, 0.0, 0.0);
+        let square = |c: DVec3, half: f64| {
+            Polyline::new(
+                vec![
+                    c + DVec3::new(-half, -half, 0.0),
+                    c + DVec3::new(half, -half, 0.0),
+                    c + DVec3::new(half, half, 0.0),
+                    c + DVec3::new(-half, half, 0.0),
+                ],
+                true,
+            )
+            .unwrap()
+        };
+        // Site and survey coordinates in metres or millimetres, and one a long way further out.
+        for offset in [
+            DVec3::new(5.0e6, 3.0e6, 0.0),
+            DVec3::new(1.0e7, -2.0e7, 120.0),
+            DVec3::new(-4.0e9, 7.0e8, 0.0),
+        ] {
+            let at = |p: DVec3| p + offset;
+            let mv = |c: &Polyline| c.translate(offset).unwrap();
+            let cases: Vec<(&str, Brep, Brep)> = vec![
+                (
+                    "revolve",
+                    Brep::revolve_curve(&ring, axis, DVec3::Y, 360.0).unwrap(),
+                    Brep::revolve_curve(&mv(&ring), at(axis), DVec3::Y, 360.0).unwrap(),
+                ),
+                (
+                    "partial revolve, axis point given far along the axis",
+                    Brep::revolve_curve(&ring, axis, DVec3::Y, 90.0).unwrap(),
+                    Brep::revolve_curve(
+                        &mv(&ring),
+                        at(axis) + DVec3::new(0.0, 1e300, 0.0),
+                        DVec3::Y,
+                        90.0,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "box",
+                    Brep::box_centered(DVec3::ZERO, DVec3::new(2.0, 3.0, 4.0)).unwrap(),
+                    Brep::box_centered(at(DVec3::ZERO), DVec3::new(2.0, 3.0, 4.0)).unwrap(),
+                ),
+                (
+                    "cylinder",
+                    Brep::cylinder(DVec3::ZERO, 2.0, 5.0).unwrap(),
+                    Brep::cylinder(at(DVec3::ZERO), 2.0, 5.0).unwrap(),
+                ),
+                (
+                    "sphere",
+                    Brep::sphere(DVec3::ZERO, 1.5).unwrap(),
+                    Brep::sphere(at(DVec3::ZERO), 1.5).unwrap(),
+                ),
+                (
+                    "extrude",
+                    Brep::extrude_curve(&ring, DVec3::new(0.0, 0.0, 2.0)).unwrap(),
+                    Brep::extrude_curve(&mv(&ring), DVec3::new(0.0, 0.0, 2.0)).unwrap(),
+                ),
+                (
+                    "extrude with holes",
+                    Brep::extrude_curve_with_holes(
+                        &square(DVec3::ZERO, 4.0),
+                        &[square(DVec3::ZERO, 1.0)],
+                        DVec3::Z,
+                    )
+                    .unwrap(),
+                    Brep::extrude_curve_with_holes(
+                        &mv(&square(DVec3::ZERO, 4.0)),
+                        &[mv(&square(DVec3::ZERO, 1.0))],
+                        DVec3::Z,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "loft",
+                    Brep::loft_curves(&[
+                        square(DVec3::new(0.0, 0.0, -1.5), 2.0),
+                        square(DVec3::new(0.0, 0.0, 1.5), 1.0),
+                    ])
+                    .unwrap(),
+                    Brep::loft_curves(&[
+                        mv(&square(DVec3::new(0.0, 0.0, -1.5), 2.0)),
+                        mv(&square(DVec3::new(0.0, 0.0, 1.5), 1.0)),
+                    ])
+                    .unwrap(),
+                ),
+            ];
+            for (name, near, far) in &cases {
+                assert_same_shape(name, near, far, offset);
+            }
+
+            // Moves, and booleans between solids built far out.
+            let block = Brep::box_centered(DVec3::ZERO, DVec3::new(6.0, 4.0, 2.0)).unwrap();
+            let far_block = Brep::box_centered(at(DVec3::ZERO), DVec3::new(6.0, 4.0, 2.0)).unwrap();
+            let pin = Brep::cylinder(DVec3::new(0.0, 0.0, -1.5), 1.0, 3.0).unwrap();
+            let far_pin = Brep::cylinder(at(DVec3::new(0.0, 0.0, -1.5)), 1.0, 3.0).unwrap();
+            let pivot = DVec3::new(2.0, 2.0, 0.0);
+            let mut moved = vec![
+                (
+                    "translate",
+                    block.translate(DVec3::new(10.0, 0.0, 0.0)).unwrap(),
+                    far_block.translate(DVec3::new(10.0, 0.0, 0.0)).unwrap(),
+                ),
+                (
+                    "rotate",
+                    block.rotate_axis(pivot, DVec3::Z, 30.0).unwrap(),
+                    far_block.rotate_axis(at(pivot), DVec3::Z, 30.0).unwrap(),
+                ),
+                (
+                    "scale",
+                    block.scale_about(pivot, DVec3::new(2.0, 1.0, 0.5)).unwrap(),
+                    far_block
+                        .scale_about(at(pivot), DVec3::new(2.0, 1.0, 0.5))
+                        .unwrap(),
+                ),
+            ];
+            // Booleans are slow in a debug build, so they run at the first offset only.
+            if offset.x == 5.0e6 {
+                moved.extend([
+                    (
+                        "difference",
+                        block.difference(&pin, 0.01).unwrap(),
+                        far_block.difference(&far_pin, 0.01).unwrap(),
+                    ),
+                    (
+                        "union with a solid moved out from the origin",
+                        block.union(&pin, 0.01).unwrap(),
+                        far_block
+                            .union(&pin.translate(offset).unwrap(), 0.01)
+                            .unwrap(),
+                    ),
+                ]);
+            }
+            for (name, near, far) in &moved {
+                assert_same_shape(name, near, far, offset);
+            }
+
+            // Moving a far solid back to the origin gives the solid built there.
+            let back = far_block.translate(-offset).unwrap();
+            assert_eq!(back.origin(), DVec3::ZERO);
+            assert_same_shape("moved back", &block, &back, DVec3::ZERO);
+
+            // STEP export writes the far solid where it is.
+            let mut step = Vec::new();
+            write_step(&[&far_block], &mut step).unwrap();
+            let text = String::from_utf8(step).unwrap();
+            let corner = format!("{}", offset.x - 3.0);
+            assert!(text.contains(&corner), "{corner} not in the STEP file");
+            assert!(
+                !text.contains("(-3.,") && !text.contains("(-3.0,"),
+                "the STEP file has local points"
+            );
+        }
+
+        // The largest solids still build, wherever they are.
+        let big_ring = Polyline::polygon(DVec3::new(9e5, 0.0, 0.0), 1e3, 6).unwrap();
+        let big = Brep::revolve_curve(&big_ring, DVec3::ZERO, DVec3::Y, 360.0).unwrap();
+        assert_eq!(big.stats().face_count, 18);
+        Brep::box_centered(DVec3::new(-4e7, 3e6, 0.0), DVec3::splat(2e6)).unwrap();
+        Brep::box_centered(DVec3::new(9e14, 0.0, 0.0), DVec3::ONE).unwrap();
     }
 }
