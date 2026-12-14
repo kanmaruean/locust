@@ -54,7 +54,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 - Endpoints use `"node_id.port_name"`.
 - A port **cannot** have both an inline literal in `inputs` AND an incoming wire in `wires`.
 - A port **cannot** receive two incoming wires (use `merge_lists` or `merge_mesh` to combine).
-- The graph must be a DAG (no cycles).
+- The graph must be a DAG (no cycles). To repeat part of a graph, use a `loop_start` / `loop_end` pair (see **Loops** below) instead of a wire back.
 - Inline literal types:
   - `number`: JSON float/int (ints coerce to `number`)
   - `int`: JSON integer
@@ -97,10 +97,11 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-## 5. Operator Quick Reference (76 Operators)
+## 5. Operator Quick Reference (78 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
+- **Loop**: `loop_start`, `loop_end`
 - **Logic**: `greater_than`, `less_than`, `equals`, `logic_and`, `logic_or`, `logic_not`, `if_else`, `dispatch`
 - **Point & Vector**: `point`, `vector`, `grid_2d`, `distance`, `point_offset`
 - **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `space_truss_dish`, `curve_length`, `divide_curve`, `point_on_curve`, `curve_closest_point`
@@ -122,6 +123,18 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
 - **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
 - Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
+
+### Loops (`loop_start` / `loop_end`)
+
+An Anemone-style loop repeats the nodes between a `loop_start` and its `loop_end` while the graph stays a DAG:
+
+- **Pairing**: wire `loop_start.loop` to `loop_end.loop`. That wire only pairs the two; data goes through the slots.
+- **State slots**: `data_0` … `data_3` (any type, whole trees). `loop_start.data_k` gives the slot's value as a pass begins (the literal or wired value on the first pass); `loop_end.data_k` is its value for the next pass. A `loop_end.data_k` with neither a wire nor a literal keeps the slot unchanged; a literal there sets the slot to that value after every pass. Write a literal point as `[[x,y,z]]`: a bare `[x,y,z]` is a list of three numbers.
+- **Passes**: `loop_start.iterations` (a single whole number, default 10, at most 10000; `3.0` from a math node is fine) sets how many passes run; `loop_start.iteration` is the current pass, from 0. `loop_end.stop` ends the loop after a pass in which any of its items is true (its items must be booleans). `loop_end.iterations` reports how many passes ran. With 0 passes, nodes inside the loop never run and their outputs are empty.
+- **Results**: `loop_end.data_k` holds each slot after the last pass. With `record: true` (one boolean), `loop_end.history_k` keeps every pass's value, pass `i` in branches `{i;...}`, with an empty `{i}` branch when the slot was empty (`flatten` it for a list, e.g. to `loft` the rings of each pass). Recording stops with an error past 5,000,000 items, where a curve counts its points and a mesh its vertices plus faces. When a graph declares no `outputs`, the `history_k` ports are left out of the default sink outputs; list them to get them.
+- **Body rule**: every node that uses a `loop_start` output must feed its `loop_end` (`LOOP_BODY_LEAK` otherwise). To use a loop's result, read it from `loop_end`. A body node listed in `outputs` shows its value from the last pass.
+- **Nesting**: put a whole inner pair inside an outer loop's body; the inner loop restarts from its own `loop_start` values on every outer pass. All loops in one evaluation share a limit of 100000 passes.
+- Errors inside a loop name the pass, e.g. `(pass 2 of loop 'grow_end')`.
 
 ### Optimization (`locust optimize`, Galapagos-style)
 
@@ -170,6 +183,7 @@ See `examples/` for complete working graphs:
 - `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
+- `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision

@@ -8,9 +8,13 @@ use algo_core::{
 use glam::DVec3;
 use serde_json::json;
 
+use crate::loops::{
+    LOOP_END_OP, LOOP_SLOTS, LOOP_START_OP, LOOP_TOKEN_PORT, MAX_LOOP_ITERATIONS, data_port,
+    history_port, iteration_count,
+};
 use crate::registry::{
-    NodeMeta, NodeOp, NodeRegistry, ParamAccess, eval_generator_node, eval_generator_node_multi,
-    eval_item_node, eval_item_node_multi, eval_list_node, out_port, port,
+    NodeMeta, NodeOp, NodeRegistry, ParamAccess, PortSpec, eval_generator_node,
+    eval_generator_node_multi, eval_item_node, eval_item_node_multi, eval_list_node, out_port, port,
 };
 
 /// Build the default node registry containing all standard Grasshopper-inspired operators.
@@ -24,6 +28,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(GraftNode);
     reg.register(ListItemNode);
     reg.register(MergeListsNode);
+
+    // Loops
+    reg.register(LoopStartNode);
+    reg.register(LoopEndNode);
 
     // Math
     reg.register(MathAddNode);
@@ -353,6 +361,131 @@ impl NodeOp for MergeListsNode {
         let mut out = BTreeMap::new();
         out.insert("list".into(), out_tree);
         Ok(out)
+    }
+}
+
+// ============================================================================
+// Loops
+// ============================================================================
+
+/// Optional tree-access `any` port with no default: unwired, it is an empty tree.
+fn optional_tree_port(name: &str, description: &str) -> PortSpec {
+    PortSpec {
+        name: name.to_string(),
+        value_type: ValueType::Any,
+        access: ParamAccess::Tree,
+        required: false,
+        default: None,
+        description: description.to_string(),
+    }
+}
+
+struct LoopStartNode;
+impl NodeOp for LoopStartNode {
+    fn meta(&self) -> NodeMeta {
+        let mut inputs: Vec<PortSpec> = (0..LOOP_SLOTS)
+            .map(|k| {
+                optional_tree_port(
+                    &data_port(k),
+                    &format!("Starting value of loop state slot {k} (any data tree; empty when unwired). A literal point is written [[x,y,z]], since a bare [x,y,z] is a list of three numbers"),
+                )
+            })
+            .collect();
+        inputs.push(port(
+            "iterations",
+            ValueType::Number,
+            ParamAccess::Item,
+            Some(json!(10)),
+            &format!("Number of passes to run, a whole number from 0 to {MAX_LOOP_ITERATIONS}; the loop_end 'stop' input can end it sooner. With 0, nodes inside the loop do not run and their outputs are empty"),
+        ));
+        let mut outputs: Vec<_> = (0..LOOP_SLOTS)
+            .map(|k| out_port(&data_port(k), ValueType::Any, &format!("Slot {k} as it enters the current pass")))
+            .collect();
+        outputs.push(out_port("iteration", ValueType::Int, "Index of the current pass, from 0"));
+        outputs.push(out_port(
+            LOOP_TOKEN_PORT,
+            ValueType::Any,
+            "Wire this to the matching loop_end's 'loop' input (carries no data)",
+        ));
+        NodeMeta {
+            op: LOOP_START_OP.into(),
+            category: "loop".into(),
+            description: "Start of a repeated section (like Anemone's Loop Start). Nodes between this and its loop_end run once per pass; each pass starts from the data the loop_end received in the pass before. Every node that uses this node's outputs must feed the loop_end.".into(),
+            inputs,
+            outputs,
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        // The evaluator overwrites these outputs on every pass; this is the state before the first.
+        iteration_count(inputs.get("iterations")).map_err(CoreError::InvalidParameter)?;
+        let mut out = BTreeMap::new();
+        for k in 0..LOOP_SLOTS {
+            let port = data_port(k);
+            out.insert(port.clone(), inputs.get(&port).cloned().unwrap_or_default());
+        }
+        out.insert("iteration".into(), DataTree::singleton(Value::Int(0)));
+        out.insert(LOOP_TOKEN_PORT.into(), DataTree::new());
+        Ok(out)
+    }
+}
+
+struct LoopEndNode;
+impl NodeOp for LoopEndNode {
+    fn meta(&self) -> NodeMeta {
+        let mut inputs = vec![PortSpec {
+            name: LOOP_TOKEN_PORT.to_string(),
+            value_type: ValueType::Any,
+            access: ParamAccess::Tree,
+            required: true,
+            default: None,
+            description: "Wire from the matching loop_start's 'loop' output".into(),
+        }];
+        inputs.extend((0..LOOP_SLOTS).map(|k| {
+            optional_tree_port(
+                &data_port(k),
+                &format!("New value of slot {k} at the end of a pass (a wire or a literal; with neither, the slot keeps its value). A literal point is written [[x,y,z]]"),
+            )
+        }));
+        inputs.push(port(
+            "stop",
+            ValueType::Bool,
+            ParamAccess::Tree,
+            Some(json!(false)),
+            "End the loop after this pass when any item is true (items must be booleans)",
+        ));
+        inputs.push(port(
+            "record",
+            ValueType::Bool,
+            ParamAccess::Item,
+            Some(json!(false)),
+            "Keep every pass's state in the 'history_*' outputs (one boolean)",
+        ));
+        let mut outputs: Vec<_> = (0..LOOP_SLOTS)
+            .map(|k| out_port(&data_port(k), ValueType::Any, &format!("Slot {k} after the last pass")))
+            .collect();
+        outputs.push(out_port("iterations", ValueType::Int, "Number of passes that ran"));
+        outputs.extend((0..LOOP_SLOTS).map(|k| {
+            out_port(
+                &history_port(k),
+                ValueType::Any,
+                &format!("With 'record': slot {k} after each pass, pass i in branches {{i;...}}. Left out of the default outputs when a graph declares none"),
+            )
+        }));
+        NodeMeta {
+            op: LOOP_END_OP.into(),
+            category: "loop".into(),
+            description: "End of a repeated section (like Anemone's Loop End). Its data inputs become the next pass's loop_start outputs; its outputs give the state after the last pass.".into(),
+            inputs,
+            outputs,
+        }
+    }
+
+    fn eval(&self, _inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        // The evaluator runs loop_end itself, since it repeats the nodes before it.
+        Err(CoreError::InvalidParameter(
+            "loop_end only runs inside a graph evaluation, wired from a loop_start".into(),
+        ))
     }
 }
 
