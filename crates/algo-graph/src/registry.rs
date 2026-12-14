@@ -138,6 +138,10 @@ pub fn json_to_single_value(json: &JsonValue, expected: ValueType) -> std::resul
                 .ok_or_else(|| format!("expected boolean, got {json}"))?;
             Ok(Value::Bool(b))
         }
+        ValueType::Text => json
+            .as_str()
+            .map(|t| Value::Text(t.to_string()))
+            .ok_or_else(|| format!("expected text (a JSON string), got {json}")),
         ValueType::Point => Ok(Value::Point(parse_vec3(json, "point")?)),
         ValueType::Vector => Ok(Value::Vector(parse_vec3(json, "vector")?)),
         ValueType::Any => {
@@ -147,6 +151,8 @@ pub fn json_to_single_value(json: &JsonValue, expected: ValueType) -> std::resul
                 Ok(Value::Int(i))
             } else if let Some(n) = json.as_f64() {
                 Ok(Value::Number(n))
+            } else if let Some(t) = json.as_str() {
+                Ok(Value::Text(t.to_string()))
             } else if let Ok(v) = parse_vec3(json, "point") {
                 Ok(Value::Point(v))
             } else {

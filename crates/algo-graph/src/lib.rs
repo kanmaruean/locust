@@ -3,6 +3,7 @@ pub mod eval;
 pub mod nodes;
 pub mod registry;
 pub mod schema;
+pub mod script;
 
 pub use error::{GraphError, Result, ValidationIssue, ValidationReport};
 pub use eval::{EvalOutput, InspectionReport, OutputSummary, evaluate, validate};

@@ -8,6 +8,7 @@ use algo_core::{
 use glam::DVec3;
 use serde_json::json;
 
+use crate::script::{ScriptListNode, ScriptNode};
 use crate::registry::{
     NodeMeta, NodeOp, NodeRegistry, ParamAccess, eval_generator_node, eval_generator_node_multi,
     eval_item_node, eval_item_node_multi, eval_list_node, out_port, port,
@@ -108,6 +109,10 @@ pub fn default_registry() -> NodeRegistry {
 
     // Structural analysis (Karamba-style)
     reg.register(TrussAnalysisNode);
+
+    // Scripting (GhPython-style, Rhai)
+    reg.register(ScriptNode);
+    reg.register(ScriptListNode);
 
     reg
 }

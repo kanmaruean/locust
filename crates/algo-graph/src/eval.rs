@@ -46,7 +46,7 @@ pub struct OutputSummary {
     /// `[min, max]` over the output's numbers, when it has any (e.g. member forces).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_range: Option<[f64; 2]>,
-    /// The output's items in tree order, when all are numbers, ints, bools, points or vectors
+    /// The output's items in tree order, when all are numbers, ints, bools, points, vectors or text
     /// and there are at most [`MAX_INLINE_VALUES`] of them. Points and vectors are `[x, y, z]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<serde_json::Value>>,
@@ -61,6 +61,7 @@ fn inline_value(v: &Value) -> Option<serde_json::Value> {
         Value::Int(i) => Some(serde_json::json!(i)),
         Value::Bool(b) => Some(serde_json::json!(b)),
         Value::Point(p) | Value::Vector(p) => Some(serde_json::json!([p.x, p.y, p.z])),
+        Value::Text(t) => Some(serde_json::json!(t)),
         _ => None,
     }
 }

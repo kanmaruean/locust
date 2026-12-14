@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 76-operator reference, structural analysis, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 78-operator reference, structural analysis, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -17,3 +17,4 @@
 - [examples/attractor_grid.json](examples/attractor_grid.json): Point-attractor DataTree facade.
 - [examples/boolean_bracket.json](examples/boolean_bracket.json): Mesh CSG boolean bracket.
 - [examples/spline_vase.json](examples/spline_vase.json): Periodic cubic B-Spline loft + Loop subdivision.
+- [examples/script_wave_canopy.json](examples/script_wave_canopy.json): Wave canopy whose section curves come from a Rhai `script_list` node.
