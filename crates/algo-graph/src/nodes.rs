@@ -530,7 +530,7 @@ impl NodeOp for MathModNode {
     fn meta(&self) -> NodeMeta {
         binary_number_meta(
             "math_mod",
-            "Euclidean remainder of `a / b`, always in `[0, |b|)` (so `-1 mod 4 = 3`, handy for wrapping indices). A zero divisor is an error.",
+            "Euclidean remainder of `a / b`, always in `[0, |b|)` (so `-1 mod 4 = 3`). A zero divisor is an error.",
             0.0,
             1.0,
             "Remainder in [0, |b|)",
