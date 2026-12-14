@@ -21,8 +21,8 @@ Generates parametric meshes and exact NURBS B-Rep CAD solids from declarative JS
   - `export.rs`: Wavefront OBJ, binary STL, binary glTF 2.0 (`.glb` with `COLOR_0`), and ISO 10303-21 AP214 `FACETED_BREP` STEP.
   - `fea.rs`: Linear-elastic 3D truss analysis (direct stiffness, dense Cholesky): node merging, member splitting, supports, loads, self-weight, axial forces, Euler buckling utilization, reactions, mechanism diagnostics, utilization-coloured member mesh.
   - `render.rs`: Pure-Rust Z-buffer software rasterizer (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) outputting RGB PNGs.
-- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 78 operators (`nodes.rs`), static validator & deterministic evaluator that runs only what the declared outputs need (`eval.rs`), Anemone-style `loop_start` / `loop_end` checks and pass runner (`loops.rs`).
-- `crates/algo-cli`: `clap` CLI (`main.rs`) and stdio JSON-RPC 2.0 MCP server (`mcp.rs`).
+- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 78 operators (`nodes.rs`), static validator & deterministic evaluator that runs only what the declared outputs need (`eval.rs`), Anemone-style `loop_start` / `loop_end` checks and pass runner (`loops.rs`), Galapagos-style optimizer over literal inputs with differential evolution and simulated annealing (`optimize.rs`).
+- `crates/algo-cli`: `clap` CLI (`main.rs`, incl. `optimize`) and stdio JSON-RPC 2.0 MCP server (`mcp.rs`, incl. `optimize_graph`).
 - `examples/`: Reference parametric graphs covering lofts, attractors, CSG, splines, MultiPipe space frames and pipe trusses, and NURBS STEP CAD.
 
 ## Development Rules & Commands

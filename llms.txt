@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 78-operator reference, loops, structural analysis, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 78-operator reference, loops, structural analysis, optimization, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -13,6 +13,7 @@
 - [examples/space_frame_basket.json](examples/space_frame_basket.json): Organic MultiPipe lattice basket with two-tone colors.
 - [examples/pipe_truss_tower.json](examples/pipe_truss_tower.json): Four-leg pipe truss from `line` struts with one `multipipe` radius per strut.
 - [examples/pipe_truss_tower_analysis.json](examples/pipe_truss_tower_analysis.json): Structural check of the pipe truss tower with `truss_analysis` (axial forces, utilization-coloured mesh).
+- [examples/truss_tower_sizing.json](examples/truss_tower_sizing.json): Minimum-weight tube sizing of the braced tower with `locust optimize` (genes, objective `mass_kg`, utilization and deflection constraints).
 - [examples/twisted_tower.json](examples/twisted_tower.json): Parametric lofted twisted tower.
 - [examples/loop_shrinking_spiral.json](examples/loop_shrinking_spiral.json): Anemone-style `loop_start` / `loop_end` loop that twists and shrinks a ring until it is small, then lofts every pass.
 - [examples/attractor_grid.json](examples/attractor_grid.json): Point-attractor DataTree facade.

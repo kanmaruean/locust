@@ -2443,6 +2443,7 @@ impl NodeOp for TrussAnalysisNode {
                 out_port("reactions_kn", ValueType::Vector, "Reaction force per support in kN, in the order of `supports`"),
                 out_port("max_displacement_mm", ValueType::Number, "Largest node displacement in mm"),
                 out_port("max_utilization", ValueType::Number, "Largest member utilization"),
+                out_port("mass_kg", ValueType::Number, "Total member mass in kg (length x area x density), e.g. as an objective for `locust optimize`"),
                 out_port("mesh", ValueType::Mesh, "Members as prisms coloured by utilization: blue 0, green 0.5, yellow 0.75, red 1, magenta above 1"),
             ],
         }
@@ -2454,9 +2455,10 @@ impl NodeOp for TrussAnalysisNode {
             "e_modulus_mpa", "yield_mpa", "inertia_mm4", "density_kg_m3", "self_weight",
             "model_unit_m", "tolerance", "split_at_nodes", "deform_scale", "display_radius",
         ];
-        const OUTS: [&str; 11] = [
+        const OUTS: [&str; 12] = [
             "members", "deformed", "axial_force_kn", "stress_mpa", "utilization", "nodes",
-            "displacement_mm", "reactions_kn", "max_displacement_mm", "max_utilization", "mesh",
+            "displacement_mm", "reactions_kn", "max_displacement_mm", "max_utilization", "mass_kg",
+            "mesh",
         ];
         let trees: Vec<&DataTree<Value>> = PORTS
             .iter()
@@ -2522,6 +2524,11 @@ impl NodeOp for TrussAnalysisNode {
             let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads_kn")?;
             let loads = load_pts.iter().zip(&load_vecs).map(|(p, f)| (*p * unit, *f * 1e3)).collect();
 
+            let mass_kg: f64 = segments
+                .iter()
+                .zip(&sections)
+                .map(|([a, b], sec)| a.distance(*b) * sec.area_m2 * sec.density_kg_m3)
+                .sum();
             let result = analyze_truss(&TrussInput {
                 segments,
                 sections,
@@ -2568,7 +2575,8 @@ impl NodeOp for TrussAnalysisNode {
             branch[7] = result.reactions_n.iter().map(|&r| Value::Vector(r * 1e-3)).collect();
             branch[8] = vec![Value::Number(result.max_displacement_m() * 1e3)];
             branch[9] = vec![Value::Number(result.max_utilization())];
-            branch[10] = vec![Value::Mesh(member_mesh(&member_lines, &result.utilization, radius)?)];
+            branch[10] = vec![Value::Number(mass_kg)];
+            branch[11] = vec![Value::Mesh(member_mesh(&member_lines, &result.utilization, radius)?)];
             for (tree, items) in out_trees.iter_mut().zip(branch) {
                 tree.insert_branch(path.clone(), items);
             }

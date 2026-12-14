@@ -16,7 +16,10 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - CLI: `locust render graph.json --out preview.png --view quad`
    - MCP: `render_graph` (returns both `InspectionReport` JSON and an inline base64 `image/png` block)
    - Check proportions, orientation, unintended overlaps, and `combined_mesh_stats.bbox` / `size` / `is_watertight`.
-4. **Export final CAD/3D artifact**:
+4. **Optimize (optional)**: tune numeric inputs for an objective under constraints:
+   - CLI: `locust optimize graph.json --out best.json --json`
+   - MCP: `optimize_graph`
+5. **Export final CAD/3D artifact**:
    - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`)
    - MCP: `eval_graph`
 
@@ -116,7 +119,7 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 
 - **Inputs**: `elements` (curves, usually from `line`; every segment is a bar), `supports` + `support_fixity` (`[x, y, z]`, 1 = fixed), `load_points` + `loads_kn`, and per-curve sections `area_mm2`, `e_modulus_mpa` (default steel 210000), `yield_mpa` (default 235), `inertia_mm4` (0 skips the Euler buckling check), `density_kg_m3` with `self_weight`.
 - **Units**: geometry stays in model units; set `model_unit_m` (`0.001` for a model drawn in mm). Loads are kN, sections mm, stresses MPa, displacements mm.
-- **Outputs**: `members` (after splitting), `axial_force_kn` (tension +), `stress_mpa`, `utilization` (per member, above 1 is overloaded), `nodes`, `displacement_mm`, `reactions_kn` (in `supports` order), `max_displacement_mm`, `max_utilization`, `deformed` curves and a `mesh` coloured by utilization (blue 0 → green → yellow → red at 1, magenta above 1) to `render` or export as `.glb`.
+- **Outputs**: `members` (after splitting), `axial_force_kn` (tension +), `stress_mpa`, `utilization` (per member, above 1 is overloaded), `nodes`, `displacement_mm`, `reactions_kn` (in `supports` order), `max_displacement_mm`, `max_utilization`, `mass_kg` (total member mass), `deformed` curves and a `mesh` coloured by utilization (blue 0 → green → yellow → red at 1, magenta above 1) to `render` or export as `.glb`.
 - **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
 - **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
 - Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
@@ -133,14 +136,42 @@ An Anemone-style loop repeats the nodes between a `loop_start` and its `loop_end
 - **Nesting**: put a whole inner pair inside an outer loop's body; the inner loop restarts from its own `loop_start` values on every outer pass. All loops in one evaluation share a limit of 100000 passes.
 - Errors inside a loop name the pass, e.g. `(pass 2 of loop 'grow_end')`.
 
+### Optimization (`locust optimize`, Galapagos-style)
+
+`locust optimize` changes numeric literal inputs (*genes*, like Grasshopper number sliders) to minimize or maximize one numeric output (the *objective*) while keeping other outputs within bounds (*constraints*). Put the setup in an `optimize` block of the graph or pass `--spec setup.json`. `eval`, `validate` and `render` do not run the block, but they parse it with the graph, so a malformed block or an unknown key in it (even a note) fails every command:
+
+```json
+"optimize": {
+  "genes": [
+    { "name": "leg_diameter_mm", "input": "leg_d.start", "min": 10, "max": 60, "step": 0.1 },
+    { "input": "pts.points", "pointer": "/2/1", "min": 0, "max": 5 },
+    { "input": "sizes.a", "count": 22, "min": 50, "max": 400, "step": 1 },
+    { "name": "apex_z", "targets": [{ "input": "bars.end", "pointer": "/0/2" }, { "input": "bars.end", "pointer": "/1/2" }], "min": 500, "max": 2000 }
+  ],
+  "objective": { "output": "fe.mass_kg", "goal": "minimize" },
+  "constraints": [
+    { "output": "fe.max_utilization", "max": 1.0 },
+    { "output": "fe.max_displacement_mm", "max": 5.0 },
+    { "output": "fe.utilization", "reduce": "mean", "min": 0.3 }
+  ],
+  "solver": { "method": "evolutionary", "population": 40, "generations": 50, "seed": 1, "max_stagnant": 20 }
+}
+```
+
+- **Genes** point at a literal (unwired) input `"node.port"`. A number or int port takes the value directly; for anything else use `pointer` (RFC 6901 into the literal as written, e.g. `"/2/1"` = y of the third point). `count: n` makes `n` independent genes written as a list (with `pointer`, the pointer must reach a list, e.g. `"/2"` for all three coordinates of the third point). `targets` ties several places to one value (e.g. a node shared by two members). `step` makes the gene discrete; an integer `min` and `step` give JSON integers. Genes start at the value already in the graph (its literal, else the port default; or `initial`), so the report compares against the current design. A start value outside `[min, max]` or off the `step` grid is moved to the nearest allowed value, and the report's `notes` say so.
+- **Objective / constraints** name any numeric output (number or int ports; a mesh, curve or point output is rejected up front). One with several numbers needs `reduce` (`sum`, `mean`, `min`, `max`) for the objective; a constraint without `reduce` applies to every number. Drive geometry from genes through math nodes (e.g. tube `D`, `t` → `area_mm2`, `inertia_mm4`) so derived inputs stay consistent; `truss_analysis.mass_kg` is the usual weight objective.
+- **Solver**: `evolutionary` (differential evolution, default) or `annealing`. Feasible candidates beat infeasible ones; infeasible ones compare by total constraint excess; a candidate whose evaluation fails (e.g. a mechanism) counts as infeasible. Runs are deterministic per `seed` (threads change speed, not results). The budget is `population × generations` evaluations unless `max_evaluations` is set; `max_stagnant` stops early (0 = never).
+- **Output**: initial vs best objective, genes and constraints, a per-generation `history`, and with `--out best.json` the graph with the best genes written in (keeps the `optimize` block, so a rerun continues from there). `--seed`, `--method`, `--max-evaluations` override the block. The command exits with failure when no candidate meets every constraint.
+
 ## 6. MCP Tool Reference (`locust mcp`)
 
-Runs newline-delimited JSON-RPC 2.0 over stdio with 4 tools:
+Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
 
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
 - `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" }`
+- `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`
 
 ## 7. Starter Examples
 
@@ -150,6 +181,7 @@ See `examples/` for complete working graphs:
 - `examples/space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone colors (`multipipe` + `color_by_curves` → `.glb` / `.png`)
 - `examples/pipe_truss_tower.json` — Four-leg pipe truss: 16 struts from `line`, one `multipipe` radius per strut
 - `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
+- `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
