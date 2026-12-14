@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -5,10 +6,12 @@ use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape};
 use truck_modeling::{
-    BSplineCurve, BSplineSurface, Curve, Face, InnerSpace, KnotVec, Leader, Line, Matrix4,
-    Point3, PolylineCurve, Rad, Shell, Solid, Surface, Vector3, Wire, builder,
+    BSplineCurve, BSplineSurface, BoundedCurve, Curve, Face, InnerSpace, Invertible, KnotVec,
+    Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Rad, Shell, Solid, Surface,
+    Vector3, Wire, builder,
 };
 use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModels};
+use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell, CompressedSolid};
 
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
@@ -916,6 +919,107 @@ fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
 }
 
 /// Export one or more exact NURBS `Brep` solids to an ISO 10303-21 STEP file (`.step` / `.stp`).
+type StepShell = CompressedShell<Point3, Curve, Surface>;
+
+/// Orders points by x, then y, then z.
+fn cmp_points(a: &Point3, b: &Point3) -> Ordering {
+    a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z))
+}
+
+/// The point a third of the way along a curve: tells apart edges that share both ends.
+fn curve_probe(curve: &Curve) -> Point3 {
+    let (t0, t1) = curve.range_tuple();
+    curve.subs(t0 + (t1 - t0) / 3.0)
+}
+
+/// The same shell in an order that depends on its geometry alone.
+///
+/// truck's booleans keep vertices and edges in hash maps keyed by pointer, so one result
+/// compresses in a different order from run to run, and STEP entity ids follow that order.
+/// Here vertices are sorted by position; each edge runs from its lower vertex (a closed edge in
+/// the direction whose probe point is lower) and edges are sorted by their ends; each loop starts
+/// at its lowest edge, and loops and faces are sorted by their edges.
+fn canonical_shell(shell: StepShell) -> StepShell {
+    let CompressedShell { vertices, edges, faces } = shell;
+
+    let mut by_position: Vec<usize> = (0..vertices.len()).collect();
+    by_position.sort_by(|&a, &b| cmp_points(&vertices[a], &vertices[b]));
+    let mut new_vertex = vec![0; vertices.len()];
+    for (new, &old) in by_position.iter().enumerate() {
+        new_vertex[old] = new;
+    }
+    let vertices: Vec<Point3> = by_position.iter().map(|&i| vertices[i]).collect();
+
+    let mut flipped = vec![false; edges.len()];
+    let edges: Vec<CompressedEdge<Curve>> = edges
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (a, b) = (new_vertex[e.vertices.0], new_vertex[e.vertices.1]);
+            flipped[i] = match a.cmp(&b) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => cmp_points(&curve_probe(&e.curve.inverse()), &curve_probe(&e.curve)) == Ordering::Less,
+            };
+            if flipped[i] {
+                CompressedEdge { vertices: (b, a), curve: e.curve.inverse() }
+            } else {
+                CompressedEdge { vertices: (a, b), curve: e.curve }
+            }
+        })
+        .collect();
+
+    let mut by_ends: Vec<usize> = (0..edges.len()).collect();
+    by_ends.sort_by(|&a, &b| {
+        let (ea, eb) = (&edges[a], &edges[b]);
+        ea.vertices.cmp(&eb.vertices).then_with(|| cmp_points(&curve_probe(&ea.curve), &curve_probe(&eb.curve)))
+    });
+    let mut new_edge = vec![0; edges.len()];
+    for (new, &old) in by_ends.iter().enumerate() {
+        new_edge[old] = new;
+    }
+    let mut slots: Vec<Option<CompressedEdge<Curve>>> = edges.into_iter().map(Some).collect();
+    let edges: Vec<CompressedEdge<Curve>> = by_ends.iter().map(|&i| slots[i].take().expect("each edge is moved once")).collect();
+
+    let loop_key = |lp: &[CompressedEdgeIndex]| -> Vec<(usize, bool)> { lp.iter().map(|e| (e.index, e.orientation)).collect() };
+    let mut faces: Vec<CompressedFace<Surface>> = faces
+        .into_iter()
+        .map(|f| {
+            let mut boundaries: Vec<Vec<CompressedEdgeIndex>> = f
+                .boundaries
+                .into_iter()
+                .map(|lp| {
+                    let mut lp: Vec<CompressedEdgeIndex> = lp
+                        .into_iter()
+                        .map(|e| CompressedEdgeIndex { index: new_edge[e.index], orientation: e.orientation != flipped[e.index] })
+                        .collect();
+                    if let Some(start) = (0..lp.len()).min_by_key(|&k| (lp[k].index, lp[k].orientation)) {
+                        lp.rotate_left(start);
+                    }
+                    lp
+                })
+                .collect();
+            boundaries.sort_by_cached_key(|lp| loop_key(lp));
+            CompressedFace { boundaries, orientation: f.orientation, surface: f.surface }
+        })
+        .collect();
+    faces.sort_by_cached_key(|f| {
+        let loops: Vec<Vec<(usize, bool)>> = f.boundaries.iter().map(|lp| loop_key(lp)).collect();
+        (loops, f.orientation)
+    });
+    CompressedShell { vertices, edges, faces }
+}
+
+/// The solid in an order that depends on its geometry alone (see [`canonical_shell`]).
+fn canonical_solid(solid: CompressedSolid<Point3, Curve, Surface>) -> CompressedSolid<Point3, Curve, Surface> {
+    let mut boundaries: Vec<StepShell> = solid.boundaries.into_iter().map(canonical_shell).collect();
+    boundaries.sort_by(|a, b| match (a.vertices.first(), b.vertices.first()) {
+        (Some(p), Some(q)) => cmp_points(p, q),
+        _ => a.vertices.len().cmp(&b.vertices.len()),
+    });
+    CompressedSolid { boundaries }
+}
+
 pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
     if breps.is_empty() {
         return Err(CoreError::InvalidParameter(
@@ -925,7 +1029,7 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
 
     let compressed: Vec<_> = breps
         .iter()
-        .map(|b| intersection_leaders_as_curves(&b.solid).compress())
+        .map(|b| canonical_solid(intersection_leaders_as_curves(&b.solid).compress()))
         .collect();
     let header = StepHeaderDescriptor {
         file_name: "locust_model.step".to_string(),
@@ -1272,6 +1376,31 @@ mod tests {
         // Every seam of two planes is straight, so it is written as a LINE, not a B-spline.
         assert!(!text.contains("B_SPLINE_CURVE"));
         assert_step_ids_consistent(&text);
+    }
+
+    /// The STEP text without its FILE_NAME line, which carries the export time.
+    fn step_without_timestamp(brep: &Brep) -> String {
+        let mut step = Vec::new();
+        write_step(&[brep], &mut step).unwrap();
+        String::from_utf8(step).unwrap().lines().filter(|l| !l.starts_with("FILE_NAME(")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn boolean_results_export_the_same_step_every_time() {
+        // truck's booleans keep vertices and edges in hash maps keyed by pointer, so the faces of
+        // the same result come out in a different order from run to run. The export must not
+        // follow that order, or every rebuild of an unchanged part rewrites the whole file.
+        let build = || {
+            let block = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(6.0, 4.0, 2.0)).unwrap();
+            let bore = Brep::cylinder(DVec3::new(1.5, 0.0, -1.0), 0.6, 4.0).unwrap();
+            let slot = Brep::box_centered(DVec3::new(-1.5, 0.0, 1.0), DVec3::new(1.0, 2.0, 4.0)).unwrap();
+            block.difference(&bore, 0.01).unwrap().difference(&slot, 0.01).unwrap()
+        };
+        let first = step_without_timestamp(&build());
+        assert_step_ids_consistent(&first);
+        for _ in 0..8 {
+            assert_eq!(step_without_timestamp(&build()), first);
+        }
     }
 
     #[test]
