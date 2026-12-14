@@ -4,11 +4,12 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 90-operator reference, loops, structural analysis, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 91-operator reference, loops, structural analysis, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
 - [examples/cad_flange.json](examples/cad_flange.json): Exact NURBS B-Rep flange (exports to `.step`).
+- [examples/cad_perforated_plate.json](examples/cad_perforated_plate.json): Exact NURBS B-Rep round plate with windows and bolt holes from `brep_extrude_holes`, no booleans (exports to `.step`).
 - [examples/space_frame_basket_cad.json](examples/space_frame_basket_cad.json): Exact NURBS space-truss basket (261 solids → `.step`).
 - [examples/space_frame_basket.json](examples/space_frame_basket.json): Organic MultiPipe lattice basket with two-tone colors.
 - [examples/pipe_truss_tower.json](examples/pipe_truss_tower.json): Four-leg pipe truss from `line` struts with one `multipipe` radius per strut.

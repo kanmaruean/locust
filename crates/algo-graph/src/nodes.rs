@@ -111,6 +111,7 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(BrepCylinderNode);
     reg.register(BrepSphereNode);
     reg.register(BrepExtrudeNode);
+    reg.register(BrepExtrudeHolesNode);
     reg.register(BrepRevolveNode);
     reg.register(BrepLoftNode);
     reg.register(BrepPipeNode);
@@ -2199,6 +2200,34 @@ impl NodeOp for BrepExtrudeNode {
                 row[0].as_curve()?,
                 row[1].as_vector()?,
             )?))
+        })
+    }
+}
+
+struct BrepExtrudeHolesNode;
+impl NodeOp for BrepExtrudeHolesNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "brep_extrude_holes".into(),
+            category: "brep".into(),
+            description: "Extrude a closed planar outline with closed hole curves along `vector` into one exact B-Rep solid: a plate with windows or through-holes, built as one face with inner loops and swept once, so no booleans run (exports to STEP). Holes lie in the outline's plane, strictly inside it, not touching the outline, each other or themselves, and not nested; windings do not matter. Every outline in a branch gets all the holes in that branch.".into(),
+            inputs: vec![
+                port("curve", ValueType::Curve, ParamAccess::Item, None, "Closed planar outline curve"),
+                port("holes", ValueType::Curve, ParamAccess::List, None, "Closed hole curves inside the outline, in its plane"),
+                port("vector", ValueType::Vector, ParamAccess::Item, Some(json!([0.0, 0.0, 1.0])), "Extrusion vector (not in the outline's plane)"),
+            ],
+            outputs: vec![out_port("brep", ValueType::Brep, "Extruded B-Rep solid with through-holes")],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_list_node(inputs, "holes", &["curve", "vector"], "brep", |list, row| {
+            let holes: Vec<Polyline> = list.iter().map(|v| v.as_curve().cloned()).collect::<Result<_, _>>()?;
+            Ok(vec![Value::Brep(Brep::extrude_curve_with_holes(
+                row[0].as_curve()?,
+                &holes,
+                row[1].as_vector()?,
+            )?)])
         })
     }
 }
