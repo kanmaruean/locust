@@ -1,0 +1,554 @@
+{
+  "version": "0.1",
+  "name": "truss_tower_sizing",
+  "description": "Lightest steel tubes for the four-leg pipe truss tower of pipe_truss_tower_analysis.json (mm, same supports and 30 kN down + 8 kN in +X at each top corner, with self-weight). Four genes, like Galapagos sliders: outer diameter and wall thickness of the legs and of the braces (`series` repeats each value over its 4 legs or 18 braces, `merge_lists` joins them). Circular hollow section properties follow from them: A = pi t (D - t) and I = pi (D^4 - (D - 2t)^4) / 64, so the Euler buckling check stays consistent. `locust optimize` minimizes `fe.mass_kg` while keeping every member's utilization <= 1, the top displacement <= 0.3 mm and D/t <= 25 (no paper-thin walls). Plain `locust eval` shows the starting design (26.9 x 2.3 legs, 21.3 x 2.0 braces).",
+  "nodes": [
+    {
+      "id": "struts",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [
+            30,
+            30,
+            0
+          ],
+          [
+            -30,
+            30,
+            0
+          ],
+          [
+            -30,
+            -30,
+            0
+          ],
+          [
+            30,
+            -30,
+            0
+          ],
+          [
+            20,
+            20,
+            80
+          ],
+          [
+            -20,
+            20,
+            80
+          ],
+          [
+            -20,
+            -20,
+            80
+          ],
+          [
+            20,
+            -20,
+            80
+          ],
+          [
+            30,
+            30,
+            0
+          ],
+          [
+            -30,
+            30,
+            0
+          ],
+          [
+            -30,
+            30,
+            0
+          ],
+          [
+            -30,
+            -30,
+            0
+          ],
+          [
+            -30,
+            -30,
+            0
+          ],
+          [
+            30,
+            -30,
+            0
+          ],
+          [
+            30,
+            -30,
+            0
+          ],
+          [
+            30,
+            30,
+            0
+          ],
+          [
+            0,
+            20,
+            80
+          ],
+          [
+            20,
+            0,
+            80
+          ],
+          [
+            0,
+            -20,
+            80
+          ],
+          [
+            -20,
+            0,
+            80
+          ],
+          [
+            0,
+            20,
+            80
+          ],
+          [
+            -20,
+            0,
+            80
+          ]
+        ],
+        "end": [
+          [
+            20,
+            20,
+            80
+          ],
+          [
+            -20,
+            20,
+            80
+          ],
+          [
+            -20,
+            -20,
+            80
+          ],
+          [
+            20,
+            -20,
+            80
+          ],
+          [
+            -20,
+            20,
+            80
+          ],
+          [
+            -20,
+            -20,
+            80
+          ],
+          [
+            20,
+            -20,
+            80
+          ],
+          [
+            20,
+            20,
+            80
+          ],
+          [
+            0,
+            20,
+            80
+          ],
+          [
+            0,
+            20,
+            80
+          ],
+          [
+            -20,
+            0,
+            80
+          ],
+          [
+            -20,
+            0,
+            80
+          ],
+          [
+            0,
+            -20,
+            80
+          ],
+          [
+            0,
+            -20,
+            80
+          ],
+          [
+            20,
+            0,
+            80
+          ],
+          [
+            20,
+            0,
+            80
+          ],
+          [
+            20,
+            0,
+            80
+          ],
+          [
+            0,
+            -20,
+            80
+          ],
+          [
+            -20,
+            0,
+            80
+          ],
+          [
+            0,
+            20,
+            80
+          ],
+          [
+            0,
+            -20,
+            80
+          ],
+          [
+            20,
+            0,
+            80
+          ]
+        ]
+      }
+    },
+    {
+      "id": "leg_d",
+      "op": "series",
+      "inputs": {
+        "start": 26.9,
+        "step": 0,
+        "count": 4
+      }
+    },
+    {
+      "id": "brace_d",
+      "op": "series",
+      "inputs": {
+        "start": 21.3,
+        "step": 0,
+        "count": 18
+      }
+    },
+    {
+      "id": "leg_t",
+      "op": "series",
+      "inputs": {
+        "start": 2.3,
+        "step": 0,
+        "count": 4
+      }
+    },
+    {
+      "id": "brace_t",
+      "op": "series",
+      "inputs": {
+        "start": 2.0,
+        "step": 0,
+        "count": 18
+      }
+    },
+    {
+      "id": "d",
+      "op": "merge_lists"
+    },
+    {
+      "id": "t",
+      "op": "merge_lists"
+    },
+    {
+      "id": "d_minus_t",
+      "op": "math_sub"
+    },
+    {
+      "id": "area_over_pi",
+      "op": "math_mul"
+    },
+    {
+      "id": "area",
+      "op": "math_mul",
+      "inputs": {
+        "b": 3.141592653589793
+      }
+    },
+    {
+      "id": "two_t",
+      "op": "math_mul",
+      "inputs": {
+        "b": 2
+      }
+    },
+    {
+      "id": "d_inner",
+      "op": "math_sub"
+    },
+    {
+      "id": "d4",
+      "op": "math_pow",
+      "inputs": {
+        "exponent": 4
+      }
+    },
+    {
+      "id": "d_inner4",
+      "op": "math_pow",
+      "inputs": {
+        "exponent": 4
+      }
+    },
+    {
+      "id": "d4_diff",
+      "op": "math_sub"
+    },
+    {
+      "id": "inertia",
+      "op": "math_mul",
+      "inputs": {
+        "b": 0.04908738521234052
+      }
+    },
+    {
+      "id": "fe",
+      "op": "truss_analysis",
+      "inputs": {
+        "supports": [
+          [
+            30,
+            30,
+            0
+          ],
+          [
+            -30,
+            30,
+            0
+          ],
+          [
+            -30,
+            -30,
+            0
+          ],
+          [
+            30,
+            -30,
+            0
+          ]
+        ],
+        "support_fixity": [
+          1,
+          1,
+          1
+        ],
+        "load_points": [
+          [
+            20,
+            20,
+            80
+          ],
+          [
+            -20,
+            20,
+            80
+          ],
+          [
+            -20,
+            -20,
+            80
+          ],
+          [
+            20,
+            -20,
+            80
+          ]
+        ],
+        "loads_kn": [
+          8,
+          0,
+          -30
+        ],
+        "e_modulus_mpa": 210000,
+        "yield_mpa": 235,
+        "model_unit_m": 0.001,
+        "self_weight": true
+      }
+    },
+    {
+      "id": "d_over_t",
+      "op": "math_div"
+    }
+  ],
+  "wires": [
+    {
+      "from": "struts.curve",
+      "to": "fe.elements"
+    },
+    {
+      "from": "leg_d.values",
+      "to": "d.a"
+    },
+    {
+      "from": "brace_d.values",
+      "to": "d.b"
+    },
+    {
+      "from": "leg_t.values",
+      "to": "t.a"
+    },
+    {
+      "from": "brace_t.values",
+      "to": "t.b"
+    },
+    {
+      "from": "d.list",
+      "to": "d_minus_t.a"
+    },
+    {
+      "from": "t.list",
+      "to": "d_minus_t.b"
+    },
+    {
+      "from": "d_minus_t.result",
+      "to": "area_over_pi.a"
+    },
+    {
+      "from": "t.list",
+      "to": "area_over_pi.b"
+    },
+    {
+      "from": "area_over_pi.result",
+      "to": "area.a"
+    },
+    {
+      "from": "t.list",
+      "to": "two_t.a"
+    },
+    {
+      "from": "d.list",
+      "to": "d_inner.a"
+    },
+    {
+      "from": "two_t.result",
+      "to": "d_inner.b"
+    },
+    {
+      "from": "d.list",
+      "to": "d4.base"
+    },
+    {
+      "from": "d_inner.result",
+      "to": "d_inner4.base"
+    },
+    {
+      "from": "d4.result",
+      "to": "d4_diff.a"
+    },
+    {
+      "from": "d_inner4.result",
+      "to": "d4_diff.b"
+    },
+    {
+      "from": "d4_diff.result",
+      "to": "inertia.a"
+    },
+    {
+      "from": "area.result",
+      "to": "fe.area_mm2"
+    },
+    {
+      "from": "inertia.result",
+      "to": "fe.inertia_mm4"
+    },
+    {
+      "from": "d.list",
+      "to": "d_over_t.a"
+    },
+    {
+      "from": "t.list",
+      "to": "d_over_t.b"
+    }
+  ],
+  "outputs": [
+    "fe.mesh",
+    "fe.mass_kg",
+    "fe.max_utilization",
+    "fe.max_displacement_mm",
+    "area.result",
+    "inertia.result"
+  ],
+  "optimize": {
+    "genes": [
+      {
+        "name": "leg_diameter_mm",
+        "input": "leg_d.start",
+        "min": 10,
+        "max": 60,
+        "step": 0.1
+      },
+      {
+        "name": "leg_wall_mm",
+        "input": "leg_t.start",
+        "min": 1,
+        "max": 5,
+        "step": 0.1
+      },
+      {
+        "name": "brace_diameter_mm",
+        "input": "brace_d.start",
+        "min": 10,
+        "max": 60,
+        "step": 0.1
+      },
+      {
+        "name": "brace_wall_mm",
+        "input": "brace_t.start",
+        "min": 1,
+        "max": 5,
+        "step": 0.1
+      }
+    ],
+    "objective": {
+      "output": "fe.mass_kg",
+      "goal": "minimize"
+    },
+    "constraints": [
+      {
+        "output": "fe.max_utilization",
+        "max": 1.0
+      },
+      {
+        "output": "fe.max_displacement_mm",
+        "max": 0.3
+      },
+      {
+        "output": "d_over_t.result",
+        "max": 25
+      }
+    ],
+    "solver": {
+      "method": "evolutionary",
+      "population": 40,
+      "generations": 60,
+      "seed": 1
+    }
+  }
+}

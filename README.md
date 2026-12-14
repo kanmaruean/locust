@@ -18,8 +18,9 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
 - **Structural Analysis (Karamba-style)**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
+- **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
-- **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, and `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents).
+- **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), and `optimize_graph`.
 
 ## Installation
 
@@ -55,6 +56,10 @@ locust eval examples/boolean_bracket.json --out out/bracket.stl --json
 locust eval examples/pipe_truss_tower_analysis.json --json
 locust render examples/pipe_truss_tower_analysis.json --out out/tower_utilization.png --view hero
 
+# Size the tower's tubes for minimum weight (utilization <= 1, top deflection <= 0.3 mm)
+locust optimize examples/truss_tower_sizing.json --out out/tower_sized.json
+locust render out/tower_sized.json --out out/tower_sized.png --view hero
+
 # Render a 2x2 quad-view or perspective hero PNG preview
 locust render examples/spline_vase.json --out out/spline_vase.png --view quad
 locust render examples/space_frame_basket.json --out out/basket_hero.png --view hero --no-wireframe
@@ -78,7 +83,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 76 built-in operators, and deterministic topological evaluator.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 76 built-in operators, deterministic topological evaluator, and the optimizer (`optimize.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -87,6 +92,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
   - `space_frame_basket.json` — Organic MultiPipe space-truss basket with two-tone shading (→ `.glb` / `.png` / faceted `.step`)
   - `pipe_truss_tower.json` — Four-leg pipe truss from `line` struts, legs thicker than braces (per-curve `multipipe` radius)
   - `pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (axial forces, utilization-coloured mesh)
+  - `truss_tower_sizing.json` — The braced tower sized for minimum weight with `locust optimize` (tube diameter and wall as genes)
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower
   - `attractor_grid.json` — Point-attractor DataTree facade
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore
