@@ -387,16 +387,16 @@ impl NodeOp for LoopStartNode {
             .map(|k| {
                 optional_tree_port(
                     &data_port(k),
-                    &format!("Starting value of loop state slot {k} (any data tree; empty when unwired)"),
+                    &format!("Starting value of loop state slot {k} (any data tree; empty when unwired). A literal point is written [[x,y,z]], since a bare [x,y,z] is a list of three numbers"),
                 )
             })
             .collect();
         inputs.push(port(
             "iterations",
-            ValueType::Int,
+            ValueType::Number,
             ParamAccess::Item,
             Some(json!(10)),
-            &format!("Number of passes to run (0 to {MAX_LOOP_ITERATIONS}); the loop_end 'stop' input can end it sooner"),
+            &format!("Number of passes to run, a whole number from 0 to {MAX_LOOP_ITERATIONS}; the loop_end 'stop' input can end it sooner. With 0, nodes inside the loop do not run and their outputs are empty"),
         ));
         let mut outputs: Vec<_> = (0..LOOP_SLOTS)
             .map(|k| out_port(&data_port(k), ValueType::Any, &format!("Slot {k} as it enters the current pass")))
@@ -444,7 +444,7 @@ impl NodeOp for LoopEndNode {
         inputs.extend((0..LOOP_SLOTS).map(|k| {
             optional_tree_port(
                 &data_port(k),
-                &format!("New value of slot {k} at the end of a pass; unwired, the slot keeps its value"),
+                &format!("New value of slot {k} at the end of a pass (a wire or a literal; with neither, the slot keeps its value). A literal point is written [[x,y,z]]"),
             )
         }));
         inputs.push(port(
@@ -452,14 +452,14 @@ impl NodeOp for LoopEndNode {
             ValueType::Bool,
             ParamAccess::Tree,
             Some(json!(false)),
-            "End the loop after this pass when any item is true",
+            "End the loop after this pass when any item is true (items must be booleans)",
         ));
         inputs.push(port(
             "record",
             ValueType::Bool,
             ParamAccess::Item,
             Some(json!(false)),
-            "Keep every pass's state in the 'history_*' outputs",
+            "Keep every pass's state in the 'history_*' outputs (one boolean)",
         ));
         let mut outputs: Vec<_> = (0..LOOP_SLOTS)
             .map(|k| out_port(&data_port(k), ValueType::Any, &format!("Slot {k} after the last pass")))
@@ -469,7 +469,7 @@ impl NodeOp for LoopEndNode {
             out_port(
                 &history_port(k),
                 ValueType::Any,
-                &format!("With 'record': slot {k} after each pass, pass i in branches {{i;...}}"),
+                &format!("With 'record': slot {k} after each pass, pass i in branches {{i;...}}. Left out of the default outputs when a graph declares none"),
             )
         }));
         NodeMeta {

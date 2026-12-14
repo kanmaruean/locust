@@ -26,8 +26,10 @@ pub const LOOP_SLOTS: usize = 4;
 pub const MAX_LOOP_ITERATIONS: i64 = 10_000;
 /// Largest number of loop passes one evaluation may run, counting every pass of nested loops.
 pub const MAX_TOTAL_LOOP_PASSES: u64 = 100_000;
-/// Largest number of items a `loop_end` may record across its `history_*` outputs.
-pub const MAX_LOOP_HISTORY_ITEMS: usize = 1_000_000;
+/// Largest size a `loop_end` may record across its `history_*` outputs, counted by
+/// [`history_weight`]: 1 per number, point or similar item, a curve's point count, a mesh's
+/// vertex plus face count, a solid's face, edge and vertex count.
+pub const MAX_LOOP_HISTORY_SIZE: usize = 5_000_000;
 
 pub fn data_port(slot: usize) -> String {
     format!("data_{slot}")
@@ -69,7 +71,7 @@ fn issue(
     }
 }
 
-/// Find the loops of a structurally valid, acyclic graph and check that they are well formed.
+/// Find the loops of an acyclic graph and check that they are well formed.
 pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
     let mut issues = Vec::new();
     let op_of: BTreeMap<&str, &str> = doc
@@ -179,17 +181,20 @@ pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
         }
         let ancestors = reach(&backward, end, None);
         let downstream = reach(&forward, start, Some(end));
-        let mut body = BTreeSet::new();
-        for id in downstream {
-            if id == *end {
-                continue;
-            }
-            if ancestors.contains(&id) {
-                body.insert(id);
-            } else {
+        let (body, leaks): (BTreeSet<String>, BTreeSet<String>) = downstream
+            .into_iter()
+            .filter(|id| id != end && op_of.contains_key(id.as_str()))
+            .partition(|id| ancestors.contains(id));
+        // Report only where the leak begins: nodes fed straight from the loop_start or the body.
+        // Nodes further downstream are fixed by the same rewiring.
+        for id in &leaks {
+            let fed_from_loop = backward
+                .get(id)
+                .is_some_and(|srcs| srcs.iter().any(|s| s == start || body.contains(s)));
+            if fed_from_loop {
                 issues.push(issue(
                     "LOOP_BODY_LEAK",
-                    &id,
+                    id,
                     None,
                     format!(
                         "node '{id}' uses data from loop_start '{start}' but does not feed its loop_end '{end}', so it is unclear which pass it belongs to"
@@ -279,18 +284,65 @@ fn loop_error(node_id: &str, message: String) -> GraphError {
     }
 }
 
-/// Read the pass count from a `loop_start`'s `iterations` input.
+/// Read the pass count from a `loop_start`'s `iterations` input: one whole number, which may
+/// arrive as an int or as a number (math nodes output numbers).
 pub fn iteration_count(tree: Option<&DataTree<Value>>) -> std::result::Result<i64, String> {
-    let value = tree
-        .and_then(|t| t.iter_items().next())
-        .ok_or_else(|| "'iterations' is empty".to_string())?;
-    let n = value.as_int().map_err(|e| format!("'iterations': {e}"))?;
-    if !(0..=MAX_LOOP_ITERATIONS).contains(&n) {
+    let items: Vec<&Value> = tree.map(|t| t.iter_items().collect()).unwrap_or_default();
+    let value = match items.as_slice() {
+        [] => return Err("'iterations' is empty".to_string()),
+        [v] => *v,
+        many => {
+            return Err(format!(
+                "'iterations' must be a single whole number, got {} items",
+                many.len()
+            ));
+        }
+    };
+    let n = value
+        .as_number()
+        .map_err(|e| format!("'iterations': {e}"))?;
+    if !n.is_finite() || n.fract() != 0.0 || !(0.0..=MAX_LOOP_ITERATIONS as f64).contains(&n) {
         return Err(format!(
-            "'iterations' must be between 0 and {MAX_LOOP_ITERATIONS}, got {n}"
+            "'iterations' must be a whole number from 0 to {MAX_LOOP_ITERATIONS}, got {n}"
         ));
     }
-    Ok(n)
+    Ok(n as i64)
+}
+
+/// Read a boolean flag port. `any` reads the whole tree (true when any item is true); otherwise
+/// the port takes one item. Items that are not booleans are an error, not false.
+fn flag(
+    inputs: &BTreeMap<String, DataTree<Value>>,
+    port: &str,
+    any: bool,
+) -> std::result::Result<bool, String> {
+    let Some(tree) = inputs.get(port) else {
+        return Ok(false);
+    };
+    if !any && tree.item_count() > 1 {
+        return Err(format!(
+            "'{port}' takes a single boolean, got {} items",
+            tree.item_count()
+        ));
+    }
+    let mut result = false;
+    for v in tree.iter_items() {
+        result |= v.as_bool().map_err(|e| format!("'{port}': {e}"))?;
+    }
+    Ok(result)
+}
+
+/// Size of one recorded item for [`MAX_LOOP_HISTORY_SIZE`].
+pub fn history_weight(v: &Value) -> usize {
+    match v {
+        Value::Curve(c) => c.points().len().max(1),
+        Value::Mesh(m) => (m.vertices().len() + m.faces().len()).max(1),
+        Value::Brep(b) => {
+            let s = b.stats();
+            (s.face_count + s.edge_count + s.vertex_count).max(1)
+        }
+        _ => 1,
+    }
 }
 
 /// Run the loop that ends at `end_id`: every pass sets the `loop_start` outputs to the current
@@ -308,15 +360,20 @@ pub(crate) fn run_loop(
             op: LOOP_START_OP.to_string(),
             message: msg,
         })?;
-    let wired: Vec<bool> = (0..LOOP_SLOTS)
-        .map(|k| ev.is_wired(end_id, &data_port(k)))
+    // A slot changes when its loop_end input is wired or set by a literal; otherwise it keeps its value.
+    let end_node = ev.node_lookup[end_id];
+    let fed: Vec<bool> = (0..LOOP_SLOTS)
+        .map(|k| {
+            let port = data_port(k);
+            ev.is_wired(end_id, &port) || end_node.inputs.contains_key(&port)
+        })
         .collect();
 
     let mut state: Vec<DataTree<Value>> = (0..LOOP_SLOTS)
         .map(|k| start_inputs.get(&data_port(k)).cloned().unwrap_or_default())
         .collect();
     let mut history: Vec<DataTree<Value>> = vec![DataTree::new(); LOOP_SLOTS];
-    let mut history_items = 0usize;
+    let mut history_size = 0usize;
     let body: Vec<String> = ev
         .order
         .iter()
@@ -349,7 +406,7 @@ pub(crate) fn run_loop(
             }
             ev.gather_inputs(end_id, values)
         })();
-        let end_inputs = pass_result.map_err(|err| match err {
+        let mut end_inputs = pass_result.map_err(|err| match err {
             GraphError::Eval {
                 node_id,
                 op,
@@ -363,38 +420,42 @@ pub(crate) fn run_loop(
         })?;
 
         for (k, slot) in state.iter_mut().enumerate() {
-            if wired[k] {
-                *slot = end_inputs.get(&data_port(k)).cloned().unwrap_or_default();
+            if fed[k] {
+                *slot = end_inputs.remove(&data_port(k)).unwrap_or_default();
             }
         }
+        let pass = passes as usize;
         passes += 1;
 
-        let record = end_inputs
-            .get("record")
-            .is_some_and(|t| t.iter_items().any(|v| matches!(v, Value::Bool(true))));
+        let flag_error =
+            |msg: String| loop_error(end_id, format!("{msg} (pass {pass} of loop '{end_id}')"));
+        let record = flag(&end_inputs, "record", false).map_err(flag_error)?;
+        let stop = flag(&end_inputs, "stop", true).map_err(flag_error)?;
+
         if record {
             for (k, tree) in state.iter().enumerate() {
-                history_items += tree.item_count();
-                if history_items > MAX_LOOP_HISTORY_ITEMS {
+                history_size += tree.iter_items().map(history_weight).sum::<usize>();
+                if history_size > MAX_LOOP_HISTORY_SIZE {
                     return Err(loop_error(
                         end_id,
                         format!(
-                            "'record' would keep more than {MAX_LOOP_HISTORY_ITEMS} items; record fewer passes or less data"
+                            "'record' would keep more than {MAX_LOOP_HISTORY_SIZE} items (curves count their points, meshes their vertices and faces); record fewer passes or less data"
                         ),
                     ));
                 }
+                if tree.branch_count() == 0 {
+                    // Keep pass numbers aligned across slots even when a slot is empty.
+                    history[k].insert_branch(DataPath::new(vec![pass]), Vec::new());
+                }
                 for (path, items) in tree.branches() {
                     let mut indices = Vec::with_capacity(path.0.len() + 1);
-                    indices.push((passes - 1) as usize);
+                    indices.push(pass);
                     indices.extend_from_slice(&path.0);
                     history[k].insert_branch(DataPath::new(indices), items.clone());
                 }
             }
         }
 
-        let stop = end_inputs
-            .get("stop")
-            .is_some_and(|t| t.iter_items().any(|v| matches!(v, Value::Bool(true))));
         if stop {
             break;
         }

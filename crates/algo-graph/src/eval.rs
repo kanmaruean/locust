@@ -506,8 +506,8 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
         });
     }
 
-    // 7. Loops: only checked once the graph is otherwise valid, since they rely on its wiring.
-    if issues.is_empty() {
+    // 7. Loops: checked whenever the graph is acyclic, since their analysis walks its wiring.
+    if !issues.iter().any(|i| i.code == "GRAPH_CYCLE") {
         let (_, loop_issues) = loops::analyze(doc);
         issues.extend(loop_issues);
     }
@@ -606,7 +606,11 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
             has_outgoing.insert(src.node_id);
         }
         for ((node_id, port_name), tree) in &values {
-            if !has_outgoing.contains(node_id) {
+            // A loop_end's history outputs are opt-in (they repeat its data outputs per pass),
+            // so they only appear when a graph declares them.
+            let is_history = port_name.starts_with("history_")
+                && ev.node_lookup.get(node_id.as_str()).is_some_and(|n| n.op == LOOP_END_OP);
+            if !has_outgoing.contains(node_id) && !is_history {
                 outputs.push((format!("{node_id}.{port_name}"), tree.clone()));
             }
         }
@@ -1466,11 +1470,15 @@ mod tests {
                 { "from": "start.data_0", "to": "add.a" },
                 { "from": "add.result", "to": "end.data_0" }
             ],
-            "outputs": ["end.data_0", "end.iterations"]
+            "outputs": ["end.data_0", "end.iterations", "add.result"]
         }"#)
         .unwrap();
         assert_eq!(numbers(&out, "end", "data_0"), vec![3.0]);
         assert_eq!(values(&out, "end", "iterations"), vec![Value::Int(0)]);
+        // With no passes, nodes inside the loop never run, so their outputs are empty.
+        assert!(!out.values.contains_key(&("add".to_string(), "result".to_string())));
+        let add = out.outputs.iter().find(|(name, _)| name == "add.result").unwrap();
+        assert_eq!(add.1.item_count(), 0);
     }
 
     #[test]
@@ -1560,7 +1568,7 @@ mod tests {
         }"#)
         .unwrap_err()
         .to_string();
-        assert!(too_many.contains("between 0 and 10000"), "{too_many}");
+        assert!(too_many.contains("from 0 to 10000"), "{too_many}");
 
         let nested = run(r#"{
             "nodes": [
@@ -1690,5 +1698,156 @@ mod tests {
         assert!((10..100).contains(&passes), "{passes}");
         let mesh = out.collect_merged_mesh().unwrap();
         assert!(mesh.faces().len() > 100);
+    }
+
+    #[test]
+    fn literal_on_loop_end_data_sets_the_slot() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 2 } },
+                { "id": "end", "op": "loop_end", "inputs": { "data_0": 42.0 } }
+            ],
+            "wires": [{ "from": "start.loop", "to": "end.loop" }],
+            "outputs": ["end.data_0"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "end", "data_0"), vec![42.0]);
+    }
+
+    #[test]
+    fn iterations_accepts_whole_numbers_only() {
+        let graph = |iterations: &str| {
+            format!(
+                r#"{{
+                "nodes": [
+                    {{ "id": "start", "op": "loop_start", "inputs": {{ "iterations": {iterations} }} }},
+                    {{ "id": "end", "op": "loop_end" }}
+                ],
+                "wires": [{{ "from": "start.loop", "to": "end.loop" }}],
+                "outputs": ["end.iterations"]
+            }}"#
+            )
+        };
+        let out = run(&graph("3.0")).unwrap();
+        assert_eq!(values(&out, "end", "iterations"), vec![Value::Int(3)]);
+        let half = run(&graph("2.5")).unwrap_err().to_string();
+        assert!(half.contains("whole number"), "{half}");
+        let two = run(&graph("[2, 3]")).unwrap_err().to_string();
+        assert!(two.contains("single whole number"), "{two}");
+    }
+
+    #[test]
+    fn loop_flags_must_be_booleans() {
+        let stop = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 2 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "end.stop" }
+            ],
+            "outputs": ["end.iterations"]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(stop.contains("'stop'") && stop.contains("pass 0"), "{stop}");
+
+        let record = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": [true, false], "iterations": 2 } },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "end.record" }
+            ],
+            "outputs": ["end.iterations"]
+        }"#)
+        .unwrap_err()
+        .to_string();
+        assert!(record.contains("single boolean"), "{record}");
+    }
+
+    #[test]
+    fn empty_slots_keep_history_branches_aligned() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 3 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "end", "op": "loop_end", "inputs": { "record": true } }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ],
+            "outputs": ["end.history_0", "end.history_1"]
+        }"#)
+        .unwrap();
+        let empty = &out.values[&("end".to_string(), "history_1".to_string())];
+        assert_eq!(empty.branch_count(), 3);
+        assert_eq!(empty.item_count(), 0);
+    }
+
+    #[test]
+    fn default_outputs_leave_out_loop_history() {
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 2 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 1.0 } },
+                { "id": "end", "op": "loop_end", "inputs": { "record": true } }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ]
+        }"#)
+        .unwrap();
+        let names: Vec<&str> = out.outputs.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"end.data_0"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("history_")), "{names:?}");
+    }
+
+    #[test]
+    fn loop_checks_run_alongside_other_validation_errors() {
+        let codes = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "peek", "op": "math_mul" },
+                { "id": "end", "op": "loop_end" },
+                { "id": "bad", "op": "no_such_op" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "peek.a" }
+            ]
+        }"#);
+        assert!(codes.contains(&"LOOP_BODY_LEAK"), "{codes:?}");
+        assert!(codes.len() >= 2, "{codes:?}");
+    }
+
+    #[test]
+    fn a_leaking_chain_is_reported_once() {
+        let codes = validation_codes(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start" },
+                { "id": "peek", "op": "math_mul" },
+                { "id": "then", "op": "math_add" },
+                { "id": "end", "op": "loop_end" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "peek.a" },
+                { "from": "peek.result", "to": "then.a" }
+            ]
+        }"#);
+        assert_eq!(codes, vec!["LOOP_BODY_LEAK"]);
+    }
+
+    #[test]
+    fn history_weight_counts_geometry_size() {
+        assert_eq!(loops::history_weight(&Value::Number(1.0)), 1);
     }
 }
