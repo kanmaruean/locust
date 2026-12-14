@@ -16,6 +16,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - CLI: `locust render graph.json --out preview.png --view quad`
    - MCP: `render_graph` (returns both `InspectionReport` JSON and an inline base64 `image/png` block)
    - Check proportions, orientation, unintended overlaps, and `combined_mesh_stats.bbox` / `size` / `is_watertight`.
+   - For a person to review: `locust preview graph.json` opens a local browser page with a 3D view and editors for every input; their edits reach the file only when they press Save, so re-read the graph afterwards.
 4. **Optimize (optional)**: tune numeric inputs for an objective under constraints:
    - CLI: `locust optimize graph.json --out best.json --json`
    - MCP: `optimize_graph`
