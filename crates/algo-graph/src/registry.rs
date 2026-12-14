@@ -151,10 +151,12 @@ pub fn json_to_single_value(json: &JsonValue, expected: ValueType) -> std::resul
                 Ok(Value::Int(i))
             } else if let Some(n) = json.as_f64() {
                 Ok(Value::Number(n))
-            } else if let Some(t) = json.as_str() {
-                Ok(Value::Text(t.to_string()))
             } else if let Ok(v) = parse_vec3(json, "point") {
                 Ok(Value::Point(v))
+            } else if json.is_string() {
+                Err(format!(
+                    "text literal {json} is not accepted here; only text ports (such as a script's `code`) take text, so write a number without quotes"
+                ))
             } else {
                 Err(format!("cannot interpret JSON literal {json} as value"))
             }
@@ -396,6 +398,19 @@ pub fn port(
         access,
         required: default.is_none(),
         default,
+        description: description.to_string(),
+    }
+}
+
+/// An input port that may be left unwired with no default: the operator then gets no tree for
+/// it at all, which lets it tell "unwired" apart from "wired to an empty list".
+pub fn optional_port(name: &str, value_type: ValueType, access: ParamAccess, description: &str) -> PortSpec {
+    PortSpec {
+        name: name.to_string(),
+        value_type,
+        access,
+        required: false,
+        default: None,
         description: description.to_string(),
     }
 }

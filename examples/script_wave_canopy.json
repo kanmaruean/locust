@@ -1,25 +1,37 @@
 {
   "version": "0.1",
   "name": "script_wave_canopy",
-  "description": "A Rhai `script_list` node writes the canopy's section curves from a formula (two crossing sine waves), then a loft turns them into a mesh. Change rows, span or amplitude without touching the script.",
+  "description": "A Rhai `script_list` node writes the canopy's section curves from a formula (two crossing sine waves), then a loft turns them into a mesh. Change rows (2 or more), span or amplitude without touching the script.",
   "nodes": [
     {
       "id": "sections",
       "op": "script_list",
       "inputs": {
-        "x": [24, 30.0, 18.0],
+        "x": [
+          24,
+          30.0,
+          18.0
+        ],
         "y": 2.5,
-        "code": "// x = [rows, span along X, depth along Y], y = wave amplitude\nlet rows = x[0];\nlet span = x[1];\nlet depth = x[2];\nlet amp = y[0];\nlet cols = 40;\nlet curves = [];\nfor r in 0..rows {\n    let v = r.to_float() / (rows - 1).to_float();\n    let pts = [];\n    for c in 0..cols {\n        let u = c.to_float() / (cols - 1).to_float();\n        let z = 6.0 + amp * sin(u * 2.0 * PI()) * cos(v * PI()) + amp * 0.5 * sin(v * 3.0 * PI());\n        pts.push(point(u * span, v * depth, z));\n    }\n    curves.push(polyline(pts));\n}\nprint(`built ${curves.len()} section curves`);\na = curves;"
+        "code": "// x = [rows, span along X, depth along Y], y = wave amplitude\n// rows may be written 24 or 24.0; a loft needs at least 2 sections\nlet rows = x[0].to_int();\nif rows < 2 { rows = 2; }\nlet span = x[1];\nlet depth = x[2];\nlet amp = y[0];\nlet cols = 40;\nlet curves = [];\nfor r in 0..rows {\n    let v = r.to_float() / (rows - 1).to_float();\n    let pts = [];\n    for c in 0..cols {\n        let u = c.to_float() / (cols - 1).to_float();\n        let z = 6.0 + amp * sin(u * 2.0 * PI()) * cos(v * PI()) + amp * 0.5 * sin(v * 3.0 * PI());\n        pts.push(point(u * span, v * depth, z));\n    }\n    curves.push(polyline(pts));\n}\nprint(`built ${curves.len()} section curves`);\na = curves;"
       }
     },
     {
       "id": "canopy",
       "op": "loft",
-      "inputs": { "cap": false }
+      "inputs": {
+        "cap": false
+      }
     }
   ],
   "wires": [
-    { "from": "sections.a", "to": "canopy.curves" }
+    {
+      "from": "sections.a",
+      "to": "canopy.curves"
+    }
   ],
-  "outputs": ["canopy.mesh", "sections.out"]
+  "outputs": [
+    "canopy.mesh",
+    "sections.out"
+  ]
 }

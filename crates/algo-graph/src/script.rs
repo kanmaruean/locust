@@ -6,20 +6,24 @@
 //! `c`. If it leaves `a` unset, the value of its last expression goes to `a`, so `x * 2` is a
 //! complete script. Lines it prints go to the `out` port.
 //!
-//! Scripts are sandboxed and deterministic: no file, network or clock access, no `eval`, no
-//! module imports, and every run is capped by an operation budget plus size limits on strings,
-//! arrays and nesting.
+//! Scripts are sandboxed: no file, network or clock access, no `eval`, no module imports. Every
+//! run is capped by an operation budget plus size limits on strings, arrays and nesting, and all
+//! runs of one node together are capped by [`MAX_NODE_OPERATIONS`] and [`MAX_NODE_SECONDS`].
+//!
+//! An unwired data input reads as `()`. A data input that is wired but holds no items means
+//! there is nothing to run on, so every output is empty and the script does not run.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use algo_core::{Brep, CoreError, DataTree, Mesh, Polyline, Value, ValueType, zip_longest};
+use algo_core::{Brep, CoreError, DataPath, DataTree, Mesh, Polyline, Value, ValueType, zip_longest};
 use glam::DVec3;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Position, Scope};
 use serde_json::json;
 
-use crate::registry::{NodeMeta, NodeOp, ParamAccess, out_port, port};
+use crate::registry::{NodeMeta, NodeOp, ParamAccess, optional_port, out_port, port};
 
 /// Script variables bound from the data input ports, in port order.
 const DATA_INPUTS: [&str; 3] = ["x", "y", "z"];
@@ -55,10 +59,10 @@ pub(crate) struct ScriptListNode;
 fn script_meta(op: &str, access: ParamAccess, description: &str) -> NodeMeta {
     let input_desc = |name: &str| match access {
         ParamAccess::List => format!(
-            "Bound to the script variable `{name}` as an array of this branch's items. Leave unwired and `{name}` is `()`."
+            "Bound to the script variable `{name}` as an array of this branch's items. Leave unwired and `{name}` is `()`; wired but empty, the script does not run."
         ),
         _ => format!(
-            "Bound to the script variable `{name}`, one item per run (longest-list matching with the other inputs). Leave unwired and `{name}` is `()`."
+            "Bound to the script variable `{name}`, one item per run (longest-list matching with the other inputs). Leave unwired and `{name}` is `()`; wired but empty, the script does not run."
         ),
     };
     let output_desc = |name: &str| match access {
@@ -66,7 +70,7 @@ fn script_meta(op: &str, access: ParamAccess, description: &str) -> NodeMeta {
             "Value the script assigns to `{name}`; an array gives one item per element, `()` gives none."
         ),
         _ => format!(
-            "Value the script assigns to `{name}`; an array gives several items (one branch per run when a branch has several runs), `()` gives none."
+            "Value the script assigns to `{name}`; an array gives several items, and then every output gets one branch per run (when the node runs more than once), `()` gives none."
         ),
     };
     let mut inputs = vec![port(
@@ -77,14 +81,14 @@ fn script_meta(op: &str, access: ParamAccess, description: &str) -> NodeMeta {
         "Rhai script source. Reads `x`, `y`, `z`; assigns `a`, `b`, `c` (or ends with an expression for `a`). Geometry: point(x, y, z), vector(x, y, z), polyline(points, closed), line(p, q); vectors support + - * /, dot, cross, length, unit; curves have length, points, point_at(t), closest_point(p), is_closed; meshes have vertices, vertex_count, face_count. print() goes to `out`.",
     )];
     for name in DATA_INPUTS {
-        inputs.push(port(name, ValueType::Any, access, Some(json!([])), &input_desc(name)));
+        inputs.push(optional_port(name, ValueType::Any, access, &input_desc(name)));
     }
     inputs.push(port(
         "max_operations",
         ValueType::Int,
         ParamAccess::Item,
         Some(json!(DEFAULT_MAX_OPERATIONS)),
-        "Operation budget for each run of the script, 1 to 100000000; a run that goes over fails instead of hanging",
+        "Operation budget for each run of the script, 1 to 100000000. A run that goes over fails instead of hanging; all runs of the node together are also capped at 100000000 operations and 30 seconds",
     ));
     let mut outputs: Vec<_> = DATA_OUTPUTS
         .iter()
@@ -141,9 +145,24 @@ impl NodeOp for ScriptListNode {
 /// One run's result for one output port: its items, and whether the script gave an array.
 type PortResult = Option<(Vec<Value>, bool)>;
 
+/// Total operations one node may use across all its runs.
+pub const MAX_NODE_OPERATIONS: u64 = 100_000_000;
+/// Wall-clock limit for one node's runs together. Rhai counts a native call such as sorting a
+/// large array as one operation, so the operation budget alone does not bound time.
+pub const MAX_NODE_SECONDS: u64 = 30;
+
 fn run_script_node(
     inputs: &BTreeMap<String, DataTree<Value>>,
     list_mode: bool,
+) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+    let budget = NodeBudget::new(MAX_NODE_OPERATIONS, Duration::from_secs(MAX_NODE_SECONDS));
+    run_script_node_within(inputs, list_mode, budget)
+}
+
+fn run_script_node_within(
+    inputs: &BTreeMap<String, DataTree<Value>>,
+    list_mode: bool,
+    budget: NodeBudget,
 ) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
     let code = single_item(inputs, "code")?.as_text()?.to_string();
     let max_ops = single_item(inputs, "max_operations")?.as_int()?;
@@ -153,8 +172,20 @@ fn run_script_node(
         )));
     }
 
+    // Unwired data ports are absent and read as `()`. A port that is wired (or given a literal)
+    // but holds no items means there is nothing to run on, as with any other operator.
+    let active: Vec<(usize, &DataTree<Value>)> = DATA_INPUTS
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, name)| inputs.get(*name).map(|t| (idx, t)))
+        .collect();
+    if active.iter().any(|(_, t)| t.item_count() == 0) {
+        return Ok(empty_outputs());
+    }
+
     let log = Rc::new(RefCell::new(ScriptLog::default()));
-    let engine = build_engine(max_ops as u64, Rc::clone(&log));
+    let budget = Rc::new(budget);
+    let engine = build_engine(max_ops as u64, Rc::clone(&log), Rc::clone(&budget));
     let mut template = Scope::new();
     for name in DATA_INPUTS.iter().chain(&DATA_OUTPUTS) {
         template.push_dynamic(*name, Dynamic::UNIT);
@@ -163,55 +194,62 @@ fn run_script_node(
         .compile_with_scope(&template, &code)
         .map_err(|e| CoreError::Script(format!("does not compile: {e}")))?;
 
-    // Only inputs that carry data take part in branch matching; the rest are `()`.
-    let active: Vec<(usize, &DataTree<Value>)> = DATA_INPUTS
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, name)| inputs.get(*name).filter(|t| t.item_count() > 0).map(|t| (idx, t)))
-        .collect();
     let trees: Vec<&DataTree<Value>> = active.iter().map(|(_, t)| *t).collect();
+    // Every run's results, grouped by branch.
+    let mut branches: Vec<(DataPath, Vec<[PortResult; 3]>)> = Vec::new();
+    for (path, slices) in DataTree::match_branches(&trees) {
+        // Convert each item once per branch; heavy geometry is shared, not copied, per run.
+        let converted: Vec<Vec<Dynamic>> = slices
+            .iter()
+            .map(|slice| slice.iter().map(value_to_dynamic).collect())
+            .collect();
+        let mut runs = Vec::new();
+        if list_mode {
+            let mut bound = [Dynamic::UNIT, Dynamic::UNIT, Dynamic::UNIT];
+            for ((idx, _), items) in active.iter().zip(converted) {
+                bound[*idx] = Dynamic::from_array(items);
+            }
+            runs.push(run_once(&engine, &ast, &budget, bound, &format!("branch {path}"))?);
+        } else {
+            let lists: Vec<&[Dynamic]> = converted.iter().map(Vec::as_slice).collect();
+            for (i, row) in zip_longest(&lists).into_iter().enumerate() {
+                let mut bound = [Dynamic::UNIT, Dynamic::UNIT, Dynamic::UNIT];
+                for ((idx, _), value) in active.iter().zip(row) {
+                    bound[*idx] = value.clone();
+                }
+                runs.push(run_once(&engine, &ast, &budget, bound, &format!("branch {path}, item {i}"))?);
+            }
+        }
+        branches.push((path, runs));
+    }
+
+    // Like GhPython, a list from an item-access run gets its own child branch. The choice is made
+    // once for the whole node, for every output together, so all outputs keep the same tree shape
+    // and each run's results stay paired by path.
+    let total_runs: usize = branches.iter().map(|(_, runs)| runs.len()).sum();
+    let graft = !list_mode
+        && total_runs > 1
+        && branches
+            .iter()
+            .flat_map(|(_, runs)| runs)
+            .any(|r| r.iter().any(|port| matches!(port, Some((_, true)))));
 
     let mut out_trees: [DataTree<Value>; 3] = Default::default();
     let mut assigned = [false; 3];
-    for (path, slices) in DataTree::match_branches(&trees) {
-        if list_mode {
-            let mut bound = [Dynamic::UNIT, Dynamic::UNIT, Dynamic::UNIT];
-            for ((idx, _), slice) in active.iter().zip(&slices) {
-                bound[*idx] = Dynamic::from_array(slice.iter().map(value_to_dynamic).collect());
-            }
-            let results = run_once(&engine, &ast, bound, &format!("branch {path}"))?;
-            for (k, result) in results.into_iter().enumerate() {
-                assigned[k] |= result.is_some();
-                let items = result.map(|(items, _)| items).unwrap_or_default();
-                out_trees[k].insert_branch(path.clone(), items);
-            }
-        } else {
-            let rows = zip_longest(&slices);
-            let mut per_row: Vec<[PortResult; 3]> = Vec::with_capacity(rows.len());
-            for (i, row) in rows.iter().enumerate() {
-                let mut bound = [Dynamic::UNIT, Dynamic::UNIT, Dynamic::UNIT];
-                for ((idx, _), value) in active.iter().zip(row) {
-                    bound[*idx] = value_to_dynamic(value);
+    for (path, mut runs) in branches {
+        for (k, out_tree) in out_trees.iter_mut().enumerate() {
+            assigned[k] |= runs.iter().any(|r| r[k].is_some());
+            if graft {
+                for (i, run) in runs.iter_mut().enumerate() {
+                    let items = run[k].take().map(|(items, _)| items).unwrap_or_default();
+                    insert_new_branch(out_tree, path.child(i), items, DATA_OUTPUTS[k])?;
                 }
-                per_row.push(run_once(&engine, &ast, bound, &format!("branch {path}, item {i}"))?);
-            }
-            let run_count = per_row.len();
-            for k in 0..DATA_OUTPUTS.len() {
-                assigned[k] |= per_row.iter().any(|r| r[k].is_some());
-                let any_array = per_row.iter().any(|r| matches!(r[k], Some((_, true))));
-                if any_array && run_count > 1 {
-                    // Like GhPython: a list from an item-access run gets its own child branch.
-                    for (i, row) in per_row.iter_mut().enumerate() {
-                        let items = row[k].take().map(|(items, _)| items).unwrap_or_default();
-                        out_trees[k].insert_branch(path.child(i), items);
-                    }
-                } else {
-                    let items = per_row
-                        .iter_mut()
-                        .flat_map(|row| row[k].take().map(|(items, _)| items).unwrap_or_default())
-                        .collect();
-                    out_trees[k].insert_branch(path.clone(), items);
-                }
+            } else {
+                let items = runs
+                    .iter_mut()
+                    .flat_map(|run| run[k].take().map(|(items, _)| items).unwrap_or_default())
+                    .collect();
+                insert_new_branch(out_tree, path.clone(), items, DATA_OUTPUTS[k])?;
             }
         }
     }
@@ -228,6 +266,31 @@ fn run_script_node(
         log_text.map(|t| DataTree::singleton(Value::Text(t))).unwrap_or_default(),
     );
     Ok(out)
+}
+
+fn empty_outputs() -> BTreeMap<String, DataTree<Value>> {
+    DATA_OUTPUTS
+        .iter()
+        .chain(&["out"])
+        .map(|name| ((*name).to_string(), DataTree::new()))
+        .collect()
+}
+
+/// Insert a branch, failing instead of overwriting when the path is already taken (an input
+/// tree holding both `{p}` and `{p;i}` branches would otherwise collide once grafted).
+fn insert_new_branch(
+    tree: &mut DataTree<Value>,
+    path: DataPath,
+    items: Vec<Value>,
+    port: &str,
+) -> Result<(), CoreError> {
+    if tree.branches().contains_key(&path) {
+        return Err(CoreError::Script(format!(
+            "output '{port}' would write branch {path} twice; the input tree has branches nested inside each other, so flatten or simplify it first"
+        )));
+    }
+    tree.insert_branch(path, items);
+    Ok(())
 }
 
 fn single_item<'a>(
@@ -247,35 +310,104 @@ fn single_item<'a>(
     }
 }
 
+/// Stands in for an output variable the script has not assigned yet, so an explicit `a = ()`
+/// (no result) can be told apart from leaving `a` alone (its last expression becomes `a`).
+#[derive(Debug, Clone, Copy)]
+struct Unset;
+
 /// Run the script once with fresh variables and read back `a`, `b`, `c`.
 fn run_once(
     engine: &Engine,
     ast: &AST,
+    budget: &NodeBudget,
     bound: [Dynamic; 3],
     at: &str,
 ) -> Result<[PortResult; 3], CoreError> {
+    budget.check_time().map_err(|msg| CoreError::Script(format!("stopped before {at}: {msg}")))?;
     let mut scope = Scope::new();
     for (name, value) in DATA_INPUTS.iter().zip(bound) {
         scope.push_dynamic(*name, value);
     }
     for name in DATA_OUTPUTS {
-        scope.push_dynamic(name, Dynamic::UNIT);
+        scope.push_dynamic(name, Dynamic::from(Unset));
     }
-    let last = engine
-        .eval_ast_with_scope::<Dynamic>(&mut scope, ast)
-        .map_err(|e| CoreError::Script(format!("failed at {at}: {e}")))?;
+    let result = engine.eval_ast_with_scope::<Dynamic>(&mut scope, ast);
+    budget.finish_run();
+    let last = result.map_err(|e| match *e {
+        EvalAltResult::ErrorTerminated(reason, _) => {
+            CoreError::Script(format!("stopped at {at}: {reason}"))
+        }
+        e => CoreError::Script(format!("failed at {at}: {e}")),
+    })?;
 
     let mut results: [PortResult; 3] = [None, None, None];
     for (k, name) in DATA_OUTPUTS.iter().enumerate() {
         let mut value = scope.get_value::<Dynamic>(name).unwrap_or(Dynamic::UNIT);
-        if k == 0 && value.is_unit() {
-            value = last.clone();
+        if value.is::<Unset>() {
+            value = if k == 0 { last.clone() } else { Dynamic::UNIT };
+        }
+        if value.is::<Unset>() {
+            value = Dynamic::UNIT;
         }
         results[k] = dynamic_to_values(engine, value).map_err(|msg| {
             CoreError::Script(format!("output '{name}' at {at}: {msg}"))
         })?;
     }
     Ok(results)
+}
+
+/// Work done by one node across all its runs, checked from the engine's progress callback.
+struct NodeBudget {
+    /// Operations used by finished runs.
+    spent: Cell<u64>,
+    /// Operations used so far by the current run.
+    current: Cell<u64>,
+    max_operations: u64,
+    max_time: Duration,
+    deadline: Instant,
+}
+
+impl NodeBudget {
+    fn new(max_operations: u64, max_time: Duration) -> Self {
+        Self {
+            spent: Cell::new(0),
+            current: Cell::new(0),
+            max_operations,
+            max_time,
+            deadline: Instant::now() + max_time,
+        }
+    }
+
+    fn check_time(&self) -> Result<(), String> {
+        if Instant::now() > self.deadline {
+            Err(format!(
+                "the script node ran longer than {} seconds in all; give it less work or fewer items",
+                self.max_time.as_secs_f64()
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Called with the current run's operation count; `Err` stops the script.
+    fn progress(&self, ops: u64) -> Result<(), String> {
+        self.current.set(ops);
+        if self.spent.get() + ops > self.max_operations {
+            return Err(format!(
+                "the script node went over {} operations across all its runs; give it less work or fewer items",
+                self.max_operations
+            ));
+        }
+        // Reading the clock every operation would be slow; every 256 is plenty.
+        if ops & 0xFF == 0 {
+            self.check_time()?;
+        }
+        Ok(())
+    }
+
+    fn finish_run(&self) {
+        self.spent.set(self.spent.get() + self.current.replace(0));
+    }
 }
 
 // ============================================================================
@@ -317,7 +449,7 @@ impl ScriptLog {
     }
 }
 
-fn build_engine(max_operations: u64, log: Rc<RefCell<ScriptLog>>) -> Engine {
+fn build_engine(max_operations: u64, log: Rc<RefCell<ScriptLog>>, budget: Rc<NodeBudget>) -> Engine {
     let mut engine = Engine::new();
     engine
         .set_max_operations(max_operations)
@@ -328,6 +460,8 @@ fn build_engine(max_operations: u64, log: Rc<RefCell<ScriptLog>>) -> Engine {
         .set_max_map_size(MAX_MAP_ENTRIES)
         .set_strict_variables(true)
         .disable_symbol("eval");
+    engine.on_progress(move |ops| budget.progress(ops).err().map(Dynamic::from));
+    engine.register_type_with_name::<Unset>("unset");
 
     // Never let print() reach stdout: the MCP server speaks JSON-RPC there.
     let print_log = Rc::clone(&log);
@@ -352,13 +486,13 @@ struct ScriptPoint(DVec3);
 struct ScriptVector(DVec3);
 
 #[derive(Debug, Clone)]
-struct ScriptCurve(Polyline);
+struct ScriptCurve(Rc<Polyline>);
 
 #[derive(Debug, Clone)]
-struct ScriptMesh(Mesh);
+struct ScriptMesh(Rc<Mesh>);
 
 #[derive(Debug, Clone)]
-struct ScriptBrep(Brep);
+struct ScriptBrep(Rc<Brep>);
 
 fn value_to_dynamic(value: &Value) -> Dynamic {
     match value {
@@ -367,11 +501,16 @@ fn value_to_dynamic(value: &Value) -> Dynamic {
         Value::Bool(b) => Dynamic::from_bool(*b),
         Value::Point(p) => Dynamic::from(ScriptPoint(*p)),
         Value::Vector(v) => Dynamic::from(ScriptVector(*v)),
-        Value::Curve(c) => Dynamic::from(ScriptCurve(c.clone())),
-        Value::Mesh(m) => Dynamic::from(ScriptMesh(m.clone())),
-        Value::Brep(b) => Dynamic::from(ScriptBrep(b.clone())),
+        Value::Curve(c) => Dynamic::from(ScriptCurve(Rc::new(c.clone()))),
+        Value::Mesh(m) => Dynamic::from(ScriptMesh(Rc::new(m.clone()))),
+        Value::Brep(b) => Dynamic::from(ScriptBrep(Rc::new(b.clone()))),
         Value::Text(t) => Dynamic::from(ImmutableString::from(t.as_str())),
     }
+}
+
+/// Take shared geometry out of its `Rc`, copying only when a script still holds another handle.
+fn unshare<T: Clone>(rc: Rc<T>) -> T {
+    Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone())
 }
 
 /// `()` gives no result; an array gives its elements; anything else gives one item.
@@ -432,13 +571,13 @@ fn scalar_to_value(engine: &Engine, value: Dynamic) -> Result<Value, String> {
         return Ok(Value::Vector(finite(value.cast::<ScriptVector>().0, "vector")?));
     }
     if value.is::<ScriptCurve>() {
-        return Ok(Value::Curve(value.cast::<ScriptCurve>().0));
+        return Ok(Value::Curve(unshare(value.cast::<ScriptCurve>().0)));
     }
     if value.is::<ScriptMesh>() {
-        return Ok(Value::Mesh(value.cast::<ScriptMesh>().0));
+        return Ok(Value::Mesh(unshare(value.cast::<ScriptMesh>().0)));
     }
     if value.is::<ScriptBrep>() {
-        return Ok(Value::Brep(value.cast::<ScriptBrep>().0));
+        return Ok(Value::Brep(unshare(value.cast::<ScriptBrep>().0)));
     }
     Err(format!(
         "cannot output a value of type '{}'; use numbers, ints, bools, strings, points, vectors, curves, meshes, breps or a flat array of them",
@@ -606,13 +745,13 @@ fn register_geometry(engine: &mut Engine) {
     engine
         .register_type_with_name::<ScriptCurve>("Curve")
         .register_fn("polyline", |points: Array, closed: bool| -> RhaiResult<ScriptCurve> {
-            Polyline::new(array_to_points(&points)?, closed).map(ScriptCurve).map_err(core_err)
+            Polyline::new(array_to_points(&points)?, closed).map(|c| ScriptCurve(Rc::new(c))).map_err(core_err)
         })
         .register_fn("polyline", |points: Array| -> RhaiResult<ScriptCurve> {
-            Polyline::new(array_to_points(&points)?, false).map(ScriptCurve).map_err(core_err)
+            Polyline::new(array_to_points(&points)?, false).map(|c| ScriptCurve(Rc::new(c))).map_err(core_err)
         })
         .register_fn("line", |a: ScriptPoint, b: ScriptPoint| -> RhaiResult<ScriptCurve> {
-            Polyline::new(vec![a.0, b.0], false).map(ScriptCurve).map_err(core_err)
+            Polyline::new(vec![a.0, b.0], false).map(|c| ScriptCurve(Rc::new(c))).map_err(core_err)
         })
         .register_fn("to_string", |c: &mut ScriptCurve| {
             format!("curve({} points, {})", c.0.points().len(), if c.0.is_closed() { "closed" } else { "open" })
@@ -874,5 +1013,95 @@ mod tests {
         .unwrap();
         let Value::Number(len) = items(&out, "len", "length")[0] else { panic!("expected a number") };
         assert!((len - (10.0 + 5.0 + 125f64.sqrt())).abs() < 1e-9);
+    }
+
+    fn inputs_with(code: &str, data: &[(&str, DataTree<Value>)]) -> BTreeMap<String, DataTree<Value>> {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("code".to_string(), DataTree::singleton(Value::Text(code.into())));
+        inputs.insert(
+            "max_operations".to_string(),
+            DataTree::singleton(Value::Int(DEFAULT_MAX_OPERATIONS)),
+        );
+        for (name, tree) in data {
+            inputs.insert((*name).to_string(), tree.clone());
+        }
+        inputs
+    }
+
+    #[test]
+    fn wired_but_empty_input_gives_empty_outputs_without_running() {
+        let out = run(json!({
+            "nodes": [
+                {"id": "src", "op": "script", "inputs": {"code": "a = []"}},
+                {"id": "lit", "op": "script", "inputs": {"code": "x * 2", "x": []}},
+                {"id": "sc", "op": "script", "inputs": {"code": "print(\"ran\"); x * 2"}},
+                {"id": "mixed", "op": "script", "inputs": {"code": "a = x + y", "x": [1, 2]}}
+            ],
+            "wires": [
+                {"from": "src.a", "to": "sc.x"},
+                {"from": "src.a", "to": "mixed.y"}
+            ]
+        }))
+        .unwrap();
+        for node in ["lit", "sc", "mixed"] {
+            assert!(tree(&out, node, "a").is_empty(), "{node}.a should be empty");
+            assert!(tree(&out, node, "out").is_empty(), "{node} should not have run");
+        }
+    }
+
+    #[test]
+    fn explicit_unit_keeps_a_empty_but_untouched_a_takes_last_expression() {
+        let out = run(json!({
+            "nodes": [
+                {"id": "set", "op": "script", "inputs": {"x": [1, 2], "code": "b = x * 2; a = (); x"}},
+                {"id": "last", "op": "script", "inputs": {"x": [1, 2], "code": "b = x * 2; x + 100"}}
+            ]
+        }))
+        .unwrap();
+        assert!(tree(&out, "set", "a").is_empty());
+        assert_eq!(items(&out, "set", "b"), vec![Value::Int(2), Value::Int(4)]);
+        assert_eq!(items(&out, "last", "a"), vec![Value::Int(101), Value::Int(102)]);
+    }
+
+    #[test]
+    fn grafting_is_decided_once_for_every_output_and_branch() {
+        let mut x = DataTree::new();
+        x.insert_branch(DataPath::new(vec![0]), vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        x.insert_branch(DataPath::new(vec![1]), vec![Value::Int(7)]);
+        let out = run_script_node(&inputs_with("a = [x, x * 10]; b = x;", &[("x", x)]), false).unwrap();
+        let paths = |port: &str| out[port].branches().keys().map(|p| p.to_string()).collect::<Vec<_>>();
+        let expected = vec!["{0;0}", "{0;1}", "{0;2}", "{1;0}"];
+        assert_eq!(paths("a"), expected);
+        assert_eq!(paths("b"), expected, "b keeps the same shape as a, so results stay paired");
+        assert_eq!(out["b"].branches()[&DataPath::new(vec![0, 2])], vec![Value::Int(3)]);
+        assert_eq!(out["a"].branches()[&DataPath::new(vec![1, 0])], vec![Value::Int(7), Value::Int(70)]);
+    }
+
+    #[test]
+    fn node_wide_operation_total_stops_many_cheap_runs() {
+        let x = DataTree::from_list((0..50).map(Value::Int).collect());
+        let budget = NodeBudget::new(20_000, Duration::from_secs(60));
+        let err = run_script_node_within(&inputs_with("let t = 0; for i in 0..1000 { t += i; } x", &[("x", x)]), false, budget)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("operations across all its runs"), "{err}");
+    }
+
+    #[test]
+    fn wall_clock_limit_stops_expensive_native_calls() {
+        let code = "let s = []; s.pad(100000, 1.0); for i in 0..100000 { s.reverse(); } 1";
+        let budget = NodeBudget::new(MAX_NODE_OPERATIONS, Duration::from_millis(200));
+        let started = Instant::now();
+        let err = run_script_node_within(&inputs_with(code, &[]), false, budget).unwrap_err().to_string();
+        assert!(err.contains("ran longer than"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "stopped too late: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn text_literals_are_rejected_on_data_ports() {
+        let err = err_text(run(json!({
+            "nodes": [{"id": "sc", "op": "script", "inputs": {"code": "x", "x": "5"}}]
+        })));
+        assert!(err.contains("text literal"), "{err}");
     }
 }

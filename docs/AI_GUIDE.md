@@ -60,7 +60,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
   - `int`: JSON integer
   - `bool`: `true` / `false`
   - `point` / `vector`: `[x, y, z]` (or `[[x, y, z], ...]` for a list)
-  - `text`: JSON string (e.g. a script's `code`)
+  - `text`: JSON string (e.g. a script's `code`). Only text ports take strings: write numbers without quotes everywhere else.
   - `curve`, `mesh`, `brep`: cannot be written inline; wire from a node.
 
 ## 3. DataTrees & List Matching (Grasshopper Semantics)
@@ -130,11 +130,11 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 When no operator does what you need, write a few lines of [Rhai](https://rhai.rs) (a small Rust-like language) in a `script` node, the way GhPython is used in Grasshopper:
 
 - **Ports**: `code` (text), data inputs `x`, `y`, `z` (any type, all optional), data outputs `a`, `b`, `c` (any type), and `out` (text) with every line the script printed.
-- **`script`** runs once per matched `(x, y, z)` item (longest-list matching). **`script_list`** runs once per branch with `x`, `y`, `z` as arrays. An unwired input is `()`.
-- **Results**: assign `a`, `b`, `c`. If `a` is never set, the value of the last expression goes to `a`, so `"code": "x * 2"` is a whole script. An array gives several items (in `script`, one child branch per run when a branch has several runs); `()` gives none; nested arrays and maps are errors.
+- **`script`** runs once per matched `(x, y, z)` item (longest-list matching). **`script_list`** runs once per branch with `x`, `y`, `z` as arrays. An unwired input is `()`; an input that is wired (or given a literal) but holds no items makes every output empty without running the script.
+- **Results**: assign `a`, `b`, `c`. If `a` is never assigned, the value of the last expression goes to `a`, so `"code": "x * 2"` is a whole script; `a = ()` leaves it empty. An array gives several items; in `script`, when any output gives an array and the node runs more than once, every output puts each run in its own child branch `{path;run}`, so `a` and `b` stay paired. `()` gives none; nested arrays and maps are errors.
 - **Geometry in scripts**: `point(x, y, z)`, `vector(x, y, z)` with `.x/.y/.z`; `point ± vector`, `point - point`, `vector * number`, `dot`, `cross`, `length`, `unit`, `angle_deg`, `distance`, `to_vector`, `to_point`; curves from `polyline(points)`, `polyline(points, closed)`, `line(p, q)` with `length`, `points`, `point_at(t)` (t from 0 to 1 along the length), `closest_point(p)`, `is_closed`; meshes have `vertices`, `vertex_count`, `face_count`; B-Reps pass through. Rhai's own `sin`, `cos`, `sqrt`, `PI()`, `to_float()`, arrays (`push`, `len`, `filter`, `map`) and `for i in 0..n` loops all work.
 - **Integers and floats**: `x / 2` on an int input is integer division; use `x.to_float()` or `2.0` for real division.
-- **Errors and limits**: syntax errors and unknown variables fail before anything runs, with line and position. Each run has an operation budget (`max_operations`, default 1,000,000), so an endless loop fails instead of hanging. Scripts cannot read files, use the network or the clock, call `eval` or import modules, and results must be finite.
+- **Errors and limits**: syntax errors and unknown variables fail before anything runs, with line and position. Each run has an operation budget (`max_operations`, default 1,000,000), and all runs of one node together are capped at 100,000,000 operations and 30 seconds, so an endless loop or a huge batch fails instead of hanging. Long text outputs are cut in evaluation summaries (16,000 bytes per output). Scripts cannot read files, use the network or the clock, call `eval` or import modules, and results must be finite.
 - **Output types**: `a`, `b`, `c` are typed `any`, so they wire into any port; a wrong type (e.g. a number into `loft.curves`) fails at evaluation with the port named.
 
 ```json
