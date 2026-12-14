@@ -955,6 +955,22 @@ mod tests {
     }
 
     #[test]
+    fn math_mod_wraps_round_off_below_zero_to_zero() {
+        let out = run(
+            r#"{ "nodes": [
+                { "id": "residue", "op": "math_sub", "inputs": { "a": 0.3, "b": 0.30000000000000004 } },
+                { "id": "mod", "op": "math_mod", "inputs": { "b": 4.0 } },
+                { "id": "angle", "op": "math_mod", "inputs": { "a": -1e-14, "b": 360.0 } }
+            ], "wires": [
+                { "from": "residue.result", "to": "mod.a" }
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(numbers(&out, "mod", "result"), [0.0]);
+        assert_eq!(numbers(&out, "angle", "result"), [0.0]);
+    }
+
+    #[test]
     fn comparisons_and_gates_produce_booleans() {
         let out = run(r#"{ "nodes": [
                 { "id": "x", "op": "series", "inputs": { "count": 5 } },
