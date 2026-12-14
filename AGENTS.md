@@ -22,7 +22,7 @@ Generates parametric meshes and exact NURBS B-Rep CAD solids from declarative JS
   - `fea.rs`: Linear-elastic 3D truss analysis (direct stiffness, dense Cholesky): node merging, member splitting, supports, loads, self-weight, axial forces, Euler buckling utilization, reactions, mechanism diagnostics, utilization-coloured member mesh.
   - `physics.rs`: Kangaroo-style form-finding (`form_find`): particles merged from curves and mesh vertices, spring / cable / bending goals (coincident springs merged), uniform and point loads, per-axis anchors checked per connected part, projection solver with momentum, a calm-iterations convergence check and a work budget; also `mesh_boundary_points` (welded boundary points).
   - `render.rs`: Pure-Rust Z-buffer software rasterizer (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) outputting RGB PNGs.
-- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 79 operators (`nodes.rs`), static validator & deterministic evaluator that runs only what the declared outputs need (`eval.rs`), Galapagos-style optimizer over literal inputs with differential evolution and simulated annealing (`optimize.rs`).
+- `crates/algo-graph`: Declarative JSON DAG (`schema.rs`), `NodeRegistry` & access combinators (`registry.rs`), 83 operators (`nodes.rs`, plus the Rhai `script` / `script_list` nodes in `script.rs`), static validator & deterministic evaluator that runs only what the declared outputs need (`eval.rs`), Anemone-style `loop_start` / `loop_end` checks and pass runner (`loops.rs`), Galapagos-style optimizer over literal inputs with differential evolution and simulated annealing (`optimize.rs`).
 - `crates/algo-cli`: `clap` CLI (`main.rs`, incl. `optimize`) and stdio JSON-RPC 2.0 MCP server (`mcp.rs`, incl. `optimize_graph`).
 - `examples/`: Reference parametric graphs covering lofts, attractors, CSG, splines, MultiPipe space frames and pipe trusses, and NURBS STEP CAD.
 
@@ -30,7 +30,7 @@ Generates parametric meshes and exact NURBS B-Rep CAD solids from declarative JS
 
 - Keep everything pure Rust (zero C++ FFI) and deterministic (`BTreeMap` ordering, finite-coordinate checks, validated mesh indices).
 - Encode units in port names (`angle_deg`, `radians`) to prevent AI ambiguity.
-- When adding an operator: implement `NodeOp` in `crates/algo-graph/src/nodes.rs`, register it in `default_registry()`, and add a unit test in `algo-core` or `algo-graph`.
+- When adding an operator: implement `NodeOp` in `crates/algo-graph/src/nodes.rs` (or, for a family of operators with its own helpers such as the Rhai `script` nodes, in a module next to it like `script.rs`), register it in `default_registry()`, and add a unit test in `algo-core` or `algo-graph`.
 - Verify before committing:
 
 ```bash

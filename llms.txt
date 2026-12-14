@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 79-operator reference, structural analysis, form-finding, optimization, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 83-operator reference, loops, structural analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -17,6 +17,8 @@
 - [examples/form_found_shell.json](examples/form_found_shell.json): Edge-supported shell form-found with `form_find`, then checked with `truss_analysis`.
 - [examples/truss_tower_sizing.json](examples/truss_tower_sizing.json): Minimum-weight tube sizing of the braced tower with `locust optimize` (genes, objective `mass_kg`, utilization and deflection constraints).
 - [examples/twisted_tower.json](examples/twisted_tower.json): Parametric lofted twisted tower.
+- [examples/loop_shrinking_spiral.json](examples/loop_shrinking_spiral.json): Anemone-style `loop_start` / `loop_end` loop that twists and shrinks a ring until it is small, then lofts every pass.
 - [examples/attractor_grid.json](examples/attractor_grid.json): Point-attractor DataTree facade.
 - [examples/boolean_bracket.json](examples/boolean_bracket.json): Mesh CSG boolean bracket.
 - [examples/spline_vase.json](examples/spline_vase.json): Periodic cubic B-Spline loft + Loop subdivision.
+- [examples/script_wave_canopy.json](examples/script_wave_canopy.json): Wave canopy whose section curves come from a Rhai `script_list` node.
