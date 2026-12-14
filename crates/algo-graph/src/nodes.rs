@@ -1891,12 +1891,13 @@ impl NodeOp for TrussAnalysisNode {
 
             let load_pts: Vec<DVec3> = s[3].iter().map(Value::as_point).collect::<Result<_, _>>()?;
             let load_vecs: Vec<DVec3> = s[4].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
-            let loads = if load_pts.is_empty() && load_vecs.is_empty() {
-                Vec::new()
-            } else {
-                let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads_kn")?;
-                load_pts.iter().zip(&load_vecs).map(|(p, f)| (*p * unit, *f * 1e3)).collect()
-            };
+            if load_pts.is_empty() && !load_vecs.is_empty() {
+                return Err(CoreError::InvalidParameter(
+                    "loads_kn is set but load_points is empty; add the points where the loads act".into(),
+                ));
+            }
+            let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads_kn")?;
+            let loads = load_pts.iter().zip(&load_vecs).map(|(p, f)| (*p * unit, *f * 1e3)).collect();
 
             let result = analyze_truss(&TrussInput {
                 segments,
