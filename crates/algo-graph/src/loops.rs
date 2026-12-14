@@ -335,8 +335,8 @@ pub(crate) fn run_loop(
                 ),
             ));
         }
-        for k in 0..LOOP_SLOTS {
-            values.insert((info.start.clone(), data_port(k)), state[k].clone());
+        for (k, tree) in state.iter().enumerate() {
+            values.insert((info.start.clone(), data_port(k)), tree.clone());
         }
         values.insert(
             (info.start.clone(), "iteration".into()),
@@ -362,9 +362,9 @@ pub(crate) fn run_loop(
             other => other,
         })?;
 
-        for k in 0..LOOP_SLOTS {
+        for (k, slot) in state.iter_mut().enumerate() {
             if wired[k] {
-                state[k] = end_inputs.get(&data_port(k)).cloned().unwrap_or_default();
+                *slot = end_inputs.get(&data_port(k)).cloned().unwrap_or_default();
             }
         }
         passes += 1;
