@@ -298,8 +298,7 @@ impl Brep {
         if let Some(i) = holes.iter().position(|h| !h.is_closed()) {
             return Err(fail(format!("hole {i} must be a closed curve")));
         }
-        let raw = outline.points();
-        let size = raw.iter().map(|&p| (p - raw[0]).length()).fold(0.0, f64::max);
+        let size = extent(outline.points());
         let tol = 1e-9 * (1.0 + size);
         // A repeated corner would leave a zero-length edge, which the checks below would report
         // as the loop touching itself, so drop those corners first.
@@ -711,13 +710,21 @@ fn newell_normal(pts: &[DVec3]) -> Option<DVec3> {
     (len.is_finite() && len > 1e-12).then(|| n / len)
 }
 
-/// The closed loop through `curve`'s corners minus each corner within `tol` of the one before
-/// it, or `None` if fewer than three corners remain.
+/// `curve` minus each point within `tol` of the one before it (on a closed curve the last point
+/// comes before the first), or `None` if too few points remain to make a curve.
 fn without_repeated_corners(curve: &Polyline, tol: f64) -> Option<Polyline> {
-    let pts = curve.points();
+    let (pts, closed) = (curve.points(), curve.is_closed());
     let n = pts.len();
-    let kept: Vec<DVec3> = (0..n).filter(|&i| pts[i].distance(pts[(i + n - 1) % n]) > tol).map(|i| pts[i]).collect();
-    Polyline::new(kept, true).ok()
+    let kept: Vec<DVec3> = (0..n)
+        .filter(|&i| (i == 0 && !closed) || pts[i].distance(pts[(i + n - 1) % n]) > tol)
+        .map(|i| pts[i])
+        .collect();
+    Polyline::new(kept, closed).ok()
+}
+
+/// The largest distance from the first point to any other: the scale tolerances are set by.
+fn extent(pts: &[DVec3]) -> f64 {
+    pts.iter().map(|&p| (p - pts[0]).length()).fold(0.0, f64::max)
 }
 
 /// Signed area of a closed 2D polygon: positive when it winds counter-clockwise.
@@ -788,7 +795,14 @@ fn loop_crosses_itself(l: &[DVec2], tol: f64) -> bool {
     })
 }
 
+/// The wire of straight edges through `curve`'s points. A point that repeats the one before it,
+/// such as a closed curve's first point drawn again at the end, is skipped: its zero-length edge
+/// would sweep into a zero-area face.
 fn polyline_to_wire(curve: &Polyline) -> Result<Wire> {
+    let need = if curve.is_closed() { 3 } else { 2 };
+    let curve = without_repeated_corners(curve, 1e-9 * (1.0 + extent(curve.points()))).ok_or_else(|| {
+        CoreError::InvalidParameter(format!("curve needs at least {need} distinct points"))
+    })?;
     let pts = curve.points();
     let verts: Vec<_> = pts.iter().map(|&p| builder::vertex(to_pt3(p))).collect();
     let mut edges = Vec::with_capacity(pts.len());
@@ -1034,6 +1048,43 @@ mod tests {
         let mesh = plate.to_mesh(0.05).unwrap();
         assert!(mesh.stats().is_watertight);
         assert!((signed_volume(&mesh) - 96.0 * 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn repeated_points_add_no_degenerate_faces() {
+        // The same curve with a doubled corner and, when closed, its first point drawn again at
+        // the end. Each repeat used to become a zero-length edge and so a zero-area face.
+        let with_repeats = |c: &Polyline| {
+            let mut pts = c.points().to_vec();
+            pts.insert(1, pts[1]);
+            if c.is_closed() {
+                pts.push(pts[0]);
+            }
+            Polyline::new(pts, c.is_closed()).unwrap()
+        };
+        let same = |plain: Brep, repeated: Brep| {
+            assert_eq!(repeated.stats().face_count, plain.stats().face_count);
+            let volume = |b: &Brep| signed_volume(&b.to_mesh(0.05).unwrap());
+            assert!((volume(&repeated) - volume(&plain)).abs() < 1e-6);
+        };
+        let in_xz = |pts: &[[f64; 2]], closed: bool| {
+            Polyline::new(pts.iter().map(|&[x, z]| DVec3::new(x, 0.0, z)).collect(), closed).unwrap()
+        };
+        let block = |c: &Polyline| Brep::extrude_curve(c, DVec3::new(0.0, 0.0, 3.0)).unwrap();
+        let turn = |c: &Polyline| Brep::revolve_curve(c, DVec3::ZERO, DVec3::Z, 360.0).unwrap();
+
+        let base = square(0.0, 0.0, 1.0, 0.0);
+        assert_eq!(block(&with_repeats(&base)).stats().face_count, 2 + 4);
+        same(block(&base), block(&with_repeats(&base)));
+        let ring = in_xz(&[[2.0, -1.0], [4.0, -1.0], [4.0, 1.0], [2.0, 1.0]], true);
+        same(turn(&ring), turn(&with_repeats(&ring)));
+
+        // An open curve has no edge from its last point back to its first, so ends that meet
+        // both stay; only the doubled point goes.
+        let hook = in_xz(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]], false);
+        let kept = without_repeated_corners(&with_repeats(&hook), 1e-9).unwrap();
+        assert_eq!((kept.points(), kept.is_closed()), (hook.points(), false));
+        assert!(without_repeated_corners(&in_xz(&[[1.0, 1.0]; 3], true), 1e-9).is_none());
     }
 
     #[test]
