@@ -283,7 +283,9 @@ impl Brep {
     /// with inner loops, swept once, so no boolean runs and every edge stays a straight line.
     ///
     /// Each hole must lie in the outline's plane, strictly inside it, and must not cross or touch
-    /// the outline, another hole, or itself, nor sit inside another hole. Windings do not matter.
+    /// the outline, another hole, or itself, nor sit inside another hole. Windings do not matter,
+    /// and a corner that repeats the one before it (such as a first point drawn again at the end)
+    /// is dropped.
     pub fn extrude_curve_with_holes(outline: &Polyline, holes: &[Polyline], vector: DVec3) -> Result<Self> {
         let fail = |msg: String| CoreError::InvalidParameter(format!("brep_extrude_holes: {msg}"));
         check_finite(vector, "brep extrude vector")?;
@@ -296,6 +298,17 @@ impl Brep {
         if let Some(i) = holes.iter().position(|h| !h.is_closed()) {
             return Err(fail(format!("hole {i} must be a closed curve")));
         }
+        let raw = outline.points();
+        let size = raw.iter().map(|&p| (p - raw[0]).length()).fold(0.0, f64::max);
+        let tol = 1e-9 * (1.0 + size);
+        // A repeated corner would leave a zero-length edge, which the checks below would report
+        // as the loop touching itself, so drop those corners first.
+        let outline = &without_repeated_corners(outline, tol).ok_or_else(|| fail("outline encloses no area".into()))?;
+        let holes = &holes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| without_repeated_corners(h, tol).ok_or_else(|| fail(format!("hole {i} encloses no area"))))
+            .collect::<Result<Vec<_>>>()?;
         let pts = outline.points();
         let normal = newell_normal(pts).ok_or_else(|| fail("outline encloses no area".into()))?;
         if vector.normalize().dot(normal).abs() < 1e-9 {
@@ -306,8 +319,6 @@ impl Brep {
         // winds counter-clockwise in them.
         let (origin, u) = (pts[0], normal.any_orthonormal_vector());
         let v = normal.cross(u);
-        let size = pts.iter().map(|&p| (p - origin).length()).fold(0.0, f64::max);
-        let tol = 1e-9 * (1.0 + size);
         let to_2d = |c: &Polyline| -> Vec<DVec2> {
             c.points().iter().map(|&p| DVec2::new((p - origin).dot(u), (p - origin).dot(v))).collect()
         };
@@ -700,6 +711,15 @@ fn newell_normal(pts: &[DVec3]) -> Option<DVec3> {
     (len.is_finite() && len > 1e-12).then(|| n / len)
 }
 
+/// The closed loop through `curve`'s corners minus each corner within `tol` of the one before
+/// it, or `None` if fewer than three corners remain.
+fn without_repeated_corners(curve: &Polyline, tol: f64) -> Option<Polyline> {
+    let pts = curve.points();
+    let n = pts.len();
+    let kept: Vec<DVec3> = (0..n).filter(|&i| pts[i].distance(pts[(i + n - 1) % n]) > tol).map(|i| pts[i]).collect();
+    Polyline::new(kept, true).ok()
+}
+
 /// Signed area of a closed 2D polygon: positive when it winds counter-clockwise.
 fn signed_area_2d(pts: &[DVec2]) -> f64 {
     0.5 * (0..pts.len()).map(|i| pts[i].perp_dot(pts[(i + 1) % pts.len()])).sum::<f64>()
@@ -911,11 +931,19 @@ mod tests {
         let outline = square(0.0, 0.0, 5.0, 0.0);
         let holes = [square(-2.5, 0.0, 1.0, 0.0), square(2.5, 0.0, 1.0, 0.0)];
         let flipped = [reversed(&holes[0]), holes[1].clone()];
+        // A first point drawn again at the end, or a doubled point, adds no edge.
+        let repeating = |c: &Polyline, at: usize| {
+            let mut pts = c.points().to_vec();
+            pts.insert(at, pts[at % pts.len()]);
+            Polyline::new(pts, true).unwrap()
+        };
+        let doubled = [repeating(&holes[0], 4), repeating(&holes[1], 2)];
         // Any winding of the outline and the holes, and either direction, gives the same plate.
         for (outline, holes, dz) in [
             (outline.clone(), &holes, 3.0),
             (reversed(&outline), &flipped, 3.0),
             (outline.clone(), &holes, -3.0),
+            (repeating(&outline, 4), &doubled, 3.0),
         ] {
             let plate = Brep::extrude_curve_with_holes(&outline, holes, DVec3::new(0.0, 0.0, dz)).unwrap();
             let stats = plate.stats();
@@ -963,6 +991,7 @@ mod tests {
             (err(&[square(0.0, 0.0, 1.0, 0.5)], up), "hole 0 is not in the outline's plane"),
             (err(&[square(0.0, 0.0, 1.0, 0.0)], DVec3::X), "vector lies in the outline's plane"),
             (err(&[Polyline::new(square(0.0, 0.0, 1.0, 0.0).points().to_vec(), false).unwrap()], up), "hole 0 must be a closed curve"),
+            (err(&[Polyline::new(vec![DVec3::new(1.0, 1.0, 0.0); 3], true).unwrap()], up), "hole 0 encloses no area"),
         ];
         for (got, want) in cases {
             assert!(got.contains(want), "expected '{want}', got '{got}'");
