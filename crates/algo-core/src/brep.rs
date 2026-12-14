@@ -1,14 +1,17 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
 
 use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
-use truck_meshalgo::prelude::{MeshableShape, MeshedShape};
+use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh};
 use truck_modeling::{
-    BSplineCurve, BSplineSurface, Curve, Face, InnerSpace, KnotVec, Leader, Line, Matrix4,
-    Point3, PolylineCurve, Rad, Shell, Solid, Surface, Vector3, Wire, builder,
+    BSplineCurve, BSplineSurface, BoundedCurve, Curve, Face, InnerSpace, Invertible, KnotVec,
+    Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Rad, Shell, Solid, Surface,
+    Vector3, Wire, builder,
 };
 use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModels};
+use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell, CompressedSolid};
 
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
@@ -710,7 +713,14 @@ impl Brep {
 /// Invert a closed B-Rep solid if its coarse tessellation has negative signed volume,
 /// ensuring outward-facing surface normals regardless of profile winding or sweep sign.
 fn ensure_outward_solid(mut solid: Solid) -> Solid {
-    let poly = solid.triangulation(0.1).to_polygon();
+    if volume6(&solid.triangulation(0.1).to_polygon()) < 0.0 {
+        solid.not();
+    }
+    solid
+}
+
+/// Six times the volume a closed polygon mesh encloses: positive when its faces point outward.
+fn volume6(poly: &PolygonMesh) -> f64 {
     let pos = poly.positions();
     let mut vol6 = 0.0f64;
     let mut accum = |a: usize, b: usize, c: usize| {
@@ -733,10 +743,7 @@ fn ensure_outward_solid(mut solid: Solid) -> Solid {
             }
         }
     }
-    if vol6 < 0.0 {
-        solid.not();
-    }
-    solid
+    vol6
 }
 
 /// Unit normal of a closed polygon by Newell's method (the polygon winds counter-clockwise about
@@ -915,6 +922,127 @@ fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
     BSplineCurve::new(KnotVec::from(knots), pts)
 }
 
+type StepShell = CompressedShell<Point3, Curve, Surface>;
+
+/// Orders points by x, then y, then z.
+fn cmp_points(a: &Point3, b: &Point3) -> Ordering {
+    a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z))
+}
+
+/// The point a third of the way along a curve: tells apart edges that share both ends.
+fn curve_probe(curve: &Curve) -> Point3 {
+    let (t0, t1) = curve.range_tuple();
+    curve.subs(t0 + (t1 - t0) / 3.0)
+}
+
+/// The same shell in an order that depends on its geometry alone.
+///
+/// truck's booleans keep vertices and edges in hash maps keyed by pointer, so one result
+/// compresses in a different order from run to run, and STEP entity ids follow that order.
+/// Here vertices are sorted by position; each edge runs from its lower vertex (a closed edge in
+/// the direction whose probe point is lower) and edges are sorted by their ends; each loop starts
+/// at its lowest edge, a face's holes are sorted by their edges after its outer loop, which stays
+/// first, and faces are sorted by their loops.
+fn canonical_shell(shell: StepShell) -> StepShell {
+    let CompressedShell { vertices, edges, faces } = shell;
+
+    let mut by_position: Vec<usize> = (0..vertices.len()).collect();
+    by_position.sort_by(|&a, &b| cmp_points(&vertices[a], &vertices[b]));
+    let mut new_vertex = vec![0; vertices.len()];
+    for (new, &old) in by_position.iter().enumerate() {
+        new_vertex[old] = new;
+    }
+    let vertices: Vec<Point3> = by_position.iter().map(|&i| vertices[i]).collect();
+
+    let mut flipped = vec![false; edges.len()];
+    let edges: Vec<CompressedEdge<Curve>> = edges
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (a, b) = (new_vertex[e.vertices.0], new_vertex[e.vertices.1]);
+            flipped[i] = match a.cmp(&b) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => cmp_points(&curve_probe(&e.curve.inverse()), &curve_probe(&e.curve)) == Ordering::Less,
+            };
+            if flipped[i] {
+                CompressedEdge { vertices: (b, a), curve: e.curve.inverse() }
+            } else {
+                CompressedEdge { vertices: (a, b), curve: e.curve }
+            }
+        })
+        .collect();
+
+    let mut by_ends: Vec<usize> = (0..edges.len()).collect();
+    by_ends.sort_by(|&a, &b| {
+        let (ea, eb) = (&edges[a], &edges[b]);
+        ea.vertices.cmp(&eb.vertices).then_with(|| cmp_points(&curve_probe(&ea.curve), &curve_probe(&eb.curve)))
+    });
+    let mut new_edge = vec![0; edges.len()];
+    for (new, &old) in by_ends.iter().enumerate() {
+        new_edge[old] = new;
+    }
+    let mut slots: Vec<Option<CompressedEdge<Curve>>> = edges.into_iter().map(Some).collect();
+    let edges: Vec<CompressedEdge<Curve>> = by_ends.iter().map(|&i| slots[i].take().expect("each edge is moved once")).collect();
+
+    let loop_key = |lp: &[CompressedEdgeIndex]| -> Vec<(usize, bool)> { lp.iter().map(|e| (e.index, e.orientation)).collect() };
+    let mut faces: Vec<CompressedFace<Surface>> = faces
+        .into_iter()
+        .map(|f| {
+            let mut boundaries: Vec<Vec<CompressedEdgeIndex>> = f
+                .boundaries
+                .into_iter()
+                .map(|lp| {
+                    let mut lp: Vec<CompressedEdgeIndex> = lp
+                        .into_iter()
+                        .map(|e| CompressedEdgeIndex { index: new_edge[e.index], orientation: e.orientation != flipped[e.index] })
+                        .collect();
+                    if let Some(start) = (0..lp.len()).min_by_key(|&k| (lp[k].index, lp[k].orientation)) {
+                        lp.rotate_left(start);
+                    }
+                    lp
+                })
+                .collect();
+            // truck puts a face's outer loop first, and truck-stepio writes every loop as a plain
+            // FACE_BOUND in order, so readers may take the first loop as the outer one.
+            if let Some((_outer, holes)) = boundaries.split_first_mut() {
+                holes.sort_by_cached_key(|lp| loop_key(lp));
+            }
+            CompressedFace { boundaries, orientation: f.orientation, surface: f.surface }
+        })
+        .collect();
+    faces.sort_by_cached_key(|f| {
+        let loops: Vec<Vec<(usize, bool)>> = f.boundaries.iter().map(|lp| loop_key(lp)).collect();
+        (loops, f.orientation)
+    });
+    CompressedShell { vertices, edges, faces }
+}
+
+/// Orders point lists point by point, then by length.
+fn cmp_point_lists(a: &[Point3], b: &[Point3]) -> Ordering {
+    a.iter().zip(b).map(|(p, q)| cmp_points(p, q)).find(|o| o.is_ne()).unwrap_or_else(|| a.len().cmp(&b.len()))
+}
+
+/// The solid compressed in an order that depends on its geometry alone (see [`canonical_shell`]).
+///
+/// truck-stepio writes the first shell as the outer one and the rest as voids, but truck's
+/// booleans list the shells of a result in hash order. So the shells that enclose a positive
+/// volume come first and the voids, whose faces point into the cavity, after them; within each
+/// group shells are sorted by their vertices.
+fn canonical_solid(solid: &Solid) -> CompressedSolid<Point3, Curve, Surface> {
+    let shells = solid.boundaries();
+    let is_void: Vec<bool> = match shells.len() {
+        1 => vec![false],
+        _ => shells.iter().map(|s| volume6(&s.triangulation(0.1).to_polygon()) < 0.0).collect(),
+    };
+    let mut boundaries: Vec<(bool, StepShell)> =
+        is_void.into_iter().zip(solid.compress().boundaries.into_iter().map(canonical_shell)).collect();
+    boundaries.sort_by(|(void_a, a), (void_b, b)| {
+        void_a.cmp(void_b).then_with(|| cmp_point_lists(&a.vertices, &b.vertices))
+    });
+    CompressedSolid { boundaries: boundaries.into_iter().map(|(_, shell)| shell).collect() }
+}
+
 /// Export one or more exact NURBS `Brep` solids to an ISO 10303-21 STEP file (`.step` / `.stp`).
 pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
     if breps.is_empty() {
@@ -925,7 +1053,7 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
 
     let compressed: Vec<_> = breps
         .iter()
-        .map(|b| intersection_leaders_as_curves(&b.solid).compress())
+        .map(|b| canonical_solid(&intersection_leaders_as_curves(&b.solid)))
         .collect();
     let header = StepHeaderDescriptor {
         file_name: "locust_model.step".to_string(),
@@ -1271,6 +1399,76 @@ mod tests {
         assert!(!text.contains("INTERSECTION_CURVE"));
         // Every seam of two planes is straight, so it is written as a LINE, not a B-spline.
         assert!(!text.contains("B_SPLINE_CURVE"));
+        assert_step_ids_consistent(&text);
+    }
+
+    /// The STEP text without its FILE_NAME line, which carries the export time.
+    fn step_without_timestamp(brep: &Brep) -> String {
+        let mut step = Vec::new();
+        write_step(&[brep], &mut step).unwrap();
+        String::from_utf8(step).unwrap().lines().filter(|l| !l.starts_with("FILE_NAME(")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn boolean_results_export_the_same_step_every_time() {
+        // truck's booleans keep vertices and edges in hash maps keyed by pointer, so the faces of
+        // the same result come out in a different order from run to run. The export must not
+        // follow that order, or every rebuild of an unchanged part rewrites the whole file.
+        let build = || {
+            let block = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(6.0, 4.0, 2.0)).unwrap();
+            let bore = Brep::cylinder(DVec3::new(1.5, 0.0, -1.0), 0.6, 4.0).unwrap();
+            let slot = Brep::box_centered(DVec3::new(-1.5, 0.0, 1.0), DVec3::new(1.0, 2.0, 4.0)).unwrap();
+            block.difference(&bore, 0.01).unwrap().difference(&slot, 0.01).unwrap()
+        };
+        let first = step_without_timestamp(&build());
+        assert_step_ids_consistent(&first);
+        for _ in 0..8 {
+            assert_eq!(step_without_timestamp(&build()), first);
+        }
+    }
+
+    #[test]
+    fn step_keeps_the_outer_loop_of_a_face_first() {
+        // A disc with a hole through it. The outer circle's vertices sit at 0, 120 and 240
+        // degrees (lowest x = -2.5) and the hole reaches x = -4, so its edges sort first and
+        // sorting every loop by its edges would put the hole first.
+        let disc = Brep::cylinder(DVec3::ZERO, 5.0, 2.0).unwrap();
+        let hole = Brep::box_centered(DVec3::new(-2.5, 0.0, 1.0), DVec3::new(3.0, 1.0, 4.0)).unwrap();
+        let ring = disc.difference(&hole, 0.01).unwrap();
+        let solid = canonical_solid(&intersection_leaders_as_curves(&ring.solid));
+        let shell = &solid.boundaries[0];
+        let radius = |e: &CompressedEdgeIndex| {
+            let p = shell.vertices[shell.edges[e.index].vertices.0];
+            p.x.hypot(p.y)
+        };
+        let holed: Vec<_> = shell.faces.iter().filter(|f| f.boundaries.len() > 1).collect();
+        assert_eq!(holed.len(), 2, "the top and bottom caps each have a hole");
+        for face in holed {
+            assert!(face.boundaries[0].iter().all(|e| (radius(e) - 5.0).abs() < 1e-9));
+            assert!(face.boundaries[1..].iter().flatten().all(|e| radius(e) < 4.5));
+        }
+    }
+
+    #[test]
+    fn step_writes_the_outer_shell_of_a_hollow_solid_first() {
+        // truck-stepio writes the first shell as the outer one and the rest as voids. The cavity
+        // is listed first here and holds the lowest vertex (x = -4; the cylinder's lowest is at
+        // x = -2.5), so neither truck's order nor a sort by vertices puts the outer shell first.
+        let outer = Brep::cylinder(DVec3::ZERO, 5.0, 4.0).unwrap().solid.boundaries()[0].clone();
+        let mut cavity =
+            Brep::box_centered(DVec3::new(-2.5, 0.0, 2.0), DVec3::new(3.0, 1.0, 2.0)).unwrap().solid;
+        cavity.not();
+        let hollow = Solid::new(vec![cavity.boundaries()[0].clone(), outer]);
+
+        let solid = canonical_solid(&hollow);
+        let on_cylinder = |s: &StepShell| s.vertices.iter().all(|p| (p.x.hypot(p.y) - 5.0).abs() < 1e-9);
+        assert!(on_cylinder(&solid.boundaries[0]), "the outer shell comes first");
+        assert!(!on_cylinder(&solid.boundaries[1]), "the cavity is the void");
+
+        let mut step = Vec::new();
+        write_step(&[&Brep::from_solid(hollow)], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(text.contains("BREP_WITH_VOIDS"));
         assert_step_ids_consistent(&text);
     }
 
