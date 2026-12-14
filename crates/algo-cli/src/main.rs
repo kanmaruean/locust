@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use algo_core::{CameraView, RenderOptions, render_mesh_png};
-use algo_graph::optimize::{Method, OptimizeReport, SolutionSummary};
-use algo_graph::{GraphDoc, GraphError, OptimizeSpec, default_registry, evaluate, optimize, validate};
+use algo_graph::optimize::{Goal, Method, OptimizeReport, ParetoReport, SolutionSummary};
+use algo_graph::{
+    GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, optimize_pareto,
+    validate,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::export_io::{ExportKind, export_eval_output};
@@ -80,16 +83,26 @@ enum Commands {
     /// Optimize a graph's numeric inputs (Galapagos-style) for an objective under constraints.
     ///
     /// The setup (genes, objective, constraints, solver) comes from the graph's `optimize`
-    /// block or from --spec. Exits with failure when no candidate meets every constraint.
+    /// block or from --spec. With two or more `objectives` it finds the Pareto front (the
+    /// trade-off, Wallacei/Octopus-style) instead of one best design. Exits with failure when
+    /// no candidate meets every constraint.
     Optimize {
         /// Path to graph JSON file, or '-' to read from stdin.
         graph: PathBuf,
         /// Optimization setup JSON (overrides the graph's `optimize` block).
         #[arg(long)]
         spec: Option<PathBuf>,
-        /// Write the graph with the best gene values here (JSON).
+        /// Write the graph with the best gene values here (JSON). With several objectives: the
+        /// most balanced design of the Pareto front.
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Several objectives: write one graph per Pareto front design into this folder
+        /// (front_01.json, front_02.json, ... sorted by the first objective).
+        #[arg(long)]
+        front_dir: Option<PathBuf>,
+        /// Several objectives: write the Pareto front as a CSV table (objectives, then genes).
+        #[arg(long)]
+        front_csv: Option<PathBuf>,
         /// Override the solver method.
         #[arg(long, value_enum)]
         method: Option<CliMethod>,
@@ -495,6 +508,8 @@ fn main() -> ExitCode {
             graph,
             spec,
             out,
+            front_dir,
+            front_csv,
             method,
             seed,
             max_evaluations,
@@ -540,6 +555,17 @@ fn main() -> ExitCode {
             }
             if max_evaluations.is_some() {
                 spec.solver.max_evaluations = max_evaluations;
+            }
+
+            if spec.objectives.len() > 1 {
+                return run_pareto(&doc, &spec, &registry, out.as_deref(), front_dir.as_deref(), front_csv.as_deref(), json);
+            }
+            if front_dir.is_some() || front_csv.is_some() {
+                emit_error_msg(
+                    "--front-dir and --front-csv need a spec with two or more `objectives`",
+                    json,
+                );
+                return ExitCode::FAILURE;
             }
 
             let outcome = match optimize(&doc, &spec, &registry) {
@@ -666,6 +692,198 @@ fn print_optimize_report(name: Option<&str>, r: &OptimizeReport) {
     if let Some(err) = &r.best.error {
         println!("  error at best: {err}");
     } else if let Some(err) = &r.first_error {
+        println!("  first failed evaluation: {err}");
+    }
+}
+
+/// Write a graph as pretty JSON, carrying `spec` when it has no `optimize` block of its own.
+fn write_graph(path: &Path, graph: &GraphDoc, spec: &OptimizeSpec) -> Result<(), String> {
+    let mut graph = graph.clone();
+    if graph.optimize.is_none() {
+        graph.optimize = Some(spec.clone());
+    }
+    let text = serde_json::to_string_pretty(&graph).expect("graph serialization");
+    fs::write(path, text + "\n").map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn pareto_csv(r: &ParetoReport) -> String {
+    let mut header = vec!["design".to_string(), "balanced".to_string()];
+    header.extend(r.objectives.iter().map(|o| csv_field(&o.output)));
+    if let Some(first) = r.front.first() {
+        header.extend(first.genes.iter().map(|g| csv_field(&g.name)));
+    }
+    let mut text = header.join(",") + "\n";
+    for (i, s) in r.front.iter().enumerate() {
+        let mut row = vec![(i + 1).to_string(), (r.balanced == Some(i)).to_string()];
+        row.extend(s.objectives.iter().map(|v| v.to_string()));
+        row.extend(s.genes.iter().map(|g| g.value.to_string()));
+        text += &(row.join(",") + "\n");
+    }
+    text
+}
+
+fn run_pareto(
+    doc: &GraphDoc,
+    spec: &OptimizeSpec,
+    registry: &NodeRegistry,
+    out: Option<&Path>,
+    front_dir: Option<&Path>,
+    front_csv: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    let outcome = match optimize_pareto(doc, spec, registry) {
+        Ok(o) => o,
+        Err(err) => {
+            emit_eval_error(&err, json);
+            return ExitCode::FAILURE;
+        }
+    };
+    let r = &outcome.report;
+    let fail = |msg: String| {
+        emit_error_msg(&msg, json);
+        ExitCode::FAILURE
+    };
+
+    let mut balanced_written: Option<String> = None;
+    if let Some(path) = out {
+        // Without a feasible front, write the least-violating design so it can be inspected.
+        let i = r.balanced.unwrap_or(0);
+        if let Err(e) = write_graph(path, &outcome.front_graphs[i], spec) {
+            return fail(e);
+        }
+        balanced_written = Some(path.display().to_string());
+    }
+    let mut front_files: Vec<String> = Vec::new();
+    if let Some(dir) = front_dir {
+        if let Err(e) = fs::create_dir_all(dir) {
+            return fail(format!("failed to create '{}': {e}", dir.display()));
+        }
+        let width = outcome.front_graphs.len().to_string().len().max(2);
+        for (i, g) in outcome.front_graphs.iter().enumerate() {
+            let path = dir.join(format!("front_{:0width$}.json", i + 1));
+            if let Err(e) = write_graph(&path, g, spec) {
+                return fail(e);
+            }
+            front_files.push(path.display().to_string());
+        }
+    }
+    let mut csv_written: Option<String> = None;
+    if let Some(path) = front_csv {
+        if let Err(e) = fs::write(path, pareto_csv(r)) {
+            return fail(format!("failed to write '{}': {e}", path.display()));
+        }
+        csv_written = Some(path.display().to_string());
+    }
+
+    if json {
+        let payload = serde_json::json!({
+            "ok": r.feasible,
+            "balanced_graph_written_to": balanced_written,
+            "front_graphs_written_to": front_files,
+            "front_csv_written_to": csv_written,
+            "report": r,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        print_pareto_report(doc.name.as_deref(), r);
+        if let Some(path) = balanced_written {
+            println!("Wrote the balanced design to {path}");
+        }
+        if let Some(dir) = front_dir
+            && !front_files.is_empty()
+        {
+            println!("Wrote {} front designs to {}", front_files.len(), dir.display());
+        }
+        if let Some(path) = csv_written {
+            println!("Wrote the front table to {path}");
+        }
+    }
+    if r.feasible { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn print_pareto_report(name: Option<&str>, r: &ParetoReport) {
+    println!(
+        "Pareto front of '{}' (seed {}): {} evaluations ({} failed), {}",
+        name.unwrap_or("unnamed"),
+        r.seed,
+        r.evaluations,
+        r.failed_evaluations,
+        r.stop_reason
+    );
+    for note in &r.notes {
+        println!("  note: {note}");
+    }
+    let goal = |g: Goal| match g {
+        Goal::Minimize => "min",
+        Goal::Maximize => "max",
+    };
+    let objectives: Vec<String> = r.objectives.iter().map(|o| format!("{} ({})", o.output, goal(o.goal))).collect();
+    println!("  objectives: {}", objectives.join(", "));
+    let start: Vec<String> = if r.initial.objectives.is_empty() {
+        vec![if r.initial.error.is_some() { "failed".into() } else { "-".into() }]
+    } else {
+        r.initial.objectives.iter().map(|v| fmt_num(*v)).collect()
+    };
+    println!(
+        "  start: {}{}",
+        start.join(", "),
+        if r.initial.feasible { "" } else { "  (violates constraints)" }
+    );
+    if !r.feasible {
+        println!("  NO FEASIBLE DESIGN FOUND; least-violating design:");
+    } else {
+        println!("  {} designs on the front (* = most balanced):", r.front.len());
+    }
+    let gene_names: Vec<&str> = r.front.first().map_or(Vec::new(), |s| s.genes.iter().map(|g| g.name.as_str()).collect());
+    let shown_genes = gene_names.len().min(6);
+    let mut header: Vec<String> = vec!["  #".into()];
+    header.extend(r.objectives.iter().map(|o| o.output.clone()));
+    header.extend(gene_names[..shown_genes].iter().map(|n| n.to_string()));
+    if gene_names.len() > shown_genes {
+        header.push(format!("(+{} genes)", gene_names.len() - shown_genes));
+    }
+    let mut rows: Vec<Vec<String>> = vec![header];
+    for (i, s) in r.front.iter().enumerate() {
+        let mark = if r.balanced == Some(i) { "*" } else { " " };
+        let mut row = vec![format!("{mark}{}", i + 1)];
+        if s.objectives.is_empty() {
+            row.extend(r.objectives.iter().map(|_| "failed".to_string()));
+        } else {
+            row.extend(s.objectives.iter().map(|v| fmt_num(*v)));
+        }
+        row.extend(s.genes[..shown_genes].iter().map(|g| fmt_num(g.value)));
+        rows.push(row);
+    }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..cols)
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).map(|s| s.len()).max().unwrap_or(0))
+        .collect();
+    for row in &rows {
+        let cells: Vec<String> = row.iter().enumerate().map(|(c, s)| format!("{s:>w$}", w = widths[c])).collect();
+        println!("  {}", cells.join("  "));
+    }
+    if let Some(s) = r.balanced.and_then(|i| r.front.get(i))
+        && !s.constraints.is_empty()
+    {
+        println!("  constraints at the balanced design:");
+        for c in &s.constraints {
+            let value = match c.range {
+                Some([lo, hi]) if lo == hi => fmt_num(lo),
+                Some([lo, hi]) => format!("{} .. {}", fmt_num(lo), fmt_num(hi)),
+                None => "-".into(),
+            };
+            println!("    {}: {value} {}", c.output, if c.satisfied { "ok" } else { "VIOLATED" });
+        }
+    }
+    if let Some(err) = &r.first_error {
         println!("  first failed evaluation: {err}");
     }
 }

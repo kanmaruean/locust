@@ -101,3 +101,58 @@ fn optimize_without_a_setup_fails_with_a_hint() {
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(text.contains("no `optimize` block"), "{text}");
 }
+
+#[test]
+fn optimize_with_several_objectives_writes_the_pareto_front() {
+    let dir = tmp("optimize_cli_front");
+    let _ = fs::remove_dir_all(&dir);
+    let csv = tmp("optimize_cli_front.csv");
+    let balanced = tmp("optimize_cli_balanced.json");
+    let graph = example("truss_tower_tradeoff.json");
+    let out = locust(&[
+        "optimize",
+        graph.to_str().unwrap(),
+        "--max-evaluations",
+        "300",
+        "--json",
+        "--front-dir",
+        dir.to_str().unwrap(),
+        "--front-csv",
+        csv.to_str().unwrap(),
+        "--out",
+        balanced.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let payload = stdout_json(&out);
+    assert_eq!(payload["ok"], true);
+    let report = &payload["report"];
+    assert!(report["evaluations"].as_u64().unwrap() <= 300);
+    let front = report["front"].as_array().unwrap();
+    assert!(front.len() >= 2);
+    assert_eq!(payload["front_graphs_written_to"].as_array().unwrap().len(), front.len());
+
+    // One graph per design, in front order, each with its genes written in.
+    let first: Value = serde_json::from_str(&fs::read_to_string(dir.join("front_01.json")).unwrap()).unwrap();
+    let leg_d = first["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "leg_d").unwrap();
+    assert_eq!(leg_d["inputs"]["start"], front[0]["genes"][0]["value"]);
+
+    // The CSV has a header and one row per design, with the balanced one marked.
+    let table = fs::read_to_string(&csv).unwrap();
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines[0].starts_with("design,balanced,fe.mass_kg,fe.max_displacement_mm,leg_diameter_mm"));
+    assert_eq!(lines.len(), front.len() + 1);
+    let b = report["balanced"].as_u64().unwrap() as usize;
+    assert!(lines[b + 1].starts_with(&format!("{},true,", b + 1)));
+
+    let bal: Value = serde_json::from_str(&fs::read_to_string(&balanced).unwrap()).unwrap();
+    let leg_d = bal["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "leg_d").unwrap();
+    assert_eq!(leg_d["inputs"]["start"], front[b]["genes"][0]["value"]);
+
+    // Annealing handles one objective only, and the front options need several.
+    let out = locust(&["optimize", graph.to_str().unwrap(), "--method", "annealing"]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = locust(&["optimize", example("truss_tower_sizing.json").to_str().unwrap(), "--front-csv", csv.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("two or more `objectives`"), "{text}");
+}

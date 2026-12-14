@@ -19,6 +19,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 4. **Optimize (optional)**: tune numeric inputs for an objective under constraints:
    - CLI: `locust optimize graph.json --out best.json --json`
    - MCP: `optimize_graph`
+   - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
    - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`)
    - MCP: `eval_graph`
@@ -150,6 +151,27 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Solver**: `evolutionary` (differential evolution, default) or `annealing`. Feasible candidates beat infeasible ones; infeasible ones compare by total constraint excess; a candidate whose evaluation fails (e.g. a mechanism) counts as infeasible. Runs are deterministic per `seed` (threads change speed, not results). The budget is `population × generations` evaluations unless `max_evaluations` is set; `max_stagnant` stops early (0 = never).
 - **Output**: initial vs best objective, genes and constraints, a per-generation `history`, and with `--out best.json` the graph with the best genes written in (keeps the `optimize` block, so a rerun continues from there). `--seed`, `--method`, `--max-evaluations` override the block. The command exits with failure when no candidate meets every constraint.
 
+#### Multi-objective trade-offs (Wallacei/Octopus-style)
+
+Replace `objective` with `objectives`, a list of two to four outputs that pull against each other, and `locust optimize` returns the **Pareto front**: the feasible designs where no other design is better on every objective at once (e.g. no other truss is both lighter and stiffer). Genes and constraints work as above.
+
+```json
+"optimize": {
+  "genes": [ ... ],
+  "objectives": [
+    { "output": "fe.mass_kg", "goal": "minimize" },
+    { "output": "fe.max_displacement_mm", "goal": "minimize" }
+  ],
+  "constraints": [{ "output": "fe.max_utilization", "max": 1.0 }],
+  "solver": { "population": 40, "generations": 60, "seed": 1, "front_size": 20 }
+}
+```
+
+- **Solver**: NSGA-II selection (non-dominated sorting and crowding distance) with differential-evolution variation between neighbouring designs. Constraints dominate as before (feasible beats infeasible, less excess beats more, failed evaluations lose). Every feasible design evaluated is kept in an archive of non-dominated designs, so the front is the best seen over the whole run. `method: annealing` is refused here. `front_size` (default `population`) caps the reported front; crowded designs go first, the two ends of each objective stay. `max_stagnant` stops when the front's hypervolume has not grown for that many generations.
+- **Report**: `front` (sorted by the first objective, best first; each design has `objectives` in spec order, `genes` and `constraints`), `balanced` (index of the design closest to the ideal point once each objective is scaled to the front's range: a sensible default pick), and a `history` of `front_size` and `hypervolume` per generation. When nothing meets the constraints, `feasible` is false and `front` holds the least-violating design.
+- **Files**: `--out balanced.json` writes the balanced design, `--front-dir front/` writes every design (`front_01.json`, ... in front order), `--front-csv front.csv` writes a table (objectives, then genes) to chart or sort. Pick a design, then `render` or `eval` its graph.
+- **Tips**: keep objectives that genuinely conflict (two that improve together give a one-point front); turn hard limits into constraints rather than objectives; more objectives need a larger `population` and `front_size`.
+
 ## 6. MCP Tool Reference (`locust mcp`)
 
 Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
@@ -158,7 +180,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
 - `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" }`
-- `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`
+- `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs`
 
 ## 7. Starter Examples
 
@@ -169,6 +191,7 @@ See `examples/` for complete working graphs:
 - `examples/pipe_truss_tower.json` — Four-leg pipe truss: 16 struts from `line`, one `multipipe` radius per strut
 - `examples/pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (forces, utilization-coloured mesh)
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
+- `examples/truss_tower_tradeoff.json` — The same tower with two objectives, mass and top displacement: `locust optimize` returns the weight-against-stiffness Pareto front of safe designs
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket

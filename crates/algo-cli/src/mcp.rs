@@ -4,7 +4,8 @@ use std::path::Path;
 
 use algo_core::{CameraView, RenderOptions, render_mesh_png};
 use algo_graph::{
-    GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, validate,
+    GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, optimize_pareto,
+    validate,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -207,7 +208,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "optimize_graph",
-            "description": "Galapagos-style optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
+            "description": "Galapagos-style optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective` (Wallacei/Octopus-style), it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -220,7 +221,15 @@ fn tool_definitions() -> Value {
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional path to also write the best graph JSON."
+                        "description": "Optional path to also write the best graph JSON (several objectives: the balanced design)."
+                    },
+                    "out_dir": {
+                        "type": "string",
+                        "description": "Several objectives: folder to write every front design into (front_01.json, ...)."
+                    },
+                    "include_front_graphs": {
+                        "type": "boolean",
+                        "description": "Several objectives: also return every front design as a graph in `front_graphs` (can be large)."
                     },
                     "method": {
                         "type": "string",
@@ -501,6 +510,10 @@ fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
         spec.solver.max_evaluations = Some(usize::try_from(n).unwrap_or(usize::MAX).max(1));
     }
 
+    if spec.objectives.len() > 1 {
+        return call_optimize_pareto(args, &doc, spec, registry);
+    }
+
     let outcome = match optimize(&doc, &spec, registry) {
         Ok(o) => o,
         Err(GraphError::Validation(report)) => {
@@ -531,6 +544,72 @@ fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
         "report": outcome.report,
         "best_graph": best_graph
     }))
+}
+
+fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, registry: &NodeRegistry) -> Value {
+    let outcome = match optimize_pareto(doc, &spec, registry) {
+        Ok(o) => o,
+        Err(GraphError::Validation(report)) => {
+            return tool_error(json!({
+                "error": "validation_failed",
+                "issues": report.issues
+            }));
+        }
+        Err(other) => return tool_error(json!({ "error": other.to_string() })),
+    };
+    let graphs: Vec<GraphDoc> = outcome
+        .front_graphs
+        .into_iter()
+        .map(|mut g| {
+            if g.optimize.is_none() {
+                g.optimize = Some(spec.clone());
+            }
+            g
+        })
+        .collect();
+    let report = outcome.report;
+    let balanced_graph = graphs[report.balanced.unwrap_or(0)].clone();
+    let write = |path: &Path, g: &GraphDoc| -> Result<(), Value> {
+        let text = serde_json::to_string_pretty(g).expect("graph serialization");
+        fs::write(path, text + "\n")
+            .map_err(|e| tool_error(json!({ "error": format!("failed to write '{}': {e}", path.display()) })))
+    };
+
+    let mut written_to: Option<String> = None;
+    if let Some(out_str) = args.get("out_path").and_then(Value::as_str) {
+        if let Err(e) = write(Path::new(out_str), &balanced_graph) {
+            return e;
+        }
+        written_to = Some(out_str.to_string());
+    }
+    let mut front_files: Vec<String> = Vec::new();
+    if let Some(dir) = args.get("out_dir").and_then(Value::as_str) {
+        let dir = Path::new(dir);
+        if let Err(e) = fs::create_dir_all(dir) {
+            return tool_error(json!({ "error": format!("failed to create '{}': {e}", dir.display()) }));
+        }
+        let width = graphs.len().to_string().len().max(2);
+        for (i, g) in graphs.iter().enumerate() {
+            let path = dir.join(format!("front_{:0width$}.json", i + 1));
+            if let Err(e) = write(&path, g) {
+                return e;
+            }
+            front_files.push(path.display().to_string());
+        }
+    }
+    let include = args.get("include_front_graphs").and_then(Value::as_bool).unwrap_or(false);
+
+    let mut payload = json!({
+        "feasible": report.feasible,
+        "written_to": written_to,
+        "front_written_to": front_files,
+        "report": report,
+        "balanced_graph": balanced_graph
+    });
+    if include {
+        payload["front_graphs"] = json!(graphs);
+    }
+    tool_text(payload)
 }
 
 #[cfg(test)]
@@ -628,5 +707,53 @@ mod tests {
         assert_eq!(payload["report"]["best"]["objective"], 0.0);
         assert_eq!(payload["best_graph"]["nodes"][0]["inputs"]["a"], 2.0);
         assert!(payload["best_graph"]["optimize"].is_object());
+    }
+
+    #[test]
+    fn mcp_optimize_tool_returns_a_pareto_front_for_several_objectives() {
+        // f1 = x^2, f2 = (x - 2)^2: the front is x in [0, 2].
+        let reg = default_registry();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "optimize_graph",
+                "arguments": {
+                    "include_front_graphs": true,
+                    "graph": {
+                        "nodes": [
+                            { "id": "x", "op": "math_add", "inputs": { "a": 5.0, "b": 0.0 } },
+                            { "id": "xm2", "op": "math_sub", "inputs": { "b": 2.0 } },
+                            { "id": "f1", "op": "math_pow", "inputs": { "exponent": 2.0 } },
+                            { "id": "f2", "op": "math_pow", "inputs": { "exponent": 2.0 } }
+                        ],
+                        "wires": [
+                            { "from": "x.result", "to": "f1.base" },
+                            { "from": "x.result", "to": "xm2.a" },
+                            { "from": "xm2.result", "to": "f2.base" }
+                        ],
+                        "outputs": ["f1.result", "f2.result"],
+                        "optimize": {
+                            "genes": [{ "input": "x.a", "min": -5, "max": 5, "step": 0.25 }],
+                            "objectives": [{ "output": "f1.result" }, { "output": "f2.result" }],
+                            "solver": { "population": 10, "generations": 20, "front_size": 9 }
+                        }
+                    }
+                }
+            }
+        });
+        let res = handle_jsonrpc_line(&req.to_string(), &reg).unwrap();
+        assert_eq!(res["result"]["isError"], false);
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["feasible"], true);
+        // The grid has exactly 9 designs in [0, 2]: all of them form the front.
+        let front = payload["report"]["front"].as_array().unwrap();
+        assert_eq!(front.len(), 9);
+        assert_eq!(payload["front_graphs"].as_array().unwrap().len(), 9);
+        let b = payload["report"]["balanced"].as_u64().unwrap() as usize;
+        assert_eq!(front[b]["genes"][0]["value"], 1.0);
+        assert_eq!(payload["balanced_graph"]["nodes"][0]["inputs"]["a"], 1.0);
     }
 }

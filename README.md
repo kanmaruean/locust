@@ -19,6 +19,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
 - **Structural Analysis (Karamba-style)**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
 - **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
+- **Multi-objective Optimization (Wallacei/Octopus-style)**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
 - **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), and `optimize_graph`.
 
@@ -60,6 +61,9 @@ locust render examples/pipe_truss_tower_analysis.json --out out/tower_utilizatio
 locust optimize examples/truss_tower_sizing.json --out out/tower_sized.json
 locust render out/tower_sized.json --out out/tower_sized.png --view hero
 
+# Weight against stiffness: the Pareto front of safe tube sizes, as graphs and a CSV table
+locust optimize examples/truss_tower_tradeoff.json --front-dir out/front --front-csv out/front.csv --out out/tower_balanced.json
+
 # Render a 2x2 quad-view or perspective hero PNG preview
 locust render examples/spline_vase.json --out out/spline_vase.png --view quad
 locust render examples/space_frame_basket.json --out out/basket_hero.png --view hero --no-wireframe
@@ -83,7 +87,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 76 built-in operators, deterministic topological evaluator, and the optimizer (`optimize.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 76 built-in operators, deterministic topological evaluator, and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -93,6 +97,7 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
   - `pipe_truss_tower.json` — Four-leg pipe truss from `line` struts, legs thicker than braces (per-curve `multipipe` radius)
   - `pipe_truss_tower_analysis.json` — The same tower with top bracing, checked by `truss_analysis` (axial forces, utilization-coloured mesh)
   - `truss_tower_sizing.json` — The braced tower sized for minimum weight with `locust optimize` (tube diameter and wall as genes)
+  - `truss_tower_tradeoff.json` — The same tower with mass and top displacement as two objectives: the Pareto front of safe designs
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower
   - `attractor_grid.json` — Point-attractor DataTree facade
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore

@@ -1,4 +1,5 @@
-//! Galapagos-style single-objective optimizer over a graph's literal inputs.
+//! Galapagos-style optimizer over a graph's literal inputs, with a Wallacei/Octopus-style
+//! multi-objective mode.
 //!
 //! An [`OptimizeSpec`] names *genes* (numeric literal inputs, like Grasshopper number sliders),
 //! an *objective* (a numeric output to minimize or maximize) and optional *constraints*
@@ -7,6 +8,10 @@
 //! those values. Two methods are offered: an evolutionary solver (differential evolution,
 //! default) and simulated annealing. Everything is deterministic for a given `seed`, also when candidates
 //! are evaluated on several threads.
+//!
+//! With `objectives` (two or more) instead of `objective`, [`optimize_pareto`] looks for the
+//! trade-off between them (e.g. truss mass against deflection) and returns the Pareto front: the
+//! feasible designs that no other design beats on every objective at once. See [`pareto`].
 //!
 //! Constraints are handled feasibility-first: a candidate that meets every constraint beats one
 //! that does not; two feasible candidates compare by objective; two infeasible ones by total
@@ -24,13 +29,22 @@ use crate::eval::{evaluate, validate};
 use crate::registry::NodeRegistry;
 use crate::schema::{Endpoint, GraphDoc};
 
+pub mod pareto;
+pub use pareto::{ObjectiveInfo, ParetoHistoryEntry, ParetoOutcome, ParetoReport, optimize_pareto};
+
 /// What to optimize: genes, objective, constraints and solver settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizeSpec {
     /// Variables the solver may change (at least one).
     pub genes: Vec<GeneSpec>,
-    pub objective: ObjectiveSpec,
+    /// The one output to minimize or maximize. Give this or `objectives`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<ObjectiveSpec>,
+    /// Two or more outputs to trade off against each other (multi-objective, see
+    /// [`optimize_pareto`]). Give this or `objective`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objectives: Vec<ObjectiveSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<ConstraintSpec>,
     #[serde(default)]
@@ -148,6 +162,10 @@ pub struct SolverSpec {
     pub seed: u64,
     /// Worker threads for evaluating a generation; 0 picks the number of CPUs (at most 8).
     pub threads: usize,
+    /// Multi-objective runs: most designs to report on the Pareto front; defaults to
+    /// `population`. Crowded designs are dropped first, the extremes are always kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_size: Option<usize>,
 }
 
 impl Default for SolverSpec {
@@ -160,6 +178,7 @@ impl Default for SolverSpec {
             max_stagnant: 20,
             seed: 1,
             threads: 0,
+            front_size: None,
         }
     }
 }
@@ -191,6 +210,9 @@ pub struct SolutionSummary {
     pub genes: Vec<GeneValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<f64>,
+    /// Multi-objective runs: one value per objective, in the order of the spec.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub objectives: Vec<f64>,
     pub feasible: bool,
     /// Sum of constraint excesses (0 when feasible); absent when the evaluation failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,11 +328,15 @@ struct Problem<'a> {
     registry: &'a NodeRegistry,
     groups: Vec<GeneGroup>,
     dims: Vec<Dim>,
-    objective: ObjectiveSpec,
+    /// At least one; a single-objective run uses the first.
+    objectives: Vec<ObjectiveSpec>,
     constraints: Vec<ConstraintSpec>,
     /// Start values that had to be moved into range or onto the step grid, and the like.
     notes: Vec<String>,
 }
+
+/// More objectives make the Pareto front too large to be useful (and slow to measure).
+const MAX_OBJECTIVES: usize = 4;
 
 fn issue(code: &'static str, message: String, suggestion: Option<String>) -> ValidationIssue {
     ValidationIssue {
@@ -664,7 +690,48 @@ impl<'a> Problem<'a> {
                 ));
             }
         };
-        check_output(&spec.objective.output, "optimize.objective", &mut issues);
+        let objectives: Vec<ObjectiveSpec> = match (&spec.objective, spec.objectives.is_empty()) {
+            (Some(o), true) => vec![o.clone()],
+            (None, false) => spec.objectives.clone(),
+            (None, true) => {
+                issues.push(issue(
+                    "optimize_no_objective",
+                    "optimize needs `objective` (one output) or `objectives` (two or more)".into(),
+                    Some(r#"e.g. "objective": {"output": "fe.mass_kg", "goal": "minimize"}"#.into()),
+                ));
+                Vec::new()
+            }
+            (Some(_), false) => {
+                issues.push(issue(
+                    "optimize_both_objectives",
+                    "optimize has both `objective` and `objectives`; keep one".into(),
+                    Some("use `objectives` with two or more entries for a trade-off (Pareto front)".into()),
+                ));
+                Vec::new()
+            }
+        };
+        match objectives.len() {
+            1 => check_output(&objectives[0].output, "optimize.objective", &mut issues),
+            _ => {
+                for (oi, o) in objectives.iter().enumerate() {
+                    check_output(&o.output, &format!("optimize.objectives[{oi}]"), &mut issues);
+                }
+            }
+        }
+        if objectives.len() > MAX_OBJECTIVES {
+            issues.push(issue(
+                "optimize_too_many_objectives",
+                format!("optimize.objectives has {}; at most {MAX_OBJECTIVES} are supported", objectives.len()),
+                Some("turn the less important ones into constraints".into()),
+            ));
+        }
+        if objectives.len() > 1 && spec.solver.method == Method::Annealing {
+            issues.push(issue(
+                "optimize_bad_solver",
+                "optimize.solver.method 'annealing' handles one objective; several objectives use the evolutionary (Pareto) solver".into(),
+                Some("remove `method` or set it to \"evolutionary\"".into()),
+            ));
+        }
         for (ci, c) in spec.constraints.iter().enumerate() {
             let what = format!("optimize.constraints[{ci}]");
             check_output(&c.output, &what, &mut issues);
@@ -696,6 +763,9 @@ impl<'a> Problem<'a> {
                 None,
             ));
         }
+        if s.front_size == Some(0) {
+            issues.push(issue("optimize_bad_solver", "optimize.solver.front_size must be >= 1".into(), None));
+        }
         if s.max_evaluations == Some(0) {
             issues.push(issue("optimize_bad_solver", "optimize.solver.max_evaluations must be >= 1".into(), None));
         }
@@ -704,9 +774,9 @@ impl<'a> Problem<'a> {
             return Err(spec_error(issues));
         }
 
-        // Evaluate only what the objective and constraints need.
+        // Evaluate only what the objectives and constraints need.
         doc.outputs.clear();
-        for raw in std::iter::once(&spec.objective.output).chain(spec.constraints.iter().map(|c| &c.output)) {
+        for raw in objectives.iter().map(|o| &o.output).chain(spec.constraints.iter().map(|c| &c.output)) {
             if !doc.outputs.contains(raw) {
                 doc.outputs.push(raw.clone());
             }
@@ -717,7 +787,7 @@ impl<'a> Problem<'a> {
             registry,
             groups,
             dims,
-            objective: spec.objective.clone(),
+            objectives,
             constraints: spec.constraints.clone(),
             notes,
         })
@@ -761,10 +831,14 @@ impl<'a> Problem<'a> {
             out.values.get(&(ep.node_id, ep.port)).expect("declared output was evaluated")
         };
 
-        let objective = match reduce_numbers(tree(&self.objective.output), self.objective.reduce, &self.objective.output) {
-            Ok(v) => v,
-            Err(msg) => return Evaluation::failed(msg),
-        };
+        let mut objectives = Vec::with_capacity(self.objectives.len());
+        for o in &self.objectives {
+            match reduce_numbers(tree(&o.output), o.reduce, &o.output) {
+                Ok(v) if v.is_finite() => objectives.push(v),
+                Ok(_) => return Evaluation::failed(format!("objective '{}' is not finite", o.output)),
+                Err(msg) => return Evaluation::failed(msg),
+            }
+        }
         let mut violation = 0.0;
         let mut ranges = Vec::with_capacity(self.constraints.len());
         for c in &self.constraints {
@@ -795,11 +869,8 @@ impl<'a> Problem<'a> {
             let hi = checked.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             ranges.push(Some([lo, hi]));
         }
-        if !objective.is_finite() {
-            return Evaluation::failed(format!("objective '{}' is not finite", self.objective.output));
-        }
         Evaluation {
-            objective: Some(objective),
+            objectives,
             violation,
             constraint_ranges: ranges,
             error: None,
@@ -812,10 +883,15 @@ impl<'a> Problem<'a> {
             (true, _) => (2, 0.0),
             (false, true) => (1, e.violation),
             (false, false) => {
-                let obj = e.objective.expect("successful evaluation");
-                (0, if self.objective.goal == Goal::Minimize { obj } else { -obj })
+                (0, self.signed(e, 0))
             }
         }
+    }
+
+    /// Objective `i` of a successful evaluation, negated for `maximize` so lower is better.
+    fn signed(&self, e: &Evaluation, i: usize) -> f64 {
+        let v = e.objectives[i];
+        if self.objectives[i].goal == Goal::Minimize { v } else { -v }
     }
 
     fn better(&self, a: &Evaluation, b: &Evaluation) -> bool {
@@ -834,7 +910,8 @@ impl<'a> Problem<'a> {
                     value: if d.integer { v.round() } else { *v },
                 })
                 .collect(),
-            objective: e.objective,
+            objective: if self.objectives.len() == 1 { e.objectives.first().copied() } else { None },
+            objectives: if self.objectives.len() > 1 { e.objectives.clone() } else { Vec::new() },
             feasible: e.error.is_none() && e.violation == 0.0,
             violation: e.error.is_none().then_some(e.violation),
             constraints: if e.error.is_some() {
@@ -893,7 +970,8 @@ fn reduce_numbers(tree: &DataTree<Value>, reduce: Option<Reduce>, label: &str) -
 
 #[derive(Debug, Clone)]
 struct Evaluation {
-    objective: Option<f64>,
+    /// One value per objective; empty when the evaluation failed.
+    objectives: Vec<f64>,
     violation: f64,
     constraint_ranges: Vec<Option<[f64; 2]>>,
     error: Option<String>,
@@ -902,7 +980,7 @@ struct Evaluation {
 impl Evaluation {
     fn failed(msg: String) -> Self {
         Self {
-            objective: None,
+            objectives: Vec::new(),
             violation: f64::INFINITY,
             constraint_ranges: Vec::new(),
             error: Some(msg),
@@ -956,6 +1034,24 @@ struct Evaluator<'p, 'r> {
 }
 
 impl<'p, 'r> Evaluator<'p, 'r> {
+    fn new(problem: &'p Problem<'r>, s: &SolverSpec) -> Self {
+        let budget = s.max_evaluations.unwrap_or(s.population.saturating_mul(s.generations)).max(1);
+        let threads = if s.threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+        } else {
+            s.threads
+        };
+        Self {
+            problem,
+            cache: HashMap::new(),
+            threads,
+            evaluations: 0,
+            failed: 0,
+            first_error: None,
+            budget,
+        }
+    }
+
     fn key(genes: &[f64]) -> Vec<u64> {
         genes.iter().map(|v| v.to_bits()).collect()
     }
@@ -1021,24 +1117,19 @@ impl<'p, 'r> Evaluator<'p, 'r> {
 // ---------------------------------------------------------------------------------------------
 
 /// Optimize `doc` with `spec`. Returns the report and the graph with the best genes written in.
+///
+/// For a spec with several `objectives`, use [`optimize_pareto`]; this function refuses it.
 pub fn optimize(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegistry) -> Result<OptimizeOutcome> {
     let problem = Problem::compile(doc, spec, registry)?;
+    if problem.objectives.len() > 1 {
+        return Err(spec_error(vec![issue(
+            "optimize_multi_objective",
+            format!("this spec has {} objectives; run it with the Pareto solver", problem.objectives.len()),
+            Some("`locust optimize` and the optimize_graph MCP tool pick it by themselves; in Rust call optimize_pareto".into()),
+        )]));
+    }
     let s = &spec.solver;
-    let budget = s.max_evaluations.unwrap_or(s.population.saturating_mul(s.generations)).max(1);
-    let threads = if s.threads == 0 {
-        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
-    } else {
-        s.threads
-    };
-    let mut ev = Evaluator {
-        problem: &problem,
-        cache: HashMap::new(),
-        threads,
-        evaluations: 0,
-        failed: 0,
-        first_error: None,
-        budget,
-    };
+    let mut ev = Evaluator::new(&problem, s);
     let mut rng = Rng(s.seed ^ 0x6C6F_6375_7374); // "locust"
 
     let initial_genes: Vec<f64> = problem.dims.iter().map(|d| d.initial).collect();
@@ -1056,8 +1147,8 @@ pub fn optimize(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegistry) ->
     let report = OptimizeReport {
         method: s.method,
         seed: s.seed,
-        goal: spec.objective.goal,
-        objective_output: spec.objective.output.clone(),
+        goal: problem.objectives[0].goal,
+        objective_output: problem.objectives[0].output.clone(),
         evaluations: ev.evaluations,
         failed_evaluations: ev.failed,
         first_error: ev.first_error.clone(),
@@ -1082,7 +1173,7 @@ fn history_entry(problem: &Problem, generation: usize, evaluations: usize, best:
     HistoryEntry {
         generation,
         evaluations,
-        best_objective: best.objective,
+        best_objective: best.objectives.first().copied(),
         best_feasible: problem.rank_key(best).0 == 0,
     }
 }
