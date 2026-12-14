@@ -382,14 +382,21 @@ impl NodeOp for SunPositionNode {
     }
 }
 
-/// Split samples into polylines along runs that are above the horizon.
-fn above_horizon_runs(samples: &[(bool, DVec3)], closed_if_all: bool) -> Result<Vec<Value>, CoreError> {
-    if closed_if_all && samples.iter().all(|s| s.0) && samples.len() > 2 {
+/// Split a cyclic sequence of sun samples (the last is followed by the first again) into curves
+/// through the samples above the horizon. A run that reaches the end continues from the start, so
+/// a day arc past midnight or an analemma across New Year stays one curve; when every sample is up
+/// the result is one closed curve.
+fn above_horizon_runs(samples: &[(bool, DVec3)]) -> Result<Vec<Value>, CoreError> {
+    let Some(start) = samples.iter().position(|s| !s.0) else {
+        if samples.len() < 3 {
+            return Ok(Vec::new());
+        }
         return Ok(vec![Value::Curve(Polyline::new(samples.iter().map(|s| s.1).collect(), true)?)]);
-    }
+    };
+    // Start at a sample below the horizon so no run is cut by the end of the slice.
     let mut out = Vec::new();
     let mut run: Vec<DVec3> = Vec::new();
-    for &(up, p) in samples.iter().chain(std::iter::once(&(false, DVec3::ZERO))) {
+    for &(up, p) in samples[start..].iter().chain(&samples[..start]).chain(std::iter::once(&(false, DVec3::ZERO))) {
         if up {
             run.push(p);
         } else {
@@ -417,7 +424,7 @@ impl NodeOp for SunPathNode {
             description: "Ladybug-style sun path diagram on a dome: the sun's daily arc on the 21st of each month and its yearly figure-eight (analemma) at each whole hour, only where the sun is above the horizon, plus a compass circle and a north line. Pipe the curves (e.g. `multipipe`) to render them.".into(),
             inputs,
             outputs: vec![
-                out_port("day_arcs", ValueType::Curve, "Daily sun arcs on the 21st of each month, January first (months with no sun are skipped)"),
+                out_port("day_arcs", ValueType::Curve, "Daily sun arcs on the 21st of each month, January first (months with no sun are skipped; under the midnight sun the arc is a closed loop)"),
                 out_port("hour_curves", ValueType::Curve, "Analemmas: the sun at each whole hour of local standard time over the year"),
                 out_port("compass", ValueType::Curve, "Horizon circle"),
                 out_port("north", ValueType::Curve, "Line from the centre toward north, 1.2 x radius long"),
@@ -442,13 +449,13 @@ impl NodeOp for SunPathNode {
             let mut arcs = Vec::new();
             for m in 1..=12 {
                 let doy = algo_core::climate::day_of_year(m, 21)? as f64;
-                let samples: Vec<_> = (0..=96).map(|k| at(doy, k as f64 * 0.25)).collect();
-                arcs.extend(above_horizon_runs(&samples[..96], false)?);
+                let samples: Vec<_> = (0..96).map(|k| at(doy, k as f64 * 0.25)).collect();
+                arcs.extend(above_horizon_runs(&samples)?);
             }
             let mut hours = Vec::new();
             for h in 0..24 {
                 let samples: Vec<_> = (1..=365).step_by(2).map(|d| at(d as f64, h as f64)).collect();
-                hours.extend(above_horizon_runs(&samples, true)?);
+                hours.extend(above_horizon_runs(&samples)?);
             }
             let n = north.to_radians();
             let north_dir = DVec3::new(-n.sin(), n.cos(), 0.0);
@@ -580,10 +587,10 @@ impl NodeOp for EnergyBalanceNode {
                 port("zone", ValueType::Mesh, ParamAccess::Item, None, "Closed mesh of the zone (e.g. `box` or a capped `extrude`)"),
                 port("context", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Neighbouring geometry that shades the windows"),
                 port("weather", ValueType::Text, ParamAccess::Item, None, "EPW weather text, from `weather_data` or `weather_clear_sky`"),
-                port("wall_u", ValueType::Number, ParamAccess::Item, Some(json!(0.35)), "Wall U-value, W/m²K"),
-                port("roof_u", ValueType::Number, ParamAccess::Item, Some(json!(0.25)), "Roof U-value, W/m²K"),
-                port("floor_u", ValueType::Number, ParamAccess::Item, Some(json!(0.35)), "Ground floor U-value, W/m²K (0: adiabatic)"),
-                port("window_u", ValueType::Number, ParamAccess::Item, Some(json!(2.0)), "Window U-value including frame, W/m²K"),
+                port("wall_u_w_m2k", ValueType::Number, ParamAccess::Item, Some(json!(0.35)), "Wall U-value, W/m²K"),
+                port("roof_u_w_m2k", ValueType::Number, ParamAccess::Item, Some(json!(0.25)), "Roof U-value, W/m²K"),
+                port("floor_u_w_m2k", ValueType::Number, ParamAccess::Item, Some(json!(0.35)), "Ground floor U-value, W/m²K (0: adiabatic)"),
+                port("window_u_w_m2k", ValueType::Number, ParamAccess::Item, Some(json!(2.0)), "Window U-value including frame, W/m²K"),
                 port("window_shgc", ValueType::Number, ParamAccess::Item, Some(json!(0.4)), "Window solar heat gain coefficient including frame and shading (0-1)"),
                 port("window_to_wall", ValueType::Number, ParamAccess::Item, Some(json!(0.3)), "Window area as a share of each wall's area (0-0.95)"),
                 port("floors", ValueType::Int, ParamAccess::Item, Some(json!(1)), "Storeys in the zone: floor area is this x the ground floor area"),
@@ -616,7 +623,7 @@ impl NodeOp for EnergyBalanceNode {
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<Outputs, CoreError> {
         const P: [&str; 18] = [
-            "zone", "context", "weather", "wall_u", "roof_u", "floor_u", "window_u", "window_shgc", "window_to_wall",
+            "zone", "context", "weather", "wall_u_w_m2k", "roof_u_w_m2k", "floor_u_w_m2k", "window_u_w_m2k", "window_shgc", "window_to_wall",
             "floors", "heating_setpoint_c", "cooling_setpoint_c", "internal_gains_w_m2", "air_changes_per_hour",
             "thermal_mass", "ground_reflectance", "north_deg", "model_unit_m",
         ];
@@ -633,10 +640,10 @@ impl NodeOp for EnergyBalanceNode {
             let context_refs: Vec<&Mesh> = context.iter().collect();
             let weather = parse_weather(b.text(2)?)?;
             let spec = ZoneSpec {
-                wall_u: b.num(3)?,
-                roof_u: b.num(4)?,
-                floor_u: b.num(5)?,
-                window_u: b.num(6)?,
+                wall_u_w_m2k: b.num(3)?,
+                roof_u_w_m2k: b.num(4)?,
+                floor_u_w_m2k: b.num(5)?,
+                window_u_w_m2k: b.num(6)?,
                 window_shgc: b.num(7)?,
                 window_to_wall: b.num(8)?,
                 floors: b.count(9)?,
@@ -726,6 +733,53 @@ mod tests {
         for c in out.outputs[2].1.iter_items() {
             assert!(c.as_curve().unwrap().points().iter().all(|p| p.z >= -1e-9 && (p.length() - 10.0).abs() < 1e-9));
         }
+    }
+
+    #[test]
+    fn above_horizon_runs_wrap_around() {
+        use glam::DVec3;
+        let pts = |ups: &[bool]| -> Vec<(bool, DVec3)> {
+            ups.iter().enumerate().map(|(i, &up)| (up, DVec3::new(i as f64, 0.0, 0.0))).collect()
+        };
+        let xs = |v: &Value| v.as_curve().unwrap().points().iter().map(|p| p.x).collect::<Vec<_>>();
+        // A run across the end of the cycle is one curve, continuing from the last sample to the first.
+        let runs = super::above_horizon_runs(&pts(&[true, true, false, false, true, true])).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(xs(&runs[0]), vec![4.0, 5.0, 0.0, 1.0]);
+        assert!(!runs[0].as_curve().unwrap().is_closed());
+        // Separate runs stay separate; a lone sample above the horizon is no curve.
+        let runs = super::above_horizon_runs(&pts(&[true, false, true, true, false, true, true, false])).unwrap();
+        assert_eq!(runs.iter().map(xs).collect::<Vec<_>>(), vec![vec![2.0, 3.0], vec![5.0, 6.0]]);
+        // All up: one closed curve.
+        let runs = super::above_horizon_runs(&pts(&[true; 4])).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].as_curve().unwrap().is_closed());
+        assert!(super::above_horizon_runs(&pts(&[false; 4])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sun_path_wraps_midnight_and_new_year() {
+        let path = |lat: f64, tz: f64| {
+            run(json!({
+                "nodes": [{"id": "p", "op": "sun_path", "inputs": {"latitude_deg": lat, "longitude_deg": 0, "time_zone_h": tz, "radius": 10}}],
+                "outputs": ["p.day_arcs", "p.hour_curves"]
+            }))
+        };
+        let closed = |out: &crate::EvalOutput, idx: usize| {
+            out.outputs[idx].1.iter_items().filter(|c| c.as_curve().unwrap().is_closed()).count()
+        };
+        // Midnight sun at 75°N: the May, June and July arcs are closed loops, not cut at 24:00.
+        let arctic = path(75.0, 0.0);
+        assert_eq!(arctic.outputs[0].1.item_count(), 9, "no sun on the 21st of November, December and January");
+        assert_eq!(closed(&arctic, 0), 3);
+        // Clock 12 h off solar time: every day arc crosses local midnight and is still one curve.
+        let shifted = path(51.48, 12.0);
+        assert_eq!(shifted.outputs[0].1.item_count(), 12);
+        assert_eq!(closed(&shifted, 0), 0);
+        // Southern summer mornings: an hour whose sun is up around New Year is one analemma, not two.
+        let north = path(51.48, 0.0).outputs[1].1.item_count();
+        let south = path(-51.48, 0.0).outputs[1].1.item_count();
+        assert!((14..=20).contains(&south) && south.abs_diff(north) <= 1, "{south} vs {north}");
     }
 
     #[test]

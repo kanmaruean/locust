@@ -337,7 +337,7 @@ impl Weather {
         let name = if loc.name.is_empty() { "Locust".to_string() } else { loc.name.replace(',', " ") };
         let mut s = String::with_capacity(HOURS_PER_YEAR * 120);
         s.push_str(&format!(
-            "LOCATION,{name},-,-,Locust synthetic,000000,{:.4},{:.4},{:.1},{:.1}\n",
+            "LOCATION,{name},-,-,Locust synthetic,000000,{:.4},{:.4},{},{:.1}\n",
             loc.latitude_deg, loc.longitude_deg, loc.time_zone_h, loc.elevation_m
         ));
         s.push_str("DESIGN CONDITIONS,0\nTYPICAL/EXTREME PERIODS,0\nGROUND TEMPERATURES,0\n");
@@ -429,7 +429,7 @@ pub fn clear_sky_weather(spec: &ClearSkySpec) -> Result<Weather> {
         return Err(invalid(format!("wind_speed_m_s must be in 0..60, got {}", spec.wind_speed_m_s)));
     }
     let loc = &spec.location;
-    // Mid-month day of year for each month.
+    // Middle of each month, in days since 1 January 00:00 (the same clock as `doy - 1 + hour / 24`).
     let mid: Vec<f64> = (0..12)
         .map(|m| DAYS_IN_MONTH[..m].iter().sum::<usize>() as f64 + DAYS_IN_MONTH[m] as f64 / 2.0)
         .collect();
@@ -473,7 +473,7 @@ pub fn clear_sky_weather(spec: &ClearSkySpec) -> Result<Weather> {
         let hour = (hoy % 24) as f64 + 0.5;
         let sun = sun_position(loc, doy, hour, 0.0);
         let (ghi, dni, dhi) = ineichen_clear_sky(sun.altitude_deg.to_radians().sin(), doy, loc.elevation_m, spec.linke_turbidity);
-        let t = mean_at(doy - 0.5 + hour / 24.0)
+        let t = mean_at(doy - 1.0 + hour / 24.0)
             + spec.daily_range_c / 2.0 * (2.0 * PI * (hour - 15.0) / 24.0).cos();
         w.dry_bulb_c.push(t);
         w.dew_point_c.push(dew_point_c(t, spec.relative_humidity_pct));
@@ -1141,6 +1141,30 @@ mod tests {
         for h in [0, 12, 4000, 8759] {
             assert!((back.dry_bulb_c[h] - w.dry_bulb_c[h]).abs() <= 0.05);
             assert!((back.dni_wh_m2[h] - w.dni_wh_m2[h]).abs() <= 0.5);
+        }
+    }
+
+    #[test]
+    fn epw_keeps_fractional_time_zones() {
+        // Kathmandu is UTC+5:45; one decimal would write 5.8 and shift every sun position by 3 minutes.
+        let spec = ClearSkySpec { location: Location { name: "Kathmandu".into(), ..loc(27.7, 85.3, 5.75) }, ..bangkok_spec() };
+        let back = Weather::from_epw(&clear_sky_weather(&spec).unwrap().to_epw()).unwrap();
+        assert_eq!(back.location.time_zone_h, 5.75);
+        let back = Weather::from_epw(&clear_sky_weather(&bangkok_spec()).unwrap().to_epw()).unwrap();
+        assert_eq!(back.location.time_zone_h, 7.0);
+    }
+
+    #[test]
+    fn synthetic_temperatures_use_the_sun_clock() {
+        // Mid-January 0 °C rising to mid-February 29.5 °C: 1 °C per day along the same clock as the
+        // sun, days since 1 January 00:00, so hour h of the year (centred at h + 0.5) is known exactly.
+        let mut monthly_mean_c = [0.0; 12];
+        monthly_mean_c[1] = 29.5;
+        let spec = ClearSkySpec { monthly_mean_c, daily_range_c: 0.0, ..bangkok_spec() };
+        let w = clear_sky_weather(&spec).unwrap();
+        for hoy in [16 * 24, 20 * 24 + 7, 30 * 24 + 23, 44 * 24] {
+            let expected = (hoy as f64 + 0.5) / 24.0 - 15.5;
+            assert!((w.dry_bulb_c[hoy] - expected).abs() < 1e-9, "hour {hoy}: {} vs {expected}", w.dry_bulb_c[hoy]);
         }
     }
 

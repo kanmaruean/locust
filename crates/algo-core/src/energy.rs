@@ -36,10 +36,10 @@ pub fn thermal_mass_class(name: &str) -> Result<(f64, f64)> {
 /// Envelope, use and setpoints of the zone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZoneSpec {
-    pub wall_u: f64,
-    pub roof_u: f64,
-    pub floor_u: f64,
-    pub window_u: f64,
+    pub wall_u_w_m2k: f64,
+    pub roof_u_w_m2k: f64,
+    pub floor_u_w_m2k: f64,
+    pub window_u_w_m2k: f64,
     pub window_shgc: f64,
     /// Window area as a share of each wall's area (0..0.95).
     pub window_to_wall: f64,
@@ -146,10 +146,10 @@ fn check(v: f64, lo: f64, hi: f64, label: &str) -> Result<f64> {
 /// Simulate a full year (after one warm-up year) and return the ideal loads.
 /// `zone` is in metres; `context` shades the windows (the zone itself always does).
 pub fn simulate_zone(zone: &Mesh, context: &[&Mesh], weather: &Weather, spec: &ZoneSpec, north_deg: f64) -> Result<EnergyResult> {
-    check(spec.wall_u, 0.01, 10.0, "wall_u")?;
-    check(spec.roof_u, 0.01, 10.0, "roof_u")?;
-    check(spec.floor_u, 0.0, 10.0, "floor_u")?;
-    check(spec.window_u, 0.1, 10.0, "window_u")?;
+    check(spec.wall_u_w_m2k, 0.01, 10.0, "wall_u_w_m2k")?;
+    check(spec.roof_u_w_m2k, 0.01, 10.0, "roof_u_w_m2k")?;
+    check(spec.floor_u_w_m2k, 0.0, 10.0, "floor_u_w_m2k")?;
+    check(spec.window_u_w_m2k, 0.1, 10.0, "window_u_w_m2k")?;
     check(spec.window_shgc, 0.0, 1.0, "window_shgc")?;
     check(spec.window_to_wall, 0.0, 0.95, "window_to_wall")?;
     check(spec.heating_setpoint_c, -50.0, 50.0, "heating_setpoint_c")?;
@@ -213,10 +213,10 @@ pub fn simulate_zone(zone: &Mesh, context: &[&Mesh], weather: &Weather, spec: &Z
     }
     let floor_area = ground_area * spec.floors as f64;
     let window_area = wall_area * spec.window_to_wall;
-    let h_opaque_air = spec.wall_u * (wall_area - window_area) + spec.roof_u * roof_area;
-    let h_ground = spec.floor_u * ground_area;
+    let h_opaque_air = spec.wall_u_w_m2k * (wall_area - window_area) + spec.roof_u_w_m2k * roof_area;
+    let h_ground = spec.floor_u_w_m2k * ground_area;
     let h_tr_op = h_opaque_air + h_ground;
-    let h_tr_w = spec.window_u * window_area;
+    let h_tr_w = spec.window_u_w_m2k * window_area;
     let h_ve = 1200.0 * spec.air_changes_per_hour * volume / 3600.0;
     let a_m = am_factor * floor_area;
     let a_t = 4.5 * floor_area;
@@ -330,10 +330,10 @@ mod tests {
 
     fn spec() -> ZoneSpec {
         ZoneSpec {
-            wall_u: 0.3,
-            roof_u: 0.2,
-            floor_u: 0.3,
-            window_u: 1.4,
+            wall_u_w_m2k: 0.3,
+            roof_u_w_m2k: 0.2,
+            floor_u_w_m2k: 0.3,
+            window_u_w_m2k: 1.4,
             window_shgc: 0.4,
             window_to_wall: 0.3,
             floors: 1,
@@ -370,7 +370,7 @@ mod tests {
         w.ghi_wh_m2.iter_mut().for_each(|x| *x = 0.0);
         w.dni_wh_m2.iter_mut().for_each(|x| *x = 0.0);
         w.dhi_wh_m2.iter_mut().for_each(|x| *x = 0.0);
-        let s = ZoneSpec { internal_gains_w_m2: 0.0, floor_u: 0.0, ..spec() };
+        let s = ZoneSpec { internal_gains_w_m2: 0.0, floor_u_w_m2k: 0.0, ..spec() };
         let r = simulate_zone(&zone(), &[], &w, &s, 0.0).unwrap();
         assert!((r.floor_area_m2 - 80.0).abs() < 1e-9);
         assert!((r.volume_m3 - 240.0).abs() < 1e-9);
@@ -409,7 +409,7 @@ mod tests {
     fn more_glass_and_less_insulation_cost_more() {
         let cold = weather([-2.0, 0.0, 4.0, 9.0, 13.0, 17.0, 19.0, 18.0, 15.0, 10.0, 5.0, 1.0], 8.0);
         let base = simulate_zone(&zone(), &[], &cold, &spec(), 0.0).unwrap();
-        let leaky = simulate_zone(&zone(), &[], &cold, &ZoneSpec { wall_u: 1.5, ..spec() }, 0.0).unwrap();
+        let leaky = simulate_zone(&zone(), &[], &cold, &ZoneSpec { wall_u_w_m2k: 1.5, ..spec() }, 0.0).unwrap();
         assert!(leaky.heating_kwh > base.heating_kwh * 1.3);
         let heavy = simulate_zone(&zone(), &[], &cold, &ZoneSpec { thermal_mass: "very heavy".into(), ..spec() }, 0.0).unwrap();
         assert!(heavy.heating_kwh <= base.heating_kwh * 1.02);
