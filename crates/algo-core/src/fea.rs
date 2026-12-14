@@ -319,8 +319,7 @@ pub fn analyze_truss(input: &TrussInput) -> Result<TrussResult> {
         }
     }
 
-    // 6. Restrain directions no member stiffens (unless loaded). One along an axis fixes that
-    // degree of freedom; an oblique one gets a spring along it.
+    // 6. Restrain directions no member stiffens (unless loaded).
     let max_diag = blocks.iter().flat_map(|b| [b[0][0], b[1][1], b[2][2]]).fold(0.0, f64::max);
     let mut auto_restrained = 0;
     let mut springs = Vec::new();
@@ -717,7 +716,6 @@ mod tests {
 
     #[test]
     fn oblique_single_bar_matches_pl_over_ea() {
-        // The bar of `single_bar_matches_pl_over_ea` along [1, 1, 1], loaded along its axis.
         let axis = DVec3::ONE.normalize();
         let end = axis * 2.0;
         let mut inp = input(vec![[DVec3::ZERO, end]]);
