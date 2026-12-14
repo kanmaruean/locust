@@ -208,7 +208,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "optimize_graph",
-            "description": "Galapagos-style optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective` (Wallacei/Octopus-style), it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
+            "description": "Galapagos-style optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective` (Wallacei/Octopus-style), it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. If no design meets the constraints, `feasible` is false and only `least_violating_graph` is returned. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -217,7 +217,7 @@ fn tool_definitions() -> Value {
                     },
                     "spec": {
                         "type": "object",
-                        "description": "Optimization setup {genes, objective, constraints, solver}; overrides the graph's `optimize` block."
+                        "description": "Optimization setup {genes, objective | objectives, constraints, solver}; overrides the graph's `optimize` block. Use `objective` (one output) for a single best design, or `objectives` (a list of two to four outputs, each {output, goal}) for a Pareto front; `solver.front_size` caps the front (default: population)."
                     },
                     "out_path": {
                         "type": "string",
@@ -513,6 +513,11 @@ fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
     if spec.objectives.len() > 1 {
         return call_optimize_pareto(args, &doc, spec, registry);
     }
+    if args.get("out_dir").is_some() || args.get("include_front_graphs").and_then(Value::as_bool) == Some(true) {
+        return tool_error(json!({
+            "error": "out_dir and include_front_graphs need a spec with two or more `objectives`"
+        }));
+    }
 
     let outcome = match optimize(&doc, &spec, registry) {
         Ok(o) => o,
@@ -568,7 +573,9 @@ fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, regist
         })
         .collect();
     let report = outcome.report;
-    let balanced_graph = graphs[report.balanced.unwrap_or(0)].clone();
+    // Without a feasible front, the one design is the least-violating, and it is returned
+    // under that name so it is never taken for a valid trade-off design.
+    let chosen_graph = graphs[report.balanced.unwrap_or(0)].clone();
     let write = |path: &Path, g: &GraphDoc| -> Result<(), Value> {
         let text = serde_json::to_string_pretty(g).expect("graph serialization");
         fs::write(path, text + "\n")
@@ -577,7 +584,7 @@ fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, regist
 
     let mut written_to: Option<String> = None;
     if let Some(out_str) = args.get("out_path").and_then(Value::as_str) {
-        if let Err(e) = write(Path::new(out_str), &balanced_graph) {
+        if let Err(e) = write(Path::new(out_str), &chosen_graph) {
             return e;
         }
         written_to = Some(out_str.to_string());
@@ -588,8 +595,13 @@ fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, regist
         if let Err(e) = fs::create_dir_all(dir) {
             return tool_error(json!({ "error": format!("failed to create '{}': {e}", dir.display()) }));
         }
+        // Old front files from an earlier run would mix with this one.
+        if let Err(e) = crate::clear_front_dir(dir) {
+            return tool_error(json!({ "error": e }));
+        }
         let width = graphs.len().to_string().len().max(2);
-        for (i, g) in graphs.iter().enumerate() {
+        let front = if report.feasible { &graphs[..] } else { &[] };
+        for (i, g) in front.iter().enumerate() {
             let path = dir.join(format!("front_{:0width$}.json", i + 1));
             if let Err(e) = write(&path, g) {
                 return e;
@@ -599,14 +611,19 @@ fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, regist
     }
     let include = args.get("include_front_graphs").and_then(Value::as_bool).unwrap_or(false);
 
+    let feasible = report.feasible;
     let mut payload = json!({
-        "feasible": report.feasible,
+        "feasible": feasible,
         "written_to": written_to,
         "front_written_to": front_files,
         "report": report,
-        "balanced_graph": balanced_graph
     });
-    if include {
+    if feasible {
+        payload["balanced_graph"] = json!(chosen_graph);
+    } else {
+        payload["least_violating_graph"] = json!(chosen_graph);
+    }
+    if include && feasible {
         payload["front_graphs"] = json!(graphs);
     }
     tool_text(payload)
@@ -755,5 +772,16 @@ mod tests {
         let b = payload["report"]["balanced"].as_u64().unwrap() as usize;
         assert_eq!(front[b]["genes"][0]["value"], 1.0);
         assert_eq!(payload["balanced_graph"]["nodes"][0]["inputs"]["a"], 1.0);
+
+        // The front options need two or more objectives.
+        let mut single = req.clone();
+        let opt = &mut single["params"]["arguments"]["graph"]["optimize"];
+        opt["objective"] = opt["objectives"][0].clone();
+        opt.as_object_mut().unwrap().remove("objectives");
+        opt["solver"].as_object_mut().unwrap().remove("front_size");
+        let res = handle_jsonrpc_line(&single.to_string(), &reg).unwrap();
+        assert_eq!(res["result"]["isError"], true);
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("two or more `objectives`"), "{text}");
     }
 }

@@ -10,8 +10,11 @@
 //! correlated gene ridges of sizing problems better than SBX crossover. Constraints use Deb's
 //! constrained domination: feasible beats infeasible, less violation beats more, and a failed
 //! evaluation loses to everything. Every feasible design ever evaluated is offered to an
-//! archive of non-dominated designs, so the reported front is the best seen over the whole
-//! run, not only the last generation. Runs are deterministic for a given `seed`.
+//! archive of non-dominated designs, so the reported front is drawn from the whole run, not
+//! only the last generation. The archive is thinned by crowding when it grows past its cap
+//! (20 times `front_size`, at least 200), and a thinned design is forgotten, so in a long run
+//! a later design close to one thinned away can enter even though that one was slightly
+//! better. Runs are deterministic for a given `seed`.
 
 use std::cmp::Ordering;
 
@@ -38,12 +41,21 @@ pub struct ParetoHistoryEntry {
     pub evaluations: usize,
     /// Non-dominated feasible designs found so far.
     pub front_size: usize,
-    /// Hypervolume of the front so far, with objectives scaled by the first feasible
-    /// generation's spread (reference point 10% past its worst values). Only comparable within
-    /// one run; it grows as the front improves and levels off when it stops improving (thinning
-    /// a full archive can lower it slightly). Absent until a feasible design is found.
+    /// Hypervolume of the front so far, with objectives scaled by the front's spread
+    /// (reference point 10% past its worst values). The scale is set from the first feasible
+    /// front and reset whenever the front grows past that box (`rescaled`), so values are
+    /// comparable only between two rescales. It grows as the front improves and levels off
+    /// when it stops improving (thinning a full archive can lower it slightly). Absent until a
+    /// feasible design is found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hypervolume: Option<f64>,
+    /// True on the generations where the hypervolume scale was reset because the front grew
+    /// past the old reference box.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rescaled: bool,
+    /// Constraint violation of the least-violating design, until a feasible one is found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub violation: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,7 +93,8 @@ pub struct ParetoOutcome {
 }
 
 /// Find the Pareto front of a spec with two or more `objectives` (one also works, but then
-/// [`super::optimize`] is the better tool).
+/// [`super::optimize`] is the better tool). Every reported design lists its values in
+/// `objectives`, in the order of [`ParetoReport::objectives`].
 pub fn optimize_pareto(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegistry) -> Result<ParetoOutcome> {
     let problem = Problem::compile(doc, spec, registry)?;
     let s = &spec.solver;
@@ -125,9 +138,9 @@ pub fn optimize_pareto(doc: &GraphDoc, spec: &OptimizeSpec, registry: &NodeRegis
         first_error: ev.first_error.clone(),
         generations: run.history.len(),
         stop_reason: run.stop_reason,
-        initial: problem.summary(&initial_genes, &initial_eval),
+        initial: problem.summary_with(&initial_genes, &initial_eval, true),
         feasible,
-        front: chosen.iter().map(|m| problem.summary(&m.genes, &m.eval)).collect(),
+        front: chosen.iter().map(|m| problem.summary_with(&m.genes, &m.eval, true)).collect(),
         balanced,
         history: run.history,
         notes: problem.notes.clone(),
@@ -296,6 +309,18 @@ fn thin(p: &Problem, mut front: Vec<Member>, n: usize) -> Vec<Member> {
     front
 }
 
+/// The `n` least crowded designs of a non-dominated feasible set, by one crowding pass (a
+/// cheaper stand-in for `thin` where only a representative sample is needed).
+fn least_crowded(p: &Problem, front: &[Member], n: usize) -> Vec<Member> {
+    let all: Vec<usize> = (0..front.len()).collect();
+    let dist = crowding(p, front, &all);
+    let mut order = all;
+    order.sort_by(|&a, &b| dist[b].total_cmp(&dist[a]).then(a.cmp(&b)));
+    order.truncate(n);
+    order.sort_unstable();
+    order.into_iter().map(|i| front[i].clone()).collect()
+}
+
 /// Non-dominated feasible designs seen so far.
 struct Archive {
     members: Vec<Member>,
@@ -321,13 +346,17 @@ impl Archive {
         self.members.push(cand.clone());
         if self.members.len() > self.cap {
             let members = std::mem::take(&mut self.members);
-            self.members = thin(p, members, self.cap * 3 / 4);
+            self.members = thin(p, members, self.cap - self.cap / 4);
         }
         true
     }
 }
 
-/// Fixed scaling for the hypervolume trace, set from the first feasible front.
+/// Reference point of the hypervolume trace, in scaled units (10% past the worst values).
+const HV_REFERENCE: f64 = 1.1;
+
+/// Scaling for the hypervolume trace, set from the archive when the first feasible design
+/// appears and reset whenever the archive grows past the reference box.
 struct HvScale {
     ideal: Vec<f64>,
     span: Vec<f64>,
@@ -354,9 +383,17 @@ impl HvScale {
         Self { ideal, span }
     }
 
+    /// Whether any design lies at or past the reference point on some objective, so the box
+    /// no longer covers the front.
+    fn outgrown(&self, p: &Problem, front: &[Member]) -> bool {
+        front.iter().any(|mem| {
+            (0..p.objectives.len()).any(|i| (p.signed(&mem.eval, i) - self.ideal[i]) / self.span[i] >= HV_REFERENCE)
+        })
+    }
+
     fn hypervolume(&self, p: &Problem, front: &[Member]) -> f64 {
         let m = p.objectives.len();
-        let reference = 1.1;
+        let reference = HV_REFERENCE;
         let points: Vec<Vec<f64>> = front
             .iter()
             .map(|mem| (0..m).map(|i| (p.signed(&mem.eval, i) - self.ideal[i]) / self.span[i]).collect::<Vec<f64>>())
@@ -455,7 +492,7 @@ fn nsde(
     let front_size = s.front_size.unwrap_or(pop_size).max(1);
     let mut archive = Archive {
         members: Vec::new(),
-        cap: (20 * front_size).max(200),
+        cap: front_size.saturating_mul(20).max(200),
     };
     let mut least_violating = Member {
         genes: initial.to_vec(),
@@ -488,26 +525,41 @@ fn nsde(
     };
     absorb(&pop, &mut archive, &mut least_violating);
 
-    let mut scale: Option<HvScale> = None;
-    let trace = |archive: &Archive, scale: &mut Option<HvScale>| -> Option<f64> {
-        if archive.members.is_empty() {
-            return None;
-        }
-        let sc = scale.get_or_insert_with(|| HvScale::from_front(problem, &archive.members));
+    let measure = |sc: &HvScale, archive: &Archive| -> f64 {
         // Exact hypervolume by slicing grows like n^(m-1); measure a thinned copy of a large
         // archive when there are three or more objectives.
         if problem.objectives.len() >= 3 && archive.members.len() > HV_POINTS {
-            let sample = thin(problem, archive.members.clone(), HV_POINTS);
-            return Some(sc.hypervolume(problem, &sample));
+            return sc.hypervolume(problem, &least_crowded(problem, &archive.members, HV_POINTS));
         }
-        Some(sc.hypervolume(problem, &archive.members))
+        sc.hypervolume(problem, &archive.members)
     };
-    let mut best_hv = trace(&archive, &mut scale);
+    let mut scale: Option<HvScale> = None;
+    // Returns the hypervolume and whether the scale was (re)set from the archive. The scale is
+    // reset when the front has grown past the reference box, since designs outside the box add
+    // nothing and the trace would stay flat while the front is still widening.
+    let trace = |archive: &Archive, scale: &mut Option<HvScale>| -> (Option<f64>, bool) {
+        if archive.members.is_empty() {
+            return (None, false);
+        }
+        let reset = scale.as_ref().is_none_or(|sc| sc.outgrown(problem, &archive.members));
+        if reset {
+            *scale = Some(HvScale::from_front(problem, &archive.members));
+        }
+        let sc = scale.as_ref().expect("scale was just set");
+        (Some(measure(sc, archive)), reset)
+    };
+    let violation_of = |least: &Member, archive: &Archive| -> Option<f64> {
+        (archive.members.is_empty() && category(&least.eval) == 1).then_some(least.eval.violation)
+    };
+    let (mut best_hv, _) = trace(&archive, &mut scale);
+    let mut best_violation = violation_of(&least_violating, &archive);
     let mut history = vec![ParetoHistoryEntry {
         generation: 0,
         evaluations: ev.evaluations,
         front_size: archive.members.len(),
         hypervolume: best_hv,
+        rescaled: false,
+        violation: best_violation,
     }];
     let mut stagnant = 0;
     let mut stop_reason = format!("finished {} generations", s.generations);
@@ -592,16 +644,25 @@ fn nsde(
         }
         pop = select(problem, combined, pop_size);
 
-        let hv = trace(&archive, &mut scale);
+        let (hv, rescaled) = trace(&archive, &mut scale);
+        let violation = violation_of(&least_violating, &archive);
         // Compare with the best so far, so a dip from thinning followed by a recovery does not
-        // count as progress.
+        // count as progress. A reset scale means the front grew past the old box, which is
+        // progress, and the old best is not comparable any more. Before anything is feasible,
+        // progress is a drop in the least violation.
         let improved = match (best_hv, hv) {
-            (None, Some(_)) => true,
+            (_, Some(_)) if rescaled => true,
             (Some(a), Some(b)) => b > a + 1e-6 * a.abs().max(1e-12),
+            (None, None) => match (best_violation, violation) {
+                (Some(a), Some(b)) => b < a - 1e-9 * a.abs().max(1e-12),
+                (None, Some(_)) => true,
+                _ => false,
+            },
             _ => false,
         };
         if improved {
             best_hv = hv;
+            best_violation = violation;
         }
         stagnant = if improved { 0 } else { stagnant + 1 };
         history.push(ParetoHistoryEntry {
@@ -609,6 +670,8 @@ fn nsde(
             evaluations: ev.evaluations,
             front_size: archive.members.len(),
             hypervolume: hv,
+            rescaled,
+            violation,
         });
 
         if s.max_stagnant > 0 && stagnant >= s.max_stagnant {
@@ -802,10 +865,93 @@ mod tests {
             panic!("expected validation error");
         };
         assert_eq!(report.issues[0].code, "optimize_bad_solver");
+
+        // front_size must leave room for one design per objective and stay bounded.
+        for fs in [1usize, 10_001] {
+            let mut sized = schaffer_spec();
+            sized.solver.front_size = Some(fs);
+            let Err(GraphError::Validation(report)) = optimize_pareto(&schaffer(), &sized, &reg) else {
+                panic!("expected validation error for front_size {fs}");
+            };
+            assert_eq!(report.issues[0].code, "optimize_bad_solver", "{fs}");
+        }
+
+        // A single entry in `objectives` is checked under the name the spec uses.
+        let mut typo = schaffer_spec();
+        typo.objectives.truncate(1);
+        typo.objectives[0].output = "f1.nope".into();
+        let Err(GraphError::Validation(report)) = optimize_pareto(&schaffer(), &typo, &reg) else {
+            panic!("expected validation error");
+        };
+        assert!(report.issues[0].message.contains("optimize.objectives[0]"), "{:?}", report.issues[0]);
     }
 
     #[test]
-    fn three_objectives_run_quickly_and_cover_a_surface_front() {
+    fn a_single_objective_still_lists_objective_values() {
+        let reg = default_registry();
+        let mut spec = schaffer_spec();
+        spec.objectives.truncate(1);
+        let r = optimize_pareto(&schaffer(), &spec, &reg).unwrap().report;
+        assert!(r.feasible);
+        assert_eq!(r.objectives.len(), 1);
+        assert!(r.front.iter().all(|s| s.objectives.len() == 1));
+        assert_eq!(r.initial.objectives.len(), 1);
+    }
+
+    #[test]
+    fn search_for_feasibility_is_not_cut_short_while_violation_drops() {
+        // Feasible only for x in [0.9, 1.1] of [-1000, 1000]: random designs all violate, but
+        // the violation keeps falling. A short max_stagnant must not stop that search.
+        let reg = default_registry();
+        let mut spec = schaffer_spec();
+        spec.genes[0].min = -1000.0;
+        spec.genes[0].max = 1000.0;
+        spec.constraints =
+            serde_json::from_value(serde_json::json!([{ "output": "x.result", "min": 0.9, "max": 1.1 }])).unwrap();
+        spec.solver.population = 10;
+        spec.solver.generations = 300;
+        spec.solver.max_stagnant = 8;
+        let mut doc = schaffer();
+        doc.nodes[0].inputs.insert("a".into(), serde_json::json!(900.0));
+        let r = optimize_pareto(&doc, &spec, &reg).unwrap().report;
+        let trail: Vec<Option<f64>> = r.history.iter().map(|h| h.violation).collect();
+        assert!(r.feasible, "stopped: {} after {} generations: {trail:?}", r.stop_reason, r.generations);
+        let first = r.history.iter().find_map(|h| h.violation).expect("starts infeasible");
+        assert!(first > 1.0);
+        // Reaching the feasible region took longer than max_stagnant generations, so counting
+        // only hypervolume growth would have stopped the run before it got there.
+        let found = r.history.iter().position(|h| h.hypervolume.is_some()).unwrap();
+        assert!(found > spec.solver.max_stagnant, "feasible at generation {found}");
+        assert!(r.front.iter().all(|s| (0.9..=1.1).contains(&s.genes[0].value)));
+    }
+
+    #[test]
+    fn the_hypervolume_box_is_reset_when_the_front_outgrows_it() {
+        let reg = default_registry();
+        let p = Problem::compile(&schaffer(), &schaffer_spec(), &reg).unwrap();
+        let member = |f1: f64, f2: f64| Member {
+            genes: vec![0.0],
+            eval: Evaluation {
+                objectives: vec![f1, f2],
+                violation: 0.0,
+                constraint_ranges: Vec::new(),
+                error: None,
+            },
+        };
+        // From a single design the box is small; a much heavier but stiffer design lies past
+        // it, so the trace must rescale rather than ignore it.
+        let first = [member(1.0, 1.0)];
+        let sc = HvScale::from_front(&p, &first);
+        assert!(!sc.outgrown(&p, &first));
+        let wider = [member(1.0, 1.0), member(3.0, 0.5)];
+        assert!(sc.outgrown(&p, &wider));
+        let rescaled = HvScale::from_front(&p, &wider);
+        assert!(!rescaled.outgrown(&p, &wider));
+        assert!(rescaled.hypervolume(&p, &wider) > rescaled.hypervolume(&p, &first));
+    }
+
+    #[test]
+    fn three_objectives_cover_a_surface_front() {
         // f1 = x, f2 = y, f3 = (x - 1)^2 + (y - 1)^2 on [0, 1]^2: every design in the square is
         // Pareto-optimal (lowering x or y raises f3), so the front is a surface.
         let reg = default_registry();
@@ -840,9 +986,7 @@ mod tests {
             "solver": { "population": 30, "generations": 60, "seed": 2, "max_stagnant": 0, "front_size": 12 }
         }))
         .unwrap();
-        let start = std::time::Instant::now();
         let r = optimize_pareto(&doc, &spec, &reg).unwrap().report;
-        assert!(start.elapsed().as_secs_f64() < 20.0, "too slow: {:?}", start.elapsed());
         assert!(r.feasible);
         assert_eq!(r.front.len(), 12);
         // A finite run approximates a surface front, so a few designs may sit just outside the

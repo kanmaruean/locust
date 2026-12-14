@@ -714,16 +714,38 @@ fn csv_field(s: &str) -> String {
     }
 }
 
+/// Remove `front_<digits>.json` files left in `dir` by an earlier run (nothing else).
+pub(crate) fn clear_front_dir(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("failed to read '{}': {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_front = name
+            .strip_prefix("front_")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
+        if is_front && entry.file_type().is_ok_and(|t| t.is_file()) {
+            fs::remove_file(entry.path()).map_err(|e| format!("failed to remove '{}': {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn pareto_csv(r: &ParetoReport) -> String {
-    let mut header = vec!["design".to_string(), "balanced".to_string()];
+    let mut header = vec!["design".to_string(), "balanced".to_string(), "feasible".to_string()];
     header.extend(r.objectives.iter().map(|o| csv_field(&o.output)));
     if let Some(first) = r.front.first() {
         header.extend(first.genes.iter().map(|g| csv_field(&g.name)));
     }
     let mut text = header.join(",") + "\n";
     for (i, s) in r.front.iter().enumerate() {
-        let mut row = vec![(i + 1).to_string(), (r.balanced == Some(i)).to_string()];
-        row.extend(s.objectives.iter().map(|v| v.to_string()));
+        let mut row = vec![(i + 1).to_string(), (r.balanced == Some(i)).to_string(), s.feasible.to_string()];
+        if s.objectives.len() == r.objectives.len() {
+            row.extend(s.objectives.iter().map(|v| v.to_string()));
+        } else {
+            // A failed evaluation has no objective values; keep the columns lined up.
+            row.extend(r.objectives.iter().map(|_| "failed".to_string()));
+        }
         row.extend(s.genes.iter().map(|g| g.value.to_string()));
         text += &(row.join(",") + "\n");
     }
@@ -753,21 +775,34 @@ fn run_pareto(
     };
 
     let mut balanced_written: Option<String> = None;
+    let mut least_violating_written: Option<String> = None;
     if let Some(path) = out {
-        // Without a feasible front, write the least-violating design so it can be inspected.
+        // Without a feasible front, write the least-violating design so it can be inspected,
+        // under its own name so it is never taken for a valid trade-off design.
         let i = r.balanced.unwrap_or(0);
         if let Err(e) = write_graph(path, &outcome.front_graphs[i], spec) {
             return fail(e);
         }
-        balanced_written = Some(path.display().to_string());
+        let shown = Some(path.display().to_string());
+        if r.feasible {
+            balanced_written = shown;
+        } else {
+            least_violating_written = shown;
+        }
     }
     let mut front_files: Vec<String> = Vec::new();
     if let Some(dir) = front_dir {
         if let Err(e) = fs::create_dir_all(dir) {
             return fail(format!("failed to create '{}': {e}", dir.display()));
         }
+        // Old front files from an earlier run would mix with this one.
+        if let Err(e) = clear_front_dir(dir) {
+            return fail(e);
+        }
         let width = outcome.front_graphs.len().to_string().len().max(2);
-        for (i, g) in outcome.front_graphs.iter().enumerate() {
+        // Without a feasible front there are no front designs to write.
+        let graphs = if r.feasible { &outcome.front_graphs[..] } else { &[] };
+        for (i, g) in graphs.iter().enumerate() {
             let path = dir.join(format!("front_{:0width$}.json", i + 1));
             if let Err(e) = write_graph(&path, g, spec) {
                 return fail(e);
@@ -787,6 +822,7 @@ fn run_pareto(
         let payload = serde_json::json!({
             "ok": r.feasible,
             "balanced_graph_written_to": balanced_written,
+            "least_violating_graph_written_to": least_violating_written,
             "front_graphs_written_to": front_files,
             "front_csv_written_to": csv_written,
             "report": r,
@@ -797,10 +833,15 @@ fn run_pareto(
         if let Some(path) = balanced_written {
             println!("Wrote the balanced design to {path}");
         }
-        if let Some(dir) = front_dir
-            && !front_files.is_empty()
-        {
-            println!("Wrote {} front designs to {}", front_files.len(), dir.display());
+        if let Some(path) = least_violating_written {
+            println!("No feasible design: wrote the least-violating design to {path}");
+        }
+        if let Some(dir) = front_dir {
+            if front_files.is_empty() {
+                println!("No feasible design, so no front designs were written to {}", dir.display());
+            } else {
+                println!("Wrote {} front designs to {}", front_files.len(), dir.display());
+            }
         }
         if let Some(path) = csv_written {
             println!("Wrote the front table to {path}");
@@ -870,10 +911,17 @@ fn print_pareto_report(name: Option<&str>, r: &ParetoReport) {
         let cells: Vec<String> = row.iter().enumerate().map(|(c, s)| format!("{s:>w$}", w = widths[c])).collect();
         println!("  {}", cells.join("  "));
     }
-    if let Some(s) = r.balanced.and_then(|i| r.front.get(i))
+    // Feasible: the balanced design's constraints. Otherwise the least-violating design's,
+    // which shows which limit is binding and by how much.
+    let (shown, label) = if r.feasible {
+        (r.balanced.and_then(|i| r.front.get(i)), "the balanced design")
+    } else {
+        (r.front.first(), "the least-violating design")
+    };
+    if let Some(s) = shown
         && !s.constraints.is_empty()
     {
-        println!("  constraints at the balanced design:");
+        println!("  constraints at {label}:");
         for c in &s.constraints {
             let value = match c.range {
                 Some([lo, hi]) if lo == hi => fmt_num(lo),

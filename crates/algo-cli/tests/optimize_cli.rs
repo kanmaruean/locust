@@ -106,6 +106,11 @@ fn optimize_without_a_setup_fails_with_a_hint() {
 fn optimize_with_several_objectives_writes_the_pareto_front() {
     let dir = tmp("optimize_cli_front");
     let _ = fs::remove_dir_all(&dir);
+    // Leftovers of an earlier run are removed; other files stay.
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("front_99.json"), "{}").unwrap();
+    fs::write(dir.join("front_001.json"), "{}").unwrap();
+    fs::write(dir.join("notes.txt"), "keep").unwrap();
     let csv = tmp("optimize_cli_front.csv");
     let balanced = tmp("optimize_cli_balanced.json");
     let graph = example("truss_tower_tradeoff.json");
@@ -130,6 +135,10 @@ fn optimize_with_several_objectives_writes_the_pareto_front() {
     let front = report["front"].as_array().unwrap();
     assert!(front.len() >= 2);
     assert_eq!(payload["front_graphs_written_to"].as_array().unwrap().len(), front.len());
+    let mut names: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names.len(), front.len() + 1, "{names:?}");
+    assert!(names.contains(&"notes.txt".to_string()) && !names.contains(&"front_99.json".to_string()));
 
     // One graph per design, in front order, each with its genes written in.
     let first: Value = serde_json::from_str(&fs::read_to_string(dir.join("front_01.json")).unwrap()).unwrap();
@@ -139,10 +148,10 @@ fn optimize_with_several_objectives_writes_the_pareto_front() {
     // The CSV has a header and one row per design, with the balanced one marked.
     let table = fs::read_to_string(&csv).unwrap();
     let lines: Vec<&str> = table.lines().collect();
-    assert!(lines[0].starts_with("design,balanced,fe.mass_kg,fe.max_displacement_mm,leg_diameter_mm"));
+    assert!(lines[0].starts_with("design,balanced,feasible,fe.mass_kg,fe.max_displacement_mm,leg_diameter_mm"));
     assert_eq!(lines.len(), front.len() + 1);
     let b = report["balanced"].as_u64().unwrap() as usize;
-    assert!(lines[b + 1].starts_with(&format!("{},true,", b + 1)));
+    assert!(lines[b + 1].starts_with(&format!("{},true,true,", b + 1)));
 
     let bal: Value = serde_json::from_str(&fs::read_to_string(&balanced).unwrap()).unwrap();
     let leg_d = bal["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "leg_d").unwrap();
@@ -155,4 +164,49 @@ fn optimize_with_several_objectives_writes_the_pareto_front() {
     assert_eq!(out.status.code(), Some(1));
     let text = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("two or more `objectives`"), "{text}");
+}
+
+#[test]
+fn several_objectives_with_nothing_feasible_name_the_least_violating_design() {
+    // The trade-off tower with an impossible utilization limit.
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(example("truss_tower_tradeoff.json")).unwrap()).unwrap();
+    doc["optimize"]["constraints"][0]["max"] = serde_json::json!(1e-9);
+    let graph = tmp("optimize_cli_infeasible_tradeoff.json");
+    fs::write(&graph, serde_json::to_string(&doc).unwrap()).unwrap();
+    let dir = tmp("optimize_cli_infeasible_front");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("front_01.json"), "{}").unwrap();
+    let csv = tmp("optimize_cli_infeasible_front.csv");
+    let least = tmp("optimize_cli_least_violating.json");
+    let out = locust(&[
+        "optimize",
+        graph.to_str().unwrap(),
+        "--max-evaluations",
+        "120",
+        "--json",
+        "--front-dir",
+        dir.to_str().unwrap(),
+        "--front-csv",
+        csv.to_str().unwrap(),
+        "--out",
+        least.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let payload = stdout_json(&out);
+    assert_eq!(payload["ok"], false);
+    assert!(payload["balanced_graph_written_to"].is_null());
+    assert_eq!(payload["least_violating_graph_written_to"], least.to_str().unwrap());
+    assert!(least.exists());
+    // No front designs, and the stale one is gone.
+    assert!(payload["front_graphs_written_to"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let table = fs::read_to_string(&csv).unwrap();
+    assert!(table.lines().nth(1).unwrap().starts_with("1,false,false,"), "{table}");
+
+    // The text report shows the binding constraint of the least-violating design.
+    let out = locust(&["optimize", graph.to_str().unwrap(), "--max-evaluations", "120"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("constraints at the least-violating design"), "{text}");
+    assert!(text.contains("VIOLATED"), "{text}");
 }

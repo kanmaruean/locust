@@ -163,7 +163,9 @@ pub struct SolverSpec {
     /// Worker threads for evaluating a generation; 0 picks the number of CPUs (at most 8).
     pub threads: usize,
     /// Multi-objective runs: most designs to report on the Pareto front; defaults to
-    /// `population`. Crowded designs are dropped first, the extremes are always kept.
+    /// `population`, and must be at least the number of objectives and at most
+    /// 10000. Crowded designs are dropped first; the best design on each objective is always
+    /// kept (with two objectives that keeps both ends of the trade-off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub front_size: Option<usize>,
 }
@@ -337,6 +339,8 @@ struct Problem<'a> {
 
 /// More objectives make the Pareto front too large to be useful (and slow to measure).
 const MAX_OBJECTIVES: usize = 4;
+/// Largest `solver.front_size` accepted.
+const MAX_FRONT_SIZE: usize = 10_000;
 
 fn issue(code: &'static str, message: String, suggestion: Option<String>) -> ValidationIssue {
     ValidationIssue {
@@ -711,7 +715,10 @@ impl<'a> Problem<'a> {
             }
         };
         match objectives.len() {
-            1 => check_output(&objectives[0].output, "optimize.objective", &mut issues),
+            1 => {
+                let field = if spec.objective.is_some() { "optimize.objective" } else { "optimize.objectives[0]" };
+                check_output(&objectives[0].output, field, &mut issues)
+            }
             _ => {
                 for (oi, o) in objectives.iter().enumerate() {
                     check_output(&o.output, &format!("optimize.objectives[{oi}]"), &mut issues);
@@ -763,8 +770,17 @@ impl<'a> Problem<'a> {
                 None,
             ));
         }
-        if s.front_size == Some(0) {
-            issues.push(issue("optimize_bad_solver", "optimize.solver.front_size must be >= 1".into(), None));
+        if let Some(fs) = s.front_size {
+            let least = objectives.len().max(1);
+            if fs < least || fs > MAX_FRONT_SIZE {
+                issues.push(issue(
+                    "optimize_bad_solver",
+                    format!(
+                        "optimize.solver.front_size must be between {least} (one per objective) and {MAX_FRONT_SIZE}, got {fs}"
+                    ),
+                    None,
+                ));
+            }
         }
         if s.max_evaluations == Some(0) {
             issues.push(issue("optimize_bad_solver", "optimize.solver.max_evaluations must be >= 1".into(), None));
@@ -900,6 +916,12 @@ impl<'a> Problem<'a> {
     }
 
     fn summary(&self, genes: &[f64], e: &Evaluation) -> SolutionSummary {
+        self.summary_with(genes, e, self.objectives.len() > 1)
+    }
+
+    /// Like `summary`, with `objectives` filled whenever `listed` is set (the Pareto solver
+    /// always lists them, even for a single objective).
+    fn summary_with(&self, genes: &[f64], e: &Evaluation, listed: bool) -> SolutionSummary {
         SolutionSummary {
             genes: self
                 .dims
@@ -911,7 +933,7 @@ impl<'a> Problem<'a> {
                 })
                 .collect(),
             objective: if self.objectives.len() == 1 { e.objectives.first().copied() } else { None },
-            objectives: if self.objectives.len() > 1 { e.objectives.clone() } else { Vec::new() },
+            objectives: if listed { e.objectives.clone() } else { Vec::new() },
             feasible: e.error.is_none() && e.violation == 0.0,
             violation: e.error.is_none().then_some(e.violation),
             constraints: if e.error.is_some() {
