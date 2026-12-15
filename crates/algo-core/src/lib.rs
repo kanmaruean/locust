@@ -1,4 +1,5 @@
 pub mod brep;
+mod brep_bool;
 pub mod climate;
 mod collision;
 pub mod csg;

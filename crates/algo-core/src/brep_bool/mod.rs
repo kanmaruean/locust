@@ -1,0 +1,428 @@
+mod divide;
+mod intersection;
+mod loops;
+mod multi;
+mod polyline;
+
+use truck_meshalgo::prelude::{
+    IncludingPointInDomain, MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape,
+};
+use truck_modeling::{
+    BoundedCurve, Curve, InnerSpace, ParameterDivision1D, ParametricCurve, Point3, PolylineCurve,
+    Solid, Surface, TOLERANCE, Vector3,
+};
+use truck_topology::Shell;
+
+use crate::error::{CoreError, Result};
+
+use divide::{divide_faces, shell_connected_components};
+use intersection::promote_solid_curves;
+use loops::{LoopsStoreQuadruple, create_loops_stores};
+
+pub(crate) use multi::union_all;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoolOp {
+    Union,
+    Intersection,
+    Difference,
+}
+
+impl BoolOp {
+    fn op_name(self) -> &'static str {
+        match self {
+            Self::Union => "brep_union",
+            Self::Intersection => "brep_intersection",
+            Self::Difference => "brep_difference",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BBox3 {
+    pub(crate) min: Point3,
+    pub(crate) max: Point3,
+}
+
+impl BBox3 {
+    pub(crate) fn empty() -> Self {
+        Self {
+            min: Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            max: Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.min.x > self.max.x || self.min.y > self.max.y || self.min.z > self.max.z
+    }
+
+    pub(crate) fn expand_point(&mut self, p: Point3) {
+        self.min.x = self.min.x.min(p.x);
+        self.min.y = self.min.y.min(p.y);
+        self.min.z = self.min.z.min(p.z);
+        self.max.x = self.max.x.max(p.x);
+        self.max.y = self.max.y.max(p.y);
+        self.max.z = self.max.z.max(p.z);
+    }
+
+    pub(crate) fn expand_pad(&mut self, pad: f64) {
+        if !self.is_empty() && pad > 0.0 && pad.is_finite() {
+            self.min.x -= pad;
+            self.min.y -= pad;
+            self.min.z -= pad;
+            self.max.x += pad;
+            self.max.y += pad;
+            self.max.z += pad;
+        }
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self, tol: f64) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let pad = tol.max(0.0);
+        self.min.x <= other.max.x + pad
+            && other.min.x <= self.max.x + pad
+            && self.min.y <= other.max.y + pad
+            && other.min.y <= self.max.y + pad
+            && self.min.z <= other.max.z + pad
+            && other.min.z <= self.max.z + pad
+    }
+
+    pub(crate) fn merge(&self, other: &Self) -> Self {
+        if self.is_empty() {
+            return *other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        Self {
+            min: Point3::new(
+                self.min.x.min(other.min.x),
+                self.min.y.min(other.min.y),
+                self.min.z.min(other.min.z),
+            ),
+            max: Point3::new(
+                self.max.x.max(other.max.x),
+                self.max.y.max(other.max.y),
+                self.max.z.max(other.max.z),
+            ),
+        }
+    }
+
+    pub(crate) fn translated(&self, delta: Vector3) -> Self {
+        if self.is_empty() {
+            return *self;
+        }
+        Self {
+            min: self.min + delta,
+            max: self.max + delta,
+        }
+    }
+
+    pub(crate) fn from_polygon_mesh(mesh: &PolygonMesh) -> Self {
+        let mut bbox = Self::empty();
+        for &p in mesh.positions() {
+            if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                bbox.expand_point(p);
+            }
+        }
+        bbox
+    }
+
+    pub(crate) fn from_solid(solid: &Solid) -> Result<Self> {
+        let mut bbox = Self::empty();
+        for v in solid.vertex_iter() {
+            let p = v.point();
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Err(CoreError::NonFiniteCoordinate {
+                    context: "brep solid vertex",
+                });
+            }
+            bbox.expand_point(p);
+        }
+        if bbox.is_empty() {
+            return Err(CoreError::InvalidParameter(
+                "brep solid contains no vertices".into(),
+            ));
+        }
+
+        let diag = (bbox.max - bbox.min).magnitude().max(1.0);
+        let edge_tol = (diag * 0.02).clamp(1e-3, 0.5);
+        let has_curved_edge = solid
+            .edge_iter()
+            .any(|e| !matches!(e.curve(), Curve::Line(_)));
+        for edge in solid.edge_iter() {
+            let curve = edge.curve();
+            if let Curve::Line(_) = curve {
+                continue;
+            }
+            if matches!(curve, Curve::IntersectionCurve(_)) {
+                let (t0, t1) = curve.range_tuple();
+                for step in 0..=8 {
+                    let t = t0 + (t1 - t0) * (step as f64 / 8.0);
+                    let p = curve.subs(t);
+                    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                        bbox.expand_point(p);
+                    }
+                }
+            } else {
+                let (_, pts) = curve.parameter_division(curve.range_tuple(), edge_tol);
+                for p in pts {
+                    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                        bbox.expand_point(p);
+                    }
+                }
+            }
+        }
+
+        let has_curved_surface = solid
+            .face_iter()
+            .any(|f| !matches!(f.surface(), Surface::Plane(_)));
+        if has_curved_surface {
+            let mesh_tol = (diag * 0.05).clamp(1e-2, 1.0);
+            let poly = solid.triangulation(mesh_tol).to_polygon();
+            for &p in poly.positions() {
+                if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                    bbox.expand_point(p);
+                }
+            }
+            bbox.expand_pad(mesh_tol);
+        } else if has_curved_edge {
+            bbox.expand_pad(edge_tol);
+        }
+
+        Ok(bbox)
+    }
+}
+
+const PROBE_DIRS: [(f64, f64, f64); 3] = [
+    (0.5773502691896257, 0.4319105319784523, 0.6921401987451234),
+    (-0.6180339887498949, 0.7236067977499789, 0.3077861045123456),
+    (0.3819660112501051, -0.5257311121191336, 0.7611164839451234),
+];
+
+fn best_interior_probe_point(comp: &Shell<Point3, Curve, Surface>, tol: f64) -> Option<Point3> {
+    let probe_tol = tol.max(1e-3);
+    let find_best_tri =
+        |meshed: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>| -> Option<(f64, Point3)> {
+        let mut best: Option<(f64, Point3)> = None;
+        for f in meshed.face_iter() {
+            let Some(poly) = f.surface() else {
+                continue;
+            };
+            let pos = poly.positions();
+            for face in poly.face_iter() {
+                for i in 2..face.len() {
+                    let a = pos[face[0].pos];
+                    let b = pos[face[i - 1].pos];
+                    let c = pos[face[i].pos];
+                    let area2 = (b - a).cross(c - a).magnitude2();
+                    if area2.is_finite() && best.is_none_or(|(b_area, _)| area2 > b_area) {
+                        let centroid = Point3::new(
+                            (a.x + b.x + c.x) / 3.0,
+                            (a.y + b.y + c.y) / 3.0,
+                            (a.z + b.z + c.z) / 3.0,
+                        );
+                        best = Some((area2, centroid));
+                    }
+                }
+            }
+        }
+        best
+    };
+
+    if let Some((_, pt)) = find_best_tri(&comp.triangulation(probe_tol)) {
+        return Some(pt);
+    }
+    if let Some((_, pt)) = find_best_tri(&comp.robust_triangulation(probe_tol)) {
+        return Some(pt);
+    }
+
+    for face in comp.face_iter() {
+        let mut sum = Vector3::new(0.0, 0.0, 0.0);
+        let mut n = 0usize;
+        for v in face.vertex_iter() {
+            sum += Vector3::new(v.point().x, v.point().y, v.point().z);
+            n += 1;
+        }
+        if n > 0 {
+            return Some(Point3::new(
+                sum.x / n as f64,
+                sum.y / n as f64,
+                sum.z / n as f64,
+            ));
+        }
+    }
+    None
+}
+
+fn is_component_inside_mesh(
+    comp: &Shell<Point3, Curve, Surface>,
+    other_meshes: &[PolygonMesh],
+    tol: f64,
+) -> Result<bool> {
+    let pt = best_interior_probe_point(comp, tol).ok_or_else(|| {
+        CoreError::InvalidParameter(
+            "brep boolean failed in classification: unknown component has no sample point".into(),
+        )
+    })?;
+    let mut inside_votes = 0usize;
+    for &(dx, dy, dz) in &PROBE_DIRS {
+        let dir = Vector3::new(dx, dy, dz).normalize();
+        let crossings: isize = other_meshes
+            .iter()
+            .map(|mesh| mesh.signed_crossing_faces(pt, dir))
+            .sum();
+        if crossings >= 1 {
+            inside_votes += 1;
+        }
+    }
+    Ok(inside_votes >= 2)
+}
+
+fn classify_unknown_into(
+    unknown: Shell<Point3, Curve, Surface>,
+    other_meshes: &[PolygonMesh],
+    and_shell: &mut Shell<Point3, Curve, Surface>,
+    or_shell: &mut Shell<Point3, Curve, Surface>,
+    tol: f64,
+) -> Result<()> {
+    for comp in shell_connected_components(&unknown) {
+        if is_component_inside_mesh(&comp, other_meshes, tol)? {
+            for face in comp.face_into_iter() {
+                and_shell.push(face);
+            }
+        } else {
+            for face in comp.face_into_iter() {
+                or_shell.push(face);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid> {
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(CoreError::InvalidParameter(format!(
+            "{} failed: tolerance must be finite and > 0, got {tol}",
+            op.op_name()
+        )));
+    }
+    if a.boundaries().is_empty() || b.boundaries().is_empty() {
+        return Err(CoreError::InvalidParameter(format!(
+            "{} failed: input solid has no boundary shells",
+            op.op_name()
+        )));
+    }
+
+    let bbox_a = BBox3::from_solid(a)?;
+    let bbox_b = BBox3::from_solid(b)?;
+    if !bbox_a.overlaps(&bbox_b, tol) {
+        return match op {
+            BoolOp::Union => {
+                let mut boundaries =
+                    Vec::with_capacity(a.boundaries().len() + b.boundaries().len());
+                boundaries.extend(a.boundaries().iter().cloned());
+                boundaries.extend(b.boundaries().iter().cloned());
+                let solid = Solid::try_new(boundaries).map_err(|e| {
+                    CoreError::InvalidParameter(format!(
+                        "brep_union failed combining disjoint shells: {e}"
+                    ))
+                })?;
+                Ok(maybe_promote(solid, tol))
+            }
+            BoolOp::Difference => Ok(a.clone()),
+            BoolOp::Intersection => Err(CoreError::InvalidParameter(
+                "brep_intersection failed: solids are disjoint (empty intersection)".into(),
+            )),
+        };
+    }
+
+    let tess_tol = tol.max(TOLERANCE * 10.0);
+    let shell0: Shell<Point3, Curve, Surface> = a.face_iter().cloned().collect();
+    let shell1: Shell<Point3, Curve, Surface> = b.face_iter().cloned().collect();
+
+    let poly_shell0 = shell0.triangulation(tess_tol);
+    let poly_shell1 = shell1.triangulation(tess_tol);
+
+    let LoopsStoreQuadruple {
+        geom_loops_store0: loops_store0,
+        geom_loops_store1: loops_store1,
+        ..
+    } = create_loops_stores(&shell0, &poly_shell0, &shell1, &poly_shell1, tess_tol)?;
+
+    let mut cls0 = divide_faces(&shell0, &loops_store0, tess_tol)?;
+    cls0.integrate_by_component();
+    let mut cls1 = divide_faces(&shell1, &loops_store1, tess_tol)?;
+    cls1.integrate_by_component();
+
+    let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
+    let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
+
+    if !unknown0.is_empty() {
+        let meshes1: Vec<PolygonMesh> = poly_shell1
+            .face_iter()
+            .filter_map(|f| f.surface())
+            .collect();
+        classify_unknown_into(unknown0, &meshes1, &mut and0, &mut or0, tess_tol)?;
+    }
+    if !unknown1.is_empty() {
+        let meshes0: Vec<PolygonMesh> = poly_shell0
+            .face_iter()
+            .filter_map(|f| f.surface())
+            .collect();
+        classify_unknown_into(unknown1, &meshes0, &mut and1, &mut or1, tess_tol)?;
+    }
+
+    let mut combined = Shell::new();
+    match op {
+        BoolOp::Union => {
+            combined.append(&mut or0);
+            combined.append(&mut or1);
+        }
+        BoolOp::Intersection => {
+            combined.append(&mut and0);
+            combined.append(&mut and1);
+        }
+        BoolOp::Difference => {
+            combined.append(&mut or0);
+            for face in and1.face_into_iter() {
+                combined.push(face.inverse());
+            }
+        }
+    }
+
+    if combined.is_empty() {
+        return Err(CoreError::InvalidParameter(match op {
+            BoolOp::Intersection => {
+                "brep_intersection failed: solids have empty intersection".into()
+            }
+            BoolOp::Difference => {
+                "brep_difference failed: base solid is completely contained inside cutter (empty result)".into()
+            }
+            BoolOp::Union => "brep_union failed: resulting shell is empty".into(),
+        }));
+    }
+
+    let components = shell_connected_components(&combined);
+    let solid = Solid::try_new(components).map_err(|e| {
+        CoreError::InvalidParameter(format!(
+            "{} failed constructing manifold solid: {e}",
+            op.op_name()
+        ))
+    })?;
+
+    Ok(maybe_promote(solid, tess_tol))
+}
+
+fn maybe_promote(solid: Solid, tol: f64) -> Solid {
+    if solid
+        .edge_iter()
+        .any(|e| matches!(e.curve(), Curve::IntersectionCurve(_)))
+    {
+        promote_solid_curves(&solid, tol)
+    } else {
+        solid
+    }
+}

@@ -20,7 +20,7 @@ fn to_pt3(v: DVec3) -> Point3 {
     Point3::new(v.x, v.y, v.z)
 }
 
-fn to_vec3(v: DVec3) -> Vector3 {
+pub(crate) fn to_vec3(v: DVec3) -> Vector3 {
     Vector3::new(v.x, v.y, v.z)
 }
 
@@ -31,7 +31,7 @@ fn check_finite(v: DVec3, context: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn check_finite_f64(x: f64, context: &'static str) -> Result<()> {
+pub(crate) fn check_finite_f64(x: f64, context: &'static str) -> Result<()> {
     if !x.is_finite() {
         return Err(CoreError::NonFiniteCoordinate { context });
     }
@@ -55,13 +55,13 @@ pub const MAX_BREP_COORD: f64 = 1e15;
 /// export. truck then works on coordinates of the solid's own size, as it does near the origin.
 const LOCAL_FRAME_DISTANCE: f64 = 1e4;
 
-fn too_big(context: &str, value: f64) -> CoreError {
+pub(crate) fn too_big(context: &str, value: f64) -> CoreError {
     CoreError::InvalidParameter(format!(
         "{context} is {value:.3e}, more than the {MAX_BREP_SIZE:e} from a solid's own center that B-Rep solids support (the CAD kernel works to a fixed 1e-6 tolerance, so a bigger solid loses precision and can stall; how far the solid is from the origin does not matter)"
     ))
 }
 
-fn too_far(context: &str, value: f64) -> CoreError {
+pub(crate) fn too_far(context: &str, value: f64) -> CoreError {
     CoreError::InvalidParameter(format!(
         "{context} is {value:.3e}, more than the {MAX_BREP_COORD:e} from the origin that B-Rep solids support (a double can't hold a solid's details any farther out)"
     ))
@@ -106,7 +106,7 @@ fn check_curve(curve: &Polyline, context: &'static str) -> Result<()> {
 
 /// The origin of the local frame for a solid around `points`: the origin itself when their center
 /// is within `LOCAL_FRAME_DISTANCE` of it, otherwise that center rounded to whole units.
-fn local_frame(points: &[DVec3]) -> DVec3 {
+pub(crate) fn local_frame(points: &[DVec3]) -> DVec3 {
     let (lo, hi) = points.iter().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
         |(lo, hi), &p| (lo.min(p), hi.max(p)),
@@ -229,7 +229,7 @@ impl Brep {
     /// The solid with points `origin + solid`, if every vertex lies within `MAX_BREP_SIZE` of
     /// `origin` and within `MAX_BREP_COORD` of the world origin, so a solid that an operation
     /// moved, scaled or grew past either is refused before anything tessellates it.
-    fn placed(solid: Solid, origin: DVec3, context: &str) -> Result<Self> {
+    pub(crate) fn placed(solid: Solid, origin: DVec3, context: &str) -> Result<Self> {
         let (lo, hi) = vertex_bounds(&solid);
         let local = lo.abs().max(hi.abs()).max_element();
         if local.is_nan() || local > MAX_BREP_SIZE {
@@ -885,15 +885,13 @@ impl Brep {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
         let other = self.in_my_frame(other)?;
-        let solid = truck_shapeops::or(&self.solid, &other, tolerance).ok_or_else(|| {
-            CoreError::InvalidParameter(
-                "brep_union failed (ensure solids intersect cleanly without tangent/coplanar degeneracy)".into(),
-            )
-        })?;
-        Ok(Self {
-            solid,
-            origin: self.origin,
-        })
+        let solid = crate::brep_bool::boolean(
+            &self.solid,
+            &other,
+            crate::brep_bool::BoolOp::Union,
+            tolerance,
+        )?;
+        Self::placed(solid, self.origin, "brep union")
     }
 
     /// Exact B-Rep solid boolean intersection (`a ∩ b`).
@@ -903,15 +901,13 @@ impl Brep {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
         let other = self.in_my_frame(other)?;
-        let solid = truck_shapeops::and(&self.solid, &other, tolerance).ok_or_else(|| {
-            CoreError::InvalidParameter(
-                "brep_intersection failed (ensure solids intersect cleanly without tangent/coplanar degeneracy)".into(),
-            )
-        })?;
-        Ok(Self {
-            solid,
-            origin: self.origin,
-        })
+        let solid = crate::brep_bool::boolean(
+            &self.solid,
+            &other,
+            crate::brep_bool::BoolOp::Intersection,
+            tolerance,
+        )?;
+        Self::placed(solid, self.origin, "brep intersection")
     }
 
     /// Exact B-Rep solid boolean difference (`a \ b`).
@@ -920,17 +916,20 @@ impl Brep {
         if tolerance <= 0.0 {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
-        let mut neg_b = self.in_my_frame(other)?;
-        neg_b.not();
-        let solid = truck_shapeops::and(&self.solid, &neg_b, tolerance).ok_or_else(|| {
-            CoreError::InvalidParameter(
-                "brep_difference failed (ensure cutter intersects base cleanly without coplanar faces)".into(),
-            )
-        })?;
-        Ok(Self {
-            solid,
-            origin: self.origin,
-        })
+        let other = self.in_my_frame(other)?;
+        let solid = crate::brep_bool::boolean(
+            &self.solid,
+            &other,
+            crate::brep_bool::BoolOp::Difference,
+            tolerance,
+        )?;
+        Self::placed(solid, self.origin, "brep difference")
+    }
+
+    /// Union a slice of B-Rep solids by clustering overlapping bounding boxes deterministically
+    /// and merging each overlapping cluster in a balanced binary tree.
+    pub fn union_all(breps: &[&Brep], tolerance: f64) -> Result<Vec<Brep>> {
+        crate::brep_bool::union_all(breps, tolerance)
     }
 
     /// [`Brep::to_mesh`] with a chord tolerance of 0.2% of the diagonal of the solid's vertex
@@ -954,24 +953,52 @@ impl Brep {
         let poly = self.solid.triangulation(tolerance).to_polygon();
         let positions = poly.positions();
 
-        // Weld identical vertices shared along B-Rep face seams for watertight mesh export.
-        const WELD_SCALE: f64 = 1e6;
+        // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
+        // truck's 1e-6 tolerance) using 27-neighbor spatial hashing so boundary cells never split seams.
+        let (lo, hi) = vertex_bounds(&self.solid);
+        let diag = (hi - lo).length();
+        let weld_tol = if diag.is_finite() && diag > 0.0 {
+            3.0e-6_f64.min((diag * 1e-4).max(1e-9))
+        } else {
+            3.0e-6
+        };
+        let weld_tol2 = weld_tol * weld_tol;
+        let quant = |x: f64| -> i64 {
+            let scaled = (x / weld_tol).floor();
+            if scaled.is_finite() {
+                scaled.clamp(i64::MIN as f64 + 2.0, i64::MAX as f64 - 2.0) as i64
+            } else {
+                0
+            }
+        };
         let mut vertices: Vec<DVec3> = Vec::with_capacity(positions.len());
-        let mut weld_map: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(positions.len());
+        let mut weld_map: HashMap<(i64, i64, i64), Vec<u32>> =
+            HashMap::with_capacity(positions.len());
         let mut remap = Vec::with_capacity(positions.len());
         for p in positions {
             let v = DVec3::new(p.x, p.y, p.z);
-            let key = (
-                (v.x * WELD_SCALE).round() as i64,
-                (v.y * WELD_SCALE).round() as i64,
-                (v.z * WELD_SCALE).round() as i64,
-            );
-            let idx = if let Some(&existing) = weld_map.get(&key) {
+            let key = (quant(v.x), quant(v.y), quant(v.z));
+            let mut found: Option<(f64, u32)> = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = weld_map.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) {
+                            for &cand in bucket {
+                                let d2 = v.distance_squared(vertices[cand as usize]);
+                                if d2 <= weld_tol2 && found.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                                    found = Some((d2, cand));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let idx = if let Some((_, existing)) = found {
                 existing
             } else {
                 let next = u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
                 vertices.push(v);
-                weld_map.insert(key, next);
+                weld_map.entry(key).or_default().push(next);
                 next
             };
             remap.push(idx);
@@ -1006,12 +1033,86 @@ impl Brep {
             }
         }
 
+        reconcile_manifold_winding(&mut faces);
+
         if self.origin != DVec3::ZERO {
             for v in &mut vertices {
                 *v += self.origin;
             }
         }
         Mesh::new(vertices, faces)
+    }
+}
+
+/// Reconcile isolated single-triangle winding flips (e.g. from curved-boundary chord grazing in
+/// `truck-meshalgo`'s `make_face_compatible_to_normal`) per connected 2-manifold component, keeping
+/// each component's majority orientation intact (so outward shells stay outward and voids stay inward).
+fn reconcile_manifold_winding(faces: &mut [[u32; 3]]) {
+    let n = faces.len();
+    if n < 2 {
+        return;
+    }
+
+    let mut half_edges: Vec<((u32, u32), usize, bool)> = Vec::with_capacity(n * 3);
+    for (ti, &[a, b, c]) in faces.iter().enumerate() {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let (key, forward) = if u < v { ((u, v), true) } else { ((v, u), false) };
+            half_edges.push((key, ti, forward));
+        }
+    }
+    half_edges.sort_unstable_by_key(|&(key, ti, _)| (key, ti));
+
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+    let mut i = 0;
+    while i < half_edges.len() {
+        let key = half_edges[i].0;
+        let mut j = i + 1;
+        while j < half_edges.len() && half_edges[j].0 == key {
+            j += 1;
+        }
+        if j - i == 2 {
+            let (_, t0, f0) = half_edges[i];
+            let (_, t1, f1) = half_edges[i + 1];
+            if t0 != t1 {
+                let needs_same_flip = f0 != f1;
+                adj[t0].push((t1, needs_same_flip));
+                adj[t1].push((t0, needs_same_flip));
+            }
+        }
+        i = j;
+    }
+
+    let mut visited = vec![false; n];
+    let mut flip = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        flip[start] = false;
+        queue.push_back(start);
+
+        let mut comp = Vec::new();
+        while let Some(curr) = queue.pop_front() {
+            comp.push(curr);
+            for &(nbr, same_flip) in &adj[curr] {
+                let desired = if same_flip { flip[curr] } else { !flip[curr] };
+                if !visited[nbr] {
+                    visited[nbr] = true;
+                    flip[nbr] = desired;
+                    queue.push_back(nbr);
+                }
+            }
+        }
+
+        let flip_count = comp.iter().filter(|&&idx| flip[idx]).count();
+        let invert_majority = flip_count * 2 > comp.len();
+        for idx in comp {
+            if flip[idx] ^ invert_majority {
+                faces[idx].swap(1, 2);
+            }
+        }
     }
 }
 
@@ -1706,15 +1807,16 @@ mod tests {
 
     #[test]
     fn boolean_seams_export_with_unique_step_ids() {
-        // Plane-plane seams: a slot cut through a block leaves intersection-curve edges.
         let block = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(6.0, 4.0, 2.0)).unwrap();
         let slot = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 1.0, 4.0)).unwrap();
         let slotted = block.difference(&slot, 0.01).unwrap();
-        let has_seams = slotted
-            .solid()
-            .edge_iter()
-            .any(|e| matches!(e.curve(), Curve::IntersectionCurve(_)));
-        assert!(has_seams, "the boolean should leave intersection curves for this test to mean anything");
+        assert!(
+            slotted
+                .solid()
+                .edge_iter()
+                .all(|e| matches!(e.curve(), Curve::Line(_))),
+            "plane-plane boolean seams should promote cleanly to LINE curves"
+        );
 
         let mut step = Vec::new();
         write_step(&[&slotted], &mut step).unwrap();
@@ -1723,6 +1825,29 @@ mod tests {
         // Every seam of two planes is straight, so it is written as a LINE, not a B-spline.
         assert!(!text.contains("B_SPLINE_CURVE"));
         assert_step_ids_consistent(&text);
+
+        let raw_box = Brep::box_centered(DVec3::ZERO, DVec3::splat(2.0)).unwrap();
+        let ic_solid = raw_box.solid().mapped(
+            |p| *p,
+            |c| match c {
+                Curve::Line(Line(a, b)) => {
+                    let s = Surface::Plane(truck_modeling::Plane::new(*a, *b, Point3::new(a.x, a.y + 1.0, a.z + 1.0)));
+                    Curve::IntersectionCurve(truck_geometry::prelude::IntersectionCurve::new_unchecked(
+                        Box::new(s.clone()),
+                        Box::new(s),
+                        Leader::Polyline(PolylineCurve(vec![*a, *b])),
+                        0.01,
+                    ))
+                }
+                other => other.clone(),
+            },
+            |s| s.clone(),
+        );
+        let mut raw_step = Vec::new();
+        write_step(&[&Brep::from_solid(ic_solid)], &mut raw_step).unwrap();
+        let raw_text = String::from_utf8(raw_step).unwrap();
+        assert!(!raw_text.contains("INTERSECTION_CURVE"));
+        assert_step_ids_consistent(&raw_text);
     }
 
     /// The STEP text without its FILE_NAME line, which carries the export time.
@@ -2110,5 +2235,271 @@ mod tests {
         assert_eq!(big.stats().face_count, 18);
         Brep::box_centered(DVec3::new(-4e7, 3e6, 0.0), DVec3::splat(2e6)).unwrap();
         Brep::box_centered(DVec3::new(9e14, 0.0, 0.0), DVec3::ONE).unwrap();
+    }
+
+    fn assert_valid_brep_result(label: &str, brep: &Brep, min_vol: f64, max_vol: f64) {
+        let stats = brep.stats();
+        assert!(stats.shell_count >= 1, "{label}: expected >= 1 shell, got {:?}", stats);
+        assert!(stats.face_count >= 4, "{label}: too few faces {:?}", stats);
+
+        let mesh = brep.to_mesh(0.05).unwrap();
+        let mstats = mesh.stats();
+        assert!(mstats.is_watertight, "{label}: tessellation (0.05) is not watertight: {mstats:?}");
+        let auto_mesh = brep.to_mesh_auto().unwrap();
+        let astats = auto_mesh.stats();
+        assert!(astats.is_watertight, "{label}: auto tessellation is not watertight: {astats:?}");
+        let vol = signed_volume(&mesh);
+        assert!(
+            vol > min_vol && vol < max_vol,
+            "{label}: unexpected volume {vol} (expected in ({min_vol}, {max_vol}))"
+        );
+
+        let mut step = Vec::new();
+        write_step(&[brep], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        if stats.shell_count == 1 {
+            assert!(text.contains("MANIFOLD_SOLID_BREP"), "{label}: missing MANIFOLD_SOLID_BREP");
+        } else {
+            assert!(
+                text.contains("MANIFOLD_SOLID_BREP") || text.contains("BREP_WITH_VOIDS"),
+                "{label}: missing solid STEP entity"
+            );
+        }
+        assert!(!text.contains("INTERSECTION_CURVE"), "{label}: unpromoted INTERSECTION_CURVE left in STEP");
+        assert_step_ids_consistent(&text);
+    }
+
+    #[test]
+    fn brep_sphere_union_box_produces_watertight_step_solid() {
+        let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let centered_box = Brep::box_centered(DVec3::ZERO, DVec3::new(3.0, 3.0, 3.0)).unwrap();
+        let offset_box = Brep::box_centered(DVec3::new(1.5, 0.5, 0.25), DVec3::new(2.5, 2.5, 2.5)).unwrap();
+
+        let v_sph = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+        let u_centered = sphere.union(&centered_box, 0.01).unwrap();
+        assert_valid_brep_result("sphere U centered_box", &u_centered, v_sph, v_sph + 27.0);
+
+        let u_offset = sphere.union(&offset_box, 0.01).unwrap();
+        assert_valid_brep_result("sphere U offset_box", &u_offset, v_sph, v_sph + 15.625);
+    }
+
+    #[test]
+    fn brep_sphere_union_cylinder_centered_and_offset_both_work() {
+        let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let cyl_centered = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 0.9, 6.0).unwrap();
+        let cyl_offset = Brep::cylinder(DVec3::new(0.8, 0.3, -3.0), 0.7, 6.0).unwrap();
+        let cyl_side = Brep::cylinder(DVec3::ZERO, 0.8, 6.0)
+            .unwrap()
+            .translate(DVec3::new(0.0, 0.0, -3.0))
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Y, 90.0)
+            .unwrap();
+
+        let v_sph = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+
+        let u_cen = sphere.union(&cyl_centered, 0.01).unwrap();
+        let v_cyl_c = std::f64::consts::PI * 0.81 * 6.0;
+        assert_valid_brep_result("sphere U cyl_centered", &u_cen, v_sph, v_sph + v_cyl_c);
+
+        let u_off = sphere.union(&cyl_offset, 0.01).unwrap();
+        let v_cyl_o = std::f64::consts::PI * 0.49 * 6.0;
+        assert_valid_brep_result("sphere U cyl_offset", &u_off, v_sph, v_sph + v_cyl_o);
+
+        let u_side = sphere.union(&cyl_side, 0.01).unwrap();
+        let v_cyl_s = std::f64::consts::PI * 0.64 * 6.0;
+        assert_valid_brep_result("sphere U cyl_side", &u_side, v_sph, v_sph + v_cyl_s);
+    }
+
+    #[test]
+    fn brep_sphere_difference_and_intersection_work() {
+        let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let cyl = Brep::cylinder(DVec3::new(0.25, 0.15, -3.0), 0.75, 6.0).unwrap();
+        let cutter_box = Brep::box_centered(DVec3::new(0.6, 0.0, 0.0), DVec3::new(2.4, 2.4, 2.4)).unwrap();
+
+        let v_sph = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+        let drilled = sphere.difference(&cyl, 0.01).unwrap();
+        assert_valid_brep_result("sphere \\ cyl", &drilled, v_sph * 0.5, v_sph);
+
+        let clipped = sphere.intersection(&cutter_box, 0.01).unwrap();
+        assert_valid_brep_result("sphere ∩ box", &clipped, 1.0, 2.4_f64.powi(3));
+    }
+
+    #[test]
+    fn brep_chained_curved_unions_and_three_strut_joint_succeed() {
+        let c0 = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 1.2, 6.0).unwrap();
+        let c1 = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 1.0, 6.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Y, 90.0)
+            .unwrap()
+            .translate(DVec3::new(0.0, 0.15, 0.3))
+            .unwrap();
+        let c2 = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 0.85, 6.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::X, 90.0)
+            .unwrap()
+            .translate(DVec3::new(0.2, 0.0, -0.4))
+            .unwrap();
+
+        let c01 = c0.union(&c1, 0.01).unwrap();
+        let c012 = c01.union(&c2, 0.01).unwrap();
+        assert_valid_brep_result("((c0 U c1) U c2)", &c012, 20.0, 65.0);
+
+        let strut_x = Brep::cylinder(DVec3::new(0.0, 0.0, 0.0), 1.2, 4.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Y, 90.0)
+            .unwrap();
+        let strut_y = Brep::cylinder(DVec3::new(0.0, 0.0, 0.0), 1.2, 4.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::X, -90.0)
+            .unwrap();
+        let strut_z = Brep::cylinder(DVec3::new(0.0, 0.0, 0.0), 1.2, 4.0).unwrap();
+        let hub = Brep::sphere(DVec3::ZERO, 1.6).unwrap();
+
+        let hub_x = hub.union(&strut_x, 0.01).unwrap();
+        assert_valid_brep_result("hub U strut_x", &hub_x, 15.0, 50.0);
+        let joint = hub_x
+            .union(&strut_y, 0.01)
+            .unwrap()
+            .union(&strut_z, 0.01)
+            .unwrap();
+        assert_valid_brep_result("hub U strut_x U strut_y U strut_z", &joint, 40.0, 90.0);
+
+        let p0 = Polyline::new(vec![DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0)], false).unwrap();
+        let p1 = Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 4.0, 0.0)], false).unwrap();
+        let p2 = Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 0.0, 4.0)], false).unwrap();
+        let net = Brep::pipe_network(&[p0, p1, p2], 1.2, 1.8).unwrap();
+        let refs: Vec<&Brep> = net.iter().collect();
+        let merged = Brep::union_all(&refs, 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_valid_brep_result("pipe_network union_all", &merged[0], 60.0, 130.0);
+
+        let t0 = Brep::cylinder(DVec3::ZERO, 1.2, 4.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Y, 90.0)
+            .unwrap();
+        let t1 = Brep::cylinder(DVec3::ZERO, 1.2, 4.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::X, -65.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Z, 120.0)
+            .unwrap();
+        let t2 = Brep::cylinder(DVec3::ZERO, 1.2, 4.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::X, -65.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Z, 240.0)
+            .unwrap();
+        let tripod = hub
+            .union(&t0, 0.01)
+            .unwrap()
+            .union(&t1, 0.01)
+            .unwrap()
+            .union(&t2, 0.01)
+            .unwrap();
+        assert_valid_brep_result("3-strut tripod (node_r=1.6, strut_r=1.2)", &tripod, 40.0, 90.0);
+    }
+
+    #[test]
+    fn brep_disjoint_booleans_are_panic_free_and_valid() {
+        let s = Brep::sphere(DVec3::ZERO, 1.0).unwrap();
+        let far_box = Brep::box_centered(DVec3::new(5.0, 0.0, 0.0), DVec3::splat(2.0)).unwrap();
+
+        let u = s.union(&far_box, 0.01).unwrap();
+        assert_eq!(u.stats().shell_count, 2);
+        let v_expected = 4.0 / 3.0 * std::f64::consts::PI + 8.0;
+        assert_valid_brep_result("disjoint union", &u, v_expected - 0.5, v_expected + 0.5);
+
+        let d = s.difference(&far_box, 0.01).unwrap();
+        assert_eq!(d.stats(), s.stats());
+
+        let i_err = s.intersection(&far_box, 0.01).unwrap_err().to_string();
+        assert!(i_err.contains("disjoint") || i_err.contains("empty"), "got {i_err}");
+
+        let s2 = Brep::sphere(DVec3::new(1.5, 1.5, 0.0), 1.0).unwrap();
+        let u2 = s.union(&s2, 0.01).unwrap();
+        assert_eq!(u2.stats().shell_count, 2);
+        let d2 = s.difference(&s2, 0.01).unwrap();
+        assert_eq!(d2.stats(), s.stats());
+        assert!(s.intersection(&s2, 0.01).is_err());
+
+        let inner = Brep::box_centered(DVec3::ZERO, DVec3::splat(1.0)).unwrap();
+        let big = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let v_big_05 = signed_volume(&big.to_mesh(0.05).unwrap());
+        let v_big_01 = signed_volume(&big.to_mesh(0.01).unwrap());
+        let hollow = big.difference(&inner, 0.01).unwrap();
+        assert_eq!(hollow.stats().shell_count, 2);
+        assert_valid_brep_result("nested sphere \\ box hollow", &hollow, v_big_05 - 1.05, v_big_05 - 0.95);
+        let v_hollow_01 = signed_volume(&hollow.to_mesh(0.01).unwrap());
+        let v_analytic = 4.0 / 3.0 * std::f64::consts::PI * 8.0 - 1.0;
+        assert!(
+            (v_hollow_01 - (v_big_01 - 1.0)).abs() < 1e-6,
+            "hollow at 0.01 should subtract exact unit cube: hollow={v_hollow_01}, big-1={}",
+            v_big_01 - 1.0
+        );
+        assert!(
+            (v_hollow_01 - v_analytic).abs() < 0.01 * v_analytic,
+            "hollow volume {v_hollow_01} differs too much from analytic {v_analytic}"
+        );
+        let kept_big = big.union(&inner, 0.01).unwrap();
+        assert_eq!(kept_big.stats().shell_count, 1);
+        assert_valid_brep_result("nested sphere U box", &kept_big, v_big_05 - 0.05, v_big_05 + 0.05);
+        let kept_inner = big.intersection(&inner, 0.01).unwrap();
+        assert_valid_brep_result("nested sphere ∩ box", &kept_inner, 0.99, 1.01);
+        assert!(inner.difference(&big, 0.01).is_err());
+    }
+
+    #[test]
+    fn brep_union_all_clusters_disjoint_and_overlapping_deterministically() {
+        assert!(Brep::union_all(&[], 0.01).is_err());
+
+        let b0 = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let b1 = Brep::box_centered(DVec3::new(1.2, 0.1, 1.05), DVec3::new(2.0, 1.6, 1.7)).unwrap();
+        let b2 = Brep::box_centered(DVec3::new(2.4, -0.1, 0.95), DVec3::new(2.0, 1.8, 2.1)).unwrap();
+        let b3 = Brep::box_centered(DVec3::new(3.6, 0.15, 1.02), DVec3::new(2.0, 1.4, 1.6)).unwrap();
+        let d0 = Brep::box_centered(DVec3::new(0.0, 10.0, 1.0), DVec3::splat(2.0)).unwrap();
+        let d1 = Brep::box_centered(DVec3::new(0.0, 20.0, 1.0), DVec3::splat(2.0)).unwrap();
+
+        let mixed = Brep::union_all(&[&b0, &d0, &b1, &b2, &d1, &b3], 0.01).unwrap();
+        assert_eq!(mixed.len(), 3);
+        let v_single = |b: &Brep| signed_volume(&b.to_mesh(0.05).unwrap());
+        let expected_cluster1 = signed_volume(
+            &b0.union(&b1, 0.01)
+                .unwrap()
+                .union(&b2, 0.01)
+                .unwrap()
+                .union(&b3, 0.01)
+                .unwrap()
+                .to_mesh(0.05)
+                .unwrap(),
+        );
+        let total_vol: f64 = mixed.iter().map(v_single).sum();
+        assert!(
+            (total_vol - (expected_cluster1 + 16.0)).abs() < 1e-6,
+            "got {total_vol}, expected {}",
+            expected_cluster1 + 16.0
+        );
+        for (i, b) in mixed.iter().enumerate() {
+            assert!(b.to_mesh(0.05).unwrap().stats().is_watertight, "cluster {i}");
+        }
+
+        let d0b = Brep::box_centered(DVec3::new(1.1, 10.1, 1.05), DVec3::new(2.0, 1.6, 1.7)).unwrap();
+        let expected_cluster2 = signed_volume(&d0.union(&d0b, 0.01).unwrap().to_mesh(0.05).unwrap());
+        let two_clusters = Brep::union_all(&[&b0, &d0, &b1, &d0b, &b2, &b3], 0.01).unwrap();
+        assert_eq!(two_clusters.len(), 2);
+        let two_vol: f64 = two_clusters.iter().map(v_single).sum();
+        assert!(
+            (two_vol - (expected_cluster1 + expected_cluster2)).abs() < 1e-6,
+            "got {two_vol}, expected {}",
+            expected_cluster1 + expected_cluster2
+        );
+
+        let s = Brep::sphere(DVec3::ZERO, 1.8).unwrap();
+        let c = Brep::cylinder(DVec3::new(0.0, 0.0, -2.5), 1.0, 5.0).unwrap();
+        let bx = Brep::box_centered(DVec3::new(0.8, 0.0, 0.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let curved1 = Brep::union_all(&[&s, &c, &bx], 0.01).unwrap();
+        let curved2 = Brep::union_all(&[&s, &c, &bx], 0.01).unwrap();
+        assert_eq!(curved1.len(), 1);
+        assert_valid_brep_result("union_all curved cluster", &curved1[0], 20.0, 60.0);
+        assert_eq!(step_without_timestamp(&curved1[0]), step_without_timestamp(&curved2[0]));
     }
 }
