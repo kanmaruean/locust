@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "attractor_grid",
-  "description": "Classic Grasshopper point-attractor facade: box heights respond inversely to distance from an attractor point.",
+  "description": "Classic point-attractor facade: box heights respond inversely to distance from an attractor point.",
   "nodes": [
     {
       "id": "grid",

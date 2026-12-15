@@ -67,9 +67,9 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
   - `text`: JSON string (e.g. a script's `code`). Only text ports take strings: write numbers without quotes everywhere else.
   - `curve`, `mesh`, `brep`: cannot be written inline; wire from a node.
 
-## 3. DataTrees & List Matching (Grasshopper Semantics)
+## 3. DataTrees & List Matching
 
-Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …) to ordered lists:
+These rules work like Grasshopper's data trees, if you know them. Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …) to ordered lists:
 
 - **Longest-List matching**: Combining a 25-item list with a 1-item scalar automatically repeats the scalar 25 times.
 - **Branch matching**: A single-branch tree `{0}` broadcasts across every branch of a multi-branch tree (e.g. `grid_2d` columns `{0;0}..{0;N}`).
@@ -97,8 +97,8 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 | --- | --- | --- |
 | CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
 | Organic lattices / MultiPipe / Voronoi frames | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
-| Form-finding / funicular shells / cable nets (Kangaroo-style) | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
-| Sunlight, shading and energy studies (Ladybug / Honeybee-style) | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
+| Form-finding / funicular shells / cable nets | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
+| Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 
 **STEP export behavior**:
@@ -131,7 +131,7 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 
 ### Structural Analysis (`truss_analysis`)
 
-`truss_analysis` is a Karamba-style linear-elastic check of a pin-jointed 3D truss (direct stiffness method, pure Rust):
+`truss_analysis` is a linear-elastic check of a pin-jointed 3D truss (direct stiffness method, pure Rust):
 
 - **Inputs**: `elements` (curves, usually from `line`; every segment is a bar), `supports` + `support_fixity` (`[x, y, z]`, 1 = fixed), `load_points` + `loads_kn`, and per-curve sections `area_mm2`, `e_modulus_mpa` (default steel 210000), `yield_mpa` (default 235), `inertia_mm4` (0 skips the Euler buckling check), `density_kg_m3` with `self_weight`.
 - **Units**: geometry stays in model units; set `model_unit_m` (`0.001` for a model drawn in mm). Loads are kN, sections mm, stresses MPa, displacements mm.
@@ -142,7 +142,7 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 
 ### Form-Finding (`form_find`)
 
-`form_find` is a Kangaroo-style particle solver (projection goals with momentum, pure Rust) that relaxes curves and meshes into equilibrium shapes:
+`form_find` is a particle solver (projection goals with momentum, pure Rust) that relaxes curves and meshes into equilibrium shapes:
 
 - **Particles**: curve points and mesh vertices within `tolerance` merge, so curves and meshes that share points act as one network. Two different points of one segment or face must be farther apart than `tolerance` (otherwise it is an error: lower `tolerance`); repeated points in a curve, such as a closing point equal to the first, are simply dropped.
 - **Goals**: every curve segment and mesh edge is a spring toward `rest_length_factor` x its starting length (`strength`, or `mesh_*` for meshes; 0 pulls toward zero length for a minimal net). `tension_only` makes cables that go slack. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, `load_points` + `loads` add point loads. `anchors` + `anchor_fixity` fix particles (e.g. `[0, 0, 1]` to slide on a floor). Springs on the same pair of particles (a curve along a mesh edge, two meshes sharing a seam) merge into one: strengths add, rest lengths average by strength.
@@ -151,7 +151,7 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Outputs**: relaxed `curves` and `meshes` (same order and faces), `edges` (each joined pair of particles once, as a line, ready for `truss_analysis`), `edge_lengths`, `points`, and `converged` / `iterations` / `max_move`. The run stops once no particle has moved more than `converge_tolerance` for 10 iterations in a row. Check `converged`; raise `max_iterations` or lower `momentum` if it is false. All branches of one `form_find` share a work budget of about 500 million iterations x (goals + particles), checked before each branch runs, so very fine meshes need a lower `max_iterations` or a coarser grid.
 - Every connected part of the network must be anchored along each axis its loads act on, or it is an error (the loads would carry that part away); the message names a point of the part. Points that no segment or edge uses take no load. Anchors and load points must sit on a particle.
 
-### Climate & Energy Analysis (Ladybug / Honeybee-style)
+### Climate & Energy Analysis
 
 All pure Rust and deterministic; no EnergyPlus or Radiance is needed.
 
@@ -167,7 +167,7 @@ All pure Rust and deterministic; no EnergyPlus or Radiance is needed.
 
 ### Loops (`loop_start` / `loop_end`)
 
-An Anemone-style loop repeats the nodes between a `loop_start` and its `loop_end` while the graph stays a DAG:
+A loop repeats the nodes between a `loop_start` and its `loop_end` while the graph stays a DAG:
 
 - **Pairing**: wire `loop_start.loop` to `loop_end.loop`. That wire only pairs the two; data goes through the slots.
 - **State slots**: `data_0` … `data_3` (any type, whole trees). `loop_start.data_k` gives the slot's value as a pass begins (the literal or wired value on the first pass); `loop_end.data_k` is its value for the next pass. A `loop_end.data_k` with neither a wire nor a literal keeps the slot unchanged; a literal there sets the slot to that value after every pass. Write a literal point as `[[x,y,z]]`: a bare `[x,y,z]` is a list of three numbers.
@@ -179,7 +179,7 @@ An Anemone-style loop repeats the nodes between a `loop_start` and its `loop_end
 
 ### Scripting (`script`, `script_list`)
 
-When no operator does what you need, write a few lines of [Rhai](https://rhai.rs) (a small Rust-like language) in a `script` node, the way GhPython is used in Grasshopper:
+When no operator does what you need, write a few lines of [Rhai](https://rhai.rs) (a small Rust-like language) in a `script` node:
 
 - **Ports**: `code` (text), data inputs `x`, `y`, `z` (any type, all optional), data outputs `a`, `b`, `c` (any type), and `out` (text) with every line the script printed.
 - **`script`** runs once per matched `(x, y, z)` item (longest-list matching). **`script_list`** runs once per branch with `x`, `y`, `z` as arrays. An unwired input is `()`; an input that is wired (or given a literal) but holds no items makes every output empty without running the script.
@@ -193,9 +193,9 @@ When no operator does what you need, write a few lines of [Rhai](https://rhai.rs
 { "id": "sections", "op": "script_list", "inputs": { "x": [24, 30.0, 18.0], "code": "let curves = []; for r in 0..x[0] { /* ... */ } a = curves;" } }
 ```
 
-### Optimization (`locust optimize`, Galapagos-style)
+### Optimization (`locust optimize`)
 
-`locust optimize` changes numeric literal inputs (*genes*, like Grasshopper number sliders) to minimize or maximize one numeric output (the *objective*) while keeping other outputs within bounds (*constraints*). Put the setup in an `optimize` block of the graph or pass `--spec setup.json`. `eval`, `validate` and `render` do not run the block, but they parse it with the graph, so a malformed block or an unknown key in it (even a note) fails every command:
+`locust optimize` changes numeric literal inputs (*genes*, like number sliders) to minimize or maximize one numeric output (the *objective*) while keeping other outputs within bounds (*constraints*). Put the setup in an `optimize` block of the graph or pass `--spec setup.json`. `eval`, `validate` and `render` do not run the block, but they parse it with the graph, so a malformed block or an unknown key in it (even a note) fails every command:
 
 ```json
 "optimize": {
@@ -220,7 +220,7 @@ When no operator does what you need, write a few lines of [Rhai](https://rhai.rs
 - **Solver**: `evolutionary` (differential evolution, default) or `annealing`. Feasible candidates beat infeasible ones; infeasible ones compare by total constraint excess; a candidate whose evaluation fails (e.g. a mechanism) counts as infeasible. Runs are deterministic per `seed` (threads change speed, not results). The budget is `population × generations` evaluations unless `max_evaluations` is set; `max_stagnant` stops early (0 = never). `population` runs from 4 to 10000, and a run takes at most 10000 genes in total (each item of a `count` gene counts).
 - **Output**: initial vs best objective, genes and constraints, a per-generation `history`, and with `--out best.json` the graph with the best genes written in (keeps the `optimize` block, so a rerun continues from there). `--seed`, `--method`, `--max-evaluations` override the block. The command exits with failure when no candidate meets every constraint.
 
-#### Multi-objective trade-offs (Wallacei/Octopus-style)
+#### Multi-objective trade-offs
 
 Replace `objective` with `objectives`, a list of two to four outputs that pull against each other, and `locust optimize` returns the **Pareto front**: the feasible designs where no other design is better on every objective at once (e.g. no other truss is both lighter and stiffer). Genes and constraints work as above.
 

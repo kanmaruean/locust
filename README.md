@@ -7,8 +7,8 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 ## Highlights
 
 - **Bug resistance by construction**: Double-precision (`f64`) geometry, validated mesh indices, finite-coordinate checks, outward-normal verification, deterministic evaluation, and static type/port/cycle validation before evaluation.
-- **Grasshopper-style DataTrees**: Every wire carries a deterministic `DataTree<Value>` (`{0}`, `{0;1}`, …) with longest-list matching, `flatten`, `graft`, and `Item` / `List` / `Tree` port access modes.
-- **Grasshopper-style basics**: arithmetic (`math_sub`, `math_div`, `math_mod`, `math_pow`, …), comparisons and true/false logic (`greater_than`, `equals`, `logic_and`, `if_else`, `dispatch`), and curve queries (`divide_curve`, `point_on_curve`, `curve_closest_point`, `curve_length`).
+- **DataTrees**: Every wire carries a deterministic `DataTree<Value>` (`{0}`, `{0;1}`, …) with longest-list matching, `flatten`, `graft`, and `Item` / `List` / `Tree` port access modes.
+- **Math, logic and curve basics**: arithmetic (`math_sub`, `math_div`, `math_mod`, `math_pow`, …), comparisons and true/false logic (`greater_than`, `equals`, `logic_and`, `if_else`, `dispatch`), and curve queries (`divide_curve`, `point_on_curve`, `curve_closest_point`, `curve_length`).
 - **Pure-Rust Geometry & CAD (Zero C++ FFI)**:
   - Primitives, lofting, extrusions, transforms
   - Bezier (`bezier_curve`) and clamped/periodic B-Spline (`bspline_curve`) curves
@@ -17,16 +17,34 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Double-precision BSP-tree mesh CSG booleans (`csg_union`, `csg_difference`, `csg_intersection`)
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes; the same graph writes the same file every time, apart from the `FILE_NAME` timestamp, so STEP files diff cleanly in git), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
-- **Loops (Anemone-style)**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
-- **Structural Analysis (Karamba-style)**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
-- **Form-Finding (Kangaroo-style)**: `form_find` relaxes curves and meshes with springs, cables, bending, anchors and loads into funicular shells, hanging nets and bending-active forms; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
-- **Climate & Energy Analysis (Ladybug / Honeybee-style)**: read EPW weather files (`weather_data`) or make a clear-sky weather year for any site (`weather_clear_sky`); `sun_position` and `sun_path` diagrams; `solar_radiation` (yearly or seasonal kWh/m² on every face from a cumulative sky, with shadows from context) and `sun_hours` (direct sun hours per face) with legend-coloured meshes; and `energy_balance`, a quick hourly heating and cooling model of a zone (ISO 13790 5R1C) with window solar gains shaded by context. All pure Rust, no EnergyPlus needed; pass a weather file in with `--text NODE.PORT=site.epw`.
-- **Scripting (GhPython-style)**: `script` and `script_list` run a sandboxed [Rhai](https://rhai.rs) script (pure Rust) with inputs `x`, `y`, `z` and outputs `a`, `b`, `c`, for logic no built-in operator covers: custom formulas, filters and generated points, curves and vectors. Printed lines come back on `out`; an operation budget stops runaway loops.
-- **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
-- **Multi-objective Optimization (Wallacei/Octopus-style)**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
+- **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
+- **Structural Analysis**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
+- **Form-Finding**: `form_find` relaxes curves and meshes with springs, cables, bending, anchors and loads into funicular shells, hanging nets and bending-active forms; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
+- **Climate & Energy Analysis**: read EPW weather files (`weather_data`) or make a clear-sky weather year for any site (`weather_clear_sky`); `sun_position` and `sun_path` diagrams; `solar_radiation` (yearly or seasonal kWh/m² on every face from a cumulative sky, with shadows from context) and `sun_hours` (direct sun hours per face) with legend-coloured meshes; and `energy_balance`, a quick hourly heating and cooling model of a zone (ISO 13790 5R1C) with window solar gains shaded by context. All pure Rust, no EnergyPlus needed; pass a weather file in with `--text NODE.PORT=site.epw`.
+- **Scripting**: `script` and `script_list` run a sandboxed [Rhai](https://rhai.rs) script (pure Rust) with inputs `x`, `y`, `z` and outputs `a`, `b`, `c`, for logic no built-in operator covers: custom formulas, filters and generated points, curves and vectors. Printed lines come back on `out`; an operation budget stops runaway loops.
+- **Optimization**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
+- **Multi-objective Optimization**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
 - **Interactive Preview & Editing (`locust preview`)**: opens the graph in your browser on a local-only page: an orbit/pan/zoom 3D view of the outputs, a node graph editor to add, move, wire, rename, duplicate and delete nodes (with an add-node search, and node positions saved in the graph as `pos`), a node panel with sliders (optimizer gene ranges included), checkboxes, point and list editors and a JSON editor for every input, live re-evaluation as you edit, any node's geometry shown on demand, undo and redo, export to GLB/STEP/STL/OBJ, and Save to write the reviewed design back to the graph file. Nothing is written until you press Save. The page also has terminals (Ctrl+`) for AI command-line tools such as Claude Code or Codex CLI, and graphs an AI sends through `locust mcp` show up in the window as they arrive, as an unsaved edit you can undo. The page is served on 127.0.0.1 only and needs the access token in the printed address; `--no-terminal` leaves the terminals out.
 - **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), `optimize_graph`, and `preview_get_graph` / `preview_show_graph` for working live in an open `locust preview` window.
+
+## Coming from Grasshopper
+
+If you know Grasshopper and its plugins, this table shows which Locust features do similar jobs. Locust is its own engine with its own JSON graph format, so it doesn't open Grasshopper files, and each feature covers the scope described under Highlights.
+
+| Locust | Similar to |
+| --- | --- |
+| `DataTree` wires with `Item` / `List` / `Tree` access | Grasshopper data trees and access modes |
+| Math, logic and curve basics | Grasshopper's built-in math, logic and curve components |
+| `loop_start` / `loop_end` | Anemone loops |
+| `truss_analysis` (pin-jointed trusses) | Karamba3D |
+| `form_find` | Kangaroo |
+| `weather_data`, `sun_path`, `solar_radiation`, `sun_hours`, `energy_balance` | Ladybug and Honeybee |
+| `script`, `script_list` (Rhai) | GhPython and other script components |
+| `locust optimize` (one objective) | Galapagos |
+| `locust optimize` with `objectives` (Pareto front) | Wallacei, Octopus |
+
+Grasshopper and Rhino are trademarks of Robert McNeel & Associates. The other product names above belong to their respective owners. Locust is an independent project and is not affiliated with, endorsed by or sponsored by McNeel or any of those owners; the names are used only to describe comparable features.
 
 ## Installation
 
@@ -111,7 +129,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 90 built-in operators, deterministic topological evaluator with Anemone-style loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 90 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -135,7 +153,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 
 ## Contributing
 
-Contributions and new Grasshopper-inspired operators are welcome! See [AGENTS.md](AGENTS.md) for architecture notes and verification commands:
+Contributions and new operators are welcome! See [AGENTS.md](AGENTS.md) for architecture notes and verification commands:
 
 ```bash
 cargo clippy --all-targets -- -D warnings

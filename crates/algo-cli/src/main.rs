@@ -94,11 +94,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Optimize a graph's numeric inputs (Galapagos-style) for an objective under constraints.
+    /// Optimize a graph's numeric inputs for an objective under constraints.
     ///
     /// The setup (genes, objective, constraints, solver) comes from the graph's `optimize`
     /// block or from --spec. With two or more `objectives` it finds the Pareto front (the
-    /// trade-off, Wallacei/Octopus-style) instead of one best design. Exits with failure when
+    /// trade-off) instead of one best design. Exits with failure when
     /// no candidate meets every constraint.
     Optimize {
         /// Path to graph JSON file, or '-' to read from stdin.
