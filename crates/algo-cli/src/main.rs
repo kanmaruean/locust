@@ -16,7 +16,7 @@ use algo_graph::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::export_io::{ExportKind, export_eval_output};
+use crate::export_io::{ExportKind, StepRequirement, StepWritten, export_eval_output};
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +63,10 @@ enum Commands {
         /// Explicit export format (defaults to inferring from --out extension).
         #[arg(long, value_enum)]
         format: Option<ExportFormat>,
+        /// STEP files allowed: `auto` writes exact NURBS for B-Rep solids and faceted triangles
+        /// for meshes; `exact` fails instead of writing a faceted file.
+        #[arg(long, value_enum, default_value_t = CliStep::Auto)]
+        step: CliStep,
         /// Output structured JSON inspection report.
         #[arg(long)]
         json: bool,
@@ -193,6 +197,21 @@ impl ExportFormat {
             ExportFormat::Stl => "stl",
             ExportFormat::Glb => "glb",
             ExportFormat::Step => "step",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliStep {
+    Auto,
+    Exact,
+}
+
+impl From<CliStep> for StepRequirement {
+    fn from(s: CliStep) -> Self {
+        match s {
+            CliStep::Auto => StepRequirement::Auto,
+            CliStep::Exact => StepRequirement::Exact,
         }
     }
 }
@@ -383,6 +402,7 @@ fn main() -> ExitCode {
             text,
             out,
             format,
+            step,
             json,
         } => {
             let (doc, _injected) = match load_graph(&graph, &text) {
@@ -402,7 +422,7 @@ fn main() -> ExitCode {
             };
 
             let mut exported_path: Option<String> = None;
-            let mut step_mode: Option<&'static str> = None;
+            let mut step_written: Option<StepWritten> = None;
             if let Some(out_path) = out {
                 let kind = match ExportKind::from_str_or_ext(&out_path, format.map(ExportFormat::as_str)) {
                     Ok(k) => k,
@@ -411,9 +431,9 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                match export_eval_output(&eval_output, &out_path, kind) {
-                    Ok(mode) => {
-                        step_mode = mode;
+                match export_eval_output(&eval_output, &out_path, kind, step.into()) {
+                    Ok(written) => {
+                        step_written = written;
                         exported_path = Some(out_path.display().to_string());
                     }
                     Err(e) => {
@@ -428,7 +448,8 @@ fn main() -> ExitCode {
                 let payload = serde_json::json!({
                     "ok": true,
                     "exported_to": exported_path,
-                    "step_mode": step_mode,
+                    "step_mode": step_written.map(|s| s.mode),
+                    "step_faces": step_written.map(|s| s.faces),
                     "report": report,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
@@ -482,8 +503,15 @@ fn main() -> ExitCode {
                     }
                 }
                 if let Some(path) = exported_path {
-                    if let Some(mode) = step_mode {
-                        println!("Exported STEP ({mode}) to {path}");
+                    if let Some(s) = step_written {
+                        println!("Exported STEP ({}, {} faces) to {path}", s.mode, s.faces);
+                        if s.is_faceted() {
+                            eprintln!(
+                                "note: faceted STEP: each triangle is a flat face, so CAD tools cannot edit it \
+                                 and may refuse large files. End the graph in B-Rep nodes (e.g. brep_pipe) for \
+                                 exact NURBS, or pass --step exact to refuse faceted files."
+                            );
+                        }
                     } else {
                         println!("Exported mesh to {path}");
                     }

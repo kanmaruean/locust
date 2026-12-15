@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::export_io::{ExportKind, export_eval_output};
+use crate::export_io::{ExportKind, StepRequirement, StepWritten, export_eval_output};
 use crate::preview::link::PreviewLink;
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -202,6 +202,12 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["obj", "stl", "glb", "step"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
+                    },
+                    "step": {
+                        "type": "string",
+                        "enum": ["auto", "exact"],
+                        "default": "auto",
+                        "description": "STEP files allowed: `auto` writes exact NURBS for B-Rep solids and faceted triangles (one flat face each, not editable in CAD) for meshes; `exact` fails instead of writing a faceted file. Use `exact` when the user needs an editable CAD part."
                     }
                 },
                 "required": ["graph"]
@@ -432,7 +438,7 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
     };
 
     let mut exported_to: Option<String> = None;
-    let mut step_mode: Option<&'static str> = None;
+    let mut step_written: Option<StepWritten> = None;
     if let Some(out_str) = args.get("out_path").and_then(Value::as_str) {
         let out_path = Path::new(out_str);
         let explicit_fmt = args.get("format").and_then(Value::as_str);
@@ -440,9 +446,13 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
             Ok(k) => k,
             Err(e) => return tool_error(json!({ "error": e })),
         };
-        match export_eval_output(&eval_output, out_path, kind) {
-            Ok(mode) => {
-                step_mode = mode;
+        let step = match StepRequirement::parse(args.get("step").and_then(Value::as_str)) {
+            Ok(s) => s,
+            Err(e) => return tool_error(json!({ "error": e })),
+        };
+        match export_eval_output(&eval_output, out_path, kind, step) {
+            Ok(written) => {
+                step_written = written;
                 exported_to = Some(out_str.to_string());
             }
             Err(e) => return tool_error(json!({ "error": e })),
@@ -451,7 +461,8 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
 
     let mut payload = json!({
         "exported_to": exported_to,
-        "step_mode": step_mode,
+        "step_mode": step_written.map(|s| s.mode),
+        "step_faces": step_written.map(|s| s.faces),
         "report": eval_output.inspection_report(&doc)
     });
     if let Some(shown) = show_in_preview(args, preview) {

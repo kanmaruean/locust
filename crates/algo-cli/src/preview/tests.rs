@@ -323,6 +323,8 @@ fn exports_geometry() {
     assert_eq!(r.status, 200);
     assert!(String::from_utf8_lossy(&r.body).starts_with("ISO-10303-21"));
     assert!(r.extra_headers.iter().any(|(k, v)| k == "X-Locust-Step-Mode" && v == "faceted_brep"));
+    let faces = r.extra_headers.iter().find(|(k, _)| k == "X-Locust-Step-Faces").map(|(_, v)| v.parse::<usize>().unwrap());
+    assert!(faces.is_some_and(|n| n > 0), "{faces:?}");
     assert_eq!(handle(&state, post("/api/export?format=dwg", json!({ "graph": graph_json() }))).status, 400);
     let mut g = graph_json();
     g["outputs"] = json!(["size.result"]);
