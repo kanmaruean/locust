@@ -42,11 +42,15 @@ const GRAPH: &str = r#"{
 }
 "#;
 
+const TEST_TOKEN: &str = "test-token-0123456789";
+
 fn state_with(text: &str, tag: &str) -> (TempDir, PreviewState) {
     let dir = TempDir::new(tag);
     let path = dir.0.join("graph.json");
     fs::write(&path, text).unwrap();
-    let state = PreviewState::new(path, Vec::new(), algo_graph::default_registry(), 7878);
+    let mut state = PreviewState::new(path, Vec::new(), algo_graph::default_registry(), 7878);
+    assert_eq!(state.token.len(), 64, "32 random bytes as hex");
+    state.token = TEST_TOKEN.into();
     (dir, state)
 }
 
@@ -54,6 +58,7 @@ fn post(path: &str, body: JsonValue) -> Request {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_string(), "application/json".to_string());
     headers.insert("host".to_string(), "127.0.0.1:7878".to_string());
+    headers.insert(TOKEN_HEADER.to_string(), TEST_TOKEN.to_string());
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     Request {
         method: "POST".into(),
@@ -72,11 +77,19 @@ fn post(path: &str, body: JsonValue) -> Request {
 }
 
 fn get(path: &str) -> Request {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     Request {
         method: "GET".into(),
         path: path.into(),
-        query: BTreeMap::new(),
-        headers: BTreeMap::new(),
+        query: query
+            .split('&')
+            .filter(|s| !s.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                (k.to_string(), v.to_string())
+            })
+            .collect(),
+        headers: [(TOKEN_HEADER.to_string(), TEST_TOKEN.to_string())].into_iter().collect(),
         body: Vec::new(),
     }
 }
@@ -355,12 +368,12 @@ fn serves_over_tcp_and_refuses_foreign_hosts() {
         s.read_to_string(&mut out).unwrap();
         out
     };
-    let ok = exchange(format!("GET /api/stamp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+    let ok = exchange(format!("GET /api/stamp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Locust-Token: {TEST_TOKEN}\r\n\r\n"));
     assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
     assert!(ok.contains("\"stamp\""));
     let body = serde_json::to_string(&json!({ "graph": graph_json() })).unwrap();
     let ok = exchange(format!(
-        "POST /api/eval HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /api/eval HTTP/1.1\r\nHost: localhost:{port}\r\nX-Locust-Token: {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     ));
     assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
@@ -372,7 +385,7 @@ fn serves_over_tcp_and_refuses_foreign_hosts() {
     // waited for (the exchange would hang for the read timeout otherwise).
     let started = std::time::Instant::now();
     let refused = exchange(format!(
-        "POST /api/save HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://attacker.example\r\nContent-Type: application/json\r\nContent-Length: 60000000\r\n\r\n{{"
+        "POST /api/save HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Locust-Token: {TEST_TOKEN}\r\nOrigin: http://attacker.example\r\nContent-Type: application/json\r\nContent-Length: 60000000\r\n\r\n{{"
     ));
     assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -380,7 +393,7 @@ fn serves_over_tcp_and_refuses_foreign_hosts() {
     // A body over the limit gets its 413, though the client is still sending.
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     s.write_all(
-        format!("POST /api/eval HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 70000000\r\n\r\n").as_bytes(),
+        format!("POST /api/eval HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Locust-Token: {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 70000000\r\n\r\n").as_bytes(),
     )
     .unwrap();
     let _ = s.write_all(&vec![b' '; 256 * 1024]);
@@ -439,4 +452,151 @@ fn an_operation_that_panics_is_an_error_in_the_page_and_frees_its_connection_slo
     .join();
     assert!(joined.is_err());
     assert_eq!(open.load(Ordering::SeqCst), 0);
+}
+
+fn without_token(mut req: Request) -> Request {
+    req.headers.remove(TOKEN_HEADER);
+    req
+}
+
+fn csp(resp: &Response) -> String {
+    resp.extra_headers
+        .iter()
+        .find(|(k, _)| k == "Content-Security-Policy")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_api_needs_the_token_and_the_pages_do_not() {
+    let (_dir, state) = state_with(GRAPH, "token");
+    for path in ["/api/state", "/api/stamp", "/api/ping", "/api/working", "/api/term/list", "/api/updates"] {
+        assert_eq!(handle(&state, without_token(get(path))).status, 401, "{path}");
+        let mut wrong = get(path);
+        wrong.headers.insert(TOKEN_HEADER.into(), "test-token-0123456780".into());
+        assert_eq!(handle(&state, wrong).status, 401, "{path}");
+    }
+    let r = handle(&state, without_token(post("/api/term/new", json!({}))));
+    assert_eq!(r.status, 401);
+    // The guard refuses before a body is read.
+    assert!(guard(&state, &without_token(post("/api/push", json!({})))).is_err());
+    assert!(guard(&state, &post("/api/push", json!({}))).is_ok());
+
+    for path in [
+        "/",
+        "/app.js",
+        "/style.css",
+        "/terminal.html",
+        "/terminal.js",
+        "/vendor/xterm.js",
+        "/vendor/xterm.css",
+        "/vendor/addon-fit.js",
+    ] {
+        assert_eq!(handle(&state, without_token(get(path))).status, 200, "{path}");
+    }
+    let main = csp(&handle(&state, get("/")));
+    assert!(main.contains("frame-src 'self'") && main.contains("style-src 'self';"), "{main}");
+    let term = csp(&handle(&state, get("/terminal.html")));
+    assert!(term.contains("frame-ancestors 'self'") && term.contains("script-src 'self';"), "{term}");
+    assert!(handle(&state, get("/vendor/xterm.js")).body.len() > 100_000);
+    let st = body_json(&handle(&state, get("/api/state")));
+    assert_eq!(st["terminal"], true);
+    let ping = body_json(&handle(&state, get("/api/ping")));
+    assert_eq!(ping["app"], "locust-preview");
+}
+
+#[test]
+fn pushed_graphs_reach_a_waiting_page_and_the_page_reports_its_graph() {
+    let (_dir, state) = state_with(GRAPH, "push");
+    let state = Arc::new(state);
+    let first = body_json(&handle(&state, get("/api/updates")));
+    assert_eq!((first["seq"].clone(), first["update"].clone()), (json!(0), JsonValue::Null));
+
+    let waiter = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || body_json(&handle(&state, get("/api/updates?since=0"))))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let pushed_text = GRAPH.replace("\"radius\": 3.0", "\"radius\": 5.0");
+    let r = body_json(&handle(
+        &state,
+        post("/api/push", json!({ "graph_text": pushed_text, "note": "bigger ring" })),
+    ));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["page_open"], true);
+    let got = waiter.join().unwrap();
+    assert_eq!(got["seq"], 1);
+    assert_eq!(got["update"]["graph_text"], json!(pushed_text), "sent as written");
+    assert_eq!(got["update"]["source"], "mcp");
+    assert_eq!(got["update"]["note"], "bigger ring");
+
+    // A graph object is accepted too; something that is not a graph is not shown.
+    let r = handle(&state, post("/api/push", json!({ "graph": graph_json() })));
+    assert_eq!(r.status, 200);
+    let r = handle(&state, post("/api/push", json!({ "graph_text": "{\"nodes\": 3}" })));
+    assert_eq!(r.status, 422);
+    assert_eq!(handle(&state, post("/api/push", json!({}))).status, 400);
+    assert_eq!(body_json(&handle(&state, get("/api/updates?since=0")))["seq"], 2);
+    assert_eq!(handle(&state, get("/api/updates?since=x")).status, 400);
+
+    // Before the page reports anything, the file is what it shows.
+    let w = body_json(&handle(&state, get("/api/working")));
+    assert_eq!((w["source"].as_str(), w["text"].as_str()), (Some("file"), Some(GRAPH)));
+    let r = handle(&state, post("/api/working", json!({ "text": pushed_text, "unsaved": true })));
+    assert_eq!(r.status, 200);
+    let w = body_json(&handle(&state, get("/api/working")));
+    assert_eq!(w["source"], "window");
+    assert_eq!(w["unsaved"], true);
+    assert_eq!(w["text"], json!(pushed_text));
+    // Pushing never touches the file.
+    assert_eq!(fs::read_to_string(&state.graph_path).unwrap(), GRAPH);
+}
+
+#[test]
+fn terminals_can_be_turned_off() {
+    let (_dir, state) = state_with(GRAPH, "noterm");
+    let state = state.without_terminals();
+    assert_eq!(body_json(&handle(&state, get("/api/state")))["terminal"], false);
+    assert_eq!(handle(&state, get("/api/term/list")).status, 403);
+    assert_eq!(handle(&state, post("/api/term/new", json!({}))).status, 403);
+    assert_eq!(handle(&state, get("/api/term/read?id=1&since=0")).status, 403);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_runs_the_shell_in_the_graph_folder_with_the_preview_link_set() {
+    let (dir, state) = state_with(GRAPH, "term");
+    let r = body_json(&handle(&state, post("/api/term/new", json!({ "cols": 90, "rows": 20 }))));
+    assert_eq!(r["ok"], true, "{r}");
+    let id = r["id"].as_u64().unwrap();
+    assert_eq!(body_json(&handle(&state, get("/api/term/list")))["terminals"][0]["id"], id);
+
+    let cmd = "printf '<%s|%s|%s>\\n' \"$LOCUST_PREVIEW_TOKEN\" \"$LOCUST_PREVIEW_URL\" \"$(pwd -P)\"; exit 7\r";
+    let r = handle(&state, post("/api/term/input", json!({ "id": id, "data": cmd })));
+    assert_eq!(r.status, 200);
+    assert_eq!(handle(&state, post("/api/term/resize", json!({ "id": id, "cols": 100, "rows": 30 }))).status, 200);
+
+    let mut out = String::new();
+    let mut since = 0u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let exit = loop {
+        let resp = handle(&state, get(&format!("/api/term/read?id={id}&since={since}")));
+        assert_eq!(resp.status, 200);
+        out.push_str(&String::from_utf8_lossy(&resp.body));
+        let header = |name: &str| resp.extra_headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        since = header("X-Locust-Offset").unwrap().parse().unwrap();
+        if let Some(code) = header("X-Locust-Exit") {
+            break code;
+        }
+        assert!(std::time::Instant::now() < deadline, "the shell never ended: {out:?}");
+    };
+    let folder = fs::canonicalize(&dir.0).unwrap();
+    let expected = format!("<{TEST_TOKEN}|http://127.0.0.1:7878/|{}>", folder.display());
+    assert!(out.contains(&expected), "{out:?} lacks {expected:?}");
+    assert_eq!(exit, "7");
+
+    assert_eq!(handle(&state, post("/api/term/close", json!({ "id": id }))).status, 200);
+    assert_eq!(handle(&state, post("/api/term/close", json!({ "id": id }))).status, 404);
+    assert_eq!(handle(&state, post("/api/term/input", json!({ "id": id, "data": "x" }))).status, 404);
+    assert_eq!(handle(&state, get("/api/term/read")).status, 400);
 }

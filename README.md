@@ -25,8 +25,8 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **Optimization (Galapagos-style)**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
 - **Multi-objective Optimization (Wallacei/Octopus-style)**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
-- **Interactive Preview & Editing (`locust preview`)**: opens the graph in your browser on a local-only page: an orbit/pan/zoom 3D view of the outputs, a node panel with sliders (optimizer gene ranges included), checkboxes, point and list editors and a JSON editor for every input, live re-evaluation as you edit, any node's geometry shown on demand, undo and redo, export to GLB/STEP/STL/OBJ, and Save to write the reviewed design back to the graph file. Nothing is written until you press Save.
-- **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), and `optimize_graph`.
+- **Interactive Preview & Editing (`locust preview`)**: opens the graph in your browser on a local-only page: an orbit/pan/zoom 3D view of the outputs, a node panel with sliders (optimizer gene ranges included), checkboxes, point and list editors and a JSON editor for every input, live re-evaluation as you edit, any node's geometry shown on demand, undo and redo, export to GLB/STEP/STL/OBJ, and Save to write the reviewed design back to the graph file. Nothing is written until you press Save. The page also has terminals (Ctrl+`) for AI command-line tools such as Claude Code or Codex CLI, and graphs an AI sends through `locust mcp` show up in the window as they arrive, as an unsaved edit you can undo. The page is served on 127.0.0.1 only and needs the access token in the printed address; `--no-terminal` leaves the terminals out.
+- **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), `optimize_graph`, and `preview_get_graph` / `preview_show_graph` for working live in an open `locust preview` window.
 
 ## Installation
 
@@ -98,6 +98,16 @@ Register `locust` with argument `mcp` in any MCP-compatible client (Claude Deskt
 }
 ```
 
+For Claude Code: `claude mcp add locust -- locust mcp`.
+
+### Live preview while an AI works
+
+Run `locust preview graph.json` and start the AI tool in the window's terminal (or anywhere on the same machine). Its `locust mcp` server finds the open window by itself: every graph it evaluates or renders without error appears in the window as it arrives, and `preview_get_graph` lets it read what you have on screen, unsaved edits included. Nothing reaches the graph file until you press Save.
+
+- Pass `show_in_preview: false` to `eval_graph` / `render_graph` for scratch graphs you don't want shown.
+- `LOCUST_PREVIEW=off` or `locust mcp --no-preview` turns the link off.
+- An open window writes its address and token to `~/.locust/previews/` (readable only by you) and removes it when it closes; terminals in the window also get `LOCUST_PREVIEW_URL` and `LOCUST_PREVIEW_TOKEN`.
+
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
@@ -135,3 +145,5 @@ cargo test
 ## License
 
 [MIT](LICENSE)
+
+The preview's terminal uses [xterm.js](https://github.com/xtermjs/xterm.js) and its fit addon (MIT), vendored in `crates/algo-cli/src/preview/ui/vendor/` with their licenses.

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Locust terminal</title>
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="term-page">
+<div id="term-tabs" class="term-tabs">
+  <button id="term-new" type="button" title="Open another terminal">+ New</button>
+  <span class="spacer"></span>
+  <span id="term-hint" class="term-hint"></span>
+</div>
+<div id="term-panes" class="term-panes"></div>
+<div id="term-msg" class="term-msg" hidden></div>
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<script src="/terminal.js"></script>
+</body>
+</html>

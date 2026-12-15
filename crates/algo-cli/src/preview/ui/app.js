@@ -169,8 +169,22 @@ function niceCeil(v) {
   return 10 * p;
 }
 
+// The access token `locust preview` printed with the address: it arrives once as ?token=..., is
+// kept for this origin (the terminal frame reads it too) and is dropped from the address bar.
+const TOKEN_KEY = 'locust-preview-token';
+(() => {
+  const params = new URLSearchParams(location.search);
+  const token = params.get('token');
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token);
+    params.delete('token');
+    const rest = params.toString();
+    history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
+  }
+})();
+
 async function api(method, path, body) {
-  const init = { method, headers: {} };
+  const init = { method, headers: { 'X-Locust-Token': localStorage.getItem(TOKEN_KEY) || '' } };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -204,6 +218,8 @@ const S = {
   evalInFlight: false,
   evalPending: false,
   evalTimer: 0,
+  workingTimer: 0,
+  toastTimer: 0,
   fittedOnce: false,
   lastResult: null,
 };
@@ -288,6 +304,17 @@ function afterEdit(rerender) {
   updateDirty();
   updateUndoButtons();
   scheduleEval();
+  reportWorking();
+}
+
+// Tell the server which graph this window shows, so an AI can read the user's unsaved edits
+// through MCP (preview_get_graph).
+function reportWorking() {
+  clearTimeout(S.workingTimer);
+  S.workingTimer = setTimeout(() => {
+    if (!S.doc) return;
+    api('POST', '/api/working', { text: graphText(), unsaved: isDirty() }).catch(() => {});
+  }, 300);
 }
 
 function setLiteral(nodeIdx, port, value) {
@@ -1336,6 +1363,7 @@ function loadText(text, stamp) {
   renderNodes();
   updateDirty();
   updateUndoButtons();
+  reportWorking();
   return true;
 }
 
@@ -1343,6 +1371,7 @@ async function loadState() {
   const res = await api('GET', '/api/state');
   const st = await res.json();
   if (!st.ok) throw new Error(st.error);
+  $('term-toggle').hidden = !st.terminal;
   S.path = st.path;
   $('file-name').textContent = st.file_name;
   S.catalog = new Map(st.catalog.map((m) => [m.op, m]));
@@ -1399,6 +1428,7 @@ async function saveNow(force) {
   S.ignoredStamp = null;
   S.savedText = text;
   updateDirty();
+  reportWorking();
   const btn = $('save');
   btn.textContent = 'Saved';
   setTimeout(() => { btn.textContent = 'Save'; }, 1200);
@@ -1451,6 +1481,111 @@ async function watchFile() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Live updates: graphs an AI sends through Locust's MCP server
+// ---------------------------------------------------------------------------------------------
+
+function toast(text) {
+  const t = $('toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(S.toastTimer);
+  S.toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
+}
+
+// Show a graph sent from outside as an edit: it can be undone, and reaches the file only on Save.
+function applyPushed(u) {
+  let parsed;
+  try {
+    parsed = parseJsonTracked(u.graph_text);
+  } catch (e) {
+    toast(`A graph from ${u.source} could not be read: ${e.message}`);
+    return;
+  }
+  const doc = parsed.value;
+  if (!doc || typeof doc !== 'object') return;
+  if (JSON.stringify(doc) === JSON.stringify(S.doc)) return;
+  beginEdit(true);
+  S.doc = doc;
+  if (!Array.isArray(S.doc.nodes)) S.doc.nodes = [];
+  S.floats = parsed.floats;
+  const outputs = new Set(S.doc.nodes.flatMap((n) => geometryOutputs(n)));
+  for (const ep of S.preview) if (!outputs.has(ep)) S.preview.delete(ep);
+  S.ranges = new Map();
+  S.lastEditAt = -Infinity;
+  $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');
+  afterEdit(true);
+  // A change from outside always runs, even with Live update off, so the view shows it.
+  scheduleEval(true);
+  const who = u.source === 'mcp' ? 'the AI (MCP)' : u.source;
+  toast(`Updated by ${who}${u.note ? `: ${u.note}` : ''}. Undo takes it back; Save keeps it.`);
+}
+
+async function watchUpdates() {
+  let since = null;
+  for (;;) {
+    try {
+      const res = await api('GET', since === null ? '/api/updates' : `/api/updates?since=${since}`);
+      if (!res.ok) throw new Error(`status ${res.status}`);
+      const u = await res.json();
+      if (since !== null && u.update && S.doc) applyPushed(u.update);
+      since = u.seq;
+    } catch {
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal dock
+// ---------------------------------------------------------------------------------------------
+
+const DOCK_KEY = 'locust-preview-terminal-height';
+
+function toggleTerminal(show) {
+  const dock = $('term-dock');
+  const frame = $('term-frame');
+  const open = show === undefined ? dock.hidden : show;
+  if (open) {
+    const h = Number(localStorage.getItem(DOCK_KEY)) || Math.round(window.innerHeight * 0.38);
+    dock.style.height = `${Math.max(120, Math.min(h, window.innerHeight - 160))}px`;
+    dock.hidden = false;
+    // The terminal page (and with it the first shell) loads only once the dock is first opened.
+    if (!frame.getAttribute('src')) frame.setAttribute('src', '/terminal.html');
+    frame.focus();
+    if (frame.contentWindow) frame.contentWindow.focus();
+  } else {
+    dock.hidden = true;
+  }
+  $('term-toggle').classList.toggle('on', open);
+  viewer.redraw();
+}
+
+(() => {
+  const handle = $('term-resize');
+  const dock = $('term-dock');
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    dock.classList.add('dragging');
+    const startY = e.clientY;
+    const startH = dock.getBoundingClientRect().height;
+    const move = (ev) => {
+      const h = Math.max(120, Math.min(startH + startY - ev.clientY, window.innerHeight - 160));
+      dock.style.height = `${h}px`;
+    };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      dock.classList.remove('dragging');
+      localStorage.setItem(DOCK_KEY, String(Math.round(dock.getBoundingClientRect().height)));
+      viewer.redraw();
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+})();
+
+// ---------------------------------------------------------------------------------------------
 // Wiring up
 // ---------------------------------------------------------------------------------------------
 
@@ -1462,6 +1597,7 @@ function isTyping(e) {
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(false); return; }
+  if (e.ctrlKey && e.key === '`' && !$('term-toggle').hidden) { e.preventDefault(); toggleTerminal(); return; }
   if (mod && e.key.toLowerCase() === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
   if (mod || e.altKey || isTyping(e)) return;
@@ -1474,6 +1610,7 @@ $('redo').addEventListener('click', redo);
 $('run').addEventListener('click', () => scheduleEval(true));
 $('auto').addEventListener('change', () => { if ($('auto').checked) scheduleEval(true); });
 $('save').addEventListener('click', () => save(false));
+$('term-toggle').addEventListener('click', () => toggleTerminal());
 $('export').addEventListener('change', (e) => {
   const f = e.target.value;
   e.target.value = '';
@@ -1509,4 +1646,5 @@ window.addEventListener('beforeunload', (e) => {
   }
   renderStatus(null);
   setTimeout(watchFile, 1500);
+  watchUpdates();
 })();

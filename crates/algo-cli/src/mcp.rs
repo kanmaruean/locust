@@ -12,11 +12,34 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 use crate::export_io::{ExportKind, export_eval_output};
+use crate::preview::link::PreviewLink;
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Whether tool calls reach an open `locust preview` window.
+#[derive(Debug, Clone)]
+pub enum PreviewMode {
+    Off,
+    /// Look for one on every call (environment, then session files): a preview opened after
+    /// the MCP server started is still found.
+    Discover,
+    /// A given window (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Fixed(PreviewLink),
+}
+
+impl PreviewMode {
+    fn link(&self) -> Option<PreviewLink> {
+        match self {
+            PreviewMode::Off => None,
+            PreviewMode::Discover => PreviewLink::discover(),
+            PreviewMode::Fixed(link) => Some(link.clone()),
+        }
+    }
+}
+
 /// Run the Model Context Protocol (MCP) server over newline-delimited JSON-RPC 2.0 on stdio.
-pub fn run_stdio_server() -> io::Result<()> {
+pub fn run_stdio_server(preview: PreviewMode) -> io::Result<()> {
     let registry = default_registry();
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -29,7 +52,7 @@ pub fn run_stdio_server() -> io::Result<()> {
             continue;
         }
 
-        if let Some(response) = handle_jsonrpc_line(trimmed, &registry) {
+        if let Some(response) = handle_jsonrpc_line_with(trimmed, &registry, &preview) {
             serde_json::to_writer(&mut out, &response)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             out.write_all(b"\n")?;
@@ -40,8 +63,15 @@ pub fn run_stdio_server() -> io::Result<()> {
     Ok(())
 }
 
-/// Process a single JSON-RPC 2.0 line; returns `None` for notifications (no `id`).
+/// Process a single JSON-RPC 2.0 line with no preview window linked; returns `None` for
+/// notifications (no `id`).
+#[cfg(test)]
 pub fn handle_jsonrpc_line(raw: &str, registry: &NodeRegistry) -> Option<Value> {
+    handle_jsonrpc_line_with(raw, registry, &PreviewMode::Off)
+}
+
+/// Process a single JSON-RPC 2.0 line; returns `None` for notifications (no `id`).
+pub fn handle_jsonrpc_line_with(raw: &str, registry: &NodeRegistry, preview: &PreviewMode) -> Option<Value> {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(err) => {
@@ -104,7 +134,7 @@ pub fn handle_jsonrpc_line(raw: &str, registry: &NodeRegistry) -> Option<Value> 
                 "tools": tool_definitions()
             }
         }),
-        "tools/call" => handle_tool_call(req_id, &params, registry),
+        "tools/call" => handle_tool_call(req_id, &params, registry, preview),
         other => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -159,6 +189,15 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional output file path (.obj, .stl, .glb, or .step/.stp)."
                     },
+                    "show_in_preview": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When a `locust preview` window is open, show this graph there after it evaluates (as an unsaved edit the user can undo or save). Set false for scratch graphs."
+                    },
+                    "preview_note": {
+                        "type": "string",
+                        "description": "Optional short note shown with the graph in the preview window, e.g. what changed."
+                    },
                     "format": {
                         "type": "string",
                         "enum": ["obj", "stl", "glb", "step"],
@@ -201,6 +240,41 @@ fn tool_definitions() -> Value {
                     "wireframe": {
                         "type": "boolean",
                         "default": true
+                    },
+                    "show_in_preview": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When a `locust preview` window is open, show this graph there after it evaluates (as an unsaved edit the user can undo or save). Set false for scratch graphs."
+                    },
+                    "preview_note": {
+                        "type": "string",
+                        "description": "Optional short note shown with the graph in the preview window, e.g. what changed."
+                    }
+                },
+                "required": ["graph"]
+            }
+        },
+        {
+            "name": "preview_get_graph",
+            "description": "Read the graph open in the user's `locust preview` window, including edits they made there and have not saved (sliders, values). Start from this when the user asks to change 'the model' or 'what I have open'. Fails when no preview window is open.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "preview_show_graph",
+            "description": "Show a graph in the user's open `locust preview` window right away: the window loads it as an unsaved edit, runs it and redraws the 3D view, so the user watches your changes live. They can undo it, or press Save to write it to their file. eval_graph and render_graph already do this after a successful run unless show_in_preview is false. Fails when no preview window is open.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph": {
+                        "type": ["object", "string"],
+                        "description": "Declarative GraphDoc as a JSON object or JSON string."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Optional short note shown with it, e.g. 'raised the tower to 30 m'."
                     }
                 },
                 "required": ["graph"]
@@ -244,7 +318,7 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn handle_tool_call(req_id: Value, params: &Value, registry: &NodeRegistry) -> Value {
+fn handle_tool_call(req_id: Value, params: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return json!({
             "jsonrpc": "2.0",
@@ -257,9 +331,11 @@ fn handle_tool_call(req_id: Value, params: &Value, registry: &NodeRegistry) -> V
     let result = match name {
         "catalog" => call_catalog(&args, registry),
         "validate_graph" => call_validate(&args, registry),
-        "eval_graph" => call_eval(&args, registry),
-        "render_graph" => call_render(&args, registry),
+        "eval_graph" => call_eval(&args, registry, preview),
+        "render_graph" => call_render(&args, registry, preview),
         "optimize_graph" => call_optimize(&args, registry),
+        "preview_get_graph" => call_preview_get(preview),
+        "preview_show_graph" => call_preview_show(&args, preview),
         other => {
             return json!({
                 "jsonrpc": "2.0",
@@ -339,7 +415,7 @@ fn call_validate(args: &Value, registry: &NodeRegistry) -> Value {
     }
 }
 
-fn call_eval(args: &Value, registry: &NodeRegistry) -> Value {
+fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Value {
     let doc = match parse_graph_arg(args) {
         Ok(d) => d,
         Err(e) => return tool_error(e),
@@ -373,14 +449,18 @@ fn call_eval(args: &Value, registry: &NodeRegistry) -> Value {
         }
     }
 
-    tool_text(json!({
+    let mut payload = json!({
         "exported_to": exported_to,
         "step_mode": step_mode,
         "report": eval_output.inspection_report(&doc)
-    }))
+    });
+    if let Some(shown) = show_in_preview(args, preview) {
+        payload["preview"] = shown;
+    }
+    tool_text(payload)
 }
 
-fn call_render(args: &Value, registry: &NodeRegistry) -> Value {
+fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Value {
     let doc = match parse_graph_arg(args) {
         Ok(d) => d,
         Err(e) => return tool_error(e),
@@ -454,13 +534,16 @@ fn call_render(args: &Value, registry: &NodeRegistry) -> Value {
     }
 
     let b64 = BASE64.encode(&png_bytes);
-    let summary = json!({
+    let mut summary = json!({
         "saved_to": saved_to,
         "width": width,
         "height": height,
         "png_bytes": png_bytes.len(),
         "report": eval_output.inspection_report(&doc)
     });
+    if let Some(shown) = show_in_preview(args, preview) {
+        summary["preview"] = shown;
+    }
 
     json!({
         "isError": false,
@@ -476,6 +559,77 @@ fn call_render(args: &Value, registry: &NodeRegistry) -> Value {
             }
         ]
     })
+}
+
+/// The `graph` argument as JSON text: a string as the AI wrote it, an object pretty-printed.
+fn graph_text_arg(args: &Value) -> Option<String> {
+    match args.get("graph")? {
+        Value::String(s) => Some(s.clone()),
+        other => serde_json::to_string_pretty(other).ok(),
+    }
+}
+
+/// After a graph evaluated, show it in an open preview window (unless `show_in_preview` is
+/// false). `None` when no window is open; a failure to reach one is reported, never fatal.
+fn show_in_preview(args: &Value, preview: &PreviewMode) -> Option<Value> {
+    if args.get("show_in_preview").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let link = preview.link()?;
+    let text = graph_text_arg(args)?;
+    let note = args.get("preview_note").and_then(Value::as_str);
+    Some(match link.show_graph(&text, "mcp", note) {
+        Ok(r) => json!({
+            "shown": true,
+            "url": link.url(),
+            "graph_path": r.get("graph_path"),
+            "window_open": r.get("page_open"),
+            "hint": "Shown in the user's preview window as an unsaved edit; it reaches the file only when they press Save.",
+        }),
+        Err(e) => json!({ "shown": false, "error": e }),
+    })
+}
+
+const NO_PREVIEW: &str = "No `locust preview` window is open (or LOCUST_PREVIEW=off). Ask the user to run `locust preview GRAPH.json`; AI tools started in its terminal find it on their own.";
+
+fn call_preview_get(preview: &PreviewMode) -> Value {
+    let Some(link) = preview.link() else {
+        return tool_error(json!({ "error": NO_PREVIEW }));
+    };
+    let body = match link.working_graph() {
+        Ok(b) => b,
+        Err(e) => return tool_error(json!({ "error": e })),
+    };
+    let text = body.get("text").and_then(Value::as_str).unwrap_or_default();
+    let graph = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_string()));
+    tool_text(json!({
+        "url": link.url(),
+        "graph_path": body.get("graph_path"),
+        "source": body.get("source"),
+        "unsaved_edits": body.get("unsaved"),
+        "graph": graph,
+    }))
+}
+
+fn call_preview_show(args: &Value, preview: &PreviewMode) -> Value {
+    if let Err(e) = parse_graph_arg(args) {
+        return tool_error(e);
+    }
+    let Some(link) = preview.link() else {
+        return tool_error(json!({ "error": NO_PREVIEW }));
+    };
+    let text = graph_text_arg(args).unwrap_or_default();
+    let note = args.get("note").and_then(Value::as_str);
+    match link.show_graph(&text, "mcp", note) {
+        Ok(r) => tool_text(json!({
+            "shown": true,
+            "url": link.url(),
+            "graph_path": r.get("graph_path"),
+            "window_open": r.get("page_open"),
+            "hint": "The window runs the graph and shows it as an unsaved edit; the user can undo it or press Save to write it to the file.",
+        })),
+        Err(e) => tool_error(json!({ "error": e })),
+    }
 }
 
 fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
@@ -655,7 +809,7 @@ mod tests {
 
         let list =
             handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &reg).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
 
         let render_req = json!({
             "jsonrpc": "2.0",
@@ -783,5 +937,133 @@ mod tests {
         assert_eq!(res["result"]["isError"], true);
         let text = res["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("two or more `objectives`"), "{text}");
+    }
+
+    /// A preview server on a free port, like `locust preview` runs it.
+    fn running_preview(tag: &str) -> (std::path::PathBuf, std::sync::Arc<crate::preview::PreviewState>, PreviewLink) {
+        use std::net::{Ipv4Addr, TcpListener};
+        let dir = std::env::temp_dir().join(format!("locust_mcp_preview_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.json");
+        fs::write(&path, r#"{"nodes":[{"id":"b","op":"box","inputs":{"size_x":1.0,"size_y":1.0,"size_z":1.0}}],"wires":[],"outputs":["b.mesh"]}"#).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = std::sync::Arc::new(crate::preview::PreviewState::new(path, Vec::new(), default_registry(), port));
+        let link = PreviewLink { port, token: state.token.clone() };
+        let served = std::sync::Arc::clone(&state);
+        std::thread::spawn(move || crate::preview::serve(listener, served));
+        (dir, state, link)
+    }
+
+    fn call(tool: &str, args: Value, mode: &PreviewMode) -> Value {
+        let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        handle_jsonrpc_line_with(&line.to_string(), &default_registry(), mode).unwrap()["result"].clone()
+    }
+
+    fn payload(result: &Value) -> Value {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    const BOX_GRAPH: &str = r#"{"name":"bigger","nodes":[{"id":"b","op":"box","inputs":{"size_x":3.0,"size_y":1.0,"size_z":1.0}}],"wires":[],"outputs":["b.mesh"]}"#;
+
+    #[test]
+    fn evaluated_graphs_show_live_in_an_open_preview() {
+        let (dir, state, link) = running_preview("live");
+        let mode = PreviewMode::Fixed(link);
+        let (seq, _) = state.live.wait_after(None, std::time::Duration::ZERO);
+
+        let r = call("eval_graph", json!({ "graph": BOX_GRAPH, "preview_note": "wider box" }), &mode);
+        assert_eq!(r["isError"], false, "{r}");
+        let p = payload(&r);
+        assert_eq!(p["preview"]["shown"], true, "{p}");
+        assert_eq!(p["preview"]["window_open"], true);
+        let (_, pushed) = state.live.wait_after(Some(seq), std::time::Duration::from_secs(5));
+        let pushed = pushed.unwrap();
+        assert_eq!(pushed.graph_text, BOX_GRAPH, "a string graph is shown as the AI wrote it");
+        assert_eq!((pushed.source.as_str(), pushed.note.as_deref()), ("mcp", Some("wider box")));
+
+        // render_graph shows it too; show_in_preview false keeps a scratch graph out.
+        let r = call("render_graph", json!({ "graph": serde_json::from_str::<Value>(BOX_GRAPH).unwrap(), "width": 64, "height": 64 }), &mode);
+        assert_eq!(payload(&r)["preview"]["shown"], true);
+        let r = call("eval_graph", json!({ "graph": BOX_GRAPH, "show_in_preview": false }), &mode);
+        assert!(payload(&r).get("preview").is_none());
+        let (seq_now, _) = state.live.wait_after(None, std::time::Duration::ZERO);
+        assert_eq!(seq_now, seq + 2);
+        // A graph that fails is never shown.
+        let r = call("eval_graph", json!({ "graph": { "nodes": [{ "id": "x", "op": "nope" }] } }), &mode);
+        assert_eq!(r["isError"], true);
+        assert_eq!(state.live.wait_after(None, std::time::Duration::ZERO).0, seq + 2);
+
+        // preview_show_graph pushes; preview_get_graph reads what the window reported, or the file.
+        let r = call("preview_show_graph", json!({ "graph": BOX_GRAPH, "note": "n" }), &mode);
+        assert_eq!(r["isError"], false, "{r}");
+        let r = call("preview_show_graph", json!({ "graph": "{\"nodes\": 1}" }), &mode);
+        assert_eq!(r["isError"], true);
+        let got = payload(&call("preview_get_graph", json!({}), &mode));
+        assert_eq!(got["source"], "file");
+        assert_eq!(got["graph"]["outputs"], json!(["b.mesh"]));
+        state.live.set_working(crate::preview::live::Working { text: BOX_GRAPH.into(), unsaved: true });
+        let got = payload(&call("preview_get_graph", json!({}), &mode));
+        assert_eq!((got["source"].as_str(), got["unsaved_edits"].as_bool()), (Some("window"), Some(true)));
+        assert_eq!(got["graph"]["name"], "bigger");
+
+        // The file is never written by any of this.
+        assert!(fs::read_to_string(dir.join("model.json")).unwrap().contains("\"size_x\":1.0"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_a_preview_the_tools_say_so_and_eval_is_unchanged() {
+        let r = call("preview_get_graph", json!({}), &PreviewMode::Off);
+        assert_eq!(r["isError"], true);
+        assert!(r.to_string().contains("locust preview"));
+        let r = call("preview_show_graph", json!({ "graph": BOX_GRAPH }), &PreviewMode::Off);
+        assert_eq!(r["isError"], true);
+        let r = call("eval_graph", json!({ "graph": BOX_GRAPH }), &PreviewMode::Off);
+        assert_eq!(r["isError"], false);
+        assert!(payload(&r).get("preview").is_none());
+
+        // A wrong token is refused by the preview, and eval still succeeds.
+        let (dir, _state, link) = running_preview("badtoken");
+        let mode = PreviewMode::Fixed(PreviewLink { port: link.port, token: "wrong".into() });
+        let r = call("eval_graph", json!({ "graph": BOX_GRAPH }), &mode);
+        assert_eq!(r["isError"], false);
+        let p = payload(&r);
+        assert_eq!(p["preview"]["shown"], false, "{p}");
+        assert!(p["preview"]["error"].as_str().unwrap().contains("token"), "{p}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_files_find_the_newest_live_preview_and_drop_dead_ones() {
+        use crate::preview::link::{SessionFile, SessionInfo};
+        let dir = std::env::temp_dir().join(format!("locust_mcp_sessions_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(PreviewLink::discover_in(&dir).is_none());
+
+        // A preview that stopped without removing its file: nothing listens on its port now.
+        let dead_port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let dead = SessionInfo { url: format!("http://127.0.0.1:{dead_port}/"), token: "t".into(), graph_path: "x".into(), pid: 1 };
+        let dead_file = SessionFile::write(&dir, &dead, dead_port).unwrap();
+        std::mem::forget(dead_file);
+        assert!(PreviewLink::discover_in(&dir).is_none());
+        assert!(!dir.join(format!("preview-{dead_port}.json")).exists(), "the dead preview's file is removed");
+
+        let (graph_dir, _state, link) = running_preview("session");
+        let info = SessionInfo { url: link.url(), token: link.token.clone(), graph_path: "g".into(), pid: std::process::id() };
+        let file = SessionFile::write(&dir, &info, link.port).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(format!("preview-{}.json", link.port))).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only this user can read the token");
+        }
+        let found = PreviewLink::discover_in(&dir).unwrap();
+        assert_eq!((found.port, found.token.as_str()), (link.port, link.token.as_str()));
+        drop(file);
+        assert!(PreviewLink::discover_in(&dir).is_none(), "the file goes when the preview stops");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(graph_dir);
     }
 }

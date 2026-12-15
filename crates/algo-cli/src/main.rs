@@ -138,8 +138,14 @@ enum Commands {
     /// graph's inputs (sliders, toggles, points, text) with live re-evaluation, then save the
     /// graph or export its geometry.
     ///
-    /// The window is served from this machine only (127.0.0.1); nothing is fetched from the
-    /// internet. Edits reach the graph file only when Save is pressed.
+    /// The window is served from this machine only (127.0.0.1) and needs the access token in
+    /// the printed address; nothing is fetched from the internet. Edits reach the graph file only
+    /// when Save is pressed.
+    ///
+    /// The window has a terminal (Ctrl+`) for AI command-line tools such as Claude Code or Codex
+    /// CLI. Graphs an AI sends through `locust mcp` (preview_show_graph, or eval_graph /
+    /// render_graph) appear in the window as they arrive, and the AI can read the window's graph
+    /// with preview_get_graph.
     Preview {
         /// Path to the graph JSON file to look over and edit.
         graph: PathBuf,
@@ -153,9 +159,20 @@ enum Commands {
         /// Print the address without opening a browser.
         #[arg(long)]
         no_open: bool,
+        /// Leave the terminal out of the window.
+        #[arg(long)]
+        no_terminal: bool,
     },
     /// Start an MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
-    Mcp,
+    ///
+    /// When a `locust preview` window is open (found through LOCUST_PREVIEW_URL and
+    /// LOCUST_PREVIEW_TOKEN, set in its terminal, or else the newest one in ~/.locust/previews),
+    /// graphs that evaluate are shown there live, and preview_get_graph reads it.
+    Mcp {
+        /// Never connect to a preview window (also LOCUST_PREVIEW=off).
+        #[arg(long)]
+        no_preview: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -679,12 +696,14 @@ fn main() -> ExitCode {
             text,
             port,
             no_open,
+            no_terminal,
         } => {
             let options = preview::PreviewOptions {
                 graph,
                 text,
                 port,
                 open_browser: !no_open,
+                terminal: !no_terminal,
             };
             if let Err(e) = preview::run(options, registry) {
                 eprintln!("error: {e}");
@@ -693,8 +712,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Commands::Mcp => {
-            if let Err(e) = mcp::run_stdio_server() {
+        Commands::Mcp { no_preview } => {
+            let mode = if no_preview { mcp::PreviewMode::Off } else { mcp::PreviewMode::Discover };
+            if let Err(e) = mcp::run_stdio_server(mode) {
                 eprintln!("mcp server error: {e}");
                 return ExitCode::FAILURE;
             }
