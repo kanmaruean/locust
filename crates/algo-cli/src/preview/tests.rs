@@ -111,6 +111,12 @@ fn serves_page_and_state() {
     assert!(String::from_utf8_lossy(&page.body).contains("/app.js"));
     assert!(page.extra_headers.iter().any(|(k, _)| k == "Content-Security-Policy"));
     assert_eq!(handle(&state, get("/app.js")).status, 200);
+    let page_text = String::from_utf8_lossy(&page.body).into_owned();
+    assert!(page_text.contains("/graph.js") && page_text.contains("id=\"graph\""));
+    let graph_js = handle(&state, get("/graph.js"));
+    assert_eq!(graph_js.status, 200);
+    assert!(String::from_utf8_lossy(&graph_js.body).contains("const graphEditor"));
+    assert_eq!(handle(&state, post("/graph.js", json!({}))).status, 405);
     assert_eq!(handle(&state, get("/style.css")).status, 200);
     assert_eq!(handle(&state, get("/nope")).status, 404);
     assert_eq!(handle(&state, get("/api/eval")).status, 405);
@@ -485,6 +491,7 @@ fn the_api_needs_the_token_and_the_pages_do_not() {
     for path in [
         "/",
         "/app.js",
+        "/graph.js",
         "/style.css",
         "/terminal.html",
         "/terminal.js",
@@ -607,4 +614,23 @@ fn a_terminal_runs_the_shell_in_the_graph_folder_with_the_preview_link_set() {
     for bad in ["/api/term/read", "/api/term/read?terms=", "/api/term/read?terms=1", "/api/term/read?terms=1:x"] {
         assert_eq!(handle(&state, get(bad)).status, 400, "{bad}");
     }
+}
+
+/// The graph editor keeps where nodes sit in the graph file: a graph with `pos` runs, and a save
+/// writes the positions as the page sent them.
+#[test]
+fn node_positions_run_and_save() {
+    let (dir, state) = state_with(GRAPH, "positions");
+    let mut graph = graph_json();
+    graph["nodes"][0]["pos"] = json!([0, 0]);
+    graph["nodes"][2]["pos"] = json!([300, 48]);
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": graph.clone(), "preview": [] }))));
+    assert_eq!(r["ok"], true, "{r}");
+    let st = body_json(&handle(&state, get("/api/state")));
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    let saved = body_json(&handle(&state, post("/api/save", json!({ "text": text, "base_stamp": st["stamp"] }))));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let on_disk: JsonValue = serde_json::from_str(&fs::read_to_string(dir.0.join("graph.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["nodes"][2]["pos"], json!([300, 48]));
+    assert!(on_disk["nodes"][1].get("pos").is_none());
 }

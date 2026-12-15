@@ -138,6 +138,9 @@ enum Commands {
     /// graph's inputs (sliders, toggles, points, text) with live re-evaluation, then save the
     /// graph or export its geometry.
     ///
+    /// Its node graph view adds, wires, renames, duplicates and deletes nodes; where each node
+    /// sits is saved with the graph as its `pos`, which evaluation ignores.
+    ///
     /// The window is served from this machine only (127.0.0.1) and needs the access token in
     /// the printed address; nothing is fetched from the internet. Edits reach the graph file only
     /// when Save is pressed.

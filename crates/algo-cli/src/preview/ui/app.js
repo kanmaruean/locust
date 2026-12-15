@@ -301,6 +301,7 @@ function beginEdit(force) {
 
 function afterEdit(rerender) {
   if (rerender) renderNodes();
+  else renderGraph();
   updateDirty();
   updateUndoButtons();
   scheduleEval();
@@ -402,6 +403,12 @@ function renderNodes() {
   });
   if (!host.children.length) host.append(el('p', { class: 'empty', text: filter ? 'No node matches the filter.' : 'This graph has no nodes.' }));
   $('nodes-panel').scrollTop = scroll;
+  renderGraph();
+}
+
+// The node graph (graph.js) draws on its next frame, and only while it is on screen.
+function renderGraph() {
+  if (typeof graphEditor !== 'undefined') graphEditor.render();
 }
 
 function nodeErrors() {
@@ -790,12 +797,19 @@ async function runEval() {
   showResult(result);
 }
 
+// Fit the model the first time there is one to see and the view is on screen.
+function fitModelOnce() {
+  const r = S.lastResult;
+  if (S.fittedOnce || !r || !r.ok || !r.layers.some((l) => l.bbox)) return;
+  if (viewer.fit()) S.fittedOnce = true;
+}
+
 function showResult(r) {
   const hadErrors = S.lastResult && !S.lastResult.ok;
   S.lastResult = r;
   if (r.ok) {
     viewer.setLayers(r.layers);
-    if (!S.fittedOnce && r.layers.some((l) => l.bbox)) { viewer.fit(); S.fittedOnce = true; }
+    fitModelOnce();
     $('view').classList.remove('stale');
   } else {
     $('view').classList.add('stale');
@@ -994,7 +1008,7 @@ const viewer = (() => {
     const msg = $('view-msg');
     msg.hidden = false;
     msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node panel and outputs still work.';
-    return { setLayers() {}, fit() {}, redraw() {}, setView() {} };
+    return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {} };
   }
 
   function shader(type, src) {
@@ -1265,13 +1279,16 @@ const viewer = (() => {
     if (!frame) frame = requestAnimationFrame(draw);
   }
 
+  // False while the view is hidden (graph only): a 0-pixel canvas has no aspect to fit to.
   function fit() {
-    if (!sceneBox) { cam.target = [0, 0, 0]; cam.dist = 30; redraw(); return; }
+    if (!canvas.clientWidth || !canvas.clientHeight) return false;
+    if (!sceneBox) { cam.target = [0, 0, 0]; cam.dist = 30; redraw(); return true; }
     cam.target = [0, 1, 2].map((k) => (sceneBox[0][k] + sceneBox[1][k]) / 2);
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
     const fov = ((40 * Math.PI) / 180) * Math.min(1, aspect);
     cam.dist = (sceneRadius() / Math.sin(fov / 2)) * 1.05;
     redraw();
+    return true;
   }
 
   function setView(name) {
@@ -1503,6 +1520,12 @@ function applyPushed(u) {
   }
   const doc = parsed.value;
   if (!doc || typeof doc !== 'object') return;
+  // An AI that leaves out the nodes' positions (most do) keeps the layout the user made: a node
+  // with the same id stays where it was.
+  if (Array.isArray(doc.nodes) && S.doc && Array.isArray(S.doc.nodes)) {
+    const old = new Map(S.doc.nodes.filter((n) => Array.isArray(n.pos)).map((n) => [n.id, n.pos]));
+    for (const n of doc.nodes) if (n && typeof n === 'object' && n.pos === undefined && old.has(n.id)) n.pos = [...old.get(n.id)];
+  }
   if (JSON.stringify(doc) === JSON.stringify(S.doc)) return;
   beginEdit(true);
   S.doc = doc;
@@ -1586,6 +1609,53 @@ function toggleTerminal(show) {
 })();
 
 // ---------------------------------------------------------------------------------------------
+// The middle: 3D model, node graph, or both
+// ---------------------------------------------------------------------------------------------
+
+const CENTER_KEY = 'locust-preview-center';
+const SPLIT_KEY = 'locust-preview-split';
+
+function setCenter(mode) {
+  if (!['model', 'graph', 'split'].includes(mode)) mode = 'split';
+  localStorage.setItem(CENTER_KEY, mode);
+  $('view').hidden = mode === 'graph';
+  $('graph').hidden = mode === 'model';
+  $('split-resize').hidden = mode !== 'split';
+  const share = Number(localStorage.getItem(SPLIT_KEY)) || 0.5;
+  $('view').style.flex = mode === 'split' ? `${share} 1 0` : '1 1 0';
+  $('graph').style.flex = mode === 'split' ? `${1 - share} 1 0` : '1 1 0';
+  for (const b of document.querySelectorAll('[data-center]')) b.classList.toggle('on', b.dataset.center === mode);
+  viewer.redraw();
+  fitModelOnce();
+  renderGraph();
+}
+
+(() => {
+  const handle = $('split-resize');
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    const box = $('center').getBoundingClientRect();
+    const move = (ev) => {
+      const share = Math.max(0.15, Math.min(0.85, (ev.clientY - box.top) / box.height));
+      $('view').style.flex = `${share} 1 0`;
+      $('graph').style.flex = `${1 - share} 1 0`;
+      localStorage.setItem(SPLIT_KEY, share.toFixed(3));
+    };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      viewer.redraw();
+      renderGraph();
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+})();
+
+for (const b of document.querySelectorAll('[data-center]')) b.addEventListener('click', () => setCenter(b.dataset.center));
+
+// ---------------------------------------------------------------------------------------------
 // Wiring up
 // ---------------------------------------------------------------------------------------------
 
@@ -1600,6 +1670,7 @@ document.addEventListener('keydown', (e) => {
   if (e.ctrlKey && e.key === '`' && !$('term-toggle').hidden) { e.preventDefault(); toggleTerminal(); return; }
   if (mod && e.key.toLowerCase() === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
+  if (typeof graphEditor !== 'undefined' && graphEditor.onKey(e)) return;
   if (mod || e.altKey || isTyping(e)) return;
   if (e.key === 'f' || e.key === 'F') viewer.fit();
   if (e.key === 'e' || e.key === 'E') { $('edges').checked = !$('edges').checked; viewer.redraw(); }
@@ -1645,6 +1716,7 @@ window.addEventListener('beforeunload', (e) => {
     showBanner(`Could not load the graph: ${e.message}`, [['Retry', () => location.reload(), true]]);
   }
   renderStatus(null);
+  setCenter(localStorage.getItem(CENTER_KEY) || 'split');
   setTimeout(watchFile, 1500);
   watchUpdates();
 })();
