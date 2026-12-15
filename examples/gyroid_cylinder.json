@@ -1,0 +1,46 @@
+{
+  "version": "0.1",
+  "name": "gyroid_cylinder",
+  "description": "A gyroid-filled cylinder (mm), the kind of smooth, self-supporting infill used for printed heat exchangers, filters and light cores: a 25 mm radius, 40 mm tall cylinder is filled with gyroid walls 1.2 mm thick on a 12 mm period and cut at the cylinder's surface. Set `skin` (e.g. 1.5) to close it in a wall, `surface` to schwarz_p, diamond or neovius for other patterns, or `mode` to network for a solid-and-channels fill.",
+  "nodes": [
+    {
+      "id": "shape",
+      "op": "cylinder",
+      "inputs": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "radius": 25,
+        "height": 40,
+        "segments": 64
+      }
+    },
+    {
+      "id": "infill",
+      "op": "tpms_lattice",
+      "inputs": {
+        "surface": "gyroid",
+        "cell_x": 12,
+        "cell_y": 12,
+        "cell_z": 12,
+        "mode": "sheet",
+        "thickness": 1.2,
+        "skin": 0,
+        "blend": 0.6,
+        "voxel_size": 0.5,
+        "smooth_iters": 2
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "shape.mesh",
+      "to": "infill.shape"
+    }
+  ],
+  "outputs": [
+    "infill.mesh"
+  ]
+}

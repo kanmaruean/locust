@@ -1,0 +1,92 @@
+{
+  "version": "0.1",
+  "name": "lattice_column_analysis",
+  "description": "Structural check of a printed lattice column (mm): a 40 x 40 x 100 mm box filled with a 10 mm octet-truss lattice. `script_list` picks the strut ends on the bottom face as pinned supports and those on the top face as load points; each top node carries 0.5 kN down. `truss_analysis` treats the 2 mm diameter aluminium struts (A 3.14 mm², I 0.785 mm⁴) as pin-jointed bars with an Euler buckling check; `mesh` colours them by utilization. Octet cells are stretch-dominated, so they behave well as a pin-jointed truss.",
+  "nodes": [
+    {
+      "id": "shape",
+      "op": "box",
+      "inputs": {
+        "center": [
+          0,
+          0,
+          50
+        ],
+        "size_x": 40,
+        "size_y": 40,
+        "size_z": 100
+      }
+    },
+    {
+      "id": "lattice",
+      "op": "unit_cell_lattice",
+      "inputs": {
+        "cell": "octet",
+        "cell_x": 10,
+        "cell_y": 10,
+        "cell_z": 10,
+        "origin": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "id": "ends",
+      "op": "script_list",
+      "inputs": {
+        "code": "a = x.filter(|p| p.z < 0.001); b = x.filter(|p| p.z > 99.999);"
+      }
+    },
+    {
+      "id": "check",
+      "op": "truss_analysis",
+      "inputs": {
+        "loads_kn": [
+          [
+            0,
+            0,
+            -0.5
+          ]
+        ],
+        "area_mm2": 3.14,
+        "inertia_mm4": 0.785,
+        "e_modulus_mpa": 70000,
+        "yield_mpa": 200,
+        "density_kg_m3": 2700,
+        "model_unit_m": 0.001,
+        "tolerance": 0.01
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "shape.mesh",
+      "to": "lattice.shape"
+    },
+    {
+      "from": "lattice.surface_nodes",
+      "to": "ends.x"
+    },
+    {
+      "from": "lattice.struts",
+      "to": "check.elements"
+    },
+    {
+      "from": "ends.a",
+      "to": "check.supports"
+    },
+    {
+      "from": "ends.b",
+      "to": "check.load_points"
+    }
+  ],
+  "outputs": [
+    "lattice.struts",
+    "check.mesh",
+    "check.max_displacement_mm",
+    "check.utilization",
+    "check.mass_kg"
+  ]
+}

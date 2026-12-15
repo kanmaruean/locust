@@ -1,0 +1,91 @@
+{
+  "version": "0.1",
+  "name": "lattice_bracket",
+  "description": "A light 3D-printable mounting block (mm): a 60 x 30 x 20 B-Rep block with a 12 mm bolt hole is filled with an octet-truss lattice of 10 mm cells, cut exactly at the block's surface and at the hole. `lattice_mesh` thickens the struts to 1 mm radius and adds a closed 1.5 mm skin all round (hole included), with smooth fillets where struts meet the skin. Export `mesh` to STL for printing; change `cell` to bcc, kelvin or diamond, or the cell size, for a lighter or stiffer part.",
+  "nodes": [
+    {
+      "id": "block",
+      "op": "brep_box",
+      "inputs": {
+        "center": [
+          0,
+          0,
+          10
+        ],
+        "size_x": 60,
+        "size_y": 30,
+        "size_z": 20
+      }
+    },
+    {
+      "id": "hole",
+      "op": "brep_cylinder",
+      "inputs": {
+        "base": [
+          15,
+          0,
+          -1
+        ],
+        "radius": 6,
+        "height": 22
+      }
+    },
+    {
+      "id": "part",
+      "op": "brep_difference"
+    },
+    {
+      "id": "lattice",
+      "op": "unit_cell_lattice",
+      "inputs": {
+        "cell": "octet",
+        "cell_x": 10,
+        "cell_y": 10,
+        "cell_z": 10,
+        "origin": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "id": "solid",
+      "op": "lattice_mesh",
+      "inputs": {
+        "radius": 1.0,
+        "skin": 1.5,
+        "blend": 0.8,
+        "voxel_size": 0.5,
+        "smooth_iters": 2
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "block.brep",
+      "to": "part.a"
+    },
+    {
+      "from": "hole.brep",
+      "to": "part.b"
+    },
+    {
+      "from": "part.brep",
+      "to": "lattice.shape"
+    },
+    {
+      "from": "lattice.struts",
+      "to": "solid.curves"
+    },
+    {
+      "from": "part.brep",
+      "to": "solid.shape"
+    }
+  ],
+  "outputs": [
+    "lattice.struts",
+    "lattice.surface_nodes",
+    "solid.mesh"
+  ]
+}

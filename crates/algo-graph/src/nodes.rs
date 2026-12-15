@@ -22,6 +22,7 @@ use crate::climate::{
     WeatherDataNode,
 };
 use crate::script::{ScriptListNode, ScriptNode};
+use crate::lattice::{LatticeMeshNode, PopulateSolidNode, TpmsLatticeNode, UnitCellLatticeNode, VoronoiLatticeNode};
 
 /// Build the default node registry containing all standard Grasshopper-inspired operators.
 pub fn default_registry() -> NodeRegistry {
@@ -141,6 +142,13 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(SolarRadiationNode);
     reg.register(SunHoursNode);
     reg.register(EnergyBalanceNode);
+
+    // Lattices
+    reg.register(UnitCellLatticeNode);
+    reg.register(VoronoiLatticeNode);
+    reg.register(PopulateSolidNode);
+    reg.register(LatticeMeshNode);
+    reg.register(TpmsLatticeNode);
 
     reg
 }

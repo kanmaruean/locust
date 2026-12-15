@@ -6,6 +6,7 @@ pub mod error;
 pub mod export;
 pub mod fea;
 pub mod geometry;
+pub mod lattice;
 pub mod multipipe;
 pub mod physics;
 pub mod render;
@@ -25,6 +26,10 @@ pub use fea::{
     TrussInput, TrussResult, TrussSection, analyze_truss, member_mesh, utilization_color,
 };
 pub use geometry::{BBox, Mesh, MeshStats, Polyline};
+pub use lattice::{
+    CellType, Solid, StrutLattice, TpmsSpec, TpmsType, TrimMode, lattice_mesh, populate_solid, tpms_lattice,
+    unit_cell_lattice, voronoi_lattice,
+};
 pub use multipipe::{
     SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, multipipe_radii,
     space_truss_dish,
