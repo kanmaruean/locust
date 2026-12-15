@@ -1,7 +1,9 @@
 // Terminals of the Locust preview, shown with xterm.js. Each tab is a shell on this machine,
 // started in the graph's folder with LOCUST_PREVIEW_URL and LOCUST_PREVIEW_TOKEN set, so an AI
 // tool started here (Claude Code, Codex CLI, ...) can show its changes in the preview through
-// Locust's MCP server. Keystrokes go to the server as POSTs; output comes back by long polls.
+// Locust's MCP server. Keystrokes go to the server as POSTs; the output of all terminals comes
+// back through one long poll, since a browser opens only six connections to a server and a
+// waiting request per terminal would leave none for keystrokes or the rest of the page.
 'use strict';
 
 const TOKEN_KEY = 'locust-preview-token';
@@ -32,6 +34,8 @@ const THEME = {
 const terms = new Map(); // id -> { id, title, term, fit, pane, tab, since, exited, sending }
 let active = null;
 let counter = 0;
+let polling = null; // AbortController of the read in flight
+let wakeReader = null; // resolves the reader's wait while no terminal runs
 
 function message(text) {
   $('term-msg').textContent = text;
@@ -81,27 +85,52 @@ function attach(view, info) {
     if (!t.exited) post('/api/term/resize', { id: t.id, cols, rows }).catch(() => {});
   });
   terms.set(t.id, t);
-  readLoop(t);
+  restartRead();
   return t;
 }
 
-async function readLoop(t) {
-  while (terms.has(t.id)) {
-    let res;
-    try {
-      res = await fetch(`/api/term/read?id=${t.id}&since=${t.since}`, { headers: headers(false) });
-    } catch {
-      await sleep(1500); // the preview stopped or restarts
+// Ask again with the current set of terminals (one was opened or closed).
+function restartRead() {
+  if (polling) polling.abort();
+  if (wakeReader) { wakeReader(); wakeReader = null; }
+}
+
+function decodeBase64(text) {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+// Output of every running terminal, through one long poll.
+async function readLoop() {
+  for (;;) {
+    const running = [...terms.values()].filter((t) => !t.exited);
+    if (!running.length) {
+      await new Promise((resolve) => { wakeReader = resolve; });
       continue;
     }
-    if (res.status === 404) { ended(t, null); return; }
-    if (!res.ok) { await sleep(1500); continue; }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    if (res.headers.get('X-Locust-Dropped')) t.term.write('\x1b[2m[older output was dropped]\x1b[0m\r\n');
-    t.since = Number(res.headers.get('X-Locust-Offset') || t.since);
-    if (bytes.length) t.term.write(bytes);
-    const exit = res.headers.get('X-Locust-Exit');
-    if (exit !== null) { ended(t, exit); return; }
+    const ask = running.map((t) => `${t.id}:${t.since}`).join(',');
+    const ctl = new AbortController();
+    polling = ctl;
+    let data;
+    try {
+      const res = await fetch(`/api/term/read?terms=${ask}`, { headers: headers(false), signal: ctl.signal });
+      if (!res.ok) throw new Error(`the server answered ${res.status}`);
+      data = await res.json();
+    } catch {
+      if (!ctl.signal.aborted) await sleep(1500); // the preview stopped or restarts
+      continue;
+    }
+    for (const news of data.terminals) {
+      const t = terms.get(news.id);
+      if (!t || t.exited) continue;
+      if (news.gone) { ended(t, null); continue; }
+      if (news.dropped) t.term.write('\x1b[2m[older output was dropped]\x1b[0m\r\n');
+      t.since = news.next;
+      if (news.data) t.term.write(decodeBase64(news.data));
+      if (news.exit_code !== null && news.exit_code !== undefined) ended(t, news.exit_code);
+    }
   }
 }
 
@@ -144,6 +173,7 @@ async function newTerm() {
 
 async function closeTerm(t) {
   terms.delete(t.id);
+  restartRead();
   if (!t.exited) await post('/api/term/close', { id: t.id }).catch(() => {});
   t.term.dispose();
   t.pane.remove();
@@ -158,6 +188,7 @@ async function closeTerm(t) {
 
 $('term-new').addEventListener('click', newTerm);
 window.addEventListener('resize', fitActive);
+readLoop();
 new ResizeObserver(fitActive).observe($('term-panes'));
 window.addEventListener('focus', () => { if (active) active.term.focus(); });
 
