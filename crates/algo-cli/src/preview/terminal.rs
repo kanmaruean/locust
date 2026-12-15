@@ -2,10 +2,12 @@
 //! Windows) that the page shows with xterm.js, so AI command-line tools such as Claude Code or
 //! Codex can run beside the model.
 //!
-//! The page talks to a terminal with plain requests: it sends keystrokes and size changes as
-//! POSTs and reads output with a long poll (a GET that waits until there is something new). Each
-//! terminal keeps its recent output, so a reloaded page picks up where it was and a program
-//! keeps running while the page is closed.
+//! The page talks to its terminals with plain requests: it sends keystrokes and size changes as
+//! POSTs and reads the output of all of them with one long poll (a GET that waits until any has
+//! something new). A browser opens only six connections to a server, so a waiting request per
+//! terminal would leave none for keystrokes or the rest of the page. Each terminal keeps its
+//! recent output, so a reloaded page picks up where it was and a program keeps running while
+//! the page is closed.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -20,7 +22,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 pub const MAX_TERMINALS: usize = 8;
 /// Output kept per terminal for a page that (re)attaches, in bytes.
 const KEEP_BYTES: usize = 2 * 1024 * 1024;
-/// Most output bytes sent in one read.
+/// Most output bytes sent in one read, shared evenly among the terminals it asks for.
 const MAX_READ_BYTES: usize = 1024 * 1024;
 /// Largest size accepted, in rows or columns.
 const MAX_DIMENSION: u16 = 1000;
@@ -60,11 +62,45 @@ impl Output {
         self.exit_code.is_some()
             && (self.reader_done || self.exited_at.is_some_and(|t| t.elapsed() >= EXIT_GRACE))
     }
+
+    /// The output from offset `since`, at most `max` bytes of it.
+    fn chunk(&self, since: u64, max: usize) -> Chunk {
+        let dropped = since < self.start;
+        let from = since.clamp(self.start, self.end());
+        let skip = (from - self.start) as usize;
+        let take = (self.end() - from).min(max as u64) as usize;
+        let next = from + take as u64;
+        Chunk {
+            bytes: self.bytes.range(skip..skip + take).copied().collect(),
+            next,
+            dropped,
+            exit_code: if next == self.end() && self.finished() {
+                self.exit_code
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Counts changes in any terminal (output, an exit, a close), so that one read can wait on
+/// all the terminals it asks for.
+#[derive(Default)]
+struct Activity {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Activity {
+    fn bump(&self) {
+        *lock(&self.count) += 1;
+        self.changed.notify_all();
+    }
 }
 
 struct Shared {
     output: Mutex<Output>,
-    changed: Condvar,
+    activity: Arc<Activity>,
 }
 
 struct Terminal {
@@ -100,6 +136,7 @@ pub struct Listed {
 pub struct Terminals {
     next_id: AtomicU64,
     open: Mutex<BTreeMap<u64, Arc<Terminal>>>,
+    activity: Arc<Activity>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -167,7 +204,7 @@ impl Terminals {
                 exited_at: None,
                 reader_done: false,
             }),
-            changed: Condvar::new(),
+            activity: Arc::clone(&self.activity),
         });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let terminal = Arc::new(Terminal {
@@ -190,7 +227,7 @@ impl Terminals {
             out.exit_code = Some(code);
             out.exited_at = Some(Instant::now());
             drop(out);
-            for_waiter.changed.notify_all();
+            for_waiter.activity.bump();
         });
 
         lock(&self.open).insert(id, terminal);
@@ -234,49 +271,50 @@ impl Terminals {
             .map_err(|e| format!("could not resize the terminal: {e}"))
     }
 
-    /// Output from offset `since`, waiting up to `wait` for some when there is none yet.
-    pub fn read(&self, id: u64, since: u64, wait: Duration) -> Result<Chunk, String> {
-        let terminal = self.get(id)?;
-        let shared = &terminal.shared;
+    /// What is new in the terminals asked for, each given as `(id, offset to read from)`, waiting
+    /// up to `wait` while nothing is. Only terminals with news come back: output, an exit with
+    /// all output read, or `None` for one that is gone. Empty when the wait ran out.
+    pub fn read(&self, wants: &[(u64, u64)], wait: Duration) -> Vec<(u64, Option<Chunk>)> {
+        let wants: BTreeMap<u64, u64> = wants.iter().copied().collect();
+        let max_bytes = MAX_READ_BYTES / wants.len().clamp(1, MAX_TERMINALS);
         let deadline = Instant::now() + wait;
-        let mut out = lock(&shared.output);
         loop {
-            if out.end() > since || out.finished() {
-                break;
+            // Taken before looking, so a change made while looking cuts the wait short.
+            let seen = *lock(&self.activity.count);
+            let mut news = Vec::new();
+            let mut exit_in_flight = false;
+            for (&id, &since) in &wants {
+                let Ok(terminal) = self.get(id) else {
+                    news.push((id, None));
+                    continue;
+                };
+                let out = lock(&terminal.shared.output);
+                if out.end() > since || out.finished() {
+                    news.push((id, Some(out.chunk(since, max_bytes))));
+                } else if out.exit_code.is_some() {
+                    exit_in_flight = true;
+                }
             }
             let now = Instant::now();
-            if now >= deadline {
-                break;
+            if !news.is_empty() || now >= deadline {
+                return news;
             }
-            // While the program has ended but its last output may be in flight, look again soon.
-            let step = if out.exit_code.is_some() {
-                EXIT_GRACE
+            // While a program has ended but its last output may be in flight, look again soon.
+            let step = if exit_in_flight {
+                EXIT_GRACE.min(deadline - now)
             } else {
                 deadline - now
             };
-            out = shared
-                .changed
-                .wait_timeout(out, step.min(deadline - now))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            let count = lock(&self.activity.count);
+            if *count == seen {
+                drop(
+                    self.activity
+                        .changed
+                        .wait_timeout(count, step)
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+            }
         }
-        let dropped = since < out.start;
-        let from = since.clamp(out.start, out.end());
-        let skip = (from - out.start) as usize;
-        let take = (out.end() - from).min(MAX_READ_BYTES as u64) as usize;
-        let bytes: Vec<u8> = out.bytes.iter().skip(skip).take(take).copied().collect();
-        let next = from + take as u64;
-        let exit_code = if next == out.end() && out.finished() {
-            out.exit_code
-        } else {
-            None
-        };
-        Ok(Chunk {
-            bytes,
-            next,
-            dropped,
-            exit_code,
-        })
     }
 
     /// Stop the program (if it still runs) and forget the terminal.
@@ -287,7 +325,7 @@ impl Terminals {
         if lock(&terminal.shared.output).exit_code.is_none() {
             let _ = lock(&terminal.killer).kill();
         }
-        terminal.shared.changed.notify_all();
+        self.activity.bump();
         Ok(())
     }
 }
@@ -315,12 +353,12 @@ fn read_output(mut reader: Box<dyn Read + Send>, shared: Arc<Shared>) {
                     out.start += extra as u64;
                 }
                 drop(out);
-                shared.changed.notify_all();
+                shared.activity.bump();
             }
         }
     }
     lock(&shared.output).reader_done = true;
-    shared.changed.notify_all();
+    shared.activity.bump();
 }
 
 fn program_name(program: &str) -> String {
@@ -342,12 +380,28 @@ fn default_shell_name() -> String {
 mod tests {
     use super::*;
 
+    /// A read of one terminal: an empty chunk when the wait runs out, `None` once it is gone.
+    fn read_one(terms: &Terminals, id: u64, since: u64, wait: Duration) -> Option<Chunk> {
+        match terms.read(&[(id, since)], wait).pop() {
+            Some((got, news)) => {
+                assert_eq!(got, id);
+                news
+            }
+            None => Some(Chunk {
+                bytes: Vec::new(),
+                next: since,
+                dropped: false,
+                exit_code: None,
+            }),
+        }
+    }
+
     fn read_until(terms: &Terminals, id: u64, needle: &str) -> (String, Chunk) {
         let mut text = String::new();
         let mut since = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let chunk = terms.read(id, since, Duration::from_millis(500)).unwrap();
+            let chunk = read_one(terms, id, since, Duration::from_millis(500)).unwrap();
             text.push_str(&String::from_utf8_lossy(&chunk.bytes));
             since = chunk.next;
             if text.contains(needle) || chunk.exit_code.is_some() || Instant::now() > deadline {
@@ -381,7 +435,7 @@ mod tests {
         let mut all = String::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         let code = loop {
-            let chunk = terms.read(id, since, Duration::from_millis(500)).unwrap();
+            let chunk = read_one(&terms, id, since, Duration::from_millis(500)).unwrap();
             all.push_str(&String::from_utf8_lossy(&chunk.bytes));
             since = chunk.next;
             if let Some(code) = chunk.exit_code {
@@ -397,7 +451,7 @@ mod tests {
         assert_eq!(terms.list()[0].exit_code, Some(3));
         terms.close(id).unwrap();
         assert!(terms.list().is_empty());
-        assert!(terms.read(id, 0, Duration::ZERO).is_err());
+        assert!(read_one(&terms, id, 0, Duration::ZERO).is_none());
     }
 
     #[test]
@@ -407,7 +461,7 @@ mod tests {
         terms.resize(id, 120, 40).unwrap();
         // Nothing written yet: the read waits and comes back empty.
         let started = Instant::now();
-        let chunk = terms.read(id, 0, Duration::from_millis(200)).unwrap();
+        let chunk = read_one(&terms, id, 0, Duration::from_millis(200)).unwrap();
         assert!(chunk.bytes.is_empty() && chunk.exit_code.is_none());
         assert!(started.elapsed() >= Duration::from_millis(150));
         terms.input(id, b"\r").unwrap();
@@ -426,19 +480,17 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let chunk = terms
-                .read(id, u64::MAX / 2, Duration::from_millis(200))
-                .unwrap();
+            let chunk = read_one(&terms, id, u64::MAX / 2, Duration::from_millis(200)).unwrap();
             if chunk.exit_code.is_some() {
                 break;
             }
             assert!(Instant::now() < deadline);
         }
-        let chunk = terms.read(id, 0, Duration::ZERO).unwrap();
+        let chunk = read_one(&terms, id, 0, Duration::ZERO).unwrap();
         assert!(chunk.dropped);
         assert_eq!(chunk.bytes.len(), MAX_READ_BYTES);
         // The rest of the kept window follows, up to the end of the output.
-        let rest = terms.read(id, chunk.next, Duration::ZERO).unwrap();
+        let rest = read_one(&terms, id, chunk.next, Duration::ZERO).unwrap();
         assert!(!rest.dropped);
         assert_eq!(
             rest.next - (chunk.next - MAX_READ_BYTES as u64),
@@ -458,5 +510,53 @@ mod tests {
         for id in ids {
             terms.close(id).unwrap();
         }
+    }
+
+    #[test]
+    fn one_read_waits_on_every_terminal_it_asks_for() {
+        let terms = Terminals::default();
+        // `stty -echo` keeps the typed line out of the output, so each stays quiet until asked.
+        let quiet = terms.spawn(sh("stty -echo; read line; sleep 5")).unwrap();
+        let talks = terms
+            .spawn(sh("stty -echo; read line; echo \"said $line\"; sleep 5"))
+            .unwrap();
+        // Skip whatever they wrote while starting.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut since = BTreeMap::new();
+        for (id, chunk) in terms.read(&[(quiet, 0), (talks, 0)], Duration::ZERO) {
+            since.insert(id, chunk.unwrap().next);
+        }
+        let wants = [
+            (quiet, since.get(&quiet).copied().unwrap_or(0)),
+            (talks, since.get(&talks).copied().unwrap_or(0)),
+        ];
+
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                let started = Instant::now();
+                (terms.read(&wants, Duration::from_secs(10)), started.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            terms.input(talks, b"hi\r").unwrap();
+            let (news, waited) = waiting.join().unwrap();
+            assert!(waited >= Duration::from_millis(250), "it did not wait: {waited:?}");
+            assert!(waited < Duration::from_secs(5), "the output did not wake it: {waited:?}");
+            let mut text = String::new();
+            for (id, chunk) in &news {
+                assert_eq!(*id, talks, "only the terminal that wrote has news: {news:?}");
+                text.push_str(&String::from_utf8_lossy(&chunk.as_ref().unwrap().bytes));
+            }
+            assert!(text.contains("said") || read_until(&terms, talks, "said").0.contains("said"));
+
+            // Closing a terminal wakes a read that waits on it, which reports it gone.
+            let waiting = s.spawn(|| terms.read(&[(quiet, wants[0].1)], Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(300));
+            terms.close(quiet).unwrap();
+            let news = waiting.join().unwrap();
+            assert_eq!(news.len(), 1, "{news:?}");
+            assert_eq!(news[0].0, quiet);
+            assert!(news[0].1.is_none(), "{news:?}");
+        });
+        terms.close(talks).unwrap();
     }
 }

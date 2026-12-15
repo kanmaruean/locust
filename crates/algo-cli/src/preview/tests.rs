@@ -559,7 +559,7 @@ fn terminals_can_be_turned_off() {
     assert_eq!(body_json(&handle(&state, get("/api/state")))["terminal"], false);
     assert_eq!(handle(&state, get("/api/term/list")).status, 403);
     assert_eq!(handle(&state, post("/api/term/new", json!({}))).status, 403);
-    assert_eq!(handle(&state, get("/api/term/read?id=1&since=0")).status, 403);
+    assert_eq!(handle(&state, get("/api/term/read?terms=1:0")).status, 403);
 }
 
 #[cfg(unix)]
@@ -580,23 +580,31 @@ fn a_terminal_runs_the_shell_in_the_graph_folder_with_the_preview_link_set() {
     let mut since = 0u64;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let exit = loop {
-        let resp = handle(&state, get(&format!("/api/term/read?id={id}&since={since}")));
-        assert_eq!(resp.status, 200);
-        out.push_str(&String::from_utf8_lossy(&resp.body));
-        let header = |name: &str| resp.extra_headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-        since = header("X-Locust-Offset").unwrap().parse().unwrap();
-        if let Some(code) = header("X-Locust-Exit") {
-            break code;
+        let r = body_json(&handle(&state, get(&format!("/api/term/read?terms={id}:{since}"))));
+        assert_eq!(r["ok"], true, "{r}");
+        if let Some(news) = r["terminals"].as_array().and_then(|t| t.first()) {
+            assert_eq!(news["id"], id);
+            let bytes = BASE64.decode(news["data"].as_str().unwrap()).unwrap();
+            out.push_str(&String::from_utf8_lossy(&bytes));
+            since = news["next"].as_u64().unwrap();
+            if let Some(code) = news["exit_code"].as_i64() {
+                break code;
+            }
         }
         assert!(std::time::Instant::now() < deadline, "the shell never ended: {out:?}");
     };
     let folder = fs::canonicalize(&dir.0).unwrap();
     let expected = format!("<{TEST_TOKEN}|http://127.0.0.1:7878/|{}>", folder.display());
     assert!(out.contains(&expected), "{out:?} lacks {expected:?}");
-    assert_eq!(exit, "7");
+    assert_eq!(exit, 7);
 
     assert_eq!(handle(&state, post("/api/term/close", json!({ "id": id }))).status, 200);
     assert_eq!(handle(&state, post("/api/term/close", json!({ "id": id }))).status, 404);
     assert_eq!(handle(&state, post("/api/term/input", json!({ "id": id, "data": "x" }))).status, 404);
-    assert_eq!(handle(&state, get("/api/term/read")).status, 400);
+    // A closed terminal is reported gone at once, without waiting.
+    let r = body_json(&handle(&state, get(&format!("/api/term/read?terms={id}:{since}"))));
+    assert_eq!(r["terminals"], json!([{ "id": id, "gone": true }]), "{r}");
+    for bad in ["/api/term/read", "/api/term/read?terms=", "/api/term/read?terms=1", "/api/term/read?terms=1:x"] {
+        assert_eq!(handle(&state, get(bad)).status, 400, "{bad}");
+    }
 }

@@ -27,6 +27,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use algo_core::{DataTree, Value};
 use algo_graph::{Endpoint, EvalOutput, GraphDoc, GraphError, NodeRegistry, evaluate};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
@@ -516,10 +518,6 @@ fn terminals(state: &PreviewState) -> Result<&Terminals, Response> {
         .ok_or_else(|| Response::error(403, "terminals are off: this preview was started with --no-terminal"))
 }
 
-fn term_id(raw: Option<&String>) -> Result<u64, Response> {
-    raw.and_then(|s| s.parse().ok()).ok_or_else(|| Response::error(400, "missing or bad terminal 'id'"))
-}
-
 fn term_error(e: String) -> Response {
     let status = if e.starts_with("there is no terminal") { 404 } else { 422 };
     Response::error(status, &e)
@@ -644,32 +642,44 @@ fn api_term_close(state: &PreviewState, req: &Request) -> Response {
     }
 }
 
-/// Output since `since`, as raw bytes; waits for some when there is none yet. Headers carry the
-/// next offset and, once the program ended and all its output was read, its exit code.
+/// New output of the page's terminals, all in one long poll (`?terms=ID:OFFSET,ID:OFFSET`), so
+/// that a page with many terminals still holds one waiting connection. Waits until one of them
+/// has news. Each terminal with news comes back with its output from that offset (base64) and
+/// the offset to read from next; once its program ended and all its output was read, its exit
+/// code; or `gone` once it was closed.
 fn api_term_read(state: &PreviewState, req: &Request) -> Response {
     let terms = match terminals(state) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let id = match term_id(req.query.get("id")) {
-        Ok(id) => id,
-        Err(resp) => return resp,
+    let Some(wants) = req.query.get("terms").and_then(|raw| term_offsets(raw)) else {
+        return Response::error(400, "give the terminals to read as ?terms=ID:OFFSET,ID:OFFSET");
     };
-    let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    match terms.read(id, since, LONG_POLL) {
-        Ok(chunk) => {
-            let mut resp = Response::new(200, "application/octet-stream", chunk.bytes)
-                .with_header("X-Locust-Offset", &chunk.next.to_string());
-            if chunk.dropped {
-                resp = resp.with_header("X-Locust-Dropped", "1");
-            }
-            if let Some(code) = chunk.exit_code {
-                resp = resp.with_header("X-Locust-Exit", &code.to_string());
-            }
-            resp
-        }
-        Err(e) => term_error(e),
-    }
+    let news: Vec<JsonValue> = terms
+        .read(&wants, LONG_POLL)
+        .into_iter()
+        .map(|(id, chunk)| match chunk {
+            None => json!({ "id": id, "gone": true }),
+            Some(c) => json!({
+                "id": id,
+                "data": BASE64.encode(&c.bytes),
+                "next": c.next,
+                "dropped": c.dropped,
+                "exit_code": c.exit_code,
+            }),
+        })
+        .collect();
+    Response::json(200, &json!({ "ok": true, "terminals": news }))
+}
+
+/// `ID:OFFSET,ID:OFFSET` as pairs; `None` when empty or malformed.
+fn term_offsets(raw: &str) -> Option<Vec<(u64, u64)>> {
+    raw.split(',')
+        .map(|pair| {
+            let (id, since) = pair.split_once(':')?;
+            Some((id.trim().parse().ok()?, since.trim().parse().ok()?))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
