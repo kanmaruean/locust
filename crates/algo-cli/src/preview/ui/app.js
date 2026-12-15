@@ -797,12 +797,19 @@ async function runEval() {
   showResult(result);
 }
 
+// Fit the model the first time there is one to see and the view is on screen.
+function fitModelOnce() {
+  const r = S.lastResult;
+  if (S.fittedOnce || !r || !r.ok || !r.layers.some((l) => l.bbox)) return;
+  if (viewer.fit()) S.fittedOnce = true;
+}
+
 function showResult(r) {
   const hadErrors = S.lastResult && !S.lastResult.ok;
   S.lastResult = r;
   if (r.ok) {
     viewer.setLayers(r.layers);
-    if (!S.fittedOnce && r.layers.some((l) => l.bbox)) { viewer.fit(); S.fittedOnce = true; }
+    fitModelOnce();
     $('view').classList.remove('stale');
   } else {
     $('view').classList.add('stale');
@@ -1001,7 +1008,7 @@ const viewer = (() => {
     const msg = $('view-msg');
     msg.hidden = false;
     msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node panel and outputs still work.';
-    return { setLayers() {}, fit() {}, redraw() {}, setView() {} };
+    return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {} };
   }
 
   function shader(type, src) {
@@ -1272,13 +1279,16 @@ const viewer = (() => {
     if (!frame) frame = requestAnimationFrame(draw);
   }
 
+  // False while the view is hidden (graph only): a 0-pixel canvas has no aspect to fit to.
   function fit() {
-    if (!sceneBox) { cam.target = [0, 0, 0]; cam.dist = 30; redraw(); return; }
+    if (!canvas.clientWidth || !canvas.clientHeight) return false;
+    if (!sceneBox) { cam.target = [0, 0, 0]; cam.dist = 30; redraw(); return true; }
     cam.target = [0, 1, 2].map((k) => (sceneBox[0][k] + sceneBox[1][k]) / 2);
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
     const fov = ((40 * Math.PI) / 180) * Math.min(1, aspect);
     cam.dist = (sceneRadius() / Math.sin(fov / 2)) * 1.05;
     redraw();
+    return true;
   }
 
   function setView(name) {
@@ -1616,6 +1626,7 @@ function setCenter(mode) {
   $('graph').style.flex = mode === 'split' ? `${1 - share} 1 0` : '1 1 0';
   for (const b of document.querySelectorAll('[data-center]')) b.classList.toggle('on', b.dataset.center === mode);
   viewer.redraw();
+  fitModelOnce();
   renderGraph();
 }
 

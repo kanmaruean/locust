@@ -68,8 +68,13 @@ const graphEditor = (() => {
     return HEAD_H + rows(node) * ROW_H + FOOT_H;
   }
 
+  // A saved position is two finite numbers; anything else counts as none.
+  function hasPos(node) {
+    return Array.isArray(node.pos) && node.pos.length === 2 && node.pos.every(Number.isFinite);
+  }
+
   function posOf(node) {
-    if (Array.isArray(node.pos) && node.pos.length === 2 && node.pos.every(Number.isFinite)) return node.pos;
+    if (hasPos(node)) return node.pos;
     return G.autoPos.get(node.id) || [0, 0];
   }
 
@@ -177,7 +182,7 @@ const graphEditor = (() => {
   // node (one an AI added, say) goes to the right of what feeds it, below anything in the way.
   function placeMissing() {
     const nodes = S.doc.nodes;
-    const placed = nodes.filter((n) => Array.isArray(n.pos));
+    const placed = nodes.filter(hasPos);
     G.autoPos = new Map();
     if (!placed.length) {
       G.autoPos = autoLayout();
@@ -187,7 +192,7 @@ const graphEditor = (() => {
     const minX = Math.min(...placed.map((n) => n.pos[0]));
     const maxY = Math.max(...placed.map((n) => n.pos[1] + nodeHeight(n)));
     for (const n of nodes) {
-      if (Array.isArray(n.pos)) continue;
+      if (hasPos(n)) continue;
       const ps = (preds.get(n.id) || []).map(nodeById).filter(Boolean);
       let x;
       let y;
@@ -209,7 +214,7 @@ const graphEditor = (() => {
   // the user did not touch stay where they are seen.
   function pinPositions() {
     for (const n of S.doc.nodes) {
-      if (!Array.isArray(n.pos)) n.pos = posOf(n).map((v) => Math.round(v));
+      if (!hasPos(n)) n.pos = posOf(n).map((v) => Math.round(v));
     }
     G.autoPos = new Map();
   }
@@ -244,6 +249,7 @@ const graphEditor = (() => {
     applyTransform();
     renderNodes_();
     renderWires();
+    if (G.drag && G.drag.kind === 'wire') markTargets(true);
     $('graph-empty').hidden = S.doc.nodes.length > 0;
   }
 
@@ -355,6 +361,19 @@ const graphEditor = (() => {
     }
   }
 
+  // Show the selection without rebuilding the boxes (a rebuild between the two clicks of a
+  // double-click would lose it).
+  function refreshSelection() {
+    for (const box of nodesHost.children) box.classList.toggle('sel', G.sel.has(box.dataset.id));
+    for (const g of svg.children) {
+      const key = g.getAttribute('data-wire');
+      if (!key) continue;
+      const [from, to] = key.split('>');
+      g.classList.toggle('sel', G.selWires.has(key));
+      g.classList.toggle('near', G.sel.has(splitEp(from)[0]) || G.sel.has(splitEp(to)[0]));
+    }
+  }
+
   // Move node boxes and wires without rebuilding (during a drag).
   function updatePositions() {
     for (const box of nodesHost.children) {
@@ -446,6 +465,7 @@ const graphEditor = (() => {
     const st = portType(from, 'out');
     const dt = portType(to, 'in');
     if (a === b) return 'A node cannot feed itself.';
+    if (S.textInputs.has(to)) return `${to} is loaded from a file given with --text, so it cannot take a wire.`;
     if (!compatible(st, dt)) return `Cannot connect ${from} (${st}) to ${to} (${dt}).`;
     if (makesCycle(a, b)) return `Wiring ${from} to ${to} would make a loop; use a loop_start and loop_end pair to repeat steps.`;
     return null;
@@ -521,6 +541,8 @@ const graphEditor = (() => {
   function deleteSelection() {
     if (!G.sel.size && !G.selWires.size) return;
     if (!G.sel.size) { removeWires(new Set(G.selWires)); return; }
+    const fed = [...G.sel].filter(hasTextInput);
+    if (fed.length) { toast(`${fed.join(', ')} gets a file given with --text, so it stays.`); return; }
     beginEdit(true);
     pinPositions();
     const gone = new Set(G.sel);
@@ -573,6 +595,10 @@ const graphEditor = (() => {
     afterEdit(true);
   }
 
+  function hasTextInput(id) {
+    return [...S.textInputs.keys()].some((ep) => ep.startsWith(`${id}.`));
+  }
+
   function optimizeMentions(id) {
     let found = false;
     const walk = (v, key) => {
@@ -590,6 +616,7 @@ const graphEditor = (() => {
     if (!id || id === oldId) return true;
     if (id.includes('.')) { toast('A node name cannot contain a dot.'); return false; }
     if (S.doc.nodes.some((n) => n.id === id)) { toast(`There is already a node named ${id}.`); return false; }
+    if (hasTextInput(oldId)) { toast(`${oldId} gets a file given with --text by that name, so it keeps its name.`); return false; }
     beginEdit(true);
     const node = nodeById(oldId);
     node.id = id;
@@ -673,6 +700,23 @@ const graphEditor = (() => {
     pane.focus({ preventScroll: true });
     const [wx, wy] = toWorld(e.clientX, e.clientY);
 
+    // Double-clicks are told from two presses here: the pointer is captured during a press, so
+    // the browser's own dblclick lands on the pane and not on the node.
+    const boxDown = e.target.closest('.gnode');
+    const spot = { id: boxDown ? boxDown.dataset.id : null, head: !!e.target.closest('.gnode-head'), t: performance.now(), x: e.clientX, y: e.clientY };
+    const prev = G.lastDown;
+    G.lastDown = spot;
+    const isDouble = e.button === 0 && prev && prev.id === spot.id && spot.t - prev.t < 450 && Math.hypot(spot.x - prev.x, spot.y - prev.y) < 6
+      && !e.target.classList.contains('dot') && !hitWire(e.target) && !e.target.closest('[data-action]');
+    if (isDouble) {
+      G.lastDown = null;
+      e.preventDefault();
+      if (spot.id && spot.head) startRename(spot.id);
+      else if (spot.id) jumpToNode(spot.id);
+      else openPalette([wx, wy], e, null);
+      return;
+    }
+
     // Middle button, or Space held: pan.
     if (e.button === 1 || (e.button === 0 && G.spaceDown)) {
       G.drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, px: G.pan.x, py: G.pan.y };
@@ -687,7 +731,7 @@ const graphEditor = (() => {
       if (side === 'out') {
         G.drag = { kind: 'wire', fromSide: 'out', ep, type: portType(ep, 'out'), anchor: outAnchor(node, port), at: [wx, wy] };
       } else {
-        const existing = (S.doc.wires || []).find((w) => w.to === ep);
+        const existing = (S.doc.wires || []).find((w) => w.to === ep && nodeById(splitEp(w.from)[0]));
         if (existing) {
           // Pick up the wire from its input end to move it to another input, or drop it.
           const [a, ap] = splitEp(existing.from);
@@ -709,12 +753,12 @@ const graphEditor = (() => {
       }
       G.selWires.clear();
       G.drag = { kind: 'move', sx: wx, sy: wy, moved: false, clickId: id, shift: e.shiftKey || e.ctrlKey || e.metaKey };
-      requestRender();
+      refreshSelection();
     } else if (hitWire(e.target)) {
       const key = hitWire(e.target);
       if (e.shiftKey) G.selWires.has(key) ? G.selWires.delete(key) : G.selWires.add(key);
       else { G.selWires = new Set([key]); G.sel.clear(); }
-      requestRender();
+      refreshSelection();
       return;
     } else if (e.shiftKey) {
       G.drag = { kind: 'box', sx: wx, sy: wy, base: new Set(G.sel) };
@@ -773,11 +817,10 @@ const graphEditor = (() => {
       if (d.moved) afterLayoutEdit();
       else if (!d.shift) {
         G.sel = new Set([d.clickId]);
-        requestRender();
-        jumpToNode(d.clickId);
+        refreshSelection();
       }
     } else if (d.kind === 'pan' && d.click) {
-      if (G.sel.size || G.selWires.size) { G.sel.clear(); G.selWires.clear(); requestRender(); }
+      if (G.sel.size || G.selWires.size) { G.sel.clear(); G.selWires.clear(); refreshSelection(); }
     } else if (d.kind === 'box') {
       marquee.hidden = true;
       requestRender();
@@ -862,17 +905,6 @@ const graphEditor = (() => {
     if (e.ctrlKey || !e.deltaX) zoomAt(Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)), e.clientX, e.clientY);
     else { G.pan.x -= e.deltaX; G.pan.y -= e.deltaY; applyTransform(); }
   }, { passive: false });
-
-  pane.addEventListener('dblclick', (e) => {
-    if (palette.contains(e.target) || menu.contains(e.target) || e.target.closest('.graph-tools')) return;
-    const box = e.target.closest('.gnode');
-    if (box) {
-      if (e.target.closest('.gnode-head')) startRename(box.dataset.id);
-      return;
-    }
-    if (hitWire(e.target)) return;
-    openPalette(toWorld(e.clientX, e.clientY), e, null);
-  });
 
   pane.addEventListener('contextmenu', (e) => {
     e.preventDefault();
@@ -1057,7 +1089,11 @@ const graphEditor = (() => {
   // --------------------------------------------------------------------------------------------
 
   function onKey(e) {
-    if (!visible() || !(G.hover || pane.contains(document.activeElement))) return false;
+    // Keys belong to the graph when it has focus, or when the pointer is over it and no other
+    // control (a slider or a box in the side panel) has focus.
+    const ae = document.activeElement;
+    const mine = ae === pane || (pane.contains(ae) && ae.tagName === 'BUTTON') || ((!ae || ae === document.body) && G.hover);
+    if (!visible() || !mine) return false;
     if (isTyping(e) || G.renameOf) return false;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
@@ -1102,5 +1138,6 @@ const graphEditor = (() => {
     _state: G,
     _connect: connect,
     _addNode: addNode,
+    _wireProblem: wireProblem,
   };
 })();
