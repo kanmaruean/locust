@@ -36,6 +36,10 @@ pub struct NodeSpecDoc {
     pub op: String,
     #[serde(default)]
     pub inputs: BTreeMap<String, JsonValue>,
+    /// Where the node sits in `locust preview`'s graph editor, as `[x, y]` canvas units. Layout
+    /// only: evaluation ignores it, and a node without one is placed automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[f64; 2]>,
 }
 
 /// A directed connection from one node's output port to another node's input port.

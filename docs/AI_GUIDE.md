@@ -16,7 +16,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - CLI: `locust render graph.json --out preview.png --view quad`
    - MCP: `render_graph` (returns both `InspectionReport` JSON and an inline base64 `image/png` block)
    - Check proportions, orientation, unintended overlaps, and `combined_mesh_stats.bbox` / `size` / `is_watertight`.
-   - For a person to review: `locust preview graph.json` opens a local browser page with a 3D view and editors for every input; their edits reach the file only when they press Save, so re-read the graph afterwards.
+   - For a person to review: `locust preview graph.json` opens a local browser page with a 3D view, a node graph they can add, wire and rename nodes in, and editors for every input; their edits reach the file only when they press Save, so re-read the graph afterwards.
    - While a preview window is open, `eval_graph` and `render_graph` also show each graph that runs without error in that window (pass `show_in_preview: false` for scratch graphs; the response's `preview` key says whether it was shown). `preview_show_graph` sends a graph there without running it here (it appears as an unsaved edit the person can undo), and `preview_get_graph` returns the graph on their screen, unsaved edits included; start from it when they ask you to change "what I'm looking at". Neither writes the file.
 4. **Optimize (optional)**: tune numeric inputs for an objective under constraints:
    - CLI: `locust optimize graph.json --out best.json --json`
@@ -58,6 +58,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 - A port **cannot** have both an inline literal in `inputs` AND an incoming wire in `wires`.
 - A port **cannot** receive two incoming wires (use `merge_lists` or `merge_mesh` to combine).
 - The graph must be a DAG (no cycles). To repeat part of a graph, use a `loop_start` / `loop_end` pair (see **Loops** below) instead of a wire back.
+- A node may carry `"pos": [x, y]`: where it sits in `locust preview`'s graph editor. It is layout only and never changes a result. When you edit a graph that has positions, keep each node's `pos` as it is; give a new node none (the editor places it) or one near the nodes it connects to.
 - Inline literal types:
   - `number`: JSON float/int (ints coerce to `number`)
   - `int`: JSON integer

@@ -5,6 +5,9 @@
 //! compiled into the binary, nothing fetched from the internet) and a JSON API that evaluates the
 //! graph as the user edits it, saves it back to its file, and exports the geometry.
 //!
+//! The middle of the window shows the 3D model, the node graph, or both: the graph editor adds,
+//! wires, renames and removes nodes, and keeps where each node sits in the graph file (`pos`).
+//!
 //! The window also has terminals (shells on this machine, for AI command-line tools) and shows
 //! graphs an AI sends through Locust's MCP server as they arrive. Because a terminal runs any
 //! command, every API call needs the random access token printed with the window's address: a
@@ -42,6 +45,7 @@ use crate::text_inputs;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
+const GRAPH_JS: &str = include_str!("ui/graph.js");
 const STYLE_CSS: &str = include_str!("ui/style.css");
 const TERMINAL_HTML: &str = include_str!("ui/terminal.html");
 const TERMINAL_JS: &str = include_str!("ui/terminal.js");
@@ -281,6 +285,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => html_page(),
         ("GET", "/app.js") => Response::new(200, js, APP_JS),
+        ("GET", "/graph.js") => Response::new(200, js, GRAPH_JS),
         ("GET", "/style.css") => Response::new(200, css, STYLE_CSS),
         ("GET", "/terminal.html") => terminal_page(),
         ("GET", "/terminal.js") => Response::new(200, js, TERMINAL_JS),
@@ -320,7 +325,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         }
         (
             _,
-            "/" | "/index.html" | "/app.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
+            "/" | "/index.html" | "/app.js" | "/graph.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
             | "/vendor/xterm.css" | "/vendor/addon-fit.js" | "/api/ping" | "/api/state" | "/api/stamp"
             | "/api/updates" | "/api/term/list" | "/api/term/read",
         ) => Response::error(405, "method not allowed"),

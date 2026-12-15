@@ -12,6 +12,11 @@
   <span id="file-name" class="file-name"></span>
   <span id="dirty" class="dirty" hidden>Unsaved edits</span>
   <span class="spacer"></span>
+  <span class="seg" role="group" aria-label="What the middle shows">
+    <button type="button" data-center="model" title="Show the 3D model">Model</button>
+    <button type="button" data-center="split" title="Show the model above the node graph">Both</button>
+    <button type="button" data-center="graph" title="Show the node graph">Graph</button>
+  </span>
   <button id="undo" type="button" title="Undo (Ctrl+Z)" disabled>Undo</button>
   <button id="redo" type="button" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
   <label class="check" title="Run the graph again after every edit"><input type="checkbox" id="auto" checked> Live update</label>
@@ -37,22 +42,46 @@
     <p id="graph-desc" class="graph-desc"></p>
     <div id="nodes"></div>
   </aside>
-  <section id="view">
-    <canvas id="gl"></canvas>
-    <div class="view-tools">
-      <button type="button" data-view="fit" title="Fit the model in view (F)">Fit</button>
-      <button type="button" data-view="persp" title="Perspective view">Persp</button>
-      <button type="button" data-view="top" title="Top view">Top</button>
-      <button type="button" data-view="front" title="Front view">Front</button>
-      <button type="button" data-view="right" title="Right view">Right</button>
-      <label class="check" title="Show triangle edges (E)"><input type="checkbox" id="edges"> Edges</label>
-      <label class="check" title="Show the ground grid"><input type="checkbox" id="grid" checked> Grid</label>
-    </div>
+  <div id="center" class="center">
+    <section id="view">
+      <canvas id="gl"></canvas>
+      <div class="view-tools">
+        <button type="button" data-view="fit" title="Fit the model in view (F)">Fit</button>
+        <button type="button" data-view="persp" title="Perspective view">Persp</button>
+        <button type="button" data-view="top" title="Top view">Top</button>
+        <button type="button" data-view="front" title="Front view">Front</button>
+        <button type="button" data-view="right" title="Right view">Right</button>
+        <label class="check" title="Show triangle edges (E)"><input type="checkbox" id="edges"> Edges</label>
+        <label class="check" title="Show the ground grid"><input type="checkbox" id="grid" checked> Grid</label>
+      </div>
+      <div id="view-msg" class="view-msg" hidden></div>
+      <div class="view-help">Drag to orbit · Right-drag or Shift-drag to pan · Wheel to zoom · Double-click to fit</div>
+    </section>
+    <div id="split-resize" class="split-resize" title="Drag to resize the graph"></div>
+    <section id="graph" class="graph" tabindex="-1" hidden>
+      <div id="graph-world" class="graph-world">
+        <svg id="graph-wires" class="graph-wires" aria-hidden="true"></svg>
+        <div id="graph-nodes"></div>
+      </div>
+      <div id="graph-marquee" class="graph-marquee" hidden></div>
+      <div class="graph-tools">
+        <button id="graph-add" type="button" title="Add a node (A, or double-click the canvas)">+ Node</button>
+        <button id="graph-fit" type="button" title="Fit the graph in view (F)">Fit</button>
+        <button id="graph-arrange" type="button" title="Lay every node out again from left to right">Arrange</button>
+        <span id="graph-zoom" class="graph-zoom"></span>
+      </div>
+      <p id="graph-empty" class="graph-empty" hidden>No nodes yet. Double-click the canvas or press A to add one.</p>
+      <div class="graph-help">Drag a port to wire · Drag nodes to move · Shift-drag to select · Del removes · Right-click for more</div>
+      <div id="graph-palette" class="graph-palette" hidden>
+        <input id="graph-palette-input" type="search" placeholder="Find a node" autocomplete="off" spellcheck="false">
+        <div id="graph-palette-hint" class="pal-hint"></div>
+        <div id="graph-palette-list" class="pal-list"></div>
+      </div>
+      <div id="graph-menu" class="graph-menu" hidden></div>
+    </section>
     <div id="busy" class="busy" hidden>Running…</div>
     <div id="toast" class="toast" hidden></div>
-    <div id="view-msg" class="view-msg" hidden></div>
-    <div class="view-help">Drag to orbit · Right-drag or Shift-drag to pan · Wheel to zoom · Double-click to fit</div>
-  </section>
+  </div>
   <aside id="info-panel" class="panel">
     <h2>Layers</h2>
     <div id="layers" class="layers"></div>
@@ -68,5 +97,6 @@
 </section>
 <footer id="status" class="status"></footer>
 <script src="/app.js"></script>
+<script src="/graph.js"></script>
 </body>
 </html>
