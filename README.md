@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 96-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 97-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -15,7 +15,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Loop subdivision (`subdivide_mesh`) and non-shrinking Taubin smoothing (`smooth_mesh`)
   - Organic MultiPipe space-frame thickening (`line`, `multipipe` with per-curve radii, `space_truss_dish`, `color_by_curves`)
   - Double-precision BSP-tree mesh CSG booleans (`csg_union`, `csg_difference`, `csg_intersection`)
-  - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
+  - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes, which `--step exact` refuses; the same graph writes the same file every time, apart from the `FILE_NAME` timestamp, so STEP files diff cleanly in git), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
 - **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Structural Analysis**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
@@ -65,7 +65,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 96 operators as JSON
+# Discover all 97 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -131,7 +131,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 96 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 97 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:

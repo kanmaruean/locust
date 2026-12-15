@@ -120,6 +120,7 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(RotateBrepNode);
     reg.register(ScaleBrepNode);
     reg.register(BrepUnionNode);
+    reg.register(BrepUnionAllNode);
     reg.register(BrepDifferenceNode);
     reg.register(BrepIntersectionNode);
     reg.register(BrepToMeshNode);
@@ -2417,6 +2418,38 @@ impl NodeOp for BrepUnionNode {
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
         eval_item_node(inputs, &["a", "b", "tolerance"], "brep", |row| {
             Ok(Value::Brep(row[0].as_brep()?.union(row[1].as_brep()?, row[2].as_number()?)?))
+        })
+    }
+}
+
+struct BrepUnionAllNode;
+impl NodeOp for BrepUnionAllNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "brep_union_all".into(),
+            category: "brep".into(),
+            description: "Exact NURBS B-Rep boolean union of a list of solids; overlapping clusters merge into one solid each and disjoint solids stay separate.".into(),
+            inputs: vec![
+                port("breps", ValueType::Brep, ParamAccess::List, None, "B-Rep solids to union"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.01)), "Intersection tolerance (> 0)"),
+            ],
+            outputs: vec![out_port(
+                "breps",
+                ValueType::Brep,
+                "Merged B-Rep solids (one per overlapping cluster)",
+            )],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
+        eval_list_node(inputs, "breps", &["tolerance"], "breps", |list, row| {
+            let breps: Vec<&Brep> = list
+                .iter()
+                .map(Value::as_brep)
+                .collect::<Result<_, _>>()?;
+            let tol = row[0].as_number()?;
+            let merged = Brep::union_all(&breps, tol)?;
+            Ok(merged.into_iter().map(Value::Brep).collect())
         })
     }
 }
