@@ -33,15 +33,6 @@
 </header>
 <div id="banner" class="banner" hidden></div>
 <main>
-  <aside id="nodes-panel" class="panel">
-    <div class="panel-head">
-      <input id="filter" type="search" placeholder="Filter nodes" autocomplete="off" spellcheck="false">
-      <button id="expand-all" type="button" title="Open every node">Open all</button>
-      <button id="collapse-all" type="button" title="Close every node">Close all</button>
-    </div>
-    <p id="graph-desc" class="graph-desc"></p>
-    <div id="nodes"></div>
-  </aside>
   <div id="center" class="center">
     <section id="view">
       <canvas id="gl"></canvas>
@@ -53,6 +44,15 @@
         <button type="button" data-view="right" title="Right view">Right</button>
         <label class="check" title="Show triangle edges (E)"><input type="checkbox" id="edges"> Edges</label>
         <label class="check" title="Show the ground grid"><input type="checkbox" id="grid" checked> Grid</label>
+        <button id="quick-toggle" type="button" title="Show or hide the inputs you can type in" hidden>Inputs</button>
+      </div>
+      <div id="quick" class="quick" hidden>
+        <div class="quick-head">
+          <span class="quick-title">Inputs</span>
+          <input id="quick-filter" type="search" placeholder="Filter nodes" autocomplete="off" spellcheck="false">
+          <button id="quick-close" type="button" title="Hide the inputs">Hide</button>
+        </div>
+        <div id="quick-list" class="quick-list"></div>
       </div>
       <div id="view-msg" class="view-msg" hidden></div>
       <div class="view-help">Drag to orbit · Right-drag or Shift-drag to pan · Wheel to zoom · Double-click to fit</div>
@@ -71,18 +71,18 @@
         <span id="graph-zoom" class="graph-zoom"></span>
       </div>
       <p id="graph-empty" class="graph-empty" hidden>No nodes yet. Double-click the canvas or press A to add one.</p>
-      <div class="graph-help">Drag a port to wire · Drag nodes to move · Shift-drag to select · Del removes · Right-click for more</div>
+      <div class="graph-help">Drag a port to wire · Drag nodes to move · Type or slide inputs on the nodes · Shift-drag to select · Del removes · Right-click for more</div>
       <div id="graph-palette" class="graph-palette" hidden>
         <input id="graph-palette-input" type="search" placeholder="Find a node" autocomplete="off" spellcheck="false">
         <div id="graph-palette-hint" class="pal-hint"></div>
         <div id="graph-palette-list" class="pal-list"></div>
       </div>
-      <div id="graph-menu" class="graph-menu" hidden></div>
     </section>
     <div id="busy" class="busy" hidden>Running…</div>
     <div id="toast" class="toast" hidden></div>
   </div>
   <aside id="info-panel" class="panel">
+    <p id="graph-desc" class="graph-desc"></p>
     <h2>Layers</h2>
     <div id="layers" class="layers"></div>
     <h2>Outputs</h2>
@@ -96,6 +96,7 @@
   <iframe id="term-frame" title="Terminal"></iframe>
 </section>
 <footer id="status" class="status"></footer>
+<div id="menu" class="graph-menu" hidden></div>
 <script src="/app.js"></script>
 <script src="/graph.js"></script>
 </body>
