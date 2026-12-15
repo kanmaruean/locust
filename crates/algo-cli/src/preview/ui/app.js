@@ -213,7 +213,9 @@ const S = {
   lastEditAt: -Infinity,
   ranges: new Map(),    // slider ranges by JSON pointer, kept while editing
   preview: new Set(),   // node outputs shown on top of the declared outputs
-  collapsed: new Set(),
+  rawJson: new Set(),   // input pointers edited as JSON instead of with controls
+  fieldDown: null,      // the input control the pointer holds (a slider being dragged)
+  pendingRender: false, // a rebuild that waits for that control to be let go
   hiddenLayers: new Set(),
   evalInFlight: false,
   evalPending: false,
@@ -299,9 +301,10 @@ function beginEdit(force) {
   S.lastEditAt = now;
 }
 
+// After an edit: rerender rebuilds the node editor (a node or wire changed); edits made with an
+// input's own control leave it, so a slider being dragged stays under the pointer.
 function afterEdit(rerender) {
-  if (rerender) renderNodes();
-  else renderGraph();
+  if (rerender) renderGraph(true);
   updateDirty();
   updateUndoButtons();
   scheduleEval();
@@ -378,10 +381,12 @@ function updateDirty() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Node panel
+// Input fields: the controls that edit a node's typed-in inputs. The node editor (graph.js) puts
+// them on the nodes; in Model view the Inputs card over the 3D view shows the same rows.
 // ---------------------------------------------------------------------------------------------
 
 const GEOMETRY_TYPES = new Set(['point', 'curve', 'mesh', 'brep', 'any']);
+const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep']);
 
 function geometryOutputs(node) {
   const meta = S.catalog.get(node.op);
@@ -389,26 +394,53 @@ function geometryOutputs(node) {
   return meta.outputs.filter((o) => GEOMETRY_TYPES.has(o.value_type)).map((o) => `${node.id}.${o.name}`);
 }
 
-function renderNodes() {
-  const host = $('nodes');
-  const scroll = $('nodes-panel').scrollTop;
-  host.replaceChildren();
-  const wires = incomingWires();
-  const genes = geneRanges();
-  const filter = $('filter').value.trim().toLowerCase();
-  const errors = nodeErrors();
-  S.doc.nodes.forEach((node, idx) => {
-    if (filter && !node.id.toLowerCase().includes(filter) && !String(node.op).toLowerCase().includes(filter)) return;
-    host.append(renderNode(node, idx, wires, genes, errors.get(node.id)));
-  });
-  if (!host.children.length) host.append(el('p', { class: 'empty', text: filter ? 'No node matches the filter.' : 'This graph has no nodes.' }));
-  $('nodes-panel').scrollTop = scroll;
-  renderGraph();
+function shortJson(v, max = 24) {
+  const s = JSON.stringify(v);
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
-// The node graph (graph.js) draws on its next frame, and only while it is on screen.
-function renderGraph() {
-  if (typeof graphEditor !== 'undefined') graphEditor.render();
+// Rebuild what shows the graph: the node editor and the Inputs card. A rebuild that is not forced
+// (a run that came back with problems) waits while a field is in use, a slider held or a box with
+// the caret in it, so running the graph never takes a control away from under the pointer.
+function renderGraph(force = true) {
+  if (typeof graphEditor !== 'undefined') graphEditor.render(force);
+  quickInputs.render(force);
+}
+
+const TYPING_TYPES = new Set(['text', 'number', 'search']);
+
+function fieldBusy(host) {
+  if (S.fieldDown && host.contains(S.fieldDown)) return true;
+  const ae = document.activeElement;
+  return !!ae && host.contains(ae) && (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && TYPING_TYPES.has(ae.type)));
+}
+
+function isFieldControl(t) {
+  return !!(t && t.closest && t.closest('[data-ctl], label.check, .list-tools'));
+}
+
+function flushRenders() {
+  if (!S.pendingRender || S.fieldDown) return;
+  S.pendingRender = false;
+  renderGraph(false);
+}
+
+// A rebuild replaces the controls; these put the caret back in the one that had it.
+function focusMark(host) {
+  const ae = document.activeElement;
+  if (!ae || !host.contains(ae) || !ae.dataset.ctl) return null;
+  const m = { ctl: ae.dataset.ctl, scroll: ae.scrollTop, start: null, end: null };
+  try { m.start = ae.selectionStart; m.end = ae.selectionEnd; } catch { /* not a text box */ }
+  return m;
+}
+
+function focusRestore(host, m) {
+  if (!m) return;
+  const t = host.querySelector(`[data-ctl="${CSS.escape(m.ctl)}"]`);
+  if (!t) return;
+  t.focus({ preventScroll: true });
+  try { if (m.start !== null) t.setSelectionRange(m.start, m.end); } catch { /* not a text box */ }
+  t.scrollTop = m.scroll;
 }
 
 function nodeErrors() {
@@ -425,163 +457,119 @@ function nodeErrors() {
   return map;
 }
 
-function renderNode(node, idx, wires, genes, errors) {
-  const meta = S.catalog.get(node.op);
-  const outs = geometryOutputs(node);
-  const shown = outs.some((ep) => S.preview.has(ep));
-  const collapsed = S.collapsed.has(node.id);
-  const card = el('div', { class: `node${collapsed ? ' collapsed' : ''}${errors ? ' error' : ''}`, id: `node-${idx}` });
-  const head = el(
-    'div',
-    { class: 'node-head', title: meta ? meta.description : `unknown operator '${node.op}'` },
-    el('span', { class: 'caret', text: collapsed ? '▸' : '▾' }),
-    el('span', { class: 'id', text: node.id }),
-    el('span', { class: 'op', text: node.op }),
-    el('span', { class: 'spacer' }),
-    outs.length
-      ? el('button', {
-          type: 'button',
-          class: `eye${shown ? ' on' : ''}`,
-          title: shown ? 'Stop showing this node in the view' : "Show this node's geometry in the view",
-          text: shown ? 'Shown' : 'Show',
-          onclick: (e) => {
-            e.stopPropagation();
-            for (const ep of outs) shown ? S.preview.delete(ep) : S.preview.add(ep);
-            renderNodes();
-            scheduleEval(true);
-          },
-        })
-      : null,
-  );
-  head.addEventListener('click', () => {
-    collapsed ? S.collapsed.delete(node.id) : S.collapsed.add(node.id);
-    renderNodes();
-  });
-  card.append(head);
-  const body = el('div', { class: 'node-body' });
-  if (errors) body.append(el('div', { class: 'node-error', text: errors.join('\n') }));
-  if (!meta) {
-    body.append(el('div', { class: 'node-error', text: `Locust has no operator '${node.op}'.` }));
-    card.append(body);
-    return card;
-  }
-  const inputs = node.inputs || {};
-  for (const port of meta.inputs) body.append(renderPort(node, idx, port, inputs, wires, genes));
-  for (const key of Object.keys(inputs)) {
-    if (meta.inputs.some((p) => p.name === key)) continue;
-    body.append(
-      el('div', { class: 'port missing' },
-        el('div', { class: 'port-head' },
-          el('span', { class: 'port-name', text: key }),
-          el('span', { class: 'port-type', text: `not an input of ${node.op}` })),
-        jsonEditor(idx, key, inputs[key])),
-    );
-  }
-  if (!meta.inputs.length && !Object.keys(inputs).length) body.append(el('div', { class: 'default-note', text: 'No inputs.' }));
-  card.append(body);
-  return card;
-}
-
+// Bring a node into view: on the canvas when the node editor shows, else in the Inputs card.
 function jumpToNode(id) {
-  const idx = nodeIndex(id);
-  if (idx < 0) return;
-  if (S.collapsed.delete(id) || $('filter').value) {
-    $('filter').value = '';
-    renderNodes();
-  }
-  const card = $(`node-${idx}`);
-  if (!card) return;
-  card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  card.classList.add('flash');
-  setTimeout(() => card.classList.remove('flash'), 900);
+  if (nodeIndex(id) < 0) return;
+  if (!$('graph').hidden && typeof graphEditor !== 'undefined') graphEditor.reveal(id);
+  else quickInputs.reveal(id);
 }
 
-function renderPort(node, idx, port, inputs, wires, genes) {
+function dropLiteral(nodeIdx, port) {
+  const node = S.doc.nodes[nodeIdx];
+  if (!node.inputs || !Object.prototype.hasOwnProperty.call(node.inputs, port)) return false;
+  delete node.inputs[port];
+  const base = `/nodes/${nodeIdx}/inputs/${escapePointer(port)}`;
+  for (const f of [...S.floats]) if (f === base || f.startsWith(`${base}/`)) S.floats.delete(f);
+  S.rawJson.delete(base);
+  return true;
+}
+
+// One input of a node as a row: a line with its name and, for a typed-in value, the control that
+// edits it; lists, text and JSON get a block under the line.
+// ctx: { wires: Map(to -> from), genes: Map(pointer -> range), dot: draw the port marker }
+function fieldRow(node, idx, port, ctx) {
   const ep = `${node.id}.${port.name}`;
   const ptr = `/nodes/${idx}/inputs/${escapePointer(port.name)}`;
+  const inputs = node.inputs || {};
   const has = Object.prototype.hasOwnProperty.call(inputs, port.name);
-  const from = wires.get(ep);
-  const typeLabel = `${port.value_type}${port.access === 'item' ? '' : ` ${port.access}`}`;
-  const isGene = [...genes.keys()].some((k) => k === ptr || k.startsWith(`${ptr}/`));
-  const row = el('div', { class: 'port', title: port.description });
-  const headParts = [
-    el('span', { class: 'port-name', text: port.name }),
-    el('span', { class: 'port-type', text: typeLabel }),
-    isGene ? el('span', { class: 'badge gene', title: 'An optimizer gene: the slider uses its range', text: 'gene' }) : null,
-    el('span', { class: 'spacer' }),
-  ];
-
-  if (S.textInputs.has(ep)) {
-    row.append(el('div', { class: 'port-head' }, ...headParts));
-    const kb = Math.max(1, Math.round(S.textInputs.get(ep) / 1024));
-    row.append(el('div', { class: 'wire', text: `Loaded from a file given with --text (${kb} KB).` }));
-    return row;
-  }
-  if (from) {
-    row.append(el('div', { class: 'port-head' }, ...headParts));
-    const fromNode = from.split('.')[0];
-    row.append(el('div', { class: 'wire' }, '← ', el('a', { text: from, onclick: () => jumpToNode(fromNode) })));
-    return row;
-  }
-  const literalable = !['curve', 'mesh', 'brep'].includes(port.value_type);
-  if (!has) {
+  const from = ctx.wires.get(ep);
+  const fromFile = S.textInputs.has(ep);
+  const state = from ? 'wired' : has || fromFile ? 'set' : port.required && port.default === undefined ? 'needed' : 'default';
+  const isGene = [...ctx.genes.keys()].some((k) => k === ptr || k.startsWith(`${ptr}/`));
+  const tip = [`${port.name}: ${port.value_type}${port.access === 'item' ? '' : ` ${port.access}`}`, port.description];
+  const row = el('div', { class: `gport in ${state}${isGene ? ' gene' : ''}`, 'data-port': port.name });
+  const line = el('div', { class: 'gline' });
+  const name = el('span', { class: 'gport-name', text: port.name });
+  if (ctx.dot) line.append(el('span', { class: `dot t-${port.value_type}`, 'data-side': 'in', 'data-port': port.name }));
+  line.append(name);
+  row.append(line);
+  const note = (text) => line.append(el('span', { class: 'gnote', text }));
+  if (fromFile) {
+    note(`file, ${Math.max(1, Math.round(S.textInputs.get(ep) / 1024))} KB`);
+    tip.push('Loaded from a file given with --text.');
+  } else if (from) {
+    if (!ctx.dot) note(`← ${from}`); // on the canvas the wire shows it
+    tip.push(`Comes from ${from}.`);
+  } else if (!has) {
     const hasDefault = port.default !== undefined;
-    row.classList.add(hasDefault ? 'default' : port.required ? 'missing' : 'default');
-    const startValue = hasDefault ? port.default : blankValue(port);
-    headParts.push(
-      literalable && startValue !== undefined
-        ? el('button', {
-            type: 'button',
-            title: hasDefault ? 'Set a value instead of the default' : 'Give this input a value',
-            text: hasDefault ? 'Change' : 'Set',
-            onclick: () => {
-              beginEdit(true);
-              setLiteral(idx, port.name, JSON.parse(JSON.stringify(startValue)));
-              afterEdit(true);
-            },
-          })
-        : null,
-    );
-    row.append(el('div', { class: 'port-head' }, ...headParts));
-    const note = hasDefault
-      ? `Default: ${JSON.stringify(port.default)}`
-      : port.required
-        ? 'Required: wire it from another node or give it a value.'
-        : 'Not set.';
-    row.append(el('div', { class: 'default-note', text: note }));
-    return row;
-  }
-  headParts.push(
-    el('button', {
-      type: 'button',
-      title: 'Edit as JSON (lists, trees)',
-      text: '{ }',
-      onclick: () => {
-        S.rawJson = S.rawJson || new Set();
-        S.rawJson.has(ptr) ? S.rawJson.delete(ptr) : S.rawJson.add(ptr);
-        renderNodes();
-      },
-    }),
-  );
-  if (!port.required || port.default !== undefined) {
-    headParts.push(
-      el('button', {
+    const start = hasDefault ? port.default : blankValue(port);
+    if (!WIRE_ONLY_TYPES.has(port.value_type) && start !== undefined) {
+      line.append(el('button', {
         type: 'button',
-        title: port.default !== undefined ? 'Go back to the default' : 'Remove this value',
-        text: port.default !== undefined ? 'Default' : 'Clear',
+        class: `gset${hasDefault ? '' : ' blank'}`,
+        'data-ctl': `${ptr}#set`,
+        title: hasDefault ? `Default: ${JSON.stringify(port.default)}. Click to set your own value.` : 'Click to give this input a value.',
+        text: hasDefault ? shortJson(port.default) : 'Set',
         onclick: () => {
           beginEdit(true);
-          delete S.doc.nodes[idx].inputs[port.name];
+          setLiteral(idx, port.name, JSON.parse(JSON.stringify(start)));
           afterEdit(true);
         },
-      }),
-    );
+      }));
+    }
+    if (hasDefault) tip.push(`Default: ${shortJson(port.default, 60)}`);
+    else if (port.required) tip.push('Required: wire it from another node or give it a value.');
+  } else {
+    valueEditor(idx, port, inputs[port.name], ptr, ctx.genes, line, row);
   }
-  row.append(el('div', { class: 'port-head' }, ...headParts));
-  const value = inputs[port.name];
-  if (S.rawJson && S.rawJson.has(ptr)) row.append(jsonEditor(idx, port.name, value));
-  else row.append(valueEditor(idx, port, value, ptr, genes));
+  if (isGene) tip.push('An optimizer gene: its slider uses the gene range.');
+  if (!from && !fromFile) tip.push('Right-click for more.');
+  name.title = tip.filter(Boolean).join('\n');
   return row;
+}
+
+// A value in the graph whose key is not an input of the node's operator: shown as JSON to fix.
+function extraRow(node, idx, key) {
+  const row = el('div', { class: 'gport in extra', 'data-port': key });
+  row.append(el('div', { class: 'gline' },
+    el('span', { class: 'gport-name', text: key, title: `Not an input of ${node.op}. Right-click to remove it.` }),
+    el('span', { class: 'gnote', text: `not an input of ${node.op}` })));
+  row.append(jsonEditor(idx, key, node.inputs[key]));
+  return row;
+}
+
+// The right-click menu of an input: switch to JSON, go back to the default, set a value.
+function portMenuItems(nodeId, portName) {
+  const idx = nodeIndex(nodeId);
+  if (idx < 0) return [];
+  const node = S.doc.nodes[idx];
+  const port = portSpec(node, portName);
+  const ep = `${nodeId}.${portName}`;
+  const ptr = `/nodes/${idx}/inputs/${escapePointer(portName)}`;
+  const has = Object.prototype.hasOwnProperty.call(node.inputs || {}, portName);
+  const clear = () => { beginEdit(true); dropLiteral(idx, portName); afterEdit(true); };
+  if (!port) return has ? [['Remove this value', clear]] : [];
+  if (incomingWires().has(ep) || S.textInputs.has(ep)) return [];
+  const items = [];
+  if (has) {
+    const raw = S.rawJson.has(ptr);
+    items.push([raw ? 'Edit with controls' : 'Edit as JSON (lists, trees)', () => {
+      raw ? S.rawJson.delete(ptr) : S.rawJson.add(ptr);
+      renderGraph(true);
+    }]);
+    if (port.default !== undefined) items.push([`Back to the default (${shortJson(port.default)})`, clear]);
+    else if (!port.required) items.push(['Clear the value', clear]);
+  } else if (!WIRE_ONLY_TYPES.has(port.value_type)) {
+    const start = port.default !== undefined ? port.default : blankValue(port);
+    if (start !== undefined) {
+      items.push([port.default !== undefined ? 'Set my own value' : 'Give it a value', () => {
+        beginEdit(true);
+        setLiteral(idx, portName, JSON.parse(JSON.stringify(start)));
+        afterEdit(true);
+      }]);
+    }
+  }
+  return items;
 }
 
 function blankValue(port) {
@@ -600,24 +588,33 @@ function isVec3(v) {
   return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number');
 }
 
-// The editor for a literal value, by port type and the value's shape.
-function valueEditor(idx, port, value, ptr, genes) {
+// The control for a typed-in value, by port type and the value's shape: short ones go on the
+// line after the name, the rest in a block under it.
+function valueEditor(idx, port, value, ptr, genes, line, row) {
   const t = port.value_type;
-  const wrap = el('div');
   const asInt = (p, v) => t === 'int' || (t === 'any' && Number.isInteger(v) && !S.floats.has(p));
+  if (S.rawJson.has(ptr)) {
+    row.append(jsonEditor(idx, port.name, value));
+    return;
+  }
   if (typeof value === 'number' && ['number', 'int', 'any'].includes(t)) {
-    wrap.append(slider(ptr, value, asInt(ptr, value), port.name, genes.get(ptr), null));
-    return wrap;
+    line.append(...slider(ptr, value, asInt(ptr, value), port.name, genes.get(ptr)));
+    return;
   }
   if (typeof value === 'boolean' && ['bool', 'any'].includes(t)) {
-    wrap.append(el('label', { class: 'check' },
-      el('input', { type: 'checkbox', checked: value, onchange: (e) => { beginEdit(true); setAtPointer(S.doc, ptr, e.target.checked); afterEdit(false); } }),
-      value ? 'true' : 'false'));
-    wrap.querySelector('input').addEventListener('change', (e) => { e.target.parentNode.lastChild.textContent = e.target.checked ? 'true' : 'false'; });
-    return wrap;
+    const text = el('span', { text: value ? 'true' : 'false' });
+    const box = el('input', { type: 'checkbox', checked: value, 'data-ctl': `${ptr}#bool` });
+    box.addEventListener('change', () => {
+      text.textContent = box.checked ? 'true' : 'false';
+      beginEdit(true);
+      setAtPointer(S.doc, ptr, box.checked);
+      afterEdit(false);
+    });
+    line.append(el('label', { class: 'check gbool' }, box, text));
+    return;
   }
   if (typeof value === 'string' && ['text', 'any'].includes(t)) {
-    const ta = el('textarea', { spellcheck: 'false', rows: Math.min(18, Math.max(2, value.split('\n').length + 1)) });
+    const ta = el('textarea', { spellcheck: 'false', 'data-ctl': `${ptr}#text`, rows: Math.min(8, Math.max(2, value.split('\n').length + 1)) });
     ta.value = value;
     ta.addEventListener('input', () => { beginEdit(false); setAtPointer(S.doc, ptr, ta.value); afterEdit(false); });
     ta.addEventListener('keydown', (e) => {
@@ -627,26 +624,29 @@ function valueEditor(idx, port, value, ptr, genes) {
         ta.dispatchEvent(new Event('input'));
       }
     });
-    wrap.append(ta);
-    return wrap;
+    row.append(ta);
+    return;
   }
   if (isVec3(value) && ['point', 'vector', 'any'].includes(t)) {
-    wrap.append(xyzRow(ptr, value, null));
-    return wrap;
+    line.append(...xyzBoxes(ptr, value));
+    return;
   }
   if (Array.isArray(value)) {
     const allNums = value.every((x) => typeof x === 'number') && ['number', 'int', 'any'].includes(t);
     const allVecs = value.every(isVec3) && ['point', 'vector', 'any'].includes(t);
     if ((allNums || allVecs) && value.length <= 200) {
+      line.append(el('span', { class: 'gnote', text: `${value.length} item${value.length === 1 ? '' : 's'}` }));
       value.forEach((item, k) => {
         const p = `${ptr}/${k}`;
-        wrap.append(allNums ? slider(p, item, asInt(p, item), port.name, genes.get(p), k) : xyzRow(p, item, k));
+        row.append(el('div', { class: 'gitem' },
+          el('span', { class: 'idx', text: `[${k}]` }),
+          ...(allNums ? slider(p, item, asInt(p, item), port.name, genes.get(p)) : xyzBoxes(p, item))));
       });
-      wrap.append(listTools(ptr, value, allNums ? 0 : [0, 0, 0]));
-      return wrap;
+      row.append(listTools(ptr, value, allNums ? 0 : [0, 0, 0]));
+      return;
     }
   }
-  return jsonEditor(idx, port.name, value);
+  row.append(jsonEditor(idx, port.name, value));
 }
 
 function listTools(ptr, list, blank) {
@@ -699,10 +699,11 @@ function sliderRange(ptr, value, isInt, name, gene) {
   return { min: r.min, max: r.max, step: isInt ? 1 : niceStep((r.max - r.min) / 1000) };
 }
 
-function slider(ptr, value, isInt, name, gene, index) {
+// A slider and a number box that edit the same number: [range, box].
+function slider(ptr, value, isInt, name, gene) {
   const r = sliderRange(ptr, value, isInt, name, gene);
-  const range = el('input', { type: 'range', min: r.min, max: r.max, step: r.step });
-  const box = el('input', { type: 'number', step: isInt ? 1 : 'any' });
+  const range = el('input', { type: 'range', min: r.min, max: r.max, step: r.step, 'data-ctl': `${ptr}#range`, title: `${fmt(r.min)} to ${fmt(r.max)}${gene ? ' (optimizer gene range)' : ''}` });
+  const box = el('input', { type: 'number', step: isInt ? 1 : 'any', 'data-ctl': `${ptr}#box` });
   range.value = value;
   box.value = value;
   const apply = (raw, fromBox) => {
@@ -718,6 +719,7 @@ function slider(ptr, value, isInt, name, gene, index) {
       range.max = nr.max;
       range.step = nr.step;
       range.value = v;
+      range.title = `${fmt(nr.min)} to ${fmt(nr.max)}${gene ? ' (optimizer gene range)' : ''}`;
     } else {
       box.value = v;
     }
@@ -725,13 +727,13 @@ function slider(ptr, value, isInt, name, gene, index) {
   };
   range.addEventListener('input', () => apply(range.value, false));
   box.addEventListener('input', () => apply(box.value, true));
-  return el('div', { class: 'slider' }, index === null ? null : el('span', { class: 'idx', text: `[${index}]` }), range, box);
+  return [range, box];
 }
 
-function xyzRow(ptr, vec, index) {
-  const row = el('div', { class: 'xyz' }, index === null ? null : el('span', { class: 'idx', text: `[${index}]` }));
-  ['x', 'y', 'z'].forEach((axis, k) => {
-    const box = el('input', { type: 'number', step: 'any', title: axis, placeholder: axis });
+// Three number boxes for a point or vector: [x, y, z].
+function xyzBoxes(ptr, vec) {
+  return ['x', 'y', 'z'].map((axis, k) => {
+    const box = el('input', { type: 'number', step: 'any', class: 'gxyz', title: axis, placeholder: axis, 'data-ctl': `${ptr}/${k}#box` });
     box.value = vec[k];
     box.addEventListener('input', () => {
       const v = Number(box.value);
@@ -741,15 +743,15 @@ function xyzRow(ptr, vec, index) {
       setAtPointer(S.doc, `${ptr}/${k}`, v);
       afterEdit(false);
     });
-    row.append(box);
+    return box;
   });
-  return row;
 }
 
 function jsonEditor(idx, port, value) {
-  const ta = el('textarea', { spellcheck: 'false' });
+  const base = `/nodes/${idx}/inputs/${escapePointer(port)}`;
+  const ta = el('textarea', { spellcheck: 'false', 'data-ctl': `${base}#json` });
   ta.value = JSON.stringify(value, null, value && typeof value === 'object' && JSON.stringify(value).length > 60 ? 2 : 0);
-  ta.rows = Math.min(14, Math.max(2, ta.value.split('\n').length));
+  ta.rows = Math.min(8, Math.max(2, ta.value.split('\n').length));
   ta.addEventListener('input', () => {
     let parsed;
     try {
@@ -761,13 +763,143 @@ function jsonEditor(idx, port, value) {
     ta.classList.remove('invalid');
     beginEdit(false);
     setLiteral(idx, port, parsed.value);
-    const base = `/nodes/${idx}/inputs/${escapePointer(port)}`;
     for (const f of [...S.floats]) if (f === base || f.startsWith(`${base}/`)) S.floats.delete(f);
     for (const f of parsed.floats) S.floats.add(base + f);
     afterEdit(false);
   });
   return ta;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Inputs card: in Model view the node editor is hidden, so the inputs that take typed-in values
+// float over the 3D view, with the same controls as on the nodes.
+// ---------------------------------------------------------------------------------------------
+
+const QUICK_KEY = 'locust-preview-inputs-card';
+
+const quickInputs = (() => {
+  const card = $('quick');
+  const list = $('quick-list');
+  const filter = $('quick-filter');
+  const toggle = $('quick-toggle');
+
+  const active = () => $('graph').hidden; // Model view
+  const isOpen = () => localStorage.getItem(QUICK_KEY) !== 'closed';
+
+  function sync() {
+    const on = active();
+    toggle.hidden = !on;
+    toggle.classList.toggle('on', isOpen());
+    card.hidden = !(on && isOpen());
+  }
+
+  function render(force) {
+    sync();
+    if (card.hidden || !S.doc) return;
+    if (!force && fieldBusy(list)) { S.pendingRender = true; return; }
+    const mark = focusMark(list);
+    const scroll = list.scrollTop;
+    list.replaceChildren();
+    const wires = incomingWires();
+    const ctx = { wires, genes: geneRanges(), dot: false };
+    const q = filter.value.trim().toLowerCase();
+    const errors = nodeErrors();
+    S.doc.nodes.forEach((node, idx) => {
+      const meta = S.catalog.get(node.op);
+      if (!meta) return;
+      if (q && !node.id.toLowerCase().includes(q) && !String(node.op).toLowerCase().includes(q)) return;
+      const ports = meta.inputs.filter((p) => {
+        const ep = `${node.id}.${p.name}`;
+        return !wires.has(ep) && !S.textInputs.has(ep) && !WIRE_ONLY_TYPES.has(p.value_type);
+      });
+      if (!ports.length) return;
+      const err = errors.get(node.id);
+      const group = el('div', { class: `qnode${err ? ' error' : ''}`, 'data-id': node.id },
+        el('div', { class: 'qnode-head', title: meta.description },
+          el('span', { class: 'qnode-id', text: node.id }),
+          el('span', { class: 'qnode-op', text: node.op })));
+      for (const p of ports) group.append(fieldRow(node, idx, p, ctx));
+      if (err) group.append(el('div', { class: 'qnode-error', text: err.join('\n') }));
+      list.append(group);
+    });
+    if (!list.children.length) {
+      list.append(el('p', { class: 'empty', text: q ? 'No node matches the filter.' : 'No inputs take a typed-in value: every input is wired.' }));
+    }
+    list.scrollTop = scroll;
+    focusRestore(list, mark);
+  }
+
+  function reveal(id) {
+    localStorage.setItem(QUICK_KEY, 'open');
+    filter.value = '';
+    render(true);
+    const group = list.querySelector(`.qnode[data-id="${CSS.escape(id)}"]`);
+    if (!group) { toast(`${id} has no inputs to type in here. Switch to Both or Graph to see it.`); return; }
+    group.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    group.classList.add('flash');
+    setTimeout(() => group.classList.remove('flash'), 900);
+  }
+
+  toggle.addEventListener('click', () => {
+    localStorage.setItem(QUICK_KEY, isOpen() ? 'closed' : 'open');
+    render(true);
+  });
+  $('quick-close').addEventListener('click', () => {
+    localStorage.setItem(QUICK_KEY, 'closed');
+    render(true);
+  });
+  filter.addEventListener('input', () => render(true));
+  list.addEventListener('contextmenu', (e) => {
+    const t = e.target;
+    if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && TYPING_TYPES.has(t.type))) return;
+    const row = t.closest('.gport.in');
+    const group = t.closest('.qnode');
+    if (!row || !group) return;
+    const items = portMenuItems(group.dataset.id, row.dataset.port);
+    if (!items.length) return;
+    e.preventDefault();
+    showMenu(e, items);
+  });
+
+  return { render, reveal };
+})();
+
+// ---------------------------------------------------------------------------------------------
+// Right-click menu, shared by the node editor and the Inputs card
+// ---------------------------------------------------------------------------------------------
+
+function showMenu(e, items) {
+  const menu = $('menu');
+  menu.replaceChildren(...items.map(([label, fn, key]) => el('button', {
+    type: 'button',
+    onclick: () => { hideMenu(); fn(); },
+  }, el('span', { text: label }), key ? el('span', { class: 'key', text: key }) : null)));
+  menu.style.left = '0px';
+  menu.style.top = '0px';
+  menu.hidden = false;
+  const w = menu.offsetWidth;
+  const h = menu.offsetHeight;
+  menu.style.left = `${Math.max(4, Math.min(e.clientX, window.innerWidth - w - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(e.clientY, window.innerHeight - h - 4))}px`;
+}
+
+function hideMenu() {
+  $('menu').hidden = true;
+}
+
+// Which control the pointer holds, so a rebuild waits for it to let go.
+document.addEventListener('pointerdown', (e) => {
+  if (!$('menu').contains(e.target)) hideMenu();
+  S.fieldDown = isFieldControl(e.target) ? e.target : null;
+}, true);
+const releaseField = () => {
+  if (!S.fieldDown) return;
+  S.fieldDown = null;
+  flushRenders();
+};
+document.addEventListener('pointerup', releaseField, true);
+document.addEventListener('pointercancel', releaseField, true);
+document.addEventListener('focusout', () => setTimeout(flushRenders, 0));
 
 // ---------------------------------------------------------------------------------------------
 // Evaluation
@@ -814,7 +946,7 @@ function showResult(r) {
   } else {
     $('view').classList.add('stale');
   }
-  if (hadErrors || !r.ok) renderNodes();
+  if (hadErrors || !r.ok) renderGraph(false);
   renderLayers(r.ok ? r.layers : null);
   renderOutputs(r);
   renderMessages(r);
@@ -1007,7 +1139,7 @@ const viewer = (() => {
   if (!gl) {
     const msg = $('view-msg');
     msg.hidden = false;
-    msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node panel and outputs still work.';
+    msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node editor, inputs and outputs still work.';
     return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {} };
   }
 
@@ -1375,9 +1507,10 @@ function loadText(text, stamp) {
   for (const ep of S.preview) if (!outputs.has(ep)) S.preview.delete(ep);
   S.savedText = graphText();
   S.ranges = new Map();
+  S.rawJson.clear();
   $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');
   document.title = `${S.doc.name || S.path} · Locust preview`;
-  renderNodes();
+  renderGraph(true);
   updateDirty();
   updateUndoButtons();
   reportWorking();
@@ -1534,6 +1667,7 @@ function applyPushed(u) {
   const outputs = new Set(S.doc.nodes.flatMap((n) => geometryOutputs(n)));
   for (const ep of S.preview) if (!outputs.has(ep)) S.preview.delete(ep);
   S.ranges = new Map();
+  S.rawJson.clear();
   S.lastEditAt = -Infinity;
   $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');
   afterEdit(true);
@@ -1670,6 +1804,7 @@ document.addEventListener('keydown', (e) => {
   if (e.ctrlKey && e.key === '`' && !$('term-toggle').hidden) { e.preventDefault(); toggleTerminal(); return; }
   if (mod && e.key.toLowerCase() === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
+  if (e.key === 'Escape' && !$('menu').hidden) { hideMenu(); return; }
   if (typeof graphEditor !== 'undefined' && graphEditor.onKey(e)) return;
   if (mod || e.altKey || isTyping(e)) return;
   if (e.key === 'f' || e.key === 'F') viewer.fit();
@@ -1687,9 +1822,6 @@ $('export').addEventListener('change', (e) => {
   e.target.value = '';
   if (f) exportAs(f);
 });
-$('filter').addEventListener('input', renderNodes);
-$('expand-all').addEventListener('click', () => { S.collapsed.clear(); renderNodes(); });
-$('collapse-all').addEventListener('click', () => { S.doc.nodes.forEach((n) => S.collapsed.add(n.id)); renderNodes(); });
 $('edges').addEventListener('change', viewer.redraw);
 $('grid').addEventListener('change', viewer.redraw);
 for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => viewer.setView(b.dataset.view));
@@ -1700,17 +1832,6 @@ window.addEventListener('beforeunload', (e) => {
 (async () => {
   try {
     const st = await loadState();
-    // Nodes with nothing to edit (every input wired) start closed, to keep the panel short.
-    const parsed = (() => { try { return parseJsonTracked(st.text).value; } catch { return null; } })();
-    if (parsed && Array.isArray(parsed.nodes)) {
-      const wired = new Set((parsed.wires || []).map((w) => w.to));
-      for (const n of parsed.nodes) {
-        const meta = S.catalog.get(n.op);
-        if (!meta) continue;
-        const editable = meta.inputs.some((p) => !wired.has(`${n.id}.${p.name}`) && !['curve', 'mesh', 'brep'].includes(p.value_type));
-        if (!editable) S.collapsed.add(n.id);
-      }
-    }
     if (loadText(st.text, st.stamp)) scheduleEval(true);
   } catch (e) {
     showBanner(`Could not load the graph: ${e.message}`, [['Retry', () => location.reload(), true]]);

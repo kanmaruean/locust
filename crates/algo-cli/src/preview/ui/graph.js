@@ -1,14 +1,18 @@
 // Locust preview: the graph editor. Nodes as boxes on a canvas you can pan and zoom, wires drawn
-// between their ports. Add, move, wire, rename, duplicate and delete nodes; every change is an
-// ordinary edit of the graph (undo, live re-run, Save, the AI's view over MCP).
+// between their ports. Add, move, wire, rename, duplicate and delete nodes, and type inputs'
+// values on the nodes themselves (sliders, boxes, checkboxes, text); every change is an ordinary
+// edit of the graph (undo, live re-run, Save, the AI's view over MCP).
 // Loaded after app.js and uses its state (S) and helpers.
 'use strict';
 
 const graphEditor = (() => {
-  // Node geometry, in canvas units. Fixed sizes keep port positions a matter of arithmetic.
-  const NODE_W = 232;
+  // Node geometry, in canvas units. A node is its head, its outputs, then its inputs, each input
+  // with its control; port positions and heights are read back from the boxes once drawn (see
+  // measure), and estimated before that.
+  const NODE_W = 256;
   const HEAD_H = 40;
   const ROW_H = 20;
+  const IN_ROW_H = 22;
   const FOOT_H = 8;
   const COL_GAP = 300;
   const ROW_GAP = 28;
@@ -28,7 +32,6 @@ const graphEditor = (() => {
   const palette = $('graph-palette');
   const paletteInput = $('graph-palette-input');
   const paletteList = $('graph-palette-list');
-  const menu = $('graph-menu');
 
   const G = {
     pan: { x: 40, y: 40 },
@@ -41,7 +44,10 @@ const graphEditor = (() => {
     hover: false,          // pointer over the pane (keys go to the editor)
     palette: null,         // { at: [x, y], connect: {from|to, type} | null, items, active }
     renameOf: null,        // node id being renamed
+    boxes: new Map(),      // node id -> { h, ins: port -> y, outs: port -> y } measured from the boxes
+    flash: null,           // node id to light up briefly (reveal)
     frame: 0,
+    force: false,
   };
 
   // --------------------------------------------------------------------------------------------
@@ -58,14 +64,31 @@ const graphEditor = (() => {
     return src === dst || src === 'any' || dst === 'any' || (src === 'int' && dst === 'number');
   }
 
-  function rows(node) {
+  // How tall an input's row will be: a line, plus a block for text, lists and JSON.
+  function estimateRow(node, p, wired) {
+    const inputs = node.inputs || {};
+    if (wired.has(`${node.id}.${p.name}`) || !Object.prototype.hasOwnProperty.call(inputs, p.name)) return IN_ROW_H;
+    const v = inputs[p.name];
+    const lines = (n) => IN_ROW_H + 15 * Math.min(8, Math.max(2, n)) + 10;
+    if (typeof v === 'string') return lines(v.split('\n').length + 1);
+    if (Array.isArray(v) && !isVec3(v) && v.length <= 200 && v.every((x) => typeof x === 'number' || isVec3(x))) return IN_ROW_H * (v.length + 1) + 26;
+    if (v && typeof v === 'object') return lines(JSON.stringify(v, null, 2).split('\n').length);
+    return IN_ROW_H;
+  }
+
+  function estimateHeight(node) {
     const m = meta(node);
-    if (!m) return Math.max(1, Object.keys(node.inputs || {}).length);
-    return Math.max(1, m.inputs.length, m.outputs.length);
+    const keys = Object.keys(node.inputs || {});
+    if (!m) return HEAD_H + 24 + keys.length * 60 + FOOT_H;
+    const wired = new Set((S.doc.wires || []).map((w) => w.to));
+    let h = HEAD_H + m.outputs.length * ROW_H + 6 + FOOT_H;
+    for (const p of m.inputs) h += estimateRow(node, p, wired);
+    return h + keys.filter((k) => !m.inputs.some((p) => p.name === k)).length * 60;
   }
 
   function nodeHeight(node) {
-    return HEAD_H + rows(node) * ROW_H + FOOT_H;
+    const b = G.boxes.get(node.id);
+    return b ? b.h : estimateHeight(node);
   }
 
   // A saved position is two finite numbers; anything else counts as none.
@@ -79,17 +102,38 @@ const graphEditor = (() => {
   }
 
   function inAnchor(node, port) {
+    const [x, y] = posOf(node);
+    const b = G.boxes.get(node.id);
+    if (b && b.ins.has(port)) return [x, y + b.ins.get(port)];
     const m = meta(node);
     const k = m ? m.inputs.findIndex((p) => p.name === port) : -1;
-    const [x, y] = posOf(node);
-    return [x, y + HEAD_H + Math.max(0, k) * ROW_H + ROW_H / 2];
+    return [x, y + HEAD_H + (m ? m.outputs.length * ROW_H + 4 : 0) + Math.max(0, k) * IN_ROW_H + IN_ROW_H / 2];
   }
 
   function outAnchor(node, port) {
+    const [x, y] = posOf(node);
+    const b = G.boxes.get(node.id);
+    if (b && b.outs.has(port)) return [x + NODE_W, y + b.outs.get(port)];
     const m = meta(node);
     const k = m ? m.outputs.findIndex((p) => p.name === port) : -1;
-    const [x, y] = posOf(node);
     return [x + NODE_W, y + HEAD_H + Math.max(0, k) * ROW_H + ROW_H / 2];
+  }
+
+  // Read port positions and heights back from the drawn boxes (layout pixels, which the canvas
+  // zoom does not change).
+  function measure() {
+    G.boxes = new Map();
+    for (const box of nodesHost.children) {
+      const ins = new Map();
+      const outs = new Map();
+      for (const row of box.querySelectorAll('.gport')) {
+        const dot = row.querySelector('.dot');
+        if (!dot) continue;
+        const y = box.clientTop + row.offsetTop + dot.offsetTop + dot.offsetHeight / 2;
+        (row.classList.contains('out') ? outs : ins).set(row.dataset.port, y);
+      }
+      G.boxes.set(box.dataset.id, { h: box.offsetHeight, ins, outs });
+    }
   }
 
   function portType(ep, side) {
@@ -223,8 +267,17 @@ const graphEditor = (() => {
   // Rendering
   // --------------------------------------------------------------------------------------------
 
-  function requestRender() {
-    if (!G.frame) G.frame = requestAnimationFrame(() => { G.frame = 0; render(); });
+  // force: rebuild even while an input control is in use (see renderGraph in app.js).
+  function requestRender(force = true) {
+    G.force = G.force || force;
+    if (!G.frame) {
+      G.frame = requestAnimationFrame(() => {
+        G.frame = 0;
+        const f = G.force;
+        G.force = false;
+        render(f);
+      });
+    }
   }
 
   function applyTransform() {
@@ -235,44 +288,55 @@ const graphEditor = (() => {
     $('graph-zoom').textContent = `${Math.round(G.zoom * 100)}%`;
   }
 
-  function render() {
+  function render(force) {
     if (!S.doc || !visible()) return;
     // Rebuilding would drop the name box being typed in; its end renders again.
     if (G.renameOf) return;
+    if (!force && fieldBusy(nodesHost)) { S.pendingRender = true; return; }
+    const mark = focusMark(nodesHost);
     // Drop selections of things that went away (undo, a reload, an AI's update).
     const ids = new Set(S.doc.nodes.map((n) => n.id));
     for (const id of [...G.sel]) if (!ids.has(id)) G.sel.delete(id);
     const keys = new Set((S.doc.wires || []).map(wireKey));
     for (const k of [...G.selWires]) if (!keys.has(k)) G.selWires.delete(k);
     placeMissing();
+    renderNodes_();
+    measure();
+    // Placed with estimated heights: place again with the real ones.
+    if (G.autoPos.size) {
+      placeMissing();
+      for (const box of nodesHost.children) {
+        const [x, y] = posOf(nodeById(box.dataset.id));
+        box.style.left = `${x}px`;
+        box.style.top = `${y}px`;
+      }
+    }
     if (!G.fitted && S.doc.nodes.length) { G.fitted = true; fit(); }
     applyTransform();
-    renderNodes_();
     renderWires();
     if (G.drag && G.drag.kind === 'wire') markTargets(true);
     $('graph-empty').hidden = S.doc.nodes.length > 0;
+    focusRestore(nodesHost, mark);
   }
 
   function renderNodes_() {
     const errors = nodeErrors();
-    const wired = new Set((S.doc.wires || []).map((w) => w.to));
     const outputs = new Set(S.doc.outputs || []);
+    const ctx = { wires: incomingWires(), genes: geneRanges(), dot: true };
     nodesHost.replaceChildren();
-    for (const node of S.doc.nodes) {
+    S.doc.nodes.forEach((node, idx) => {
       const m = meta(node);
       const [x, y] = posOf(node);
       const err = errors.get(node.id);
       const box = el('div', {
-        class: `gnode ${m ? categoryClass(m.category) : 'cat-unknown'}${G.sel.has(node.id) ? ' sel' : ''}${err ? ' error' : ''}`,
+        class: `gnode ${m ? categoryClass(m.category) : 'cat-unknown'}${G.sel.has(node.id) ? ' sel' : ''}${err ? ' error' : ''}${G.flash === node.id ? ' flash' : ''}`,
         'data-id': node.id,
-        title: err ? err.join('\n') : m ? m.description : `Locust has no operator '${node.op}'`,
       });
       box.style.left = `${x}px`;
       box.style.top = `${y}px`;
-      box.style.height = `${nodeHeight(node)}px`;
       const shownOuts = geometryOutputs(node);
       const shown = shownOuts.length && shownOuts.some((ep) => S.preview.has(ep));
-      const head = el('div', { class: 'gnode-head' },
+      const head = el('div', { class: 'gnode-head', title: err ? err.join('\n') : m ? m.description : `Locust has no operator '${node.op}'` },
         el('div', { class: 'gnode-titles' },
           el('div', { class: 'gnode-id', text: node.id }),
           el('div', { class: 'gnode-op', text: m ? `${node.op} · ${m.category}` : node.op })),
@@ -286,23 +350,9 @@ const graphEditor = (() => {
             })
           : null);
       box.append(head);
-      const body = el('div', { class: 'gnode-body' });
-      const ins = el('div', { class: 'gnode-col in' });
-      const outs = el('div', { class: 'gnode-col out' });
+      const outs = el('div', { class: 'gnode-outs' });
+      const ins = el('div', { class: 'gnode-ins' });
       if (m) {
-        for (const p of m.inputs) {
-          const ep = `${node.id}.${p.name}`;
-          const has = Object.prototype.hasOwnProperty.call(node.inputs || {}, p.name);
-          const isWired = wired.has(ep);
-          const state = isWired ? 'wired' : has || S.textInputs.has(ep) ? 'set' : p.required && p.default === undefined ? 'needed' : 'default';
-          const tip = [`${p.name}: ${p.value_type}${p.access === 'item' ? '' : ` ${p.access}`}`, p.description];
-          if (state === 'set' && has) tip.push(`Value: ${short(node.inputs[p.name])}`);
-          if (state === 'default' && p.default !== undefined) tip.push(`Default: ${short(p.default)}`);
-          if (state === 'needed') tip.push('Required: wire it or give it a value.');
-          ins.append(el('div', { class: `gport in ${state}`, title: tip.filter(Boolean).join('\n'), 'data-port': p.name },
-            el('span', { class: `dot t-${p.value_type}`, 'data-side': 'in', 'data-port': p.name }),
-            el('span', { class: 'gport-name', text: p.name })));
-        }
         for (const p of m.outputs) {
           const ep = `${node.id}.${p.name}`;
           const isOut = outputs.has(ep);
@@ -311,16 +361,18 @@ const graphEditor = (() => {
             el('span', { class: 'gport-name', text: p.name }),
             el('span', { class: `dot t-${p.value_type}`, 'data-side': 'out', 'data-port': p.name })));
         }
+        for (const p of m.inputs) ins.append(fieldRow(node, idx, p, ctx));
+        for (const key of Object.keys(node.inputs || {})) {
+          if (!m.inputs.some((p) => p.name === key)) ins.append(extraRow(node, idx, key));
+        }
+      } else {
+        ins.append(el('div', { class: 'gnote-block', text: `Locust has no operator '${node.op}'.` }));
+        for (const key of Object.keys(node.inputs || {})) ins.append(extraRow(node, idx, key));
       }
-      body.append(ins, outs);
-      box.append(body);
+      if (outs.children.length) box.append(outs);
+      if (ins.children.length) box.append(ins);
       nodesHost.append(box);
-    }
-  }
-
-  function short(v) {
-    const s = JSON.stringify(v);
-    return s.length > 60 ? `${s.slice(0, 57)}…` : s;
+    });
   }
 
   function curve(a, b) {
@@ -427,15 +479,6 @@ const graphEditor = (() => {
     requestRender();
   }
 
-  function dropLiteral(nodeIdx, port) {
-    const node = S.doc.nodes[nodeIdx];
-    if (!node.inputs || !Object.prototype.hasOwnProperty.call(node.inputs, port)) return false;
-    delete node.inputs[port];
-    const base = `/nodes/${nodeIdx}/inputs/${escapePointer(port)}`;
-    for (const f of [...S.floats]) if (f === base || f.startsWith(`${base}/`)) S.floats.delete(f);
-    return true;
-  }
-
   // Would a wire from node a to node b close a loop?
   function makesCycle(a, b) {
     if (a === b) return true;
@@ -534,7 +577,6 @@ const graphEditor = (() => {
     G.sel = new Set([id]);
     G.selWires.clear();
     afterEdit(true);
-    jumpToNode(id);
     return wired;
   }
 
@@ -557,7 +599,7 @@ const graphEditor = (() => {
     if (Array.isArray(S.doc.outputs)) S.doc.outputs = S.doc.outputs.filter((ep) => !touches(ep));
     for (const ep of [...S.preview]) if (touches(ep)) S.preview.delete(ep);
     S.ranges = new Map();
-    if (S.rawJson) S.rawJson.clear();
+    S.rawJson.clear();
     const inOptimize = [...gone].filter((id) => optimizeMentions(id));
     G.sel.clear();
     G.selWires.clear();
@@ -634,7 +676,6 @@ const graphEditor = (() => {
     walk(S.doc.optimize);
     S.preview = new Set([...S.preview].map(swap));
     S.hiddenLayers = new Set([...S.hiddenLayers].map(swap));
-    if (S.collapsed.delete(oldId)) S.collapsed.add(id);
     if (G.sel.delete(oldId)) G.sel.add(id);
     G.selWires.clear();
     afterEdit(true);
@@ -655,7 +696,7 @@ const graphEditor = (() => {
     const outs = geometryOutputs(node);
     const shown = outs.some((ep) => S.preview.has(ep));
     for (const ep of outs) shown ? S.preview.delete(ep) : S.preview.add(ep);
-    renderNodes();
+    renderGraph(true);
     scheduleEval(true);
   }
 
@@ -693,10 +734,21 @@ const graphEditor = (() => {
   }
 
   pane.addEventListener('pointerdown', (e) => {
-    closeMenu();
     if (G.palette && !palette.contains(e.target)) closePalette();
-    if (palette.contains(e.target) || menu.contains(e.target) || e.target.closest('.graph-tools')) return;
+    if (palette.contains(e.target) || e.target.closest('.graph-tools')) return;
     if (e.target.classList.contains('gnode-rename')) return;
+    // An input's own control (slider, box, checkbox, text) takes the pointer; the node it sits on
+    // is selected but not dragged.
+    if (isFieldControl(e.target)) {
+      const box = e.target.closest('.gnode');
+      if (box && !(e.shiftKey || e.ctrlKey || e.metaKey) && !(G.sel.size === 1 && G.sel.has(box.dataset.id))) {
+        G.sel = new Set([box.dataset.id]);
+        G.selWires.clear();
+        refreshSelection();
+      }
+      G.lastDown = null;
+      return;
+    }
     pane.focus({ preventScroll: true });
     const [wx, wy] = toWorld(e.clientX, e.clientY);
 
@@ -712,8 +764,7 @@ const graphEditor = (() => {
       G.lastDown = null;
       e.preventDefault();
       if (spot.id && spot.head) startRename(spot.id);
-      else if (spot.id) jumpToNode(spot.id);
-      else openPalette([wx, wy], e, null);
+      else if (!spot.id) openPalette([wx, wy], e, null);
       return;
     }
 
@@ -901,20 +952,30 @@ const graphEditor = (() => {
 
   pane.addEventListener('wheel', (e) => {
     if (palette.contains(e.target)) return;
+    // A text box that can scroll scrolls.
+    if (e.target.tagName === 'TEXTAREA' && e.target.scrollHeight > e.target.clientHeight) return;
     e.preventDefault();
     if (e.ctrlKey || !e.deltaX) zoomAt(Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)), e.clientX, e.clientY);
     else { G.pan.x -= e.deltaX; G.pan.y -= e.deltaY; applyTransform(); }
   }, { passive: false });
 
   pane.addEventListener('contextmenu', (e) => {
+    const t = e.target;
+    // Text boxes keep the browser's own menu (copy, paste).
+    if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && TYPING_TYPES.has(t.type))) return;
     e.preventDefault();
     closePalette();
-    const box = e.target.closest('.gnode');
+    const box = t.closest('.gnode');
     const at = toWorld(e.clientX, e.clientY);
     if (box) {
       const id = box.dataset.id;
       const node = nodeById(id);
-      const port = e.target.closest('.gport.out');
+      const inPort = t.closest('.gport.in');
+      if (inPort) {
+        const items = portMenuItems(id, inPort.dataset.port);
+        if (items.length) { openMenu(e, items); return; }
+      }
+      const port = t.closest('.gport.out');
       if (port) {
         const ep = `${id}.${port.dataset.port}`;
         const isOut = (S.doc.outputs || []).includes(ep);
@@ -925,7 +986,6 @@ const graphEditor = (() => {
       const many = G.sel.size > 1;
       const items = [
         ['Rename', () => startRename(id), 'F2'],
-        ['Edit inputs in the side panel', () => jumpToNode(id)],
         geometryOutputs(node).length ? ['Show or hide in the 3D view', () => toggleShown(node)] : null,
         [many ? `Duplicate ${G.sel.size} nodes` : 'Duplicate', duplicateSelection, 'Ctrl+D'],
         [many ? `Delete ${G.sel.size} nodes` : 'Delete', deleteSelection, 'Del'],
@@ -969,17 +1029,8 @@ const graphEditor = (() => {
     elm.style.top = `${Math.max(4, Math.min(e.clientY - r.top, r.height - h - 4))}px`;
   }
 
-  function openMenu(e, items) {
-    menu.replaceChildren(...items.map(([label, fn, key]) => el('button', {
-      type: 'button',
-      onclick: () => { closeMenu(); fn(); },
-    }, el('span', { text: label }), key ? el('span', { class: 'key', text: key }) : null)));
-    placeFloating(menu, e);
-  }
-
-  function closeMenu() {
-    menu.hidden = true;
-  }
+  const openMenu = (e, items) => showMenu(e, items);
+  const closeMenu = hideMenu;
 
   // --------------------------------------------------------------------------------------------
   // Add-node palette
@@ -1090,7 +1141,7 @@ const graphEditor = (() => {
 
   function onKey(e) {
     // Keys belong to the graph when it has focus, or when the pointer is over it and no other
-    // control (a slider or a box in the side panel) has focus.
+    // control (a slider or a box on a node, the terminal) has focus.
     const ae = document.activeElement;
     const mine = ae === pane || (pane.contains(ae) && ae.tagName === 'BUTTON') || ((!ae || ae === document.body) && G.hover);
     if (!visible() || !mine) return false;
@@ -1130,8 +1181,30 @@ const graphEditor = (() => {
   $('graph-fit').addEventListener('click', fit);
   $('graph-arrange').addEventListener('click', arrange);
 
+  // Select a node and bring it to the middle of the canvas, lit up for a moment.
+  function reveal(id) {
+    const node = nodeById(id);
+    if (!node || !visible()) return;
+    G.sel = new Set([id]);
+    G.selWires.clear();
+    const [x, y] = posOf(node);
+    const h = Math.min(nodeHeight(node), pane.clientHeight / G.zoom - 60);
+    G.pan.x = pane.clientWidth / 2 - (x + NODE_W / 2) * G.zoom;
+    G.pan.y = pane.clientHeight / 2 - (y + h / 2) * G.zoom;
+    applyTransform();
+    G.flash = id;
+    requestRender();
+    setTimeout(() => {
+      if (G.flash !== id) return;
+      G.flash = null;
+      const box = nodesHost.querySelector(`.gnode[data-id="${CSS.escape(id)}"]`);
+      if (box) box.classList.remove('flash');
+    }, 900);
+  }
+
   return {
     render: requestRender,
+    reveal,
     fit,
     onKey,
     // For tests and the console.
