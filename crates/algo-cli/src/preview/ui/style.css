@@ -249,3 +249,55 @@ textarea.invalid, input.invalid { border-color: var(--error); }
   font-size: 12px;
 }
 .status .error { color: var(--error); }
+
+/* Toast for changes that arrive from outside (an AI through MCP). */
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 34px;
+  transform: translateX(-50%);
+  max-width: 80%;
+  padding: 6px 12px;
+  background: #23362c;
+  border: 1px solid var(--accent-2);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+/* Terminal dock under the main area. */
+#term-toggle.on { border-color: var(--accent); color: var(--accent); }
+.term-dock {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-height: 120px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+.term-resize { height: 5px; flex: none; cursor: ns-resize; background: var(--panel); }
+.term-resize:hover, .term-dock.dragging .term-resize { background: var(--accent-2); }
+.term-dock iframe { flex: 1; width: 100%; border: 0; background: var(--bg); }
+/* While dragging, the frame would swallow the pointer. */
+.term-dock.dragging iframe { pointer-events: none; }
+
+/* The terminal page inside the frame. */
+.term-page { background: var(--bg); }
+.term-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.term-tab { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; }
+.term-tab.active { border-color: var(--accent); }
+.term-tab.ended { color: var(--muted); }
+.term-close { color: var(--muted); padding: 0 2px; }
+.term-close:hover { color: var(--error); }
+.term-hint { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.term-panes { position: relative; flex: 1; min-height: 0; }
+.term-pane { position: absolute; inset: 4px 0 0 6px; }
+.term-msg { position: absolute; top: 40px; left: 12px; right: 12px; color: var(--muted); }

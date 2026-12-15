@@ -27,5 +27,9 @@ truck-topology = "0.6"
 # Pure-Rust embedded scripting for the `script` nodes. No default features: no random hash
 # seeds, no clock, no file-module imports, so scripts stay deterministic and sandboxed.
 rhai = { version = "1.27", default-features = false, features = ["std", "no_time", "no_module", "no_custom_syntax", "only_i64"] }
+# Pseudo-terminals for the terminal panel in `locust preview` (openpty on Unix, ConPTY on Windows).
+portable-pty = "0.9"
+# OS random bytes for the preview's access token.
+getrandom = "0.3"
 algo-core = { path = "crates/algo-core" }
 algo-graph = { path = "crates/algo-graph" }
