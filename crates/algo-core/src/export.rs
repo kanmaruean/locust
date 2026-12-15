@@ -545,4 +545,17 @@ mod tests {
             assert_eq!(stl.len(), 84 + 12 * 50);
         }
     }
+
+    #[test]
+    fn stl_refuses_far_model_that_exact_f32_spacing_would_pass() {
+        let (far, width) = (15e6, 15e3);
+        let edge = (far + width / 2.0) as f32;
+        let exact_spacing = f64::from(edge.next_up() - edge);
+        assert!(exact_spacing < width * STL_MAX_RELATIVE_STEP, "{exact_spacing}");
+
+        let mesh = Mesh::box_centered(DVec3::new(far, 0.0, 0.0), DVec3::new(width, width, 20.0)).unwrap();
+        let mut stl = Vec::new();
+        let err = write_stl_binary(&mesh, &mut stl).unwrap_err().to_string();
+        assert!(err.contains("STL stores 32-bit coordinates"), "{err}");
+    }
 }
