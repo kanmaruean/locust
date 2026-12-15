@@ -5,7 +5,7 @@
 //! inside or outside with angle-weighted pseudonormals (Baerentzen and Aanaes, 2005), which is
 //! exact for a closed, consistently oriented mesh.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use glam::DVec3;
 
@@ -122,7 +122,7 @@ impl Obstacle {
             return Err(invalid(format!("{what} has no faces")));
         }
         // Closed and consistently oriented: every directed edge once, and its reverse once.
-        let mut directed: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut directed: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for t in &tris {
             for k in 0..3 {
                 *directed.entry((t[k], t[(k + 1) % 3])).or_default() += 1;

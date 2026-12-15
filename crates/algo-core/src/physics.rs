@@ -1090,6 +1090,11 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
         let mut max_step = 0.0f64;
         for i in 0..n {
             let mut step = if weight_sum[i] > 0.0 { move_sum[i] / weight_sum[i] } else { DVec3::ZERO };
+            for a in 0..3 {
+                if fixed[i][a] {
+                    step[a] = 0.0;
+                }
+            }
             // Particles of the stiffer goals (angles, panels, pressure, volume) drop their
             // momentum when the goals turn them back, and particles in contact drop it entirely,
             // so they settle instead of swinging (or passing through each other).
@@ -1106,7 +1111,6 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
             for a in 0..3 {
                 if fixed[i][a] {
                     v[a] = 0.0;
-                    step[a] = 0.0;
                 }
             }
             if !v.is_finite() {

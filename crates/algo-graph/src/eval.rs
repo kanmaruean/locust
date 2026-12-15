@@ -1689,7 +1689,7 @@ mod tests {
         assert!(run(r#"{ "anchors": [[3, 0, 0]] }"#).contains("anchor 0"));
         assert!(run(r#"{ "strength": [1, 2] }"#).contains("strength"));
         assert!(run(r#"{ "momentum": 1 }"#).contains("momentum"));
-        assert!(run(r#"{ "angle_strength": 10, "angle": 200 }"#).contains("180 degrees"));
+        assert!(run(r#"{ "angle_strength": 10, "angle_deg": 200 }"#).contains("180 degrees"));
         assert!(run(r#"{ "collision_radius": 0.1, "collision_strength": 0 }"#).contains("collision_strength"));
     }
 

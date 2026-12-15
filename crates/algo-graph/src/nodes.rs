@@ -2709,7 +2709,7 @@ impl NodeOp for FormFindNode {
         NodeMeta {
             op: "form_find".into(),
             category: "physics".into(),
-            description: "Form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells); `angle_strength` turns every curve joint toward `angle` degrees, or keeps its starting angle. `planar_faces` and `mesh_planar_quads` keep panels flat (planar glass or sheet panels; see `planarity`). `mesh_pressure` inflates closed meshes or bulges anchored open ones (cushions, pneumatic forms); `mesh_volume_factor` holds closed meshes at a share of their starting volume. `collision_radius` keeps particles apart (except those a segment or edge joins), and `obstacles` keeps them outside closed meshes by `obstacle_clearance` (cloth draped over a shape). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
+            description: "Form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells); `angle_strength` turns every curve joint toward `angle_deg` degrees, or keeps its starting angle. `planar_faces` and `mesh_planar_quads` keep panels flat (planar glass or sheet panels; see `planarity`). `mesh_pressure` inflates closed meshes or bulges anchored open ones (cushions, pneumatic forms); `mesh_volume_factor` holds closed meshes at a share of their starting volume. `collision_radius` keeps particles apart (except those a segment or edge joins), and `obstacles` keeps them outside closed meshes by `obstacle_clearance` (cloth draped over a shape). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, Some(json!([])), "Curves to relax; each segment is a spring (e.g. from `line` or `polyline`)"),
                 port("meshes", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Meshes to relax; each unique edge is a spring (e.g. from `mesh_plane`)"),
@@ -2729,8 +2729,8 @@ impl NodeOp for FormFindNode {
                 port("converge_tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Stop once no particle has moved more than this per iteration for 10 iterations in a row, in model units; 0 picks 1e-7 x the model size"),
                 port("max_iterations", ValueType::Int, ParamAccess::Item, Some(json!(20000)), "Iteration limit; `converged` is false if it is reached first"),
                 port("momentum", ValueType::Number, ParamAccess::Item, Some(json!(0.9)), "Share of the previous move kept each iteration, in [0, 1); lower is slower but steadier"),
-                port("angle_strength", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "Curves: weight turning every joint toward `angle`, 0 for none; one for all curves or one per curve"),
-                port("angle", ValueType::Number, ParamAccess::List, Some(json!(-1.0)), "Curves: target angle in degrees between the two segments at every joint (180 = straight, 90 = square corner); below 0 keeps each joint's starting angle (a pre-bent rod that springs back); one for all curves or one per curve"),
+                port("angle_strength", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "Curves: weight turning every joint toward `angle_deg`, 0 for none; one for all curves or one per curve"),
+                port("angle_deg", ValueType::Number, ParamAccess::List, Some(json!(-1.0)), "Curves: target angle in degrees between the two segments at every joint (180 = straight, 90 = square corner); below 0 keeps each joint's starting angle (a pre-bent rod that springs back); one for all curves or one per curve"),
                 port("planar_faces", ValueType::Curve, ParamAccess::List, Some(json!([])), "Panel outlines to keep flat: each curve's points (4 or more distinct, each on a curve point or mesh vertex) are pulled onto one plane"),
                 port("planar_strength", ValueType::Number, ParamAccess::Item, Some(json!(1000.0)), "Weight keeping `planar_faces` and mesh quads flat (> 0)"),
                 port("mesh_planar_quads", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Keep every quad of the meshes flat: two triangles whose shared edge is the longest edge of both (a quad split along its diagonal, as `mesh_plane` makes)"),
@@ -2762,7 +2762,7 @@ impl NodeOp for FormFindNode {
             "curves", "meshes", "anchors", "anchor_fixity", "load", "load_points", "loads",
             "rest_length_factor", "strength", "tension_only", "bending_strength",
             "mesh_rest_length_factor", "mesh_strength", "mesh_tension_only", "tolerance",
-            "converge_tolerance", "max_iterations", "momentum", "angle_strength", "angle",
+            "converge_tolerance", "max_iterations", "momentum", "angle_strength", "angle_deg",
             "planar_faces", "planar_strength", "mesh_planar_quads", "mesh_pressure",
             "mesh_volume_factor", "mesh_volume_strength", "collision_radius", "obstacles",
             "collision_strength", "obstacle_clearance",
@@ -2788,11 +2788,11 @@ impl NodeOp for FormFindNode {
             let tension = one_or_each(tension, n_curves, "tension_only")?;
             let bending = one_or_each(numbers(s[10])?, n_curves, "bending_strength")?;
             let angle_strength = one_or_each(numbers(s[18])?, n_curves, "angle_strength")?;
-            let angle_deg = one_or_each(numbers(s[19])?, n_curves, "angle")?;
+            let angle_deg = one_or_each(numbers(s[19])?, n_curves, "angle_deg")?;
             for &a in &angle_deg {
                 if !a.is_finite() || a > 180.0 {
                     return Err(CoreError::InvalidParameter(format!(
-                        "angle must be at most 180 degrees (or below 0 to keep starting angles), got {a}"
+                        "angle_deg must be at most 180 degrees (or below 0 to keep starting angles), got {a}"
                     )));
                 }
             }
