@@ -103,7 +103,10 @@ Every wire carries a `DataTree<Value>` mapping branch paths (`{0}`, `{0;1}`, …
 **STEP export behavior**:
 - If the graph outputs `brep` solids → exports exact NURBS ISO 10303-21 (`step_mode: "advanced_nurbs_brep"`).
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
+- If the graph outputs both `brep` solids and `mesh` values → STEP export stops with an error (an exact STEP file can hold only the solids). Export the solids alone to STEP, or everything to `.glb`/`.stl`/`.obj`.
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
+
+**Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin.
 
 ## 5. Operator Quick Reference (91 Operators)
 
