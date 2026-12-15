@@ -16,7 +16,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Organic MultiPipe space-frame thickening (`line`, `multipipe` with per-curve radii, `space_truss_dish`, `color_by_curves`)
   - Double-precision BSP-tree mesh CSG booleans (`csg_union`, `csg_difference`, `csg_intersection`)
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
-  - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes; the same graph writes the same file every time, apart from the `FILE_NAME` timestamp, so STEP files diff cleanly in git), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
+  - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes, which `--step exact` refuses; the same graph writes the same file every time, apart from the `FILE_NAME` timestamp, so STEP files diff cleanly in git), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
 - **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Structural Analysis**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh.
 - **Form-Finding**: `form_find` relaxes curves and meshes with springs, cables, bending, joint angles, flat panels, pressure, target volumes, collisions, obstacles, anchors and loads into funicular shells, hanging nets, bending-active forms, flat-panel glass vaults, air cushions and draped cloth; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
@@ -74,6 +74,7 @@ locust validate examples/cad_flange.json
 # Evaluate, inspect diagnostics, and export to STEP, GLB, STL, or OBJ
 locust eval examples/cad_flange.json --out out/cad_flange.step --json
 locust eval examples/space_frame_basket_cad.json --out out/basket_nurbs.step --json
+locust eval examples/voronoi_lattice_ball_brep.json --out out/lattice.step --step exact   # fail rather than write faceted STEP
 locust eval examples/space_frame_basket.json --out out/basket.glb --json
 locust eval examples/boolean_bracket.json --out out/bracket.stl --json
 
@@ -157,6 +158,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `spline_vase.json` — Closed cubic B-Spline lofted vessel with Loop subdivision
   - `lattice_bracket.json` — B-Rep block with a bolt hole, filled with an octet lattice and closed with a skin (→ `.stl`)
   - `voronoi_lattice_ball.json` — Open Voronoi foam ball from seeded points
+  - `voronoi_lattice_ball_brep.json` — The same Voronoi struts as exact NURBS cylinders (`brep_pipe` → editable `.step`)
   - `gyroid_cylinder.json` — Cylinder filled with gyroid walls
   - `lattice_column_analysis.json` — Octet lattice column checked with `truss_analysis`
 

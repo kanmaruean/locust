@@ -1,0 +1,68 @@
+{
+  "version": "0.1",
+  "name": "voronoi_lattice_ball_brep",
+  "description": "Editable CAD version of voronoi_lattice_ball (mm): the same 60-seed Voronoi struts, cut at a 30 mm radius sphere, built as exact NURBS B-Rep cylinders (1.2 mm radius) with spheres at the joints instead of a voxel mesh. Exports a compact NURBS STEP (a few faces per strut, one body per strut or joint) that CAD tools import as real solids; combine the bodies there. Joints are sharp, not blended: use voronoi_lattice_ball for the smooth printable mesh.",
+  "nodes": [
+    {
+      "id": "ball",
+      "op": "sphere",
+      "inputs": {
+        "center": [
+          0,
+          0,
+          30
+        ],
+        "radius": 30,
+        "u_segments": 48,
+        "v_segments": 24
+      }
+    },
+    {
+      "id": "seeds",
+      "op": "populate_solid",
+      "inputs": {
+        "count": 60,
+        "seed": 3,
+        "even": true
+      }
+    },
+    {
+      "id": "cells",
+      "op": "voronoi_lattice",
+      "inputs": {
+        "trim": "clip"
+      }
+    },
+    {
+      "id": "solid",
+      "op": "brep_pipe",
+      "inputs": {
+        "radius": 1.2,
+        "node_radius": 1.2
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "ball.mesh",
+      "to": "seeds.shape"
+    },
+    {
+      "from": "ball.mesh",
+      "to": "cells.shape"
+    },
+    {
+      "from": "seeds.points",
+      "to": "cells.points"
+    },
+    {
+      "from": "cells.struts",
+      "to": "solid.curves"
+    }
+  ],
+  "outputs": [
+    "seeds.points",
+    "cells.struts",
+    "solid.breps"
+  ]
+}

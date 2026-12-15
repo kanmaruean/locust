@@ -104,7 +104,9 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **STEP export behavior**:
 - If the graph outputs `brep` solids → exports exact NURBS ISO 10303-21 (`step_mode: "advanced_nurbs_brep"`).
-- If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`).
+- If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`). Every triangle becomes one flat face: CAD tools import it as a solid they cannot edit, and many refuse shells with hundreds of thousands of faces (a fine `lattice_mesh` easily has 500k triangles).
+- When the user needs an editable CAD part, require exact STEP: `locust eval ... --step exact` or `eval_graph` with `"step": "exact"` fails instead of writing a faceted file. Then build the part from B-Rep nodes (`brep_pipe` for lattices and trusses).
+- Every STEP export reports `step_mode` and `step_faces` (the number of faces written).
 - If the graph outputs both `brep` solids and `mesh` values → STEP export stops with an error (an exact STEP file can hold only the solids). Export the solids alone to STEP, or everything to `.glb`/`.stl`/`.obj`.
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
@@ -264,7 +266,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
-- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" }`
+- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj", "step": "auto" | "exact" }`
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
 
 ## 7. Starter Examples
@@ -294,5 +296,6 @@ See `examples/` for complete working graphs:
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision
 - `examples/lattice_bracket.json` — B-Rep block with a bolt hole filled with an octet lattice and closed with a skin (`unit_cell_lattice` + `lattice_mesh` → `.stl`)
 - `examples/voronoi_lattice_ball.json` — Open Voronoi foam ball (`populate_solid` + `voronoi_lattice` + `lattice_mesh`)
+- `examples/voronoi_lattice_ball_brep.json` — The same Voronoi struts as exact NURBS cylinders and joint spheres (`brep_pipe` → editable `.step`)
 - `examples/gyroid_cylinder.json` — Cylinder filled with gyroid walls (`tpms_lattice`)
 - `examples/lattice_column_analysis.json` — Octet lattice column checked with `truss_analysis`, supports and loads picked from `surface_nodes` by `script_list`

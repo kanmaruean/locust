@@ -1600,10 +1600,25 @@ async function exportAs(format) {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    reportStepMode(res.headers);
   } catch (e) {
     showBanner(`Export failed: ${e.message}`, [['OK', () => {}]]);
   } finally {
     $('busy').hidden = true;
+  }
+}
+
+// Say which kind of STEP file was downloaded: a faceted one (one flat face per triangle) looks
+// like a CAD file but cannot be edited, and large ones are refused by CAD importers.
+function reportStepMode(headers) {
+  const mode = headers.get('X-Locust-Step-Mode');
+  const faces = Number(headers.get('X-Locust-Step-Faces') || 0).toLocaleString();
+  if (mode === 'faceted_brep') {
+    showBanner(`Faceted STEP: the graph outputs meshes, so its ${faces} triangles were written as flat faces, not exact surfaces. ` +
+      'CAD tools cannot edit it and may refuse a file this large. For an editable part, end the graph in B-Rep nodes such as brep_pipe.',
+    [['OK', () => {}]]);
+  } else if (mode === 'advanced_nurbs_brep') {
+    toast(`Exact NURBS STEP: ${faces} faces`);
   }
 }
 

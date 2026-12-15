@@ -40,7 +40,7 @@ use self::link::{SessionFile, SessionInfo, TOKEN_HEADER};
 use self::live::{Live, Working};
 use self::scene::{Budget, Layer, build_layer};
 use self::terminal::{Spawn, Terminals};
-use crate::export_io::{ExportKind, export_eval_output_bytes};
+use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes};
 use crate::text_inputs;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
@@ -919,7 +919,7 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         Ok(out) => out,
         Err(err) => return Response::json(422, &eval_error_json(&err)),
     };
-    let (bytes, mode) = match export_eval_output_bytes(&out, kind) {
+    let (bytes, step) = match export_eval_output_bytes(&out, kind, StepRequirement::Auto) {
         Ok(v) => v,
         Err(e) => return Response::error(422, &e),
     };
@@ -944,8 +944,10 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
     };
     let mut resp = Response::new(200, content_type, bytes)
         .with_header("Content-Disposition", &format!("attachment; filename=\"{stem}.{ext}\""));
-    if let Some(mode) = mode {
-        resp = resp.with_header("X-Locust-Step-Mode", mode);
+    if let Some(step) = step {
+        resp = resp
+            .with_header("X-Locust-Step-Mode", step.mode)
+            .with_header("X-Locust-Step-Faces", &step.faces.to_string());
     }
     resp
 }
