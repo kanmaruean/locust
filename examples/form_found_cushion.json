@@ -1,0 +1,16 @@
+{
+  "version": "0.1",
+  "name": "form_found_cushion",
+  "description": "An air cushion form-found with pressure. A flat 4 x 2 m membrane (`mesh_plane`, 24 x 12 quads) is clamped along its whole edge (`mesh_boundary_points`) and pushed up by `mesh_pressure`, a force per unit area along each face's normal, the way air pressure bulges a pneumatic roof panel. `mesh_strength` sets how far the membrane stretches: 50 with pressure 4 rises about 0.46 m. Raise the pressure (or lower the strength) for a fuller cushion; a negative pressure pulls it down into a dish. `volumes` stays 0 because the sheet is open.",
+  "nodes": [
+    { "id": "sheet", "op": "mesh_plane", "inputs": { "width": 4, "depth": 2, "u_count": 24, "v_count": 12 } },
+    { "id": "edge", "op": "mesh_boundary_points", "inputs": {} },
+    { "id": "inflate", "op": "form_find", "inputs": { "mesh_pressure": 4, "mesh_strength": 50 } }
+  ],
+  "wires": [
+    { "from": "sheet.mesh", "to": "edge.meshes" },
+    { "from": "sheet.mesh", "to": "inflate.meshes" },
+    { "from": "edge.points", "to": "inflate.anchors" }
+  ],
+  "outputs": ["inflate.converged", "inflate.iterations", "inflate.meshes"]
+}
