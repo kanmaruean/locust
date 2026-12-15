@@ -1689,6 +1689,52 @@ mod tests {
         assert!(run(r#"{ "anchors": [[3, 0, 0]] }"#).contains("anchor 0"));
         assert!(run(r#"{ "strength": [1, 2] }"#).contains("strength"));
         assert!(run(r#"{ "momentum": 1 }"#).contains("momentum"));
+        assert!(run(r#"{ "angle_strength": 10, "angle": 200 }"#).contains("180 degrees"));
+        assert!(run(r#"{ "collision_radius": 0.1, "collision_strength": 0 }"#).contains("collision_strength"));
+    }
+
+    #[test]
+    fn form_find_reports_planarity_and_volumes() {
+        let eval = |src: &str| {
+            let doc: GraphDoc = serde_json::from_str(src).unwrap();
+            evaluate(&doc, &default_registry()).unwrap()
+        };
+        let numbers = |out: &EvalOutput, ep: &str| -> Vec<f64> {
+            endpoint_values(out, ep).iter().map(|v| v.as_number().unwrap()).collect()
+        };
+        // A panel outline must sit on the simulated points.
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "bar", "op": "line", "inputs": { "start": [0, 0, 0], "end": [1, 0, 0] } },
+                    { "id": "panel", "op": "polyline", "inputs": {
+                        "points": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], "closed": true } },
+                    { "id": "ff", "op": "form_find", "inputs": {} }
+                ],
+                "wires": [
+                    { "from": "bar.curve", "to": "ff.curves" },
+                    { "from": "panel.curve", "to": "ff.planar_faces" }
+                ],
+                "outputs": ["ff.points"]
+            }"#,
+        )
+        .unwrap();
+        let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
+        assert!(err.contains("planar face 0"), "{err}");
+        // Every panel of the planar vault ends within a millimetre of flat.
+        let out = eval(include_str!("../../../examples/planar_panel_vault.json"));
+        let planarity = numbers(&out, "relax.planarity");
+        assert_eq!(planarity.len(), 64);
+        assert!(planarity.iter().all(|&d| d < 1e-3), "{planarity:?}");
+        // The pillow reaches its target volume.
+        let out = eval(include_str!("../../../examples/inflated_pillow.json"));
+        let volumes = numbers(&out, "inflate.volumes");
+        assert_eq!(volumes.len(), 1);
+        assert!((volumes[0] - 0.8).abs() < 0.02, "{volumes:?}");
+        // The draped cloth never enters the ball.
+        let out = eval(include_str!("../../../examples/cloth_drape.json"));
+        let cloth = endpoint_values(&out, "drape.meshes")[0].as_mesh().unwrap().clone();
+        assert!(cloth.vertices().iter().all(|p| p.length() > 0.8), "a cloth vertex is inside the ball");
     }
 
     #[test]
@@ -1696,6 +1742,10 @@ mod tests {
         for src in [
             include_str!("../../../examples/form_found_vault.json"),
             include_str!("../../../examples/form_found_shell.json"),
+            include_str!("../../../examples/form_found_cushion.json"),
+            include_str!("../../../examples/planar_panel_vault.json"),
+            include_str!("../../../examples/inflated_pillow.json"),
+            include_str!("../../../examples/cloth_drape.json"),
         ] {
             let doc: GraphDoc = serde_json::from_str(src).unwrap();
             let out = evaluate(&doc, &default_registry()).unwrap();

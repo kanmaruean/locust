@@ -1,0 +1,20 @@
+{
+  "version": "0.1",
+  "name": "cloth_drape",
+  "description": "A square cloth draped over a ball, which it cannot pass through. A 3 x 3 m sheet (`mesh_plane`, 24 x 24 quads) starts flat 1.2 m up and falls under a small uniform `load` onto a 0.8 m ball (`sphere`) wired into `obstacles`. `obstacle_clearance` keeps every particle 2 cm off the ball's surface, so the cloth comes to rest on top and its free edges hang down around it, about 1 m below the centre. The ball carries the cloth, so no anchor holds it up; its centre point is only held in x and y (`anchor_fixity` [1, 1, 0]), because a cloth on a smooth ball would otherwise slowly slide off. Edge springs keep their lengths with `mesh_strength` 100, so the cloth barely stretches. Takes a couple of seconds.",
+  "nodes": [
+    { "id": "cloth", "op": "mesh_plane", "inputs": { "center": [0, 0, 1.2], "width": 3, "depth": 3, "u_count": 24, "v_count": 24 } },
+    { "id": "ball", "op": "sphere", "inputs": { "radius": 0.8, "u_segments": 32, "v_segments": 16 } },
+    { "id": "drape", "op": "form_find", "inputs": {
+        "anchors": [[0, 0, 1.2]],
+        "anchor_fixity": [1, 1, 0],
+        "load": [0, 0, -0.05],
+        "mesh_strength": 100,
+        "obstacle_clearance": 0.02 } }
+  ],
+  "wires": [
+    { "from": "cloth.mesh", "to": "drape.meshes" },
+    { "from": "ball.mesh", "to": "drape.obstacles" }
+  ],
+  "outputs": ["drape.converged", "drape.iterations", "drape.meshes", "ball.mesh"]
+}

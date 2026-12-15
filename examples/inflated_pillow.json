@@ -1,0 +1,15 @@
+{
+  "version": "0.1",
+  "name": "inflated_pillow",
+  "description": "A pillow inflated to a target volume. A thin 2 x 2 x 0.2 m box (`box`), rounded and refined by `subdivide_mesh`, is held at 2.5 times its starting volume (`mesh_volume_factor`) while its edges try to keep their lengths (`mesh_strength` 100). The flat top and bottom bulge out into a pillow about 0.6 m thick; `volumes` reports the volume reached (about 0.8 m³, from about 0.32 m³). The closed mesh needs no anchors, since a volume goal pushes evenly in every direction. Use `mesh_pressure` instead for a fixed pressure rather than a fixed volume.",
+  "nodes": [
+    { "id": "slab", "op": "box", "inputs": { "size_x": 2, "size_y": 2, "size_z": 0.2 } },
+    { "id": "fine", "op": "subdivide_mesh", "inputs": { "iterations": 3 } },
+    { "id": "inflate", "op": "form_find", "inputs": { "mesh_volume_factor": 2.5, "mesh_strength": 100 } }
+  ],
+  "wires": [
+    { "from": "slab.mesh", "to": "fine.mesh" },
+    { "from": "fine.mesh", "to": "inflate.meshes" }
+  ],
+  "outputs": ["inflate.converged", "inflate.iterations", "inflate.volumes", "inflate.meshes"]
+}

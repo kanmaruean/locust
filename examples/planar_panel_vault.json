@@ -1,0 +1,16 @@
+{
+  "version": "0.1",
+  "name": "planar_panel_vault",
+  "description": "A vault made of flat glass panels. A flat 8 x 8 m grid of quads (`mesh_plane`, 8 x 8) is pinned at its four corners and pushed up by a uniform `load`, as in `form_found_vault`, while `mesh_planar_quads` keeps every quad flat so each panel can be cut from one flat sheet of glass. It rises about 3.2 m. `planarity` lists, for each quad, how far its corners are from one plane: here under 1 mm. A higher `planar_strength` makes the panels flatter but takes more iterations. Quads fixed by three anchored corners have to stay in the anchors' plane, so with a fully anchored edge the corner panels would hold the whole vault down.",
+  "nodes": [
+    { "id": "grid", "op": "mesh_plane", "inputs": { "width": 8, "depth": 8, "u_count": 8, "v_count": 8 } },
+    { "id": "relax", "op": "form_find", "inputs": {
+        "anchors": [[-4, -4, 0], [4, -4, 0], [4, 4, 0], [-4, 4, 0]],
+        "load": [0, 0, 1],
+        "mesh_strength": 60,
+        "mesh_planar_quads": true,
+        "planar_strength": 3000 } }
+  ],
+  "wires": [{ "from": "grid.mesh", "to": "relax.meshes" }],
+  "outputs": ["relax.converged", "relax.iterations", "relax.planarity", "relax.meshes"]
+}
