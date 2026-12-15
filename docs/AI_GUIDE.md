@@ -96,7 +96,8 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Goal | Operators to Use | Best Export Formats |
 | --- | --- | --- |
 | CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
-| Organic lattices / MultiPipe / Voronoi frames | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
+| Space frames / MultiPipe strut networks | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
+| Lattice-filled parts (unit cells, Voronoi foam, gyroid infill) | `unit_cell_lattice`, `populate_solid` + `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`; `brep_pipe` for exact struts | `.stl`, `.glb`, `.obj`; `.step` via `brep_pipe` (exact) or `faceted_brep` |
 | Form-finding / funicular shells / cable nets | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
@@ -109,7 +110,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin.
 
-## 5. Operator Quick Reference (91 Operators)
+## 5. Operator Quick Reference (96 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
@@ -122,6 +123,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
 - **Structure**: `truss_analysis`
+- **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
@@ -139,6 +141,17 @@ Run `locust catalog --json` for exact port names, types, access modes, and defau
 - **Reading results**: `eval --json` lists number, point and vector outputs inline under each output's `values` (up to 200 items) with a `number_range`.
 - **Stability**: a pin-jointed node whose members all lie in one plane can move out of that plane. That direction is restrained automatically when it carries no load, in any orientation (e.g. out of plane for a flat or tilted truss). A load along it fails the evaluation, naming the node and direction. Add a member out of that plane or a support.
 - Supports and loads must sit on member end points (within `tolerance`). Members are split where another node lies on them (`split_at_nodes`), so braces that end mid-span connect.
+
+### Lattices (`unit_cell_lattice`, `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`)
+
+Fill a closed shape with a lattice and get printable or CAD-ready geometry. The `shape` port of every lattice operator takes a watertight mesh (`box`, `sphere`, `cylinder`, `extrude`, …) or a B-Rep solid (`brep_box`, `brep_difference`, …; tessellated automatically). An open mesh is refused, because it has no inside.
+
+- **Strut lattices**: `unit_cell_lattice` repeats a unit cell through the shape: `cubic`, `bcc` (centre to corners), `bccz` (bcc plus vertical edges), `fcc` (an X on every face), `octet` (fcc plus an inner octahedron, stiff and stretch-dominated), `diamond` (4 struts per node, very open) or `kelvin` (truncated octahedron foam). `cell_x`/`cell_y`/`cell_z` set the cell size and `origin` shifts the pattern. Shared struts appear once and crossing struts are split where they meet, so the network is connected.
+- **Voronoi lattices**: `populate_solid` scatters seeded points in the shape (`even` keeps them apart); `voronoi_lattice` turns them into the edges of 3D Voronoi cells, an irregular foam. More points make smaller cells; a new `seed` gives a new pattern.
+- **Trimming**: `trim` is `clip` (cut struts at the surface, default), `inside` (keep only whole struts inside) or `none` (whole cells over the bounding box). Pieces shorter than `min_length` are dropped (0 picks a sensible length). `surface_nodes` lists the strut ends that touch the surface, handy as supports.
+- **Solid parts**: `lattice_mesh` thickens struts (one `radius` or one per curve, for graded lattices) into one watertight mesh with smooth joints (`blend`). With `shape` wired it cuts the lattice exactly at the surface, and `skin` > 0 adds a closed outer wall of that thickness joined to the struts. Keep `voxel_size` well under the strut radius; finer is smoother but slower. For exact STEP struts, wire the struts into `brep_pipe` instead.
+- **Surface lattices**: `tpms_lattice` fills the shape with a triply periodic minimal surface (`gyroid`, `schwarz_p`, `diamond`, `neovius`). `mode: sheet` makes walls of `thickness` (at least 1.5 × `voxel_size`); `mode: network` fills one side of the surface, with `offset` making it thicker or thinner. `skin` and `blend` work as in `lattice_mesh`.
+- **Analysis and optimization**: strut outputs wire straight into `truss_analysis.elements` (and `surface_nodes`, filtered with `script_list` if needed, into `supports`). Stretch-dominated cells (`octet`, `fcc`, `bccz`) suit a pin-jointed check best; `cubic` and `bcc` are bending-dominated and may report mechanisms. Cell size, strut radius and wall thickness are numbers, so `locust optimize` can tune them.
 
 ### Form-Finding (`form_find`)
 
@@ -272,3 +285,7 @@ See `examples/` for complete working graphs:
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision
+- `examples/lattice_bracket.json` — B-Rep block with a bolt hole filled with an octet lattice and closed with a skin (`unit_cell_lattice` + `lattice_mesh` → `.stl`)
+- `examples/voronoi_lattice_ball.json` — Open Voronoi foam ball (`populate_solid` + `voronoi_lattice` + `lattice_mesh`)
+- `examples/gyroid_cylinder.json` — Cylinder filled with gyroid walls (`tpms_lattice`)
+- `examples/lattice_column_analysis.json` — Octet lattice column checked with `truss_analysis`, supports and loads picked from `surface_nodes` by `script_list`

@@ -1,6 +1,7 @@
 pub mod climate;
 pub mod error;
 pub mod eval;
+pub mod lattice;
 pub mod loops;
 pub mod nodes;
 pub mod optimize;

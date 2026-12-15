@@ -6,7 +6,7 @@ use crate::geometry::{Mesh, Polyline};
 const MAX_GRID_CELLS: usize = 12_000_000;
 
 /// Distance from point `p` to finite 3D line segment `(a, b)`.
-fn point_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+pub(crate) fn point_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
     let ba = b - a;
     let len_sq = ba.length_squared();
     if len_sq <= 1e-24 {
@@ -16,7 +16,7 @@ fn point_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
     p.distance_squared(a + ba * t)
 }
 
-fn extract_segments(curves: &[Polyline]) -> Vec<(DVec3, DVec3)> {
+pub(crate) fn extract_segments(curves: &[Polyline]) -> Vec<(DVec3, DVec3)> {
     let mut segs = Vec::new();
     for curve in curves {
         let pts = curve.points();
@@ -112,59 +112,119 @@ pub fn multipipe_radii(
     // Each segment writes the SDF within its own radius plus this margin.
     let margin = blend + voxel_size * 2.5;
     let influence = max_radius + margin;
-    let grid_min = min_pt - DVec3::splat(influence + voxel_size);
-    let grid_max = max_pt + DVec3::splat(influence + voxel_size);
-    let extent = grid_max - grid_min;
+    let grid = SdfGrid::new(
+        min_pt - DVec3::splat(influence + voxel_size),
+        max_pt + DVec3::splat(influence + voxel_size),
+        voxel_size,
+        "multipipe",
+    )?;
+    let sdf = capsule_sdf(&grid, &segs, blend, margin, 1.0);
 
-    // Count the nodes in floating point first: a float-to-int cast saturates, so a huge or
-    // overflowing extent would otherwise wrap round to an empty grid and index out of bounds.
-    let counts = (extent / voxel_size).ceil() + DVec3::ONE;
-    let total = counts.x * counts.y * counts.z;
-    if !total.is_finite() || total > MAX_GRID_CELLS as f64 {
-        return Err(CoreError::InvalidParameter(format!(
-            "multipipe grid ({} x {} x {} nodes) exceeds the limit of {MAX_GRID_CELLS} nodes; increase voxel_size or check the curves and radii for extreme values",
-            counts.x, counts.y, counts.z
-        )));
+    let raw_mesh = grid.extract(&sdf)?;
+    if smooth_iters > 0 && !raw_mesh.faces().is_empty() {
+        raw_mesh.smooth_taubin(smooth_iters, 0.45)
+    } else {
+        Ok(raw_mesh)
     }
-    let (nx, ny, nz) = (counts.x as usize, counts.y as usize, counts.z as usize);
-    let total_nodes = nx * ny * nz;
+}
 
+/// A regular grid of SDF sample nodes: node `(ix, iy, iz)` sits at `min + (ix, iy, iz) * h`,
+/// stored x fastest.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SdfGrid {
+    pub min: DVec3,
+    pub h: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+}
+
+impl SdfGrid {
+    /// Grid covering `[min, max]` at spacing `h`, refused past [`MAX_GRID_CELLS`] nodes.
+    pub fn new(min: DVec3, max: DVec3, h: f64, label: &str) -> Result<Self> {
+        let extent = max - min;
+        // Count the nodes in floating point first: a float-to-int cast saturates, so a huge or
+        // overflowing extent would otherwise wrap round to an empty grid and index out of bounds.
+        let counts = (extent / h).ceil().max(DVec3::ONE) + DVec3::ONE;
+        let total = counts.x * counts.y * counts.z;
+        if !total.is_finite() || total > MAX_GRID_CELLS as f64 {
+            return Err(CoreError::InvalidParameter(format!(
+                "{label} grid ({} x {} x {} nodes) exceeds the limit of {MAX_GRID_CELLS} nodes; increase voxel_size or check the curves and radii for extreme values",
+                counts.x, counts.y, counts.z
+            )));
+        }
+        Ok(Self { min, h, nx: counts.x as usize, ny: counts.y as usize, nz: counts.z as usize })
+    }
+
+    pub fn len(&self) -> usize {
+        self.nx * self.ny * self.nz
+    }
+
+    pub fn index(&self, ix: usize, iy: usize, iz: usize) -> usize {
+        (iz * self.ny + iy) * self.nx + ix
+    }
+
+    pub fn pos(&self, ix: usize, iy: usize, iz: usize) -> DVec3 {
+        self.min + DVec3::new(ix as f64, iy as f64, iz as f64) * self.h
+    }
+
+    /// Inclusive node index range along each axis covering the box `[lo, hi]`, clamped to the grid.
+    pub fn node_range(&self, lo: DVec3, hi: DVec3) -> Option<([usize; 3], [usize; 3])> {
+        let inv = 1.0 / self.h;
+        let n = [self.nx, self.ny, self.nz];
+        let mut a = [0usize; 3];
+        let mut b = [0usize; 3];
+        for k in 0..3 {
+            let l = ((lo[k] - self.min[k]) * inv).floor();
+            let u = ((hi[k] - self.min[k]) * inv).ceil();
+            if !(l.is_finite() && u.is_finite()) || u < 0.0 || l > (n[k] - 1) as f64 {
+                return None;
+            }
+            a[k] = l.max(0.0) as usize;
+            b[k] = (u as usize).min(n[k] - 1);
+        }
+        Some((a, b))
+    }
+
+    pub fn extract(&self, sdf: &[f32]) -> Result<Mesh> {
+        extract_surface_nets(sdf, self.nx, self.ny, self.nz, self.min, self.h)
+    }
+}
+
+/// Sample the smooth union of capsules `(a, b, radius)` on `grid`. Nodes farther than a
+/// capsule's radius plus `margin` from every capsule get `outside`.
+pub(crate) fn capsule_sdf(
+    grid: &SdfGrid,
+    segs: &[(DVec3, DVec3, f64)],
+    blend: f64,
+    margin: f64,
+    outside: f32,
+) -> Vec<f32> {
+    let total_nodes = grid.len();
     // Track the two closest capsule SDF distances per voxel node for symmetric polynomial smin.
     // This produces sleek concave MultiPipe node fillets without inflating high-valence hubs into bulbs.
     let mut d1 = vec![f32::INFINITY; total_nodes];
     let mut d2 = vec![f32::INFINITY; total_nodes];
-
-    let inv_h = 1.0 / voxel_size;
     let k = blend as f32;
     let use_smooth = blend > 1e-6;
 
-    for &(a, b, r_f64) in &segs {
+    for &(a, b, r_f64) in segs {
         let band_f64 = r_f64 + margin;
         let band_sq = band_f64 * band_f64;
-        let seg_min = a.min(b) - DVec3::splat(band_f64);
-        let seg_max = a.max(b) + DVec3::splat(band_f64);
-
-        let ix0 = ((seg_min.x - grid_min.x) * inv_h).floor().max(0.0) as usize;
-        let iy0 = ((seg_min.y - grid_min.y) * inv_h).floor().max(0.0) as usize;
-        let iz0 = ((seg_min.z - grid_min.z) * inv_h).floor().max(0.0) as usize;
-        let ix1 = (((seg_max.x - grid_min.x) * inv_h).ceil() as usize).min(nx - 1);
-        let iy1 = (((seg_max.y - grid_min.y) * inv_h).ceil() as usize).min(ny - 1);
-        let iz1 = (((seg_max.z - grid_min.z) * inv_h).ceil() as usize).min(nz - 1);
-
-        for iz in iz0..=iz1 {
-            let pz = grid_min.z + (iz as f64) * voxel_size;
-            let z_off = iz * ny * nx;
-            for iy in iy0..=iy1 {
-                let py = grid_min.y + (iy as f64) * voxel_size;
-                let yz_off = z_off + iy * nx;
-                for ix in ix0..=ix1 {
-                    let px = grid_min.x + (ix as f64) * voxel_size;
-                    let d_sq = point_segment_dist_sq(DVec3::new(px, py, pz), a, b);
+        let Some((lo, hi)) =
+            grid.node_range(a.min(b) - DVec3::splat(band_f64), a.max(b) + DVec3::splat(band_f64))
+        else {
+            continue;
+        };
+        for iz in lo[2]..=hi[2] {
+            for iy in lo[1]..=hi[1] {
+                for ix in lo[0]..=hi[0] {
+                    let d_sq = point_segment_dist_sq(grid.pos(ix, iy, iz), a, b);
                     if d_sq > band_sq {
                         continue;
                     }
                     let d = (d_sq.sqrt() - r_f64) as f32;
-                    let idx = yz_off + ix;
+                    let idx = grid.index(ix, iy, iz);
                     if d < d1[idx] {
                         d2[idx] = d1[idx];
                         d1[idx] = d;
@@ -177,7 +237,7 @@ pub fn multipipe_radii(
     }
 
     // Finalize scalar SDF grid via symmetric quadratic polynomial smooth-min on (d1, d2).
-    let mut sdf = vec![1.0f32; total_nodes];
+    let mut sdf = vec![outside; total_nodes];
     for idx in 0..total_nodes {
         let a = d1[idx];
         if !a.is_finite() {
@@ -191,13 +251,7 @@ pub fn multipipe_radii(
             a
         };
     }
-
-    let raw_mesh = extract_surface_nets(&sdf, nx, ny, nz, grid_min, voxel_size)?;
-    if smooth_iters > 0 && !raw_mesh.faces().is_empty() {
-        raw_mesh.smooth_taubin(smooth_iters, 0.45)
-    } else {
-        Ok(raw_mesh)
-    }
+    sdf
 }
 
 /// Extract a watertight manifold triangle mesh from a scalar 3D SDF grid via Naive Surface Nets.

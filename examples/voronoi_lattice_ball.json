@@ -1,0 +1,74 @@
+{
+  "version": "0.1",
+  "name": "voronoi_lattice_ball",
+  "description": "An open foam-like ball (mm): 60 evenly spread seed points inside a 30 mm radius sphere give irregular 3D Voronoi cells, whose edges are cut at the sphere and thickened to 1.2 mm radius struts with smooth joints. No skin, so it stays open like a lamp shade or a printed toy. Change `seed` for a new pattern, `count` for smaller or larger cells.",
+  "nodes": [
+    {
+      "id": "ball",
+      "op": "sphere",
+      "inputs": {
+        "center": [
+          0,
+          0,
+          30
+        ],
+        "radius": 30,
+        "u_segments": 48,
+        "v_segments": 24
+      }
+    },
+    {
+      "id": "seeds",
+      "op": "populate_solid",
+      "inputs": {
+        "count": 60,
+        "seed": 3,
+        "even": true
+      }
+    },
+    {
+      "id": "cells",
+      "op": "voronoi_lattice",
+      "inputs": {
+        "trim": "clip"
+      }
+    },
+    {
+      "id": "solid",
+      "op": "lattice_mesh",
+      "inputs": {
+        "radius": 1.2,
+        "blend": 1.0,
+        "voxel_size": 0.5,
+        "smooth_iters": 2
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "ball.mesh",
+      "to": "seeds.shape"
+    },
+    {
+      "from": "ball.mesh",
+      "to": "cells.shape"
+    },
+    {
+      "from": "seeds.points",
+      "to": "cells.points"
+    },
+    {
+      "from": "cells.struts",
+      "to": "solid.curves"
+    },
+    {
+      "from": "ball.mesh",
+      "to": "solid.shape"
+    }
+  ],
+  "outputs": [
+    "seeds.points",
+    "cells.struts",
+    "solid.mesh"
+  ]
+}

@@ -933,6 +933,15 @@ impl Brep {
         })
     }
 
+    /// [`Brep::to_mesh`] with a chord tolerance of 0.2% of the diagonal of the solid's vertex
+    /// bounding box, for using the solid as a shape (inside tests, lattice trimming).
+    pub fn to_mesh_auto(&self) -> Result<Mesh> {
+        let (lo, hi) = vertex_bounds(&self.solid);
+        let diag = (hi - lo).length();
+        let tolerance = if diag.is_finite() && diag > 0.0 { diag * 2e-3 } else { 1e-3 };
+        self.to_mesh(tolerance)
+    }
+
     /// Tessellate this exact NURBS B-Rep into a triangle `Mesh` for preview rendering or OBJ/STL/GLB export.
     pub fn to_mesh(&self, tolerance: f64) -> Result<Mesh> {
         check_finite_f64(tolerance, "brep tessellation tolerance")?;
