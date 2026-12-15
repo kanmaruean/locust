@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "truss_tower_tradeoff",
-  "description": "Weight against stiffness for the four-leg pipe truss tower of truss_tower_sizing.json (same tubes, supports and loads: 30 kN down + 8 kN in +X at each top corner, with self-weight). Four genes, like Wallacei/Octopus sliders: outer diameter and wall thickness of the legs and of the braces. Two objectives pull against each other: `fe.mass_kg` (lighter is better) and `fe.max_displacement_mm` (stiffer is better), while every member keeps utilization <= 1 and D/t <= 25. `locust optimize` returns the Pareto front: the safe designs where no other design is both lighter and stiffer, with the most balanced one marked. Write them out with --front-dir or --front-csv. Plain `locust eval` shows the starting design (26.9 x 2.3 legs, 21.3 x 2.0 braces).",
+  "description": "Weight against stiffness for the four-leg pipe truss tower of truss_tower_sizing.json (same tubes, supports and loads: 30 kN down + 8 kN in +X at each top corner, with self-weight). Four genes (number sliders): outer diameter and wall thickness of the legs and of the braces. Two objectives pull against each other: `fe.mass_kg` (lighter is better) and `fe.max_displacement_mm` (stiffer is better), while every member keeps utilization <= 1 and D/t <= 25. `locust optimize` returns the Pareto front: the safe designs where no other design is both lighter and stiffer, with the most balanced one marked. Write them out with --front-dir or --front-csv. Plain `locust eval` shows the starting design (26.9 x 2.3 legs, 21.3 x 2.0 braces).",
   "nodes": [
     {
       "id": "struts",

@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "climate_office_energy",
-  "description": "Honeybee-style quick energy model of a three-storey office block in Bangkok (30 x 15 x 12 m, 40% glazing, shaded on the west by a taller neighbour), over a clear-sky weather year. Outputs yearly and monthly cooling and heating loads, peak loads and energy use intensity. Try a lower window_shgc, a smaller window_to_wall, or a real EPW file, which replaces the clear-sky weather: locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw",
+  "description": "Quick energy model of a three-storey office block in Bangkok (30 x 15 x 12 m, 40% glazing, shaded on the west by a taller neighbour), over a clear-sky weather year. Outputs yearly and monthly cooling and heating loads, peak loads and energy use intensity. Try a lower window_shgc, a smaller window_to_wall, or a real EPW file, which replaces the clear-sky weather: locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw",
   "nodes": [
     {
       "id": "sky",

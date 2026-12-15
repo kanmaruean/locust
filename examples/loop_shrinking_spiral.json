@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "loop_shrinking_spiral",
-  "description": "Anemone-style loop: an octagon is twisted 6 degrees and shrunk 7% per pass until its perimeter drops below 20, and each pass's ring is stacked 1.5 units higher. The recorded rings are lofted into a tapering spiral.",
+  "description": "Loop: an octagon is twisted 6 degrees and shrunk 7% per pass until its perimeter drops below 20, and each pass's ring is stacked 1.5 units higher. The recorded rings are lofted into a tapering spiral.",
   "nodes": [
     { "id": "base_ring", "op": "polygon", "inputs": { "radius": 10.0, "sides": 8 } },
     { "id": "grow", "op": "loop_start", "inputs": { "iterations": 100 } },

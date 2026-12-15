@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "twisted_tower",
-  "description": "Classic Grasshopper twisted and undulating parametric tower built from lofted floor polygons.",
+  "description": "Classic parametric twisted and undulating parametric tower built from lofted floor polygons.",
   "nodes": [
     {
       "id": "floor_z",

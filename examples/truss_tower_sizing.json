@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "truss_tower_sizing",
-  "description": "Lightest steel tubes for the four-leg pipe truss tower of pipe_truss_tower_analysis.json (mm, same supports and 30 kN down + 8 kN in +X at each top corner, with self-weight). Four genes, like Galapagos sliders: outer diameter and wall thickness of the legs and of the braces (`series` repeats each value over its 4 legs or 18 braces, `merge_lists` joins them). Circular hollow section properties follow from them: A = pi t (D - t) and I = pi (D^4 - (D - 2t)^4) / 64, so the Euler buckling check stays consistent. `locust optimize` minimizes `fe.mass_kg` while keeping every member's utilization <= 1, the top displacement <= 0.3 mm and D/t <= 25 (no paper-thin walls). Plain `locust eval` shows the starting design (26.9 x 2.3 legs, 21.3 x 2.0 braces).",
+  "description": "Lightest steel tubes for the four-leg pipe truss tower of pipe_truss_tower_analysis.json (mm, same supports and 30 kN down + 8 kN in +X at each top corner, with self-weight). Four genes (number sliders): outer diameter and wall thickness of the legs and of the braces (`series` repeats each value over its 4 legs or 18 braces, `merge_lists` joins them). Circular hollow section properties follow from them: A = pi t (D - t) and I = pi (D^4 - (D - 2t)^4) / 64, so the Euler buckling check stays consistent. `locust optimize` minimizes `fe.mass_kg` while keeping every member's utilization <= 1, the top displacement <= 0.3 mm and D/t <= 25 (no paper-thin walls). Plain `locust eval` shows the starting design (26.9 x 2.3 legs, 21.3 x 2.0 braces).",
   "nodes": [
     {
       "id": "struts",

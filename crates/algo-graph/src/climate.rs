@@ -459,7 +459,7 @@ impl NodeOp for SunPathNode {
         NodeMeta {
             op: "sun_path".into(),
             category: "climate".into(),
-            description: "Ladybug-style sun path diagram on a dome: the sun's daily arc on the 21st of each month and its yearly figure-eight (analemma) at each whole hour, only where the sun is above the horizon, plus a compass circle and a north line. Pipe the curves (e.g. `multipipe`) to render them.".into(),
+            description: "Sun path diagram on a dome: the sun's daily arc on the 21st of each month and its yearly figure-eight (analemma) at each whole hour, only where the sun is above the horizon, plus a compass circle and a north line. Pipe the curves (e.g. `multipipe`) to render them.".into(),
             inputs,
             outputs: vec![
                 out_port("day_arcs", ValueType::Curve, "Daily sun arcs on the 21st of each month, January first (months with no sun are skipped; under the midnight sun the arc is a closed loop)"),
@@ -525,7 +525,7 @@ impl NodeOp for SolarRadiationNode {
         NodeMeta {
             op: "solar_radiation".into(),
             category: "climate".into(),
-            description: "Ladybug-style incident radiation: the sunlight energy that falls on each face over an analysis period, in kWh/m², with shadows from the analysed meshes and context. The weather's hourly direct and diffuse radiation are gathered onto sky patches (a cumulative sky); each face receives the patches it faces and can see. The direct part keeps each hour's exact sun direction; the diffuse sky is uniform (isotropic), which slightly understates radiation near the sun's path. Use it for facade and roof studies, PV placement, or as an objective for `locust optimize`.".into(),
+            description: "Incident radiation: the sunlight energy that falls on each face over an analysis period, in kWh/m², with shadows from the analysed meshes and context. The weather's hourly direct and diffuse radiation are gathered onto sky patches (a cumulative sky); each face receives the patches it faces and can see. The direct part keeps each hour's exact sun direction; the diffuse sky is uniform (isotropic), which slightly understates radiation near the sun's path. Use it for facade and roof studies, PV placement, or as an objective for `locust optimize`.".into(),
             inputs: surface_ports(extra),
             outputs: {
                 let mut o = result_outputs("radiation_kwh_m2", "Incident radiation per face over the period, kWh/m², faces of all meshes in order");
@@ -573,7 +573,7 @@ impl NodeOp for SunHoursNode {
         NodeMeta {
             op: "sun_hours".into(),
             category: "climate".into(),
-            description: "Ladybug-style direct sun hours: for each face, how many hours of the analysis period the sun is above the horizon, in front of the face and not blocked by the analysed meshes or context. Geometry only (no weather, no clouds): use it for right-to-light and overshadowing checks, courtyards and outdoor spaces.".into(),
+            description: "Direct sun hours: for each face, how many hours of the analysis period the sun is above the horizon, in front of the face and not blocked by the analysed meshes or context. Geometry only (no weather, no clouds): use it for right-to-light and overshadowing checks, courtyards and outdoor spaces.".into(),
             inputs: surface_ports(extra),
             outputs: {
                 let mut o = result_outputs("sun_hours", "Hours of direct sun per face over the period, faces of all meshes in order");
@@ -620,7 +620,7 @@ impl NodeOp for EnergyBalanceNode {
         NodeMeta {
             op: "energy_balance".into(),
             category: "energy".into(),
-            description: "Honeybee-style quick energy model of one thermal zone over a weather year: the ideal heating and cooling that keep the zone air between two setpoints, hour by hour (ISO 13790 simple hourly method, 5R1C network, after a warm-up year). The zone is a closed mesh: faces turned up more than 45° are roof, turned down more than 45° ground floor (losing heat to the ground at the year's mean air temperature), the rest walls, each with windows as `window_to_wall` of its area. Solar gains come through the windows (sun shaded by context and the zone itself, sky and ground light unshaded). Internal gains and air changes are constant. Results are loads delivered to the air, not fuel or electricity: divide by a boiler efficiency or a heat pump's COP for energy use. It is an early-design comparison tool, not a code-compliance simulation like EnergyPlus.".into(),
+            description: "Quick energy model of one thermal zone over a weather year: the ideal heating and cooling that keep the zone air between two setpoints, hour by hour (ISO 13790 simple hourly method, 5R1C network, after a warm-up year). The zone is a closed mesh: faces turned up more than 45° are roof, turned down more than 45° ground floor (losing heat to the ground at the year's mean air temperature), the rest walls, each with windows as `window_to_wall` of its area. Solar gains come through the windows (sun shaded by context and the zone itself, sky and ground light unshaded). Internal gains and air changes are constant. Results are loads delivered to the air, not fuel or electricity: divide by a boiler efficiency or a heat pump's COP for energy use. It is an early-design comparison tool, not a code-compliance simulation like EnergyPlus.".into(),
             inputs: vec![
                 port("zone", ValueType::Mesh, ParamAccess::Item, None, "Closed mesh of the zone (e.g. `box` or a capped `extrude`)"),
                 port("context", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Neighbouring geometry that shades the windows"),
