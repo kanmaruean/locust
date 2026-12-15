@@ -125,7 +125,7 @@ impl NodeOp for ScriptNode {
         script_meta(
             "script",
             ParamAccess::Item,
-            "Run a Rhai script once per matched (x, y, z) item, like GhPython with item access. Results go to a, b, c; printed lines go to out.",
+            "Run a Rhai script once per matched (x, y, z) item (item access). Results go to a, b, c; printed lines go to out.",
         )
     }
 
@@ -142,7 +142,7 @@ impl NodeOp for ScriptListNode {
         script_meta(
             "script_list",
             ParamAccess::List,
-            "Run a Rhai script once per matched branch with x, y, z bound as arrays, like GhPython with list access. Results go to a, b, c; printed lines go to out.",
+            "Run a Rhai script once per matched branch with x, y, z bound as arrays (list access). Results go to a, b, c; printed lines go to out.",
         )
     }
 

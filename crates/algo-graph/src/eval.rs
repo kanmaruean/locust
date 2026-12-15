@@ -807,6 +807,31 @@ mod tests {
     use crate::nodes::default_registry;
 
     #[test]
+    fn node_positions_are_layout_only_and_round_trip() {
+        let text = r#"{
+            "nodes": [
+                { "id": "p", "op": "point", "inputs": { "x": 1.0 }, "pos": [120.0, -40.5] },
+                { "id": "q", "op": "point", "inputs": { "y": 2.0 } }
+            ],
+            "outputs": ["p.point", "q.point"]
+        }"#;
+        let doc: GraphDoc = serde_json::from_str(text).unwrap();
+        assert_eq!(doc.nodes[0].pos, Some([120.0, -40.5]));
+        assert_eq!(doc.nodes[1].pos, None);
+        let (report, _) = validate(&doc, &default_registry());
+        assert!(report.valid, "{:?}", report.issues);
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        assert_eq!(out.outputs.len(), 2);
+        // Written back only where it was given.
+        let back = serde_json::to_value(&doc).unwrap();
+        assert_eq!(back["nodes"][0]["pos"], serde_json::json!([120.0, -40.5]));
+        assert!(back["nodes"][1].get("pos").is_none());
+        // A position that is not two numbers is a parse error, like any other malformed field.
+        let bad = text.replace("[120.0, -40.5]", "[1.0]");
+        assert!(serde_json::from_str::<GraphDoc>(&bad).is_err());
+    }
+
+    #[test]
     fn catches_type_mismatch_and_unknown_op_statically() {
         let doc: GraphDoc = serde_json::from_str(
             r#"{

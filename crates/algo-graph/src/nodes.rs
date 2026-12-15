@@ -443,7 +443,7 @@ impl NodeOp for LoopStartNode {
         NodeMeta {
             op: LOOP_START_OP.into(),
             category: "loop".into(),
-            description: "Start of a repeated section (like Anemone's Loop Start). Nodes between this and its loop_end run once per pass; each pass starts from the data the loop_end received in the pass before. Every node that uses this node's outputs must feed the loop_end.".into(),
+            description: "Start of a repeated section. Nodes between this and its loop_end run once per pass; each pass starts from the data the loop_end received in the pass before. Every node that uses this node's outputs must feed the loop_end.".into(),
             inputs,
             outputs,
         }
@@ -508,7 +508,7 @@ impl NodeOp for LoopEndNode {
         NodeMeta {
             op: LOOP_END_OP.into(),
             category: "loop".into(),
-            description: "End of a repeated section (like Anemone's Loop End). Its data inputs become the next pass's loop_start outputs; its outputs give the state after the last pass.".into(),
+            description: "End of a repeated section. Its data inputs become the next pass's loop_start outputs; its outputs give the state after the last pass.".into(),
             inputs,
             outputs,
         }
@@ -1787,7 +1787,7 @@ impl NodeOp for MultiPipeNode {
         NodeMeta {
             op: "multipipe".into(),
             category: "mesh".into(),
-            description: "Thicken a network of 3D curves into a single watertight, organically blended lattice mesh (Grasshopper MultiPipe / Dendro style).".into(),
+            description: "Thicken a network of 3D curves into a single watertight, organically blended lattice mesh.".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, None, "Strut / wireframe curves"),
                 port("radius", ValueType::Number, ParamAccess::List, Some(json!(0.14)), "Strut pipe radius (> 0): one value for every curve, or one value per curve in the same order"),
@@ -2526,7 +2526,7 @@ impl NodeOp for TrussAnalysisNode {
         NodeMeta {
             op: "truss_analysis".into(),
             category: "structure".into(),
-            description: "Linear-elastic 3D truss analysis (Karamba-style, direct stiffness method). Every curve segment is a pin-ended bar carrying axial force only. End points within `tolerance` merge into nodes, and members are split where another node lies on them. Supports and loads must sit on nodes. Directions no member stiffens, in any orientation (e.g. out of plane for a planar truss), are restrained automatically when unloaded; a load along one, or any other unstable structure, fails with the node and direction that can move. Each branch is one analysis. Units: geometry in model units (`model_unit_m` metres each), loads in kN, section properties in mm, stresses in MPa, displacements in mm.".into(),
+            description: "Linear-elastic 3D truss analysis (direct stiffness method). Every curve segment is a pin-ended bar carrying axial force only. End points within `tolerance` merge into nodes, and members are split where another node lies on them. Supports and loads must sit on nodes. Directions no member stiffens, in any orientation (e.g. out of plane for a planar truss), are restrained automatically when unloaded; a load along one, or any other unstable structure, fails with the node and direction that can move. Each branch is one analysis. Units: geometry in model units (`model_unit_m` metres each), loads in kN, section properties in mm, stresses in MPa, displacements in mm.".into(),
             inputs: vec![
                 port("elements", ValueType::Curve, ParamAccess::List, None, "Member centre lines; each segment of each curve becomes a bar (e.g. from `line`)"),
                 port("supports", ValueType::Point, ParamAccess::List, None, "Support points, each on a member end"),
@@ -2709,7 +2709,7 @@ impl NodeOp for FormFindNode {
         NodeMeta {
             op: "form_find".into(),
             category: "physics".into(),
-            description: "Kangaroo-style form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
+            description: "Form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, Some(json!([])), "Curves to relax; each segment is a spring (e.g. from `line` or `polyline`)"),
                 port("meshes", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Meshes to relax; each unique edge is a spring (e.g. from `mesh_plane`)"),

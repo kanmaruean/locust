@@ -152,7 +152,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "catalog",
-            "description": "List all available Grasshopper-inspired parametric operators, their input/output ports, types, access modes (item/list/tree), defaults, and descriptions.",
+            "description": "List all available parametric operators, their input/output ports, types, access modes (item/list/tree), defaults, and descriptions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -282,7 +282,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "optimize_graph",
-            "description": "Galapagos-style optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective` (Wallacei/Octopus-style), it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. If no design meets the constraints, `feasible` is false and only `least_violating_graph` is returned. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
+            "description": "Optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective`, it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. If no design meets the constraints, `feasible` is false and only `least_violating_graph` is returned. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

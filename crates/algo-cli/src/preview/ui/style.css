@@ -158,8 +158,18 @@ textarea {
 textarea.invalid, input.invalid { border-color: var(--error); }
 .default-note { color: var(--muted); font-size: 11px; }
 
+/* The middle: model and graph */
+.center { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+.seg button:last-child { border-radius: 0 4px 4px 0; }
+.seg button.on { background: #33423a; border-color: var(--accent-2); color: var(--accent); position: relative; }
+.split-resize { height: 5px; flex: none; cursor: ns-resize; background: var(--panel); border-top: 1px solid var(--line); }
+.split-resize:hover { background: var(--accent-2); }
+
 /* Viewer */
-#view { position: relative; flex: 1; min-width: 0; background: linear-gradient(#cfd5dc, #eef0f2); }
+#view { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; background: linear-gradient(#cfd5dc, #eef0f2); }
 #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
 #gl.dragging { cursor: grabbing; }
 .view-tools {
@@ -301,3 +311,239 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 .term-panes { position: relative; flex: 1; min-height: 0; }
 .term-pane { position: absolute; inset: 4px 0 0 6px; }
 .term-msg { position: absolute; top: 40px; left: 12px; right: 12px; color: var(--muted); }
+
+/* Node graph editor. Dark canvas with a dot grid; nodes are cards with a category band on top,
+   inputs down the left edge and outputs down the right; wires take the colour of their type. */
+.graph {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  background-color: #16191c;
+  background-image: radial-gradient(circle, #2c3238 1.1px, transparent 1.3px);
+  cursor: default;
+  user-select: none;
+  touch-action: none;
+}
+.graph-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.graph-wires { position: absolute; left: -20000px; top: -20000px; width: 40000px; height: 40000px; pointer-events: none; }
+.graph-marquee {
+  position: absolute;
+  border: 1px dashed var(--accent);
+  background: rgba(124, 196, 160, 0.08);
+  pointer-events: none;
+}
+.graph-tools {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 4px;
+  border-radius: 6px;
+  background: rgba(36, 40, 45, 0.92);
+}
+.graph-tools button { padding: 2px 8px; }
+.graph-zoom { color: var(--muted); font-size: 11px; min-width: 38px; text-align: right; padding-right: 4px; }
+.graph-help {
+  position: absolute;
+  bottom: 6px;
+  left: 8px;
+  color: #5d666f;
+  font-size: 11px;
+  pointer-events: none;
+}
+.graph-empty {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+
+/* Category colours (one hue each). */
+.cat-math { --cat: hsl(152 42% 52%); }
+.cat-logic { --cat: hsl(200 48% 56%); }
+.cat-list { --cat: hsl(182 40% 50%); }
+.cat-tree { --cat: hsl(168 38% 48%); }
+.cat-point { --cat: hsl(214 55% 62%); }
+.cat-vector { --cat: hsl(226 50% 64%); }
+.cat-curve { --cat: hsl(18 62% 60%); }
+.cat-mesh { --cat: hsl(260 40% 66%); }
+.cat-brep { --cat: hsl(42 62% 56%); }
+.cat-boolean { --cat: hsl(330 46% 60%); }
+.cat-transform { --cat: hsl(286 36% 62%); }
+.cat-structure { --cat: hsl(4 58% 60%); }
+.cat-physics { --cat: hsl(100 40% 54%); }
+.cat-climate { --cat: hsl(58 52% 54%); }
+.cat-energy { --cat: hsl(74 48% 52%); }
+.cat-loop { --cat: hsl(310 40% 62%); }
+.cat-script { --cat: hsl(128 34% 52%); }
+.cat-other, .cat-unknown { --cat: #77808a; }
+
+.gnode {
+  position: absolute;
+  width: 232px;
+  display: flex;
+  flex-direction: column;
+  background: #262b31;
+  border: 1px solid #3a4149;
+  border-top: 3px solid var(--cat);
+  border-radius: 3px 3px 7px 7px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  cursor: grab;
+  font-size: 12px;
+}
+.gnode.sel { border-color: var(--accent); border-top-color: var(--cat); box-shadow: 0 0 0 1px var(--accent), 0 3px 12px rgba(0, 0, 0, 0.45); }
+.gnode.error { border-color: var(--error); border-top-color: var(--error); }
+.gnode.error .gnode-id::after { content: " !"; color: var(--error); }
+.gnode-head {
+  display: flex;
+  align-items: center;
+  height: 37px;
+  padding: 0 8px;
+  border-bottom: 1px solid #343a42;
+}
+.gnode-titles { flex: 1; min-width: 0; }
+.gnode-id { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gnode-op {
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gnode-eye { padding: 0 5px; line-height: 16px; font-size: 12px; color: var(--muted); background: transparent; border-color: transparent; }
+.gnode-eye.on { color: var(--preview); }
+.gnode-rename { width: 100%; padding: 0 3px; font-weight: 600; }
+.gnode-body { display: flex; padding-top: 0; }
+.gnode-col { min-width: 0; }
+.gnode-col.in { flex: 1.35; }
+.gnode-col.out { flex: 1; }
+.gport {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.gport.in { padding-left: 10px; }
+.gport.out { justify-content: flex-end; padding-right: 10px; }
+.gport-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #c7ccd2; }
+.gport.in.default .gport-name { color: var(--muted); }
+.gport.in.needed .gport-name { color: var(--error); }
+.gport.out.declared .gport-name { color: var(--accent); }
+.gport-out-tag {
+  flex: none;
+  font-size: 9px;
+  line-height: 12px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: #33423a;
+  color: var(--accent);
+}
+
+/* Port markers: small squares turned 45 degrees, filled once something reaches them. */
+.gport .dot {
+  position: absolute;
+  top: 4.5px;
+  width: 8px;
+  height: 8px;
+  transform: rotate(45deg);
+  border: 1.5px solid var(--tc);
+  background: #262b31;
+  cursor: crosshair;
+}
+.gport .dot::before { content: ""; position: absolute; inset: -6px; }
+.gport.in .dot { left: -5px; }
+.gport.out .dot { right: -5px; background: var(--tc); }
+.gport.in.wired .dot, .gport.in.set .dot { background: var(--tc); }
+.gport.in.needed .dot { border-color: var(--error); }
+.gport .dot:hover { box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.18); }
+.graph.wiring .gport .dot { opacity: 0.3; }
+.graph.wiring .gport.fits .dot { opacity: 1; box-shadow: 0 0 0 3px rgba(124, 196, 160, 0.45); }
+.graph.wiring .gport.fits .gport-name { color: var(--text); }
+
+/* Type colours, for port markers and wires. */
+.t-number { --tc: #7cc4a0; }
+.t-int { --tc: #56b3b0; }
+.t-bool { --tc: #d8a657; }
+.t-text { --tc: #b593d8; }
+.t-point { --tc: #6aa8e0; }
+.t-vector { --tc: #6f86e0; }
+.t-curve { --tc: #e38b6c; }
+.t-mesh { --tc: #c4c8cc; }
+.t-brep { --tc: #e5c560; }
+.t-any { --tc: #8b949e; }
+
+.gwire .line { fill: none; stroke: var(--tc); stroke-width: 2; opacity: 0.72; }
+.gwire .hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; pointer-events: stroke; }
+.gwire:hover .line, .gwire.near .line { opacity: 1; stroke-width: 2.5; }
+.gwire.sel .line { stroke: #fff; opacity: 1; stroke-width: 3; stroke-dasharray: 7 4; }
+.gwire-temp { fill: none; stroke: var(--tc); stroke-width: 2.5; stroke-dasharray: 5 4; pointer-events: none; }
+
+/* Add-node palette and right-click menu */
+.graph-palette {
+  position: absolute;
+  z-index: 5;
+  width: 330px;
+  max-height: 380px;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  user-select: text;
+}
+.graph-palette input { margin: 6px; }
+.pal-hint { padding: 0 8px 4px; color: var(--muted); font-size: 11px; }
+.pal-list { overflow-y: auto; padding-bottom: 4px; }
+.pal-cat {
+  padding: 6px 8px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.pal-item {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 8px 3px 10px;
+  border-left: 3px solid var(--cat);
+  cursor: pointer;
+}
+.pal-item.active, .pal-item:hover { background: var(--panel-2); }
+.pal-op { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.pal-desc { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.graph-menu {
+  position: absolute;
+  z-index: 6;
+  min-width: 190px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+}
+.graph-menu button {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  padding: 4px 12px;
+}
+.graph-menu button:hover { background: var(--panel-2); }
+.graph-menu .key { color: var(--muted); font-size: 11px; }

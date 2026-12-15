@@ -94,11 +94,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Optimize a graph's numeric inputs (Galapagos-style) for an objective under constraints.
+    /// Optimize a graph's numeric inputs for an objective under constraints.
     ///
     /// The setup (genes, objective, constraints, solver) comes from the graph's `optimize`
     /// block or from --spec. With two or more `objectives` it finds the Pareto front (the
-    /// trade-off, Wallacei/Octopus-style) instead of one best design. Exits with failure when
+    /// trade-off) instead of one best design. Exits with failure when
     /// no candidate meets every constraint.
     Optimize {
         /// Path to graph JSON file, or '-' to read from stdin.
@@ -137,6 +137,9 @@ enum Commands {
     /// Open an interactive preview window in the browser to look over the model and edit the
     /// graph's inputs (sliders, toggles, points, text) with live re-evaluation, then save the
     /// graph or export its geometry.
+    ///
+    /// Its node graph view adds, wires, renames, duplicates and deletes nodes; where each node
+    /// sits is saved with the graph as its `pos`, which evaluation ignores.
     ///
     /// The window is served from this machine only (127.0.0.1) and needs the access token in
     /// the printed address; nothing is fetched from the internet. Edits reach the graph file only

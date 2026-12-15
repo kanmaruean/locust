@@ -19,7 +19,7 @@
 - [examples/truss_tower_sizing.json](examples/truss_tower_sizing.json): Minimum-weight tube sizing of the braced tower with `locust optimize` (genes, objective `mass_kg`, utilization and deflection constraints).
 - [examples/truss_tower_tradeoff.json](examples/truss_tower_tradeoff.json): Weight against stiffness of the braced tower: two `objectives`, Pareto front from `locust optimize`.
 - [examples/twisted_tower.json](examples/twisted_tower.json): Parametric lofted twisted tower.
-- [examples/loop_shrinking_spiral.json](examples/loop_shrinking_spiral.json): Anemone-style `loop_start` / `loop_end` loop that twists and shrinks a ring until it is small, then lofts every pass.
+- [examples/loop_shrinking_spiral.json](examples/loop_shrinking_spiral.json): A `loop_start` / `loop_end` loop that twists and shrinks a ring until it is small, then lofts every pass.
 - [examples/attractor_grid.json](examples/attractor_grid.json): Point-attractor DataTree facade.
 - [examples/boolean_bracket.json](examples/boolean_bracket.json): Mesh CSG boolean bracket.
 - [examples/spline_vase.json](examples/spline_vase.json): Periodic cubic B-Spline loft + Loop subdivision.
