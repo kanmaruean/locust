@@ -1,3 +1,5 @@
+mod analytic;
+mod coplanar;
 mod divide;
 mod intersection;
 mod loops;
@@ -15,7 +17,11 @@ use truck_topology::Shell;
 
 use crate::error::{CoreError, Result};
 
-use divide::{divide_faces, shell_connected_components};
+use coplanar::CoplanarInfo;
+use divide::{
+    ClassifiedShells, FaceClassification, FacesClassification, divide_faces,
+    shell_connected_components,
+};
 use intersection::promote_solid_curves;
 use loops::{LoopsStoreQuadruple, create_loops_stores};
 
@@ -266,16 +272,7 @@ fn best_interior_probe_point(comp: &Shell<Point3, Curve, Surface>, tol: f64) -> 
     None
 }
 
-fn is_component_inside_mesh(
-    comp: &Shell<Point3, Curve, Surface>,
-    other_meshes: &[(PolygonMesh, bool)],
-    tol: f64,
-) -> Result<bool> {
-    let pt = best_interior_probe_point(comp, tol).ok_or_else(|| {
-        CoreError::InvalidParameter(
-            "brep boolean failed in classification: unknown component has no sample point".into(),
-        )
-    })?;
+fn is_point_inside_mesh(pt: Point3, other_meshes: &[(PolygonMesh, bool)]) -> bool {
     let mut inside_votes = 0usize;
     for &(dx, dy, dz) in &PROBE_DIRS {
         let dir = Vector3::new(dx, dy, dz).normalize();
@@ -290,7 +287,71 @@ fn is_component_inside_mesh(
             inside_votes += 1;
         }
     }
-    Ok(inside_votes >= 2)
+    inside_votes >= 2
+}
+
+fn is_component_inside_mesh(
+    comp: &Shell<Point3, Curve, Surface>,
+    other_meshes: &[(PolygonMesh, bool)],
+    tol: f64,
+) -> Result<bool> {
+    let pt = best_interior_probe_point(comp, tol).ok_or_else(|| {
+        CoreError::InvalidParameter(
+            "brep boolean failed in classification: unknown component has no sample point".into(),
+        )
+    })?;
+    Ok(is_point_inside_mesh(pt, other_meshes))
+}
+
+fn classify_coplanar_subfaces(
+    cls: &mut FacesClassification<Point3, Curve, Surface>,
+    side: usize,
+    coplanar: &CoplanarInfo,
+    other_meshes: &[(PolygonMesh, bool)],
+    tess_tol: f64,
+) -> Result<()> {
+    let boundary_tol = (TOLERANCE * 10.0).max(1e-5);
+    let nudge = (tess_tol * 1e-3).clamp(1e-6, 1e-5);
+    let candidates: Vec<_> = cls
+        .faces()
+        .iter()
+        .filter_map(|face| {
+            let orig_idx = cls.source_of(&face.id())?;
+            let outward = coplanar.outward_normal(side, orig_idx)?;
+            Some((face.clone(), orig_idx, outward))
+        })
+        .collect();
+
+    for (face, orig_idx, outward) in candidates {
+        let single: Shell<Point3, Curve, Surface> = Shell::from(vec![face.clone()]);
+        let pt = best_interior_probe_point(&single, tess_tol).ok_or_else(|| {
+            CoreError::InvalidParameter(
+                "brep boolean failed in coplanar classification: sub-face has no sample point"
+                    .into(),
+            )
+        })?;
+        let status =
+            if let Some(same_dir) = coplanar.classify_subface(side, orig_idx, pt, boundary_tol) {
+                if same_dir {
+                    FaceClassification::CoplanarSame
+                } else {
+                    FaceClassification::CoplanarOpposite
+                }
+            } else {
+                let probe_pt = Point3::new(
+                    pt.x - outward.x * nudge,
+                    pt.y - outward.y * nudge,
+                    pt.z - outward.z * nudge,
+                );
+                if is_point_inside_mesh(probe_pt, other_meshes) {
+                    FaceClassification::And
+                } else {
+                    FaceClassification::Or
+                }
+            };
+        cls.set_status(face.id(), status);
+    }
+    Ok(())
 }
 
 fn classify_unknown_into(
@@ -387,45 +448,55 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
     let LoopsStoreQuadruple {
         geom_loops_store0: loops_store0,
         geom_loops_store1: loops_store1,
-        ..
+        coplanar,
     } = create_loops_stores(&shell0, &poly_shell0, &shell1, &poly_shell1, tess_tol)?;
 
-    let mut cls0 = divide_faces(&shell0, &loops_store0, tess_tol)?;
+    let meshes1: Vec<(PolygonMesh, bool)> = poly_shell1
+        .face_iter()
+        .filter_map(|f| f.surface().map(|mesh| (mesh, f.orientation())))
+        .collect();
+    let meshes0: Vec<(PolygonMesh, bool)> = poly_shell0
+        .face_iter()
+        .filter_map(|f| f.surface().map(|mesh| (mesh, f.orientation())))
+        .collect();
+
+    let flags0 = coplanar.coplanar_flags0();
+    let flags1 = coplanar.coplanar_flags1();
+
+    let mut cls0 = divide_faces(&shell0, &loops_store0, &flags0, tess_tol)?;
+    classify_coplanar_subfaces(&mut cls0, 0, &coplanar, &meshes1, tess_tol)?;
     cls0.integrate_by_component();
-    let mut cls1 = divide_faces(&shell1, &loops_store1, tess_tol)?;
+
+    let mut cls1 = divide_faces(&shell1, &loops_store1, &flags1, tess_tol)?;
+    classify_coplanar_subfaces(&mut cls1, 1, &coplanar, &meshes0, tess_tol)?;
     cls1.integrate_by_component();
 
-    let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
-    let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
+    let mut s0: ClassifiedShells<Point3, Curve, Surface> = cls0.partition_shells();
+    let mut s1: ClassifiedShells<Point3, Curve, Surface> = cls1.partition_shells();
 
-    if !unknown0.is_empty() {
-        let meshes1: Vec<(PolygonMesh, bool)> = poly_shell1
-            .face_iter()
-            .filter_map(|f| f.surface().map(|mesh| (mesh, f.orientation())))
-            .collect();
-        classify_unknown_into(unknown0, &meshes1, &mut and0, &mut or0, tess_tol)?;
+    if !s0.unknown.is_empty() {
+        classify_unknown_into(s0.unknown, &meshes1, &mut s0.and, &mut s0.or, tess_tol)?;
     }
-    if !unknown1.is_empty() {
-        let meshes0: Vec<(PolygonMesh, bool)> = poly_shell0
-            .face_iter()
-            .filter_map(|f| f.surface().map(|mesh| (mesh, f.orientation())))
-            .collect();
-        classify_unknown_into(unknown1, &meshes0, &mut and1, &mut or1, tess_tol)?;
+    if !s1.unknown.is_empty() {
+        classify_unknown_into(s1.unknown, &meshes0, &mut s1.and, &mut s1.or, tess_tol)?;
     }
 
     let mut combined = Shell::new();
     match op {
         BoolOp::Union => {
-            combined.append(&mut or0);
-            combined.append(&mut or1);
+            combined.append(&mut s0.or);
+            combined.append(&mut s1.or);
+            combined.append(&mut s0.coplanar_same);
         }
         BoolOp::Intersection => {
-            combined.append(&mut and0);
-            combined.append(&mut and1);
+            combined.append(&mut s0.and);
+            combined.append(&mut s1.and);
+            combined.append(&mut s0.coplanar_same);
         }
         BoolOp::Difference => {
-            combined.append(&mut or0);
-            for face in and1.face_into_iter() {
+            combined.append(&mut s0.or);
+            combined.append(&mut s0.coplanar_opposite);
+            for face in s1.and.face_into_iter() {
                 combined.push(face.inverse());
             }
         }

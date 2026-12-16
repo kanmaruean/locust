@@ -927,7 +927,8 @@ impl Brep {
     }
 
     /// Union a slice of B-Rep solids by clustering overlapping bounding boxes deterministically
-    /// and merging each overlapping cluster in a balanced binary tree.
+    /// and merging each overlapping cluster hub-first when compact revolved hubs are present,
+    /// otherwise in a balanced binary tree.
     pub fn union_all(breps: &[&Brep], tolerance: f64) -> Result<Vec<Brep>> {
         crate::brep_bool::union_all(breps, tolerance)
     }
@@ -2653,5 +2654,419 @@ mod tests {
         let v_sph = 4.0 / 3.0 * std::f64::consts::PI * 0.01_f64.powi(3);
         let v_box = 0.015_f64.powi(3);
         assert!(vol > v_sph && vol < v_sph + v_box, "unexpected vol {vol}");
+    }
+
+    fn count_curve_kinds(brep: &Brep) -> (usize, usize, usize, usize) {
+        let mut seen = std::collections::HashSet::new();
+        let (mut lines, mut bsp, mut nurbs, mut ic) = (0, 0, 0, 0);
+        for e in brep.solid().edge_iter() {
+            if !seen.insert(e.id()) {
+                continue;
+            }
+            match e.curve() {
+                Curve::Line(_) => lines += 1,
+                Curve::BSplineCurve(_) => bsp += 1,
+                Curve::NurbsCurve(_) => nurbs += 1,
+                Curve::IntersectionCurve(_) => ic += 1,
+            }
+        }
+        (lines, bsp, nurbs, ic)
+    }
+
+    #[test]
+    fn analytic_plane_sphere_produces_exact_nurbs_circle_arcs() {
+        let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let cutter = Brep::box_centered(DVec3::new(1.5, 0.0, 0.0), DVec3::new(2.5, 2.5, 2.5)).unwrap();
+
+        for (label, res, min_v, max_v) in [
+            ("sphere U box", sphere.union(&cutter, 0.01).unwrap(), 30.0, 50.0),
+            ("sphere \\ box", sphere.difference(&cutter, 0.01).unwrap(), 10.0, 35.0),
+        ] {
+            assert_valid_brep_result(label, &res, min_v, max_v);
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&res);
+            assert_eq!(ic, 0, "{label}: expected 0 intersection curves");
+            assert_eq!(bsp, 0, "{label}: expected 0 BSplineCurve fallbacks");
+            assert!(nurbs > 0, "{label}: expected NurbsCurve circular arcs");
+            for e in res.solid().edge_iter() {
+                if let Curve::NurbsCurve(nc) = e.curve() {
+                    assert_eq!(nc.degree(), 2, "{label}: expected degree-2 rational conic");
+                    let (t0, t1) = nc.range_tuple();
+                    let p = nc.subs((t0 + t1) * 0.5);
+                    let r = DVec3::new(p.x, p.y, p.z).length();
+                    assert!((r - 2.0).abs() < 1e-6, "{label}: curve drifted off sphere: r={r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_oblique_plane_cylinder_produces_exact_nurbs_ellipses() {
+        let cyl = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 1.1, 6.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Y, 35.0)
+            .unwrap();
+        let slab = Brep::box_centered(DVec3::ZERO, DVec3::new(6.0, 6.0, 2.0)).unwrap();
+
+        let clipped = cyl.intersection(&slab, 0.01).unwrap();
+        assert_valid_brep_result("oblique cyl ∩ slab", &clipped, 5.0, 15.0);
+        let (_, bsp, nurbs, ic) = count_curve_kinds(&clipped);
+        assert_eq!(ic, 0);
+        assert_eq!(bsp, 0, "oblique plane-cylinder ellipse should not fall back to BSplineCurve");
+        assert!(nurbs >= 6, "expected elliptical NurbsCurve arcs, got {nurbs}");
+
+        let axis = DVec3::new(35.0_f64.to_radians().sin(), 0.0, 35.0_f64.to_radians().cos());
+        let mut saw_elliptical_z1 = false;
+        for e in clipped.solid().edge_iter() {
+            if let Curve::NurbsCurve(nc) = e.curve() {
+                assert_eq!(nc.degree(), 2);
+                let (t0, t1) = nc.range_tuple();
+                let p = nc.subs((t0 + t1) * 0.5);
+                let dv = DVec3::new(p.x, p.y, p.z);
+                let radial = (dv - axis * dv.dot(axis)).length();
+                assert!((radial - 1.1).abs() < 1e-6, "off oblique cylinder: radial={radial}");
+                if (dv.z - 1.0).abs() < 1e-6 || (dv.z + 1.0).abs() < 1e-6 {
+                    saw_elliptical_z1 = true;
+                }
+            }
+        }
+        assert!(saw_elliptical_z1);
+
+        let notched = slab.difference(&cyl, 0.01).unwrap();
+        assert_valid_brep_result("slab \\ oblique cyl", &notched, 55.0, 72.0);
+        let (_, bsp2, nurbs2, ic2) = count_curve_kinds(&notched);
+        assert_eq!((bsp2, ic2), (0, 0));
+        assert!(nurbs2 >= 6);
+
+        let vert_cyl = Brep::cylinder(DVec3::ZERO, 1.5, 4.0).unwrap();
+        let par_box = Brep::box_centered(DVec3::new(1.5, 0.0, 2.0), DVec3::new(2.0, 1.6, 2.0)).unwrap();
+        let par_inter = vert_cyl.intersection(&par_box, 0.01).unwrap();
+        assert_valid_brep_result("vert cyl ∩ parallel box", &par_inter, 1.0, 8.0);
+        let (lines_p, bsp_p, nurbs_p, ic_p) = count_curve_kinds(&par_inter);
+        assert_eq!((bsp_p, ic_p), (0, 0));
+        assert!(lines_p >= 4, "parallel plane-cylinder cuts should promote to Line");
+        assert!(nurbs_p >= 2, "perpendicular cap cuts should promote to NurbsCurve");
+    }
+
+    #[test]
+    fn analytic_sphere_sphere_produces_exact_nurbs_circles() {
+        let s0 = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let c1 = DVec3::new(1.8, 0.4, 0.3);
+        let s1 = Brep::sphere(c1, 1.6).unwrap();
+
+        let cases = [
+            ("sphere U sphere", s0.union(&s1, 0.01).unwrap(), 33.0, 52.0),
+            ("sphere \\ sphere", s0.difference(&s1, 0.01).unwrap(), 18.0, 34.0),
+            ("sphere ∩ sphere", s0.intersection(&s1, 0.01).unwrap(), 2.0, 17.0),
+        ];
+        for (label, res, min_v, max_v) in cases {
+            assert_valid_brep_result(label, &res, min_v, max_v);
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&res);
+            assert_eq!(ic, 0, "{label}");
+            assert_eq!(bsp, 0, "{label}: expected zero BSplineCurve fallbacks");
+            assert!(nurbs > 0, "{label}: expected NurbsCurve circular seams");
+            for e in res.solid().edge_iter() {
+                if let Curve::NurbsCurve(nc) = e.curve() {
+                    assert_eq!(nc.degree(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_pipe_six_and_eight_strut_joints_produce_exact_nurbs_seams() {
+        let six_dirs = [DVec3::X, -DVec3::X, DVec3::Y, -DVec3::Y, DVec3::Z, -DVec3::Z];
+        let six_curves: Vec<Polyline> = six_dirs
+            .into_iter()
+            .map(|d| Polyline::new(vec![DVec3::ZERO, d * 3.0], false).unwrap())
+            .collect();
+        let six_pipes = Brep::pipe_network(&six_curves, 0.6, 0.9).unwrap();
+        let six_refs: Vec<&Brep> = six_pipes.iter().collect();
+        let six_merged = Brep::union_all(&six_refs, 0.01).unwrap();
+        assert_eq!(six_merged.len(), 1);
+        let (_, bsp6, nurbs6, ic6) = count_curve_kinds(&six_merged[0]);
+        assert_eq!((bsp6, ic6), (0, 0), "6-strut joint should use exact analytic NurbsCurve seams");
+        assert!(nurbs6 >= 18);
+
+        let mut eight_curves = Vec::with_capacity(8);
+        for sx in [-1.0_f64, 1.0] {
+            for sy in [-1.0_f64, 1.0] {
+                for sz in [-1.0_f64, 1.0] {
+                    let dir = DVec3::new(sx, sy, sz).normalize();
+                    eight_curves.push(Polyline::new(vec![DVec3::ZERO, dir * 2.5], false).unwrap());
+                }
+            }
+        }
+        let eight_pipes = Brep::pipe_network(&eight_curves, 0.32, 0.72).unwrap();
+        let eight_refs: Vec<&Brep> = eight_pipes.iter().collect();
+        let eight_merged = Brep::union_all(&eight_refs, 0.01).unwrap();
+        assert_eq!(eight_merged.len(), 1);
+        assert_eq!(eight_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("8-strut hub joint", &eight_merged[0], 3.0, 22.0);
+        let (_, bsp8, nurbs8, ic8) = count_curve_kinds(&eight_merged[0]);
+        assert_eq!((bsp8, ic8), (0, 0), "8-strut joint should use exact analytic NurbsCurve seams");
+        assert!(nurbs8 >= 24);
+    }
+
+    #[test]
+    fn non_analytic_freeform_loft_still_works_via_marching_fallback() {
+        let mut sections = Vec::with_capacity(9);
+        for i in 0..=8 {
+            let t = i as f64 / 8.0;
+            let z = 3.0 * t;
+            let twist = (24.0 * t).to_radians();
+            let half = 1.5 - 0.35 * t + 0.15 * (std::f64::consts::PI * t).sin();
+            let (s, c) = twist.sin_cos();
+            let pts = square(0.0, 0.0, half, z)
+                .points()
+                .iter()
+                .map(|&p| DVec3::new(p.x * c - p.y * s, p.x * s + p.y * c, p.z))
+                .collect();
+            sections.push(Polyline::new(pts, true).unwrap());
+        }
+        let twisted_loft = Brep::loft_curves(&sections).unwrap();
+        let bx = Brep::box_centered(DVec3::new(1.0, 0.0, 1.5), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let merged = twisted_loft.union(&bx, 0.01).unwrap();
+        assert_valid_brep_result("twisted loft U box", &merged, 12.0, 35.0);
+        let (_, bsp, _, ic) = count_curve_kinds(&merged);
+        assert_eq!(ic, 0);
+        assert!(bsp > 0, "non-analytic twisted loft faces should fall back to BSplineCurve");
+    }
+
+    fn assert_exact_coplanar_result(label: &str, brep: &Brep, expected_shells: usize, expected_vol: f64, tol: f64) {
+        assert_eq!(
+            brep.stats().shell_count,
+            expected_shells,
+            "{label}: unexpected shell count {:?}",
+            brep.stats()
+        );
+        let auto_tol = (expected_vol * 0.02).max(tol).max(0.1);
+        assert_valid_brep_result(label, brep, expected_vol - auto_tol, expected_vol + auto_tol);
+        let mesh = brep.to_mesh(0.001).unwrap();
+        assert!(mesh.stats().is_watertight, "{label}: fine mesh not watertight");
+        let vol = signed_volume(&mesh);
+        assert!(
+            (vol - expected_vol).abs() <= tol,
+            "{label}: expected volume {expected_vol} +- {tol}, got {vol}"
+        );
+    }
+
+    #[test]
+    fn coplanar_flush_side_boxes_succeed_for_all_boolean_ops() {
+        let a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let b = Brep::box_centered(DVec3::new(1.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let u = a.union(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("flush-side union", &u, 1, 12.0, 1e-6);
+
+        let d = a.difference(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("flush-side difference", &d, 1, 4.0, 1e-6);
+
+        let i = a.intersection(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("flush-side intersection", &i, 1, 4.0, 1e-6);
+    }
+
+    #[test]
+    fn coplanar_stacked_flush_boxes_handle_opposite_normals() {
+        let bottom = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let top = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0), DVec3::new(1.0, 1.0, 2.0)).unwrap();
+
+        let u = bottom.union(&top, 0.01).unwrap();
+        assert_exact_coplanar_result("stacked flush union", &u, 1, 10.0, 1e-6);
+
+        let d = bottom.difference(&top, 0.01).unwrap();
+        assert_exact_coplanar_result("stacked flush difference", &d, 1, 8.0, 1e-6);
+
+        let i_err = bottom.intersection(&top, 0.01).unwrap_err().to_string();
+        assert!(i_err.contains("empty"), "expected empty intersection error, got {i_err}");
+    }
+
+    #[test]
+    fn coplanar_flush_through_hole_box_cutter_works() {
+        let outer = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let cutter = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let d = outer.difference(&cutter, 0.01).unwrap();
+        assert_exact_coplanar_result("flush box through-hole diff", &d, 1, 24.0, 1e-6);
+
+        let u = outer.union(&cutter, 0.01).unwrap();
+        assert_exact_coplanar_result("flush box through-hole union", &u, 1, 32.0, 1e-6);
+
+        let i = outer.intersection(&cutter, 0.01).unwrap();
+        assert_exact_coplanar_result("flush box through-hole inter", &i, 1, 8.0, 1e-6);
+    }
+
+    #[test]
+    fn coplanar_flush_cylinder_through_hole_in_box_preserves_nurbs_circles() {
+        let outer = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let cyl = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+
+        let d = outer.difference(&cyl, 0.01).unwrap();
+        let expected_vol = 32.0 - 2.0 * std::f64::consts::PI;
+        assert_exact_coplanar_result("flush cylinder through-hole diff", &d, 1, expected_vol, 0.05);
+        let (_, bsp, nurbs, ic) = count_curve_kinds(&d);
+        assert_eq!((bsp, ic), (0, 0));
+        assert!(nurbs >= 4, "expected exact NURBS circle arcs on hole rims, got {nurbs}");
+
+        let mut step = Vec::new();
+        write_step(&[&d], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(text.contains("RATIONAL_B_SPLINE_CURVE"));
+    }
+
+    #[test]
+    fn coplanar_stacked_stepped_flush_cylinders_union_cleanly() {
+        let lower = Brep::cylinder(DVec3::ZERO, 2.0, 2.0).unwrap();
+        let upper = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 1.0, 2.0).unwrap();
+
+        let u = lower.union(&upper, 0.01).unwrap();
+        let expected_vol = 10.0 * std::f64::consts::PI;
+        assert_exact_coplanar_result("stacked stepped cylinders union", &u, 1, expected_vol, 0.1);
+        let (_, bsp, nurbs, ic) = count_curve_kinds(&u);
+        assert_eq!((bsp, ic), (0, 0));
+        assert!(nurbs >= 8);
+
+        let same_r = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 2.0, 2.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Z, 45.0)
+            .unwrap();
+        let u_same = lower.union(&same_r, 0.01).unwrap();
+        assert_exact_coplanar_result(
+            "stacked equal rotated cylinders union",
+            &u_same,
+            1,
+            16.0 * std::f64::consts::PI,
+            0.15,
+        );
+    }
+
+    #[test]
+    fn coplanar_identical_boxes_behave_cleanly() {
+        let a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let b = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let u = a.union(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("identical union", &u, 1, 8.0, 1e-6);
+
+        let i = a.intersection(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("identical intersection", &i, 1, 8.0, 1e-6);
+
+        let d_err = a.difference(&b, 0.01).unwrap_err().to_string();
+        assert!(d_err.contains("empty"), "expected empty difference error, got {d_err}");
+    }
+
+    #[test]
+    fn coplanar_l_shaped_flush_multi_box_union_all_merges_into_one_solid() {
+        let b0 = Brep::box_centered(DVec3::new(1.0, 0.5, 0.5), DVec3::new(2.0, 1.0, 1.0)).unwrap();
+        let b1 = Brep::box_centered(DVec3::new(2.5, 0.5, 0.5), DVec3::new(1.0, 1.0, 1.0)).unwrap();
+        let b2 = Brep::box_centered(DVec3::new(0.5, 2.0, 0.5), DVec3::new(1.0, 2.0, 1.0)).unwrap();
+
+        let merged = Brep::union_all(&[&b0, &b1, &b2], 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_exact_coplanar_result("L-bracket union_all", &merged[0], 1, 5.0, 1e-6);
+    }
+
+    #[test]
+    fn non_coplanar_close_parallel_boxes_are_not_falsely_merged() {
+        let a = Brep::box_centered(DVec3::new(0.0, 0.0, 0.5), DVec3::new(2.0, 2.0, 1.0)).unwrap();
+        let b = Brep::box_centered(DVec3::new(0.0, 0.0, 1.505), DVec3::new(2.0, 2.0, 1.0)).unwrap();
+
+        let u = a.union(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("close parallel boxes union", &u, 2, 8.0, 1e-6);
+
+        let d = a.difference(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("close parallel boxes diff", &d, 1, 4.0, 1e-6);
+
+        assert!(a.intersection(&b, 0.01).is_err());
+    }
+
+    #[test]
+    fn coplanar_curved_intersections_and_oblique_stepped_assemblies_work() {
+        let box_a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let half_cyl = Brep::cylinder(DVec3::new(2.0, 0.0, 0.0), 1.5, 2.0).unwrap();
+        let u_half = box_a.union(&half_cyl, 0.01).unwrap();
+        let expected_u = 32.0 + std::f64::consts::PI * 2.25;
+        assert_exact_coplanar_result("box U flush side cylinder", &u_half, 1, expected_u, 0.08);
+        let d_half = box_a.difference(&half_cyl, 0.01).unwrap();
+        let expected_d = 32.0 - std::f64::consts::PI * 2.25;
+        assert_exact_coplanar_result("box \\ flush side cylinder", &d_half, 1, expected_d, 0.08);
+
+        let c_bot = Brep::cylinder(DVec3::ZERO, 2.0, 2.0).unwrap();
+        let c_top = Brep::cylinder(DVec3::new(1.5, 0.0, 2.0), 1.5, 2.0).unwrap();
+        let u_off = c_bot.union(&c_top, 0.01).unwrap();
+        let expected_c = 8.0 * std::f64::consts::PI + 4.5 * std::f64::consts::PI;
+        assert_exact_coplanar_result("offset stacked cylinders union", &u_off, 1, expected_c, 0.15);
+
+        let tower = Brep::box_centered(DVec3::new(1.0, 0.0, 2.0), DVec3::new(2.0, 2.0, 4.0)).unwrap();
+        let u_step = box_a.union(&tower, 0.01).unwrap();
+        assert_exact_coplanar_result("mixed coplanar+transversal union", &u_step, 1, 40.0, 1e-6);
+        let d_step = box_a.difference(&tower, 0.01).unwrap();
+        assert_exact_coplanar_result("mixed coplanar+transversal diff", &d_step, 1, 24.0, 1e-6);
+        let i_step = box_a.intersection(&tower, 0.01).unwrap();
+        assert_exact_coplanar_result("mixed coplanar+transversal inter", &i_step, 1, 8.0, 1e-6);
+
+        let rot_a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0))
+            .unwrap()
+            .rotate_axis(DVec3::new(1.0, 2.0, 3.0), DVec3::new(1.0, 1.0, 1.0), 37.0)
+            .unwrap();
+        let rot_b = Brep::box_centered(DVec3::new(1.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0))
+            .unwrap()
+            .rotate_axis(DVec3::new(1.0, 2.0, 3.0), DVec3::new(1.0, 1.0, 1.0), 37.0)
+            .unwrap();
+        let rot_u = rot_a.union(&rot_b, 0.01).unwrap();
+        assert_exact_coplanar_result("oblique rotated flush union", &rot_u, 1, 12.0, 1e-6);
+    }
+
+    #[test]
+    fn eight_strut_cube_diagonal_pipe_hub_merges_without_dropping_short_arcs() {
+        let mut curves = Vec::new();
+        for &sx in &[-2.0, 2.0] {
+            for &sy in &[-2.0, 2.0] {
+                for &sz in &[-2.0, 2.0] {
+                    curves.push(Polyline::new(vec![DVec3::ZERO, DVec3::new(sx, sy, sz)], false).unwrap());
+                }
+            }
+        }
+        let pipes = Brep::pipe_network(&curves, 0.25, 0.55).unwrap();
+        let refs: Vec<&Brep> = pipes.iter().collect();
+        let merged = Brep::union_all(&refs, 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].stats().shell_count, 1);
+        assert!(merged[0].to_mesh(0.02).unwrap().stats().is_watertight);
+        assert!(
+            merged[0]
+                .solid()
+                .edge_iter()
+                .all(|e| matches!(e.curve(), Curve::Line(_) | Curve::NurbsCurve(_)))
+        );
+        let mut step = Vec::new();
+        write_step(&[&merged[0]], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert_step_ids_consistent(&text);
+    }
+
+    #[test]
+    fn near_coplanar_stacked_boxes_at_sub_1e5_gap_and_overlap_stay_watertight() {
+        let bot = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::splat(2.0)).unwrap();
+        for gap in [5e-6, 8e-6] {
+            let top = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0 + gap), DVec3::splat(2.0)).unwrap();
+            let u = bot.union(&top, 0.01).unwrap();
+            assert_eq!(u.stats().shell_count, 2, "gap {gap} should stay 2 shells");
+            assert!(
+                u.to_mesh(0.02).unwrap().stats().is_watertight,
+                "gap {gap} union should tessellate watertight"
+            );
+        }
+
+        let top_ov = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0 - 5e-6), DVec3::splat(2.0)).unwrap();
+        if let Ok(u_ov) = bot.union(&top_ov, 0.01) {
+            assert_eq!(u_ov.stats().shell_count, 1);
+            assert!(u_ov.to_mesh(0.02).unwrap().stats().is_watertight);
+        }
+
+        let top_ov2 = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0 - 2e-5), DVec3::splat(2.0)).unwrap();
+        let u_ov2 = bot.union(&top_ov2, 0.01).unwrap();
+        assert_eq!(u_ov2.stats().shell_count, 1);
+        assert!(u_ov2.to_mesh(0.02).unwrap().stats().is_watertight);
     }
 }

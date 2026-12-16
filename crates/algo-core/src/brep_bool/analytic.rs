@@ -1,0 +1,1355 @@
+use std::f64::consts::{PI, TAU};
+
+use glam::DVec3;
+use truck_modeling::{
+    BSplineCurve, BoundedCurve, Curve, KnotVec, Line, MetricSpace, NurbsCurve, ParametricCurve,
+    ParametricSurface, ParametricSurface3D, Point2, Point3, PolylineCurve, SearchNearestParameter,
+    SearchParameter, Surface, TOLERANCE, Tolerance, Vector3, Vector4,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AnalyticSurface {
+    Plane {
+        origin: DVec3,
+        normal: DVec3,
+    },
+    Cylinder {
+        origin: DVec3,
+        axis: DVec3,
+        radius: f64,
+        outward: bool,
+    },
+    Sphere {
+        center: DVec3,
+        radius: f64,
+        outward: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AnalyticCurve {
+    Line {
+        origin: DVec3,
+        dir: DVec3,
+    },
+    Conic {
+        center: DVec3,
+        u_axis: DVec3,
+        v_axis: DVec3,
+    },
+}
+
+#[inline]
+fn to_dvec3(p: Point3) -> DVec3 {
+    DVec3::new(p.x, p.y, p.z)
+}
+
+#[inline]
+fn to_dvec3_vec(v: Vector3) -> DVec3 {
+    DVec3::new(v.x, v.y, v.z)
+}
+
+#[inline]
+fn to_pt3(v: DVec3) -> Point3 {
+    Point3::new(v.x, v.y, v.z)
+}
+
+impl AnalyticCurve {
+    pub(crate) fn point_at(self, t: f64) -> DVec3 {
+        match self {
+            Self::Line { origin, dir } => origin + dir * t,
+            Self::Conic {
+                center,
+                u_axis,
+                v_axis,
+            } => center + u_axis * t.cos() + v_axis * t.sin(),
+        }
+    }
+
+    pub(crate) fn closest_param(self, p: DVec3) -> f64 {
+        match self {
+            Self::Line { origin, dir } => (p - origin).dot(dir),
+            Self::Conic {
+                center,
+                u_axis,
+                v_axis,
+            } => {
+                let q = p - center;
+                let a2 = u_axis.length_squared();
+                let b2 = v_axis.length_squared();
+                let a = a2.sqrt();
+                let b = b2.sqrt();
+                if a <= 1e-12 || b <= 1e-12 {
+                    return 0.0;
+                }
+                let u_unit = u_axis / a;
+                let v_unit = v_axis / b;
+                let x = q.dot(u_unit) / a;
+                let y = q.dot(v_unit) / b;
+                let mut theta = y.atan2(x);
+                if (a - b).abs() <= 1e-12 * a.max(b) && u_unit.dot(v_unit).abs() <= 1e-12 {
+                    return theta;
+                }
+                let scale2 = a2 + b2;
+                for _ in 0..4 {
+                    let (s, c) = theta.sin_cos();
+                    let offset = u_axis * c + v_axis * s;
+                    let d = offset - q;
+                    let dp = -u_axis * s + v_axis * c;
+                    let d2p = -offset;
+                    let g = d.dot(dp);
+                    let gp = dp.dot(dp) + d.dot(d2p);
+                    if gp > 1e-18 * scale2 {
+                        let step = (g / gp).clamp(-0.5, 0.5);
+                        theta -= step;
+                        if step.abs() <= 1e-14 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                theta
+            }
+        }
+    }
+
+    pub(crate) fn closest_point(self, p: DVec3) -> DVec3 {
+        self.point_at(self.closest_param(p))
+    }
+
+    pub(crate) fn distance_to_point(self, p: DVec3) -> f64 {
+        self.closest_point(p).distance(p)
+    }
+}
+
+fn sample_surface_grid(
+    surface: &Surface,
+    urange: (f64, f64),
+    vrange: (f64, f64),
+    u_bounds: (f64, f64),
+    v_bounds: (f64, f64),
+    nu: usize,
+    nv: usize,
+) -> Option<Vec<(DVec3, DVec3)>> {
+    if nu < 2 || nv < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(nu * nv);
+    let du = urange.1 - urange.0;
+    let dv = vrange.1 - vrange.0;
+    for iu in 0..nu {
+        let su = u_bounds.0 + (u_bounds.1 - u_bounds.0) * (iu as f64 / (nu - 1) as f64);
+        let u = urange.0 + du * su;
+        for iv in 0..nv {
+            let sv = v_bounds.0 + (v_bounds.1 - v_bounds.0) * (iv as f64 / (nv - 1) as f64);
+            let v = vrange.0 + dv * sv;
+            let p = to_dvec3(surface.subs(u, v));
+            let raw_n = to_dvec3_vec(surface.normal(u, v));
+            if !p.is_finite() || !raw_n.is_finite() {
+                return None;
+            }
+            let n = raw_n.try_normalize()?;
+            out.push((p, n));
+        }
+    }
+    Some(out)
+}
+
+fn samples_centroid_and_scale(samples: &[(DVec3, DVec3)]) -> Option<(DVec3, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let sum = samples.iter().fold(DVec3::ZERO, |acc, &(p, _)| acc + p);
+    let centroid = sum / samples.len() as f64;
+    let scale = samples
+        .iter()
+        .map(|&(p, _)| (p - centroid).length())
+        .fold(0.0, f64::max);
+    (centroid.is_finite() && scale.is_finite() && scale > 1e-12).then_some((centroid, scale))
+}
+
+fn symmetric_eigen_3x3(mut m: [[f64; 3]; 3]) -> [(f64, DVec3); 3] {
+    let mut vecs = [DVec3::X, DVec3::Y, DVec3::Z];
+    let diag_sum = m[0][0].abs() + m[1][1].abs() + m[2][2].abs();
+    let eps = 1e-16 * diag_sum.max(1e-30);
+    for _ in 0..32 {
+        let mut converged = true;
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let g = m[p][q];
+            if g.abs() <= eps {
+                continue;
+            }
+            converged = false;
+            let diff = m[q][q] - m[p][p];
+            let tau = diff / (2.0 * g);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let mpp = c * c * m[p][p] - 2.0 * c * s * g + s * s * m[q][q];
+            let mqq = s * s * m[p][p] + 2.0 * c * s * g + c * c * m[q][q];
+            m[p][p] = mpp;
+            m[q][q] = mqq;
+            m[p][q] = 0.0;
+            m[q][p] = 0.0;
+            for r in 0..3 {
+                if r != p && r != q {
+                    let mrp = c * m[r][p] - s * m[r][q];
+                    let mrq = s * m[r][p] + c * m[r][q];
+                    m[r][p] = mrp;
+                    m[p][r] = mrp;
+                    m[r][q] = mrq;
+                    m[q][r] = mrq;
+                }
+            }
+            let vp = vecs[p] * c - vecs[q] * s;
+            let vq = vecs[p] * s + vecs[q] * c;
+            vecs[p] = vp;
+            vecs[q] = vq;
+        }
+        if converged {
+            break;
+        }
+    }
+    let mut pairs = [(m[0][0], vecs[0]), (m[1][1], vecs[1]), (m[2][2], vecs[2])];
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pairs
+}
+
+fn fit_plane(samples: &[(DVec3, DVec3)], centroid: DVec3) -> Option<AnalyticSurface> {
+    let n0 = samples.first()?.1;
+    let mut sum_n = DVec3::ZERO;
+    for &(_, n) in samples {
+        if n.dot(n0) < 1.0 - 1e-4 {
+            return None;
+        }
+        sum_n += n;
+    }
+    let normal = sum_n.try_normalize()?;
+    Some(AnalyticSurface::Plane {
+        origin: centroid,
+        normal,
+    })
+}
+
+fn fit_sphere(samples: &[(DVec3, DVec3)], centroid: DVec3, scale: f64) -> Option<AnalyticSurface> {
+    let mut a = [[0.0_f64; 3]; 3];
+    let mut b = DVec3::ZERO;
+    for &(p, n) in samples {
+        let q = p - centroid;
+        let q_perp = q - n * q.dot(n);
+        b += q_perp;
+        let narr = [n.x, n.y, n.z];
+        for i in 0..3 {
+            for j in 0..3 {
+                let id = if i == j { 1.0 } else { 0.0 };
+                a[i][j] += id - narr[i] * narr[j];
+            }
+        }
+    }
+    let eig = symmetric_eigen_3x3(a);
+    let max_ev = eig[2].0;
+    if !max_ev.is_finite() || max_ev <= 1e-12 || eig[0].0 <= 1e-6 * max_ev {
+        return None;
+    }
+    let mut delta_c = DVec3::ZERO;
+    for &(ev, vec) in &eig {
+        let v = vec.try_normalize()?;
+        delta_c += v * (v.dot(b) / ev);
+    }
+    let center = centroid + delta_c;
+    if !center.is_finite() {
+        return None;
+    }
+    let mut r_sum = 0.0;
+    let mut sign_sum = 0.0;
+    for &(p, n) in samples {
+        let d = p - center;
+        let r = d.length();
+        r_sum += r;
+        sign_sum += d.dot(n);
+    }
+    let radius = r_sum / samples.len() as f64;
+    if !radius.is_finite() || radius <= 1e-9 * scale {
+        return None;
+    }
+    Some(AnalyticSurface::Sphere {
+        center,
+        radius,
+        outward: sign_sum >= 0.0,
+    })
+}
+
+fn fit_cylinder(
+    samples: &[(DVec3, DVec3)],
+    centroid: DVec3,
+    scale: f64,
+) -> Option<AnalyticSurface> {
+    let mut m = [[0.0_f64; 3]; 3];
+    for &(_, n) in samples {
+        let narr = [n.x, n.y, n.z];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += narr[i] * narr[j];
+            }
+        }
+    }
+    let eig = symmetric_eigen_3x3(m);
+    let max_ev = eig[2].0;
+    if !max_ev.is_finite()
+        || max_ev <= 1e-12
+        || eig[0].0 > 1e-6 * max_ev
+        || eig[1].0 <= 1e-5 * max_ev
+    {
+        return None;
+    }
+    let axis = eig[0].1.try_normalize()?;
+    let e1 = eig[1].1.try_normalize()?;
+    let e2 = axis.cross(e1).try_normalize()?;
+
+    let mut h00 = 0.0;
+    let mut h01 = 0.0;
+    let mut h11 = 0.0;
+    let mut bx = 0.0;
+    let mut by = 0.0;
+    for &(p, n) in samples {
+        let n_perp = n - axis * n.dot(axis);
+        let n2 = n_perp.try_normalize()?;
+        let nx = n2.dot(e1);
+        let ny = n2.dot(e2);
+        let q = p - centroid;
+        let x = q.dot(e1);
+        let y = q.dot(e2);
+        let tx = ny;
+        let ty = -nx;
+        let proj = x * tx + y * ty;
+        h00 += tx * tx;
+        h01 += tx * ty;
+        h11 += ty * ty;
+        bx += tx * proj;
+        by += ty * proj;
+    }
+    let det = h00 * h11 - h01 * h01;
+    let trace = h00 + h11;
+    if !det.is_finite() || det <= 1e-10 * trace * trace {
+        return None;
+    }
+    let cx = (h11 * bx - h01 * by) / det;
+    let cy = (h00 * by - h01 * bx) / det;
+    let origin = centroid + e1 * cx + e2 * cy;
+    if !origin.is_finite() {
+        return None;
+    }
+
+    let mut r_sum = 0.0;
+    let mut sign_sum = 0.0;
+    for &(p, n) in samples {
+        let d = p - origin;
+        let radial = d - axis * d.dot(axis);
+        r_sum += radial.length();
+        sign_sum += radial.dot(n);
+    }
+    let radius = r_sum / samples.len() as f64;
+    if !radius.is_finite() || radius <= 1e-9 * scale {
+        return None;
+    }
+    Some(AnalyticSurface::Cylinder {
+        origin,
+        axis,
+        radius,
+        outward: sign_sum >= 0.0,
+    })
+}
+
+fn verify_analytic_surface(cand: AnalyticSurface, samples: &[(DVec3, DVec3)], scale: f64) -> bool {
+    let pos_tol = 1e-6 * scale;
+    for &(p, n) in samples {
+        let (pos_err, expected_n) = match cand {
+            AnalyticSurface::Plane { origin, normal } => ((p - origin).dot(normal).abs(), normal),
+            AnalyticSurface::Sphere {
+                center,
+                radius,
+                outward,
+            } => {
+                let d = p - center;
+                let dist = d.length();
+                if dist <= 1e-12 * scale {
+                    return false;
+                }
+                let dir = d / dist;
+                ((dist - radius).abs(), if outward { dir } else { -dir })
+            }
+            AnalyticSurface::Cylinder {
+                origin,
+                axis,
+                radius,
+                outward,
+            } => {
+                let d = p - origin;
+                let radial = d - axis * d.dot(axis);
+                let dist = radial.length();
+                if dist <= 1e-12 * scale {
+                    return false;
+                }
+                let dir = radial / dist;
+                ((dist - radius).abs(), if outward { dir } else { -dir })
+            }
+        };
+        if !pos_err.is_finite()
+            || !expected_n.is_finite()
+            || pos_err > pos_tol
+            || n.dot(expected_n) < 1.0 - 1e-6
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn recognize_surface(surface: &Surface) -> Option<AnalyticSurface> {
+    if let Surface::Plane(plane) = surface {
+        let origin = to_dvec3(plane.origin());
+        let normal = to_dvec3_vec(plane.normal()).try_normalize()?;
+        return origin
+            .is_finite()
+            .then_some(AnalyticSurface::Plane { origin, normal });
+    }
+    let (Some(urange), Some(vrange)) = surface.try_range_tuple() else {
+        return None;
+    };
+    if !urange.0.is_finite()
+        || !urange.1.is_finite()
+        || !vrange.0.is_finite()
+        || !vrange.1.is_finite()
+        || urange.1 <= urange.0
+        || vrange.1 <= vrange.0
+    {
+        return None;
+    }
+
+    let is_revolved = matches!(surface, Surface::RevolutedCurve(_));
+    let (fit_u, fit_v, ver_u, ver_v) = if is_revolved {
+        ((0.10, 0.90), (0.05, 0.95), (0.06, 0.92), (0.03, 0.96))
+    } else {
+        ((0.10, 0.90), (0.10, 0.90), (0.06, 0.92), (0.06, 0.92))
+    };
+
+    let fit_samples = sample_surface_grid(surface, urange, vrange, fit_u, fit_v, 5, 5)?;
+    let (centroid, fit_scale) = samples_centroid_and_scale(&fit_samples)?;
+    let verify_samples = sample_surface_grid(surface, urange, vrange, ver_u, ver_v, 7, 7)?;
+    let (_, verify_scale) = samples_centroid_and_scale(&verify_samples)?;
+    let scale = fit_scale.max(verify_scale);
+
+    [
+        fit_plane(&fit_samples, centroid),
+        fit_sphere(&fit_samples, centroid, fit_scale),
+        fit_cylinder(&fit_samples, centroid, fit_scale),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|&cand| verify_analytic_surface(cand, &verify_samples, scale))
+}
+
+fn ssi_plane_plane(o0: DVec3, n0: DVec3, o1: DVec3, n1: DVec3) -> Vec<AnalyticCurve> {
+    let cross = n0.cross(n1);
+    let mag2 = cross.length_squared();
+    if !mag2.is_finite() || mag2 <= 1e-16 {
+        return Vec::new();
+    }
+    let dir = cross / mag2.sqrt();
+    let mid = (o0 + o1) * 0.5;
+    let rhs0 = (o0 - mid).dot(n0);
+    let rhs1 = (o1 - mid).dot(n1);
+    let c = n0.dot(n1);
+    let alpha = (rhs0 - c * rhs1) / mag2;
+    let beta = (rhs1 - c * rhs0) / mag2;
+    let origin = mid + n0 * alpha + n1 * beta;
+    if origin.is_finite() {
+        vec![AnalyticCurve::Line { origin, dir }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn ssi_plane_sphere(po: DVec3, pn: DVec3, sc: DVec3, sr: f64) -> Vec<AnalyticCurve> {
+    let signed_dist = (po - sc).dot(pn);
+    let abs_dist = signed_dist.abs();
+    if abs_dist >= sr - 1e-9 {
+        return Vec::new();
+    }
+    let circ_r2 = sr * sr - signed_dist * signed_dist;
+    if circ_r2 <= 1e-18 {
+        return Vec::new();
+    }
+    let circ_r = circ_r2.sqrt();
+    let center = sc + pn * signed_dist;
+    let e1 = pn.any_orthonormal_vector();
+    let e2 = pn.cross(e1);
+    vec![AnalyticCurve::Conic {
+        center,
+        u_axis: e1 * circ_r,
+        v_axis: e2 * circ_r,
+    }]
+}
+
+fn ssi_sphere_sphere(c0: DVec3, r0: f64, c1: DVec3, r1: f64) -> Vec<AnalyticCurve> {
+    let diff = c1 - c0;
+    let d = diff.length();
+    if !d.is_finite() || d <= 1e-12 {
+        return Vec::new();
+    }
+    if d <= (r0 - r1).abs() + 1e-9 || d >= r0 + r1 - 1e-9 {
+        return Vec::new();
+    }
+    let x = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
+    let h2 = r0 * r0 - x * x;
+    if h2 <= 1e-18 {
+        return Vec::new();
+    }
+    let circ_r = h2.sqrt();
+    let n = diff / d;
+    let center = c0 + n * x;
+    let e1 = n.any_orthonormal_vector();
+    let e2 = n.cross(e1);
+    vec![AnalyticCurve::Conic {
+        center,
+        u_axis: e1 * circ_r,
+        v_axis: e2 * circ_r,
+    }]
+}
+
+fn ssi_plane_cylinder(po: DVec3, pn: DVec3, co: DVec3, axis: DVec3, r: f64) -> Vec<AnalyticCurve> {
+    let cos_alpha = axis.dot(pn);
+    if cos_alpha.abs() <= 1e-8 {
+        let s = (po - co).dot(pn);
+        if s.abs() >= r - 1e-9 {
+            return Vec::new();
+        }
+        let h2 = r * r - s * s;
+        if h2 <= 1e-18 {
+            return Vec::new();
+        }
+        let Some(side) = axis.cross(pn).try_normalize() else {
+            return Vec::new();
+        };
+        let h = h2.sqrt();
+        let base = co + pn * s;
+        return vec![
+            AnalyticCurve::Line {
+                origin: base + side * h,
+                dir: axis,
+            },
+            AnalyticCurve::Line {
+                origin: base - side * h,
+                dir: axis,
+            },
+        ];
+    }
+
+    let t_hit = (po - co).dot(pn) / cos_alpha;
+    let c_hit = co + axis * t_hit;
+    if !c_hit.is_finite() {
+        return Vec::new();
+    }
+    let cross = axis.cross(pn);
+    if cross.length_squared() <= 1e-24 {
+        let e1 = axis.any_orthonormal_vector();
+        let e2 = axis.cross(e1);
+        return vec![AnalyticCurve::Conic {
+            center: c_hit,
+            u_axis: e1 * r,
+            v_axis: e2 * r,
+        }];
+    }
+    let e1 = cross.normalize();
+    let e2_in_plane = pn.cross(e1) / cos_alpha;
+    if !e2_in_plane.is_finite() {
+        return Vec::new();
+    }
+    vec![AnalyticCurve::Conic {
+        center: c_hit,
+        u_axis: e1 * r,
+        v_axis: e2_in_plane * r,
+    }]
+}
+
+fn ssi_cylinder_sphere(
+    co: DVec3,
+    axis: DVec3,
+    r_cyl: f64,
+    sc: DVec3,
+    r_sph: f64,
+) -> Vec<AnalyticCurve> {
+    let delta = sc - co;
+    let axial = delta.dot(axis);
+    let perp = delta - axis * axial;
+    if perp.length() > 1e-7 * r_sph || r_cyl >= r_sph - 1e-9 {
+        return Vec::new();
+    }
+    let h2 = r_sph * r_sph - r_cyl * r_cyl;
+    if h2 <= 1e-18 {
+        return Vec::new();
+    }
+    let h = h2.sqrt();
+    let c_axis = co + axis * axial;
+    let e1 = axis.any_orthonormal_vector();
+    let e2 = axis.cross(e1);
+    vec![
+        AnalyticCurve::Conic {
+            center: c_axis + axis * h,
+            u_axis: e1 * r_cyl,
+            v_axis: e2 * r_cyl,
+        },
+        AnalyticCurve::Conic {
+            center: c_axis - axis * h,
+            u_axis: e1 * r_cyl,
+            v_axis: e2 * r_cyl,
+        },
+    ]
+}
+
+pub(crate) fn analytic_ssi_candidates(
+    a: AnalyticSurface,
+    b: AnalyticSurface,
+) -> Vec<AnalyticCurve> {
+    match (a, b) {
+        (
+            AnalyticSurface::Plane {
+                origin: o0,
+                normal: n0,
+            },
+            AnalyticSurface::Plane {
+                origin: o1,
+                normal: n1,
+            },
+        ) => ssi_plane_plane(o0, n0, o1, n1),
+        (
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+            AnalyticSurface::Sphere {
+                center: sc,
+                radius: sr,
+                ..
+            },
+        )
+        | (
+            AnalyticSurface::Sphere {
+                center: sc,
+                radius: sr,
+                ..
+            },
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+        ) => ssi_plane_sphere(po, pn, sc, sr),
+        (
+            AnalyticSurface::Sphere {
+                center: c0,
+                radius: r0,
+                ..
+            },
+            AnalyticSurface::Sphere {
+                center: c1,
+                radius: r1,
+                ..
+            },
+        ) => ssi_sphere_sphere(c0, r0, c1, r1),
+        (
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis,
+                radius: r,
+                ..
+            },
+        )
+        | (
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis,
+                radius: r,
+                ..
+            },
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+        ) => ssi_plane_cylinder(po, pn, co, axis, r),
+        (
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis,
+                radius: r_cyl,
+                ..
+            },
+            AnalyticSurface::Sphere {
+                center: sc,
+                radius: r_sph,
+                ..
+            },
+        )
+        | (
+            AnalyticSurface::Sphere {
+                center: sc,
+                radius: r_sph,
+                ..
+            },
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis,
+                radius: r_cyl,
+                ..
+            },
+        ) => ssi_cylinder_sphere(co, axis, r_cyl, sc, r_sph),
+        _ => Vec::new(),
+    }
+}
+
+use super::divide::unwrap_period;
+
+fn search_surface_uv_analytic(
+    surface: &Surface,
+    pt: Point3,
+    hint: Option<(f64, f64)>,
+    surf_tol: f64,
+) -> Option<Point2> {
+    let raw = surface
+        .search_parameter(pt, hint, 20)
+        .or_else(|| surface.search_nearest_parameter(pt, hint, 20))
+        .or_else(|| surface.search_nearest_parameter(pt, None, 40))?;
+    if !raw.0.is_finite() || !raw.1.is_finite() {
+        return None;
+    }
+    let (u, v) = match hint {
+        Some((hu, hv)) => (
+            unwrap_period(raw.0, hu, surface.u_period()),
+            unwrap_period(raw.1, hv, surface.v_period()),
+        ),
+        None => raw,
+    };
+    (surface.subs(u, v).distance(pt) <= surf_tol).then_some(Point2::new(u, v))
+}
+
+fn ranked_analytic_candidates(
+    s0: &Surface,
+    s1: &Surface,
+    poly: &PolylineCurve<Point3>,
+    match_tol: f64,
+    end_tol: Option<f64>,
+) -> Option<Vec<(f64, f64, f64, AnalyticCurve)>> {
+    if poly.len() < 2 {
+        return None;
+    }
+    let a = recognize_surface(s0)?;
+    let b = recognize_surface(s1)?;
+    let candidates = analytic_ssi_candidates(a, b);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(f64, f64, f64, AnalyticCurve)> = candidates
+        .into_iter()
+        .filter_map(|cand| {
+            let d_front = cand.distance_to_point(to_dvec3(poly.front()));
+            let d_back = cand.distance_to_point(to_dvec3(poly.back()));
+            if !d_front.is_finite() || !d_back.is_finite() {
+                return None;
+            }
+            if let Some(et) = end_tol
+                && (d_front > et || d_back > et)
+            {
+                return None;
+            }
+            let max_d = poly
+                .iter()
+                .map(|&p| cand.distance_to_point(to_dvec3(p)))
+                .fold(0.0, f64::max);
+            (max_d.is_finite() && max_d <= match_tol).then_some((max_d, d_front, d_back, cand))
+        })
+        .collect();
+    ranked.sort_by(|x, y| x.0.total_cmp(&y.0));
+    (!ranked.is_empty()).then_some(ranked)
+}
+
+pub(crate) fn project_polyline_to_analytic(
+    s0: &Surface,
+    s1: &Surface,
+    poly: &PolylineCurve<Point3>,
+    tol: f64,
+) -> Option<(
+    PolylineCurve<Point3>,
+    PolylineCurve<Point2>,
+    PolylineCurve<Point2>,
+)> {
+    let match_tol = (4.0 * tol).max(1e-3);
+    let surf_tol = (tol * 0.5).max(1e-4);
+    let is_closed = poly.len() >= 2 && poly[0].near(&poly[poly.len() - 1]);
+    let ranked = ranked_analytic_candidates(s0, s1, poly, match_tol, None)?;
+
+    for (_, _, _, cand) in ranked {
+        let mut pts = Vec::with_capacity(poly.len());
+        let mut p0s = Vec::with_capacity(poly.len());
+        let mut p1s = Vec::with_capacity(poly.len());
+        let mut hint0: Option<(f64, f64)> = None;
+        let mut hint1: Option<(f64, f64)> = None;
+        let mut failed = false;
+
+        let end_idx = if is_closed {
+            poly.len() - 1
+        } else {
+            poly.len()
+        };
+        for (idx, &raw_p) in poly[..end_idx].iter().enumerate() {
+            let q = to_pt3(cand.closest_point(to_dvec3(raw_p)));
+            if let Some(&prev) = pts.last()
+                && q.distance2(prev) <= 1e-24
+            {
+                if !is_closed && idx + 1 == end_idx && pts.len() >= 2 {
+                    pts.pop();
+                    p0s.pop();
+                    p1s.pop();
+                } else {
+                    continue;
+                }
+            }
+            let Some(uv0) = search_surface_uv_analytic(s0, q, hint0, surf_tol) else {
+                failed = true;
+                break;
+            };
+            let Some(uv1) = search_surface_uv_analytic(s1, q, hint1, surf_tol) else {
+                failed = true;
+                break;
+            };
+            hint0 = Some((uv0.x, uv0.y));
+            hint1 = Some((uv1.x, uv1.y));
+            pts.push(q);
+            p0s.push(uv0);
+            p1s.push(uv1);
+        }
+        if failed {
+            continue;
+        }
+        if is_closed {
+            if pts.len() < 3 {
+                continue;
+            }
+            pts.push(pts[0]);
+            p0s.push(p0s[0]);
+            p1s.push(p1s[0]);
+        } else if pts.len() < 2 || pts[0].distance(pts[pts.len() - 1]) <= 1e-12 {
+            continue;
+        }
+        return Some((PolylineCurve(pts), PolylineCurve(p0s), PolylineCurve(p1s)));
+    }
+    None
+}
+
+fn build_line_for_polyline(
+    cand: AnalyticCurve,
+    poly: &PolylineCurve<Point3>,
+    end_tol: f64,
+) -> Option<Curve> {
+    let AnalyticCurve::Line { origin, dir } = cand else {
+        return None;
+    };
+    let p_start = to_dvec3(poly.front());
+    let p_end = to_dvec3(poly.back());
+    if p_start.distance(p_end) <= 1e-9 {
+        return None;
+    }
+    let line_dir = if (p_end - p_start).dot(dir) >= 0.0 {
+        dir
+    } else {
+        -dir
+    };
+    let mut prev_t = (p_start - origin).dot(line_dir);
+    for &pt in poly.iter() {
+        let t = (to_dvec3(pt) - origin).dot(line_dir);
+        if !t.is_finite() || t < prev_t - end_tol.max(1e-5) {
+            return None;
+        }
+        prev_t = prev_t.max(t);
+    }
+    Some(Curve::Line(Line(poly.front(), poly.back())))
+}
+
+fn build_conic_nurbs_for_polyline(
+    cand: AnalyticCurve,
+    poly: &PolylineCurve<Point3>,
+    d_front: f64,
+    d_back: f64,
+) -> Option<Curve> {
+    let AnalyticCurve::Conic {
+        center,
+        u_axis,
+        v_axis,
+    } = cand
+    else {
+        return None;
+    };
+    let is_closed = poly.front().near(&poly.back());
+    let mut thetas = Vec::with_capacity(poly.len());
+    thetas.push(cand.closest_param(to_dvec3(poly[0])));
+    for &pt in &poly[1..] {
+        let raw = cand.closest_param(to_dvec3(pt));
+        let prev = *thetas.last()?;
+        let diff = (raw - prev + PI).rem_euclid(TAU) - PI;
+        thetas.push(prev + diff);
+    }
+
+    let theta_start = thetas[0];
+    let theta_end_raw = *thetas.last()?;
+    let raw_span = theta_end_raw - theta_start;
+    if !raw_span.is_finite() {
+        return None;
+    }
+
+    let theta_end = if is_closed {
+        if poly.len() < 4 || (raw_span.abs() - TAU).abs() > 1e-2 {
+            return None;
+        }
+        theta_start + TAU * raw_span.signum()
+    } else {
+        if raw_span.abs() <= 1e-9 || raw_span.abs() > TAU + 1e-3 {
+            return None;
+        }
+        if poly.len() == 2 && raw_span.abs() >= PI - 1e-3 {
+            return None;
+        }
+        theta_end_raw
+    };
+
+    let delta = theta_end - theta_start;
+    let k = ((delta.abs() / (PI * 0.5)).ceil() as usize).clamp(1, 4);
+    let span_step = delta / (k as f64);
+
+    let mut knots = Vec::with_capacity(2 * k + 4);
+    knots.extend([0.0, 0.0, 0.0]);
+    for i in 1..k {
+        let kv = i as f64;
+        knots.push(kv);
+        knots.push(kv);
+    }
+    let k_end = k as f64;
+    knots.extend([k_end, k_end, k_end]);
+    let knot_vec = KnotVec::try_from(knots).ok()?;
+
+    let start_pt = poly.front();
+    let end_pt = if is_closed { poly.front() } else { poly.back() };
+
+    let mut ctrl_pts = Vec::with_capacity(2 * k + 1);
+    ctrl_pts.push(Vector4::new(start_pt.x, start_pt.y, start_pt.z, 1.0));
+    for i in 0..k {
+        let a = theta_start + span_step * (i as f64);
+        let b = if i + 1 == k {
+            theta_end
+        } else {
+            theta_start + span_step * ((i + 1) as f64)
+        };
+        let mid_angle = 0.5 * (a + b);
+        let half_span = 0.5 * (b - a);
+        let w_mid = half_span.cos();
+        if !w_mid.is_finite() || w_mid <= 0.1 {
+            return None;
+        }
+        let q_mid = center * w_mid + u_axis * mid_angle.cos() + v_axis * mid_angle.sin();
+        ctrl_pts.push(Vector4::new(q_mid.x, q_mid.y, q_mid.z, w_mid));
+        if i + 1 == k {
+            ctrl_pts.push(Vector4::new(end_pt.x, end_pt.y, end_pt.z, 1.0));
+        } else {
+            let p_end = cand.point_at(b);
+            ctrl_pts.push(Vector4::new(p_end.x, p_end.y, p_end.z, 1.0));
+        }
+    }
+
+    let bsp = BSplineCurve::try_new(knot_vec, ctrl_pts).ok()?;
+    let nurbs = NurbsCurve::new(bsp);
+
+    if !nurbs.front().near(&poly.front()) || !nurbs.back().near(&poly.back()) {
+        return None;
+    }
+    let (t0, t1) = nurbs.range_tuple();
+    let inner_tol = (1e-7_f64).max(d_front.max(d_back) * 1.1);
+    for frac in [0.25, 0.5, 0.75] {
+        let p = nurbs.subs(t0 + (t1 - t0) * frac);
+        if cand.distance_to_point(to_dvec3(p)) > inner_tol {
+            return None;
+        }
+    }
+    Some(Curve::NurbsCurve(nurbs))
+}
+
+fn curve_adheres_to_surfaces(s0: &Surface, s1: &Surface, curve: &Curve, surf_tol: f64) -> bool {
+    let (t0, t1) = curve.range_tuple();
+    for frac in [0.25, 0.5, 0.75] {
+        let p = curve.subs(t0 + (t1 - t0) * frac);
+        if search_surface_uv_analytic(s0, p, None, surf_tol).is_none()
+            || search_surface_uv_analytic(s1, p, None, surf_tol).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn build_analytic_curve_for_polyline(
+    s0: &Surface,
+    s1: &Surface,
+    poly: &PolylineCurve<Point3>,
+    tol: f64,
+) -> Option<Curve> {
+    let match_tol = (tol * 2.0).max(1e-3);
+    let end_tol = 1e-5;
+    let ranked = ranked_analytic_candidates(s0, s1, poly, match_tol, Some(end_tol))?;
+
+    let surf_tol = (TOLERANCE * 10.0).max(1e-5);
+    for (_, d_front, d_back, cand) in ranked {
+        let curve = match cand {
+            AnalyticCurve::Line { .. } => build_line_for_polyline(cand, poly, end_tol),
+            AnalyticCurve::Conic { .. } => {
+                build_conic_nurbs_for_polyline(cand, poly, d_front, d_back)
+            }
+        };
+        if let Some(c) = curve
+            && curve_adheres_to_surfaces(s0, s1, &c, surf_tol)
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brep::Brep;
+    use truck_modeling::{
+        BSplineSurface, Cut, Invertible, ParameterDivision1D, Plane, Rad, builder,
+    };
+
+    fn check_surface_recognized(surface: &Surface) -> std::result::Result<AnalyticSurface, String> {
+        recognize_surface(surface).ok_or_else(|| "expected surface to be recognized".into())
+    }
+
+    #[test]
+    fn recognizes_plane_cylinder_sphere_and_rejects_non_analytic() -> std::result::Result<(), String>
+    {
+        let cyl =
+            Brep::cylinder(DVec3::new(1.0, -2.0, 0.5), 1.5, 4.0).map_err(|e| e.to_string())?;
+        let mut saw_cyl = false;
+        let mut saw_plane = false;
+        for f in cyl.solid().face_iter() {
+            let s = f.surface();
+            match recognize_surface(&s) {
+                Some(AnalyticSurface::Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                    outward,
+                }) => {
+                    saw_cyl = true;
+                    assert!((radius - 1.5).abs() < 1e-9);
+                    assert!(axis.dot(DVec3::Z).abs() > 1.0 - 1e-9);
+                    assert!((origin.x - 1.0).abs() < 1e-9 && (origin.y + 2.0).abs() < 1e-9);
+                    assert!(outward);
+                }
+                Some(AnalyticSurface::Plane { normal, .. }) => {
+                    saw_plane = true;
+                    assert!(normal.dot(DVec3::Z).abs() > 1.0 - 1e-9);
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected cylinder face classification: {other:?}"
+                    ));
+                }
+            }
+        }
+        assert!(saw_cyl && saw_plane);
+
+        let sph = Brep::sphere(DVec3::new(-1.0, 2.0, 3.0), 2.25).map_err(|e| e.to_string())?;
+        let mut saw_sph = false;
+        for f in sph.solid().face_iter() {
+            let s = f.surface();
+            match recognize_surface(&s) {
+                Some(AnalyticSurface::Sphere {
+                    center,
+                    radius,
+                    outward,
+                }) => {
+                    saw_sph = true;
+                    assert!((center - DVec3::new(-1.0, 2.0, 3.0)).length() < 1e-9);
+                    assert!((radius - 2.25).abs() < 1e-9);
+                    assert!(outward);
+                }
+                Some(AnalyticSurface::Plane { .. }) => {}
+                other => return Err(format!("unexpected sphere face classification: {other:?}")),
+            }
+        }
+        assert!(saw_sph);
+
+        let ell_cyl = cyl
+            .scale_about(DVec3::ZERO, DVec3::new(2.0, 1.0, 1.0))
+            .map_err(|e| e.to_string())?;
+        for f in ell_cyl.solid().face_iter() {
+            let s = f.surface();
+            if !matches!(s, Surface::Plane(_)) {
+                assert!(recognize_surface(&s).is_none());
+            }
+        }
+
+        let ell_sph = sph
+            .scale_about(DVec3::ZERO, DVec3::new(1.0, 1.5, 0.8))
+            .map_err(|e| e.to_string())?;
+        for f in ell_sph.solid().face_iter() {
+            let s = f.surface();
+            if !matches!(s, Surface::Plane(_)) {
+                assert!(recognize_surface(&s).is_none());
+            }
+        }
+
+        let cone_profile = crate::geometry::Polyline::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(0.0, 0.0, 3.0),
+            ],
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        let cone = Brep::revolve_curve(&cone_profile, DVec3::ZERO, DVec3::Z, 360.0)
+            .map_err(|e| e.to_string())?;
+        let mut saw_rejected_cone_face = false;
+        for f in cone.solid().face_iter() {
+            let s = f.surface();
+            if recognize_surface(&s).is_none() {
+                saw_rejected_cone_face = true;
+            }
+        }
+        assert!(saw_rejected_cone_face);
+
+        let twisted = Surface::BSplineSurface(BSplineSurface::new(
+            (KnotVec::bezier_knot(1), KnotVec::bezier_knot(1)),
+            vec![
+                vec![Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 1.0, 1.0)],
+                vec![Point3::new(1.0, 0.0, 0.5), Point3::new(1.0, 1.0, -0.5)],
+            ],
+        ));
+        assert!(recognize_surface(&twisted).is_none());
+
+        let tv0 = builder::vertex(Point3::new(3.0, 0.0, 0.0));
+        let tv1 = builder::vertex(Point3::new(1.0, 0.0, 0.0));
+        let torus_meridian = builder::circle_arc(&tv0, &tv1, Point3::new(2.0, 0.0, 1.0));
+        let torus_shell = builder::rsweep(
+            &torus_meridian,
+            Point3::new(0.0, 0.0, 0.0),
+            Vector3::unit_z(),
+            Rad(7.0),
+        );
+        assert!(!torus_shell.is_empty());
+        for f in torus_shell.face_iter() {
+            assert!(recognize_surface(&f.surface()).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oblique_plane_cylinder_and_coaxial_cylinder_sphere_ssi_math_is_exact() {
+        let cyl = AnalyticSurface::Cylinder {
+            origin: DVec3::new(0.2, -0.3, 0.0),
+            axis: DVec3::new(0.3, -0.4, 0.8660254037844386).normalize(),
+            radius: 1.25,
+            outward: true,
+        };
+        let plane = AnalyticSurface::Plane {
+            origin: DVec3::new(0.5, 0.1, 1.0),
+            normal: DVec3::new(-0.2, 0.6, 0.7745966692414834).normalize(),
+        };
+        let cands = analytic_ssi_candidates(plane, cyl);
+        assert_eq!(cands.len(), 1);
+        let conic = cands[0];
+        let (
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis: ca,
+                radius: cr,
+                ..
+            },
+        ) = (plane, cyl)
+        else {
+            return;
+        };
+        for i in 0..32 {
+            let theta = TAU * (i as f64 / 32.0);
+            let p = conic.point_at(theta);
+            let plane_err = (p - po).dot(pn).abs();
+            let d = p - co;
+            let cyl_err = ((d - ca * d.dot(ca)).length() - cr).abs();
+            assert!(plane_err < 1e-12, "plane_err={plane_err}");
+            assert!(cyl_err < 1e-12, "cyl_err={cyl_err}");
+        }
+
+        let sph = AnalyticSurface::Sphere {
+            center: DVec3::new(0.2, -0.3, 0.0)
+                + DVec3::new(0.3, -0.4, 0.8660254037844386).normalize() * 1.0,
+            radius: 2.0,
+            outward: true,
+        };
+        let co_cands = analytic_ssi_candidates(cyl, sph);
+        assert_eq!(co_cands.len(), 2);
+        let sph_center = DVec3::new(0.2, -0.3, 0.0)
+            + DVec3::new(0.3, -0.4, 0.8660254037844386).normalize() * 1.0;
+        for c in co_cands {
+            for i in 0..24 {
+                let p = c.point_at(TAU * (i as f64 / 24.0));
+                let sph_err = ((p - sph_center).length() - 2.0).abs();
+                let d = p - co;
+                let cyl_err = ((d - ca * d.dot(ca)).length() - cr).abs();
+                assert!(sph_err < 1e-12, "sph_err={sph_err}");
+                assert!(cyl_err < 1e-12, "cyl_err={cyl_err}");
+            }
+        }
+
+        let offset_sph = AnalyticSurface::Sphere {
+            center: sph_center + DVec3::new(0.25, 0.0, 0.0),
+            radius: 2.0,
+            outward: true,
+        };
+        assert!(analytic_ssi_candidates(cyl, offset_sph).is_empty());
+        assert!(analytic_ssi_candidates(cyl, cyl).is_empty());
+
+        let par_plane = AnalyticSurface::Plane {
+            origin: co + DVec3::new(0.0, 0.0, 0.3),
+            normal: DVec3::new(0.4, 0.3, 0.0).normalize(),
+        };
+        let par_cyl = AnalyticSurface::Cylinder {
+            origin: DVec3::ZERO,
+            axis: DVec3::Z,
+            radius: 1.0,
+            outward: true,
+        };
+        let par_lines = analytic_ssi_candidates(par_plane, par_cyl);
+        assert_eq!(par_lines.len(), 2);
+        for line in par_lines {
+            let p = line.point_at(2.5);
+            assert!(
+                (p - co - DVec3::new(0.0, 0.0, 0.3))
+                    .dot(DVec3::new(0.4, 0.3, 0.0).normalize())
+                    .abs()
+                    < 1e-12
+            );
+            assert!((p.x.hypot(p.y) - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn rational_nurbs_conic_supports_cut_search_and_step_for_closed_and_open_arcs()
+    -> std::result::Result<(), String> {
+        let plane = Surface::Plane(Plane::new(
+            Point3::new(0.0, 0.0, 1.2),
+            Point3::new(1.0, 0.0, 1.2),
+            Point3::new(0.0, 1.0, 1.2),
+        ));
+        let v0 = builder::vertex(Point3::new(1.5, 0.0, 0.0));
+        let circle = builder::rsweep(&v0, Point3::new(0.0, 0.0, 0.0), Vector3::unit_z(), Rad(7.0));
+        let disk = builder::try_attach_plane(&[circle]).map_err(|e| e.to_string())?;
+        let cyl_solid = builder::tsweep(&disk, Vector3::new(0.0, 0.0, 3.0));
+        let cyl_surf = cyl_solid
+            .face_iter()
+            .map(|f| f.surface())
+            .find(|s| matches!(s, Surface::NurbsSurface(_)))
+            .ok_or_else(|| "missing cylinder surface".to_string())?;
+        let _ = check_surface_recognized(&plane)?;
+        let _ = check_surface_recognized(&cyl_surf)?;
+
+        let arc_pts: Vec<Point3> = (0..=16)
+            .map(|i| {
+                let th = (PI * 2.0 / 3.0) * (i as f64 / 16.0);
+                Point3::new(1.5 * th.cos(), 1.5 * th.sin(), 1.2)
+            })
+            .collect();
+        let arc_poly = PolylineCurve(arc_pts);
+        let Curve::NurbsCurve(mut nurbs) =
+            build_analytic_curve_for_polyline(&plane, &cyl_surf, &arc_poly, 0.01)
+                .ok_or_else(|| "expected Curve::NurbsCurve".to_string())?
+        else {
+            return Err("expected Curve::NurbsCurve".into());
+        };
+        assert_eq!(nurbs.degree(), 2);
+        assert!(nurbs.front().near(&arc_poly.front()));
+        assert!(nurbs.back().near(&arc_poly.back()));
+
+        let (t0, t1) = nurbs.range_tuple();
+        let mid_pt = nurbs.subs((t0 + t1) * 0.5);
+        assert!(nurbs.search_parameter(mid_pt, None, 20).is_some());
+        assert!(nurbs.search_nearest_parameter(mid_pt, None, 20).is_some());
+        let (div_t, div_pts) = nurbs.parameter_division((t0, t1), 0.01);
+        assert!(div_t.len() >= 3 && div_pts.len() == div_t.len());
+
+        let right = nurbs.cut((t0 + t1) * 0.5);
+        assert!(nurbs.back().near(&right.front()));
+        let inv = right.inverse();
+        assert!(inv.front().near(&right.back()));
+
+        let sph = Brep::sphere(DVec3::ZERO, 2.0).map_err(|e| e.to_string())?;
+        let sph_surf = sph
+            .solid()
+            .face_iter()
+            .map(|f| f.surface())
+            .find(|s| matches!(s, Surface::RevolutedCurve(_)))
+            .ok_or_else(|| "missing sphere surface".to_string())?;
+        let r_eq = (4.0 - 1.44_f64).sqrt();
+        let closed_pts: Vec<Point3> = (0..=24)
+            .map(|i| {
+                let th = TAU * (i as f64 / 24.0);
+                Point3::new(r_eq * th.cos(), r_eq * th.sin(), 1.2)
+            })
+            .collect();
+        let closed_poly = PolylineCurve(closed_pts);
+        let Curve::NurbsCurve(mut closed_nurbs) =
+            build_analytic_curve_for_polyline(&plane, &sph_surf, &closed_poly, 0.01)
+                .ok_or_else(|| "expected closed Curve::NurbsCurve".to_string())?
+        else {
+            return Err("expected closed Curve::NurbsCurve".into());
+        };
+        assert_eq!(closed_nurbs.degree(), 2);
+        assert_eq!(closed_nurbs.control_points().len(), 9);
+        let (ct0, ct1) = closed_nurbs.range_tuple();
+        let half2 = closed_nurbs.cut((ct0 + ct1) * 0.5);
+        assert!(closed_nurbs.front().near(&half2.back()));
+        assert!(closed_nurbs.back().near(&half2.front()));
+        for frac in [0.25, 0.5, 0.75] {
+            let (ha, hb) = closed_nurbs.range_tuple();
+            let p = closed_nurbs.subs(ha + (hb - ha) * frac);
+            assert!((p.x.hypot(p.y) - r_eq).abs() < 1e-10);
+            assert!((p.z - 1.2).abs() < 1e-10);
+        }
+
+        let lv0 = truck_modeling::Vertex::new(closed_nurbs.front());
+        let lv1 = truck_modeling::Vertex::new(half2.front());
+        let le0 = truck_modeling::Edge::try_new(&lv0, &lv1, Curve::NurbsCurve(closed_nurbs))
+            .map_err(|e| e.to_string())?;
+        let le1 = truck_modeling::Edge::try_new(&lv1, &lv0, Curve::NurbsCurve(half2))
+            .map_err(|e| e.to_string())?;
+        let wire: truck_modeling::Wire = vec![le0, le1].into();
+        let disk = builder::try_attach_plane(&[wire]).map_err(|e| e.to_string())?;
+        let extruded = Brep::from_solid(builder::tsweep(&disk, Vector3::new(0.0, 0.0, 1.0)));
+        let mut step = Vec::new();
+        crate::brep::write_step(&[&extruded], &mut step).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&step);
+        assert!(text.contains("RATIONAL_B_SPLINE_CURVE"));
+        Ok(())
+    }
+}

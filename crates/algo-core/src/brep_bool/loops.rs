@@ -12,6 +12,10 @@ use truck_topology::{Edge, EdgeID, Face, Shell, Vertex, Wire};
 use crate::error::{CoreError, Result};
 
 use super::BBox3;
+use super::coplanar::{
+    CoplanarImprintInput, CoplanarInfo, FaceLoopRef, GrazingTols, imprint_coplanar_faces,
+    is_boundary_grazing_polyline,
+};
 use super::intersection::{
     curve_surface_projection, intersection_curves, promote_intersection_curve,
 };
@@ -407,7 +411,7 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
     }
 }
 
-fn change_vertex_both<P: Copy + Tolerance, C: Clone>(
+pub(crate) fn change_vertex_both<P: Copy + Tolerance, C: Clone>(
     store0: &mut LoopsStore<P, C>,
     store1: &mut LoopsStore<P, C>,
     old_vertex: &Vertex<P>,
@@ -422,7 +426,7 @@ fn change_vertex_both<P: Copy + Tolerance, C: Clone>(
     Ok(())
 }
 
-fn swap_edge_both<P: Copy + Tolerance, C: Clone>(
+pub(crate) fn swap_edge_both<P: Copy + Tolerance, C: Clone>(
     store0: &mut LoopsStore<P, C>,
     store1: &mut LoopsStore<P, C>,
     edge_id: EdgeID<C>,
@@ -432,11 +436,11 @@ fn swap_edge_both<P: Copy + Tolerance, C: Clone>(
     store1.swap_edge_into_wire(edge_id, new_wire);
 }
 
-struct StoreBundle<'a> {
-    poly0: &'a mut LoopsStore<Point3, PolylineCurve<Point3>>,
-    poly1: &'a mut LoopsStore<Point3, PolylineCurve<Point3>>,
-    geom0: &'a mut LoopsStore<Point3, Curve>,
-    geom1: &'a mut LoopsStore<Point3, Curve>,
+pub(crate) struct StoreBundle<'a> {
+    pub(crate) poly0: &'a mut LoopsStore<Point3, PolylineCurve<Point3>>,
+    pub(crate) poly1: &'a mut LoopsStore<Point3, PolylineCurve<Point3>>,
+    pub(crate) geom0: &'a mut LoopsStore<Point3, Curve>,
+    pub(crate) geom1: &'a mut LoopsStore<Point3, Curve>,
 }
 
 struct EndpointQuery<'a> {
@@ -837,6 +841,7 @@ fn create_poly_independent_loop(
 pub(crate) struct LoopsStoreQuadruple {
     pub(crate) geom_loops_store0: LoopsStore<Point3, Curve>,
     pub(crate) geom_loops_store1: LoopsStore<Point3, Curve>,
+    pub(crate) coplanar: CoplanarInfo,
 }
 
 pub(crate) fn create_loops_stores(
@@ -877,8 +882,41 @@ pub(crate) fn create_loops_stores(
     let cull_tol = tol.max(TOLERANCE * 10.0);
     let snap_tol = (TOLERANCE * 5.0).max(5e-6);
 
+    let coplanar = {
+        let mut stores = StoreBundle {
+            poly0: &mut poly_loops_store0,
+            poly1: &mut poly_loops_store1,
+            geom0: &mut geom_loops_store0,
+            geom1: &mut geom_loops_store1,
+        };
+        imprint_coplanar_faces(
+            &CoplanarImprintInput {
+                shell0: geom_shell0,
+                shell1: geom_shell1,
+                bboxes0: &bboxes0,
+                bboxes1: &bboxes1,
+                cull_tol,
+                snap_tol,
+                tol,
+            },
+            &mut stores,
+        )?
+    };
+
+    let pre_transverse = coplanar.has_any_coplanar().then(|| {
+        (
+            geom_loops_store0.clone(),
+            poly_loops_store0.clone(),
+            geom_loops_store1.clone(),
+            poly_loops_store1.clone(),
+        )
+    });
+
     for face_index0 in 0..store0_len {
         for face_index1 in 0..store1_len {
+            if coplanar.are_coplanar(face_index0, face_index1) {
+                continue;
+            }
             if !bboxes0[face_index0].overlaps(&bboxes1[face_index1], cull_tol) {
                 continue;
             }
@@ -905,6 +943,28 @@ pub(crate) fn create_loops_stores(
                 tol,
             );
             for (polyline, maybe_ic) in curves {
+                if let Some((ref pre_g0, ref pre_p0, ref pre_g1, ref pre_p1)) = pre_transverse
+                    && coplanar.pair_touches_coplanar(face_index0, face_index1)
+                {
+                    let face0_ref = FaceLoopRef {
+                        geom: &pre_g0[face_index0],
+                        poly: &pre_p0[face_index0],
+                    };
+                    let face1_ref = FaceLoopRef {
+                        geom: &pre_g1[face_index1],
+                        poly: &pre_p1[face_index1],
+                    };
+                    let (check_poly, grazing_tols) = match maybe_ic.as_ref() {
+                        Some(ic_with_params) => {
+                            (ic_with_params.leader(), GrazingTols::for_leader(tol))
+                        }
+                        None => (&polyline, GrazingTols::for_mesh_polyline(tol)),
+                    };
+                    if is_boundary_grazing_polyline(face0_ref, face1_ref, check_poly, grazing_tols)
+                    {
+                        continue;
+                    }
+                }
                 let ic_with_params = maybe_ic.ok_or_else(|| {
                     CoreError::InvalidParameter(format!(
                         "brep boolean failed in intersection_curves between faces ({face_index0}, {face_index1})"
@@ -1036,5 +1096,6 @@ pub(crate) fn create_loops_stores(
     Ok(LoopsStoreQuadruple {
         geom_loops_store0,
         geom_loops_store1,
+        coplanar,
     })
 }
