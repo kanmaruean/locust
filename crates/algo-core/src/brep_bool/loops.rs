@@ -262,30 +262,55 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         old_vertex: &Vertex<P>,
         new_vertex: &Vertex<P>,
         emap: &mut HashMap<EdgeID<C>, Edge<P, C>>,
-    ) {
-        self.iter_mut()
-            .flat_map(|wire| wire.iter_mut())
-            .for_each(|edge| {
-                let mut new_edge = if edge.absolute_front() == old_vertex {
-                    emap.entry(edge.id()).or_insert_with(|| {
-                        Edge::new(new_vertex, edge.absolute_back(), edge.curve())
-                    })
-                } else if edge.absolute_back() == old_vertex {
-                    emap.entry(edge.id()).or_insert_with(|| {
-                        Edge::new(edge.absolute_front(), new_vertex, edge.curve())
-                    })
+    ) -> Result<()> {
+        if old_vertex == new_vertex {
+            return Ok(());
+        }
+        for bwire in &mut self.0 {
+            let mut kept = Vec::with_capacity(bwire.len());
+            for edge in bwire.iter() {
+                let front = edge.absolute_front();
+                let back = edge.absolute_back();
+                let next_front = if front == old_vertex {
+                    new_vertex
                 } else {
-                    return;
+                    front
+                };
+                let next_back = if back == old_vertex { new_vertex } else { back };
+                if next_front == next_back {
+                    if edge.count() == 1 {
+                        emap.remove(&edge.id());
+                    }
+                    continue;
                 }
-                .clone();
+                if front != old_vertex && back != old_vertex {
+                    kept.push(edge.clone());
+                    continue;
+                }
+                let mut new_edge = if let Some(cached) = emap.get(&edge.id()) {
+                    cached.clone()
+                } else {
+                    let built =
+                        Edge::try_new(next_front, next_back, edge.curve()).map_err(|e| {
+                            CoreError::InvalidParameter(format!(
+                                "brep boolean failed updating wire vertex: {e}"
+                            ))
+                        })?;
+                    emap.insert(edge.id(), built.clone());
+                    built
+                };
                 if !edge.orientation() {
                     new_edge.invert();
                 }
                 if edge.count() == 1 {
                     emap.remove(&edge.id());
                 }
-                *edge = new_edge;
-            });
+                kept.push(new_edge);
+            }
+            bwire.wire = Wire::from(kept);
+        }
+        self.0.retain(|w| !w.is_empty());
+        Ok(())
     }
 
     fn swap_edge_into_wire(&mut self, edge_id: EdgeID<C>, new_wire: &Wire<P, C>) {
@@ -307,7 +332,7 @@ impl<P: Copy, C: Clone> Loops<P, C> {
         self.push(r#loop);
     }
 
-    fn add_edge(&mut self, edge0: Edge<P, C>, status: ShapesOpStatus) {
+    fn add_edge(&mut self, edge0: Edge<P, C>, status: ShapesOpStatus) -> Result<()> {
         let a = self.iter().enumerate().find_map(|(i, wire)| {
             wire.iter()
                 .enumerate()
@@ -318,6 +343,14 @@ impl<P: Copy, C: Clone> Loops<P, C> {
                 .enumerate()
                 .find_map(|(j, edge)| (edge.front() == edge0.front()).then_some((i, j)))
         });
+        if let (Some((w0, e0)), Some((w1, e1))) = (a, b)
+            && w0 == w1
+            && (self[w0].len() < 2 || e0 == e1)
+        {
+            return Err(CoreError::InvalidParameter(
+                "brep boolean failed splitting degenerate wire loop".into(),
+            ));
+        }
         if let Some((wire_index0, edge_index0)) = a {
             self[wire_index0].rotate_left(edge_index0);
             self[wire_index0].push_front(edge0.clone());
@@ -351,6 +384,7 @@ impl<P: Copy, C: Clone> Loops<P, C> {
             )),
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -360,9 +394,11 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
         old_vertex: &Vertex<P>,
         new_vertex: &Vertex<P>,
         emap: &mut HashMap<EdgeID<C>, Edge<P, C>>,
-    ) {
-        self.iter_mut()
-            .for_each(|loops| loops.change_vertex(old_vertex, new_vertex, emap));
+    ) -> Result<()> {
+        for loops in self.iter_mut() {
+            loops.change_vertex(old_vertex, new_vertex, emap)?;
+        }
+        Ok(())
     }
 
     fn swap_edge_into_wire(&mut self, edge_id: EdgeID<C>, new_wire: &Wire<P, C>) {
@@ -376,13 +412,14 @@ fn change_vertex_both<P: Copy + Tolerance, C: Clone>(
     store1: &mut LoopsStore<P, C>,
     old_vertex: &Vertex<P>,
     new_vertex: &Vertex<P>,
-) {
+) -> Result<()> {
     if old_vertex == new_vertex {
-        return;
+        return Ok(());
     }
     let mut emap = HashMap::default();
-    store0.change_vertex(old_vertex, new_vertex, &mut emap);
-    store1.change_vertex(old_vertex, new_vertex, &mut emap);
+    store0.change_vertex(old_vertex, new_vertex, &mut emap)?;
+    store1.change_vertex(old_vertex, new_vertex, &mut emap)?;
+    Ok(())
 }
 
 fn swap_edge_both<P: Copy + Tolerance, C: Clone>(
@@ -445,8 +482,26 @@ fn inspect_endpoint(
         return Ok(None);
     };
 
-    let poly_edge = &poly_store[face_idx][wire_idx][edge_idx];
-    let geom_edge = &geom_store[face_idx][wire_idx][edge_idx];
+    let poly_edge = poly_store
+        .get(face_idx)
+        .and_then(|l| l.get(wire_idx))
+        .and_then(|w| w.get(edge_idx))
+        .ok_or_else(|| {
+            CoreError::InvalidParameter(format!(
+                "brep boolean failed in {}: missing polygon edge ({face_idx}, {wire_idx}, {edge_idx})",
+                query.label
+            ))
+        })?;
+    let geom_edge = geom_store
+        .get(face_idx)
+        .and_then(|l| l.get(wire_idx))
+        .and_then(|w| w.get(edge_idx))
+        .ok_or_else(|| {
+            CoreError::InvalidParameter(format!(
+                "brep boolean failed in {}: missing geometry edge ({face_idx}, {wire_idx}, {edge_idx})",
+                query.label
+            ))
+        })?;
 
     match poly_kind {
         ParameterKind::Front => Ok(Some(EndpointMatch::Existing {
@@ -536,6 +591,15 @@ fn split_both_stores_with_vertex(
     gv: &Vertex<Point3>,
     label: &str,
 ) -> Result<()> {
+    if pv == split.poly_edge.absolute_front()
+        || pv == split.poly_edge.absolute_back()
+        || gv == split.geom_edge.absolute_front()
+        || gv == split.geom_edge.absolute_back()
+    {
+        return Err(CoreError::InvalidParameter(format!(
+            "brep boolean failed in {label}: split vertex coincides with edge endpoint"
+        )));
+    }
     let poly_id = split.poly_edge.id();
     let (pe0, pe1) = split
         .poly_edge
@@ -564,10 +628,17 @@ fn split_both_stores_with_vertex(
     Ok(())
 }
 
+struct EndpointResolution {
+    pv: Vertex<Point3>,
+    gv: Vertex<Point3>,
+    merged_poly: Option<(Vertex<Point3>, Vertex<Point3>)>,
+    merged_geom: Option<(Vertex<Point3>, Vertex<Point3>)>,
+}
+
 fn resolve_and_attach_endpoint(
     stores: &mut StoreBundle<'_>,
     query: &EndpointQuery<'_>,
-) -> Result<(Vertex<Point3>, Vertex<Point3>)> {
+) -> Result<EndpointResolution> {
     let match0 = inspect_endpoint(
         stores.poly0,
         stores.geom0,
@@ -584,38 +655,96 @@ fn resolve_and_attach_endpoint(
     )?;
 
     match (match0, match1) {
-        (None, None) => Ok((Vertex::new(query.raw_pt), Vertex::new(query.ic_pt))),
+        (None, None) => Ok(EndpointResolution {
+            pv: Vertex::new(query.raw_pt),
+            gv: Vertex::new(query.ic_pt),
+            merged_poly: None,
+            merged_geom: None,
+        }),
         (Some(EndpointMatch::Existing { pv, gv }), None)
-        | (None, Some(EndpointMatch::Existing { pv, gv })) => Ok((pv, gv)),
+        | (None, Some(EndpointMatch::Existing { pv, gv })) => Ok(EndpointResolution {
+            pv,
+            gv,
+            merged_poly: None,
+            merged_geom: None,
+        }),
         (Some(EndpointMatch::InnerSplit(split)), None)
         | (None, Some(EndpointMatch::InnerSplit(split))) => {
             let pv = Vertex::new(split.poly_pt);
             let gv = Vertex::new(split.geom_pt);
             split_both_stores_with_vertex(stores, &split, &pv, &gv, query.label)?;
-            Ok((pv, gv))
+            Ok(EndpointResolution {
+                pv,
+                gv,
+                merged_poly: None,
+                merged_geom: None,
+            })
         }
         (
             Some(EndpointMatch::Existing { pv: pv0, gv: gv0 }),
             Some(EndpointMatch::Existing { pv: pv1, gv: gv1 }),
         ) => {
-            change_vertex_both(stores.poly0, stores.poly1, &pv1, &pv0);
-            change_vertex_both(stores.geom0, stores.geom1, &gv1, &gv0);
-            Ok((pv0, gv0))
+            change_vertex_both(stores.poly0, stores.poly1, &pv1, &pv0)?;
+            change_vertex_both(stores.geom0, stores.geom1, &gv1, &gv0)?;
+            Ok(EndpointResolution {
+                pv: pv0.clone(),
+                gv: gv0.clone(),
+                merged_poly: (pv1 != pv0).then_some((pv1, pv0)),
+                merged_geom: (gv1 != gv0).then_some((gv1, gv0)),
+            })
         }
         (Some(EndpointMatch::Existing { pv, gv }), Some(EndpointMatch::InnerSplit(split)))
         | (Some(EndpointMatch::InnerSplit(split)), Some(EndpointMatch::Existing { pv, gv })) => {
+            if (&pv == split.poly_edge.absolute_front() && &gv == split.geom_edge.absolute_front())
+                || (&pv == split.poly_edge.absolute_back()
+                    && &gv == split.geom_edge.absolute_back())
+            {
+                return Ok(EndpointResolution {
+                    pv,
+                    gv,
+                    merged_poly: None,
+                    merged_geom: None,
+                });
+            }
+            if &pv == split.poly_edge.absolute_front()
+                || &pv == split.poly_edge.absolute_back()
+                || &gv == split.geom_edge.absolute_front()
+                || &gv == split.geom_edge.absolute_back()
+            {
+                let pv_split = Vertex::new(split.poly_pt);
+                let gv_split = Vertex::new(split.geom_pt);
+                split_both_stores_with_vertex(stores, &split, &pv_split, &gv_split, query.label)?;
+                change_vertex_both(stores.poly0, stores.poly1, &pv_split, &pv)?;
+                change_vertex_both(stores.geom0, stores.geom1, &gv_split, &gv)?;
+                return Ok(EndpointResolution {
+                    pv,
+                    gv,
+                    merged_poly: None,
+                    merged_geom: None,
+                });
+            }
             if split.poly_edge.curve().subs(split.t_poly).near(&pv.point())
                 && split.geom_edge.curve().subs(split.t_geom).near(&gv.point())
             {
                 split_both_stores_with_vertex(stores, &split, &pv, &gv, query.label)?;
-                Ok((pv, gv))
+                Ok(EndpointResolution {
+                    pv,
+                    gv,
+                    merged_poly: None,
+                    merged_geom: None,
+                })
             } else {
                 let pv_split = Vertex::new(split.poly_pt);
                 let gv_split = Vertex::new(split.geom_pt);
                 split_both_stores_with_vertex(stores, &split, &pv_split, &gv_split, query.label)?;
-                change_vertex_both(stores.poly0, stores.poly1, &pv_split, &pv);
-                change_vertex_both(stores.geom0, stores.geom1, &gv_split, &gv);
-                Ok((pv, gv))
+                change_vertex_both(stores.poly0, stores.poly1, &pv_split, &pv)?;
+                change_vertex_both(stores.geom0, stores.geom1, &gv_split, &gv)?;
+                Ok(EndpointResolution {
+                    pv,
+                    gv,
+                    merged_poly: None,
+                    merged_geom: None,
+                })
             }
         }
         (Some(EndpointMatch::InnerSplit(split0)), Some(EndpointMatch::InnerSplit(split1))) => {
@@ -623,7 +752,12 @@ fn resolve_and_attach_endpoint(
                 let pv = Vertex::new(split0.poly_pt);
                 let gv = Vertex::new(split0.geom_pt);
                 split_both_stores_with_vertex(stores, &split0, &pv, &gv, query.label)?;
-                return Ok((pv, gv));
+                return Ok(EndpointResolution {
+                    pv,
+                    gv,
+                    merged_poly: None,
+                    merged_geom: None,
+                });
             }
             let pv = Vertex::new(split0.poly_pt);
             let gv = Vertex::new(split0.geom_pt);
@@ -631,37 +765,73 @@ fn resolve_and_attach_endpoint(
             let pv1 = Vertex::new(split1.poly_edge.curve().subs(split1.t_poly));
             let gv1 = Vertex::new(split1.geom_edge.curve().subs(split1.t_geom));
             split_both_stores_with_vertex(stores, &split1, &pv1, &gv1, query.label)?;
-            change_vertex_both(stores.poly0, stores.poly1, &pv1, &pv);
-            change_vertex_both(stores.geom0, stores.geom1, &gv1, &gv);
-            Ok((pv, gv))
+            change_vertex_both(stores.poly0, stores.poly1, &pv1, &pv)?;
+            change_vertex_both(stores.geom0, stores.geom1, &gv1, &gv)?;
+            Ok(EndpointResolution {
+                pv,
+                gv,
+                merged_poly: None,
+                merged_geom: None,
+            })
         }
     }
 }
 
 fn create_independent_loop<C: Cut<Point = Point3> + Into<Curve>>(
     mut curve0: C,
-) -> Wire<Point3, Curve> {
+) -> Result<Wire<Point3, Curve>> {
     let (t0, t1) = curve0.range_tuple();
+    if !t0.is_finite() || !t1.is_finite() || t1 - t0 <= 1e-12 {
+        return Err(CoreError::InvalidParameter(
+            "brep boolean failed creating independent loop: degenerate curve range".into(),
+        ));
+    }
     let t = (t0 + t1) * 0.5;
     let curve1 = curve0.cut(t);
     let v0 = Vertex::new(curve0.front());
     let v1 = Vertex::new(curve1.front());
-    let edge0 = Edge::new(&v0, &v1, curve0.into());
-    let edge1 = Edge::new(&v1, &v0, curve1.into());
-    vec![edge0, edge1].into()
+    let edge0 = Edge::try_new(&v0, &v1, curve0.into()).map_err(|e| {
+        CoreError::InvalidParameter(format!(
+            "brep boolean failed creating independent loop edge 0: {e}"
+        ))
+    })?;
+    let edge1 = Edge::try_new(&v1, &v0, curve1.into()).map_err(|e| {
+        CoreError::InvalidParameter(format!(
+            "brep boolean failed creating independent loop edge 1: {e}"
+        ))
+    })?;
+    Ok(vec![edge0, edge1].into())
 }
 
 fn create_poly_independent_loop(
     mut poly_curve0: PolylineCurve<Point3>,
-) -> Wire<Point3, PolylineCurve<Point3>> {
+) -> Result<Wire<Point3, PolylineCurve<Point3>>> {
+    if poly_curve0.len() < 2 {
+        return Err(CoreError::InvalidParameter(
+            "brep boolean failed creating polygon loop: polyline has fewer than 2 points".into(),
+        ));
+    }
     let (t0, t1) = poly_curve0.range_tuple();
+    if !t0.is_finite() || !t1.is_finite() || t1 - t0 <= 1e-12 {
+        return Err(CoreError::InvalidParameter(
+            "brep boolean failed creating polygon loop: degenerate curve range".into(),
+        ));
+    }
     let t = (t0 + t1) * 0.5;
     let poly_curve1 = poly_curve0.cut(t);
     let v0 = Vertex::new(poly_curve0.front());
     let v1 = Vertex::new(poly_curve1.front());
-    let edge0 = Edge::new(&v0, &v1, poly_curve0);
-    let edge1 = Edge::new(&v1, &v0, poly_curve1);
-    vec![edge0, edge1].into()
+    let edge0 = Edge::try_new(&v0, &v1, poly_curve0).map_err(|e| {
+        CoreError::InvalidParameter(format!(
+            "brep boolean failed creating polygon loop edge 0: {e}"
+        ))
+    })?;
+    let edge1 = Edge::try_new(&v1, &v0, poly_curve1).map_err(|e| {
+        CoreError::InvalidParameter(format!(
+            "brep boolean failed creating polygon loop edge 1: {e}"
+        ))
+    })?;
+    Ok(vec![edge0, edge1].into())
 }
 
 pub(crate) struct LoopsStoreQuadruple {
@@ -761,14 +931,14 @@ pub(crate) fn create_loops_stores(
                     ic_with_params.into_ic();
 
                 if polyline.front().near(&polyline.back()) {
-                    let poly_wire = create_poly_independent_loop(polyline);
+                    let poly_wire = create_poly_independent_loop(polyline)?;
                     poly_loops_store0[face_index0]
                         .add_independent_loop(BoundaryWire::new(poly_wire.clone(), status0));
                     poly_loops_store1[face_index1]
                         .add_independent_loop(BoundaryWire::new(poly_wire, status1));
 
-                    let promoted = promote_intersection_curve(&ic, tol, 0.0, 0.0);
-                    let geom_wire = create_independent_loop(promoted);
+                    let promoted = promote_intersection_curve(&ic, tol, 0.0, 0.0)?;
+                    let geom_wire = create_independent_loop(promoted)?;
                     geom_loops_store0[face_index0]
                         .add_independent_loop(BoundaryWire::new(geom_wire.clone(), status0));
                     geom_loops_store1[face_index1]
@@ -785,7 +955,7 @@ pub(crate) fn create_loops_stores(
                         geom1: &mut geom_loops_store1,
                     };
                     let l0 = format!("endpoint0({face_index0},{face_index1})");
-                    let (pv0, gv0) = resolve_and_attach_endpoint(
+                    let r0 = resolve_and_attach_endpoint(
                         &mut stores,
                         &EndpointQuery {
                             face0: face_index0,
@@ -798,8 +968,9 @@ pub(crate) fn create_loops_stores(
                             label: &l0,
                         },
                     )?;
+                    let (mut pv0, mut gv0) = (r0.pv, r0.gv);
                     let l1 = format!("endpoint1({face_index0},{face_index1})");
-                    let (pv1, gv1) = resolve_and_attach_endpoint(
+                    let r1 = resolve_and_attach_endpoint(
                         &mut stores,
                         &EndpointQuery {
                             face0: face_index0,
@@ -812,6 +983,17 @@ pub(crate) fn create_loops_stores(
                             label: &l1,
                         },
                     )?;
+                    if let Some((old_pv, new_pv)) = r1.merged_poly
+                        && pv0 == old_pv
+                    {
+                        pv0 = new_pv;
+                    }
+                    if let Some((old_gv, new_gv)) = r1.merged_geom
+                        && gv0 == old_gv
+                    {
+                        gv0 = new_gv;
+                    }
+                    let (pv1, gv1) = (r1.pv, r1.gv);
 
                     if pv0 == pv1 || gv0 == gv1 {
                         continue;
@@ -831,13 +1013,21 @@ pub(crate) fn create_loops_stores(
                         }
                     }
 
-                    let promoted = promote_intersection_curve(&ic, tol, start_shift, end_shift);
-                    let pedge = Edge::new(&pv0, &pv1, polyline);
-                    let gedge = Edge::new(&gv0, &gv1, promoted);
-                    poly_loops_store0[face_index0].add_edge(pedge.clone(), status0);
-                    geom_loops_store0[face_index0].add_edge(gedge.clone(), status0);
-                    poly_loops_store1[face_index1].add_edge(pedge, status1);
-                    geom_loops_store1[face_index1].add_edge(gedge, status1);
+                    let promoted = promote_intersection_curve(&ic, tol, start_shift, end_shift)?;
+                    let pedge = Edge::try_new(&pv0, &pv1, polyline).map_err(|e| {
+                        CoreError::InvalidParameter(format!(
+                            "brep boolean failed adding polygon intersection edge ({face_index0}, {face_index1}): {e}"
+                        ))
+                    })?;
+                    let gedge = Edge::try_new(&gv0, &gv1, promoted).map_err(|e| {
+                        CoreError::InvalidParameter(format!(
+                            "brep boolean failed adding geometry intersection edge ({face_index0}, {face_index1}): {e}"
+                        ))
+                    })?;
+                    poly_loops_store0[face_index0].add_edge(pedge.clone(), status0)?;
+                    geom_loops_store0[face_index0].add_edge(gedge.clone(), status0)?;
+                    poly_loops_store1[face_index1].add_edge(pedge, status1)?;
+                    geom_loops_store1[face_index1].add_edge(gedge, status1)?;
                 }
             }
         }

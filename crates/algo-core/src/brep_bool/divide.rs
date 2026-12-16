@@ -158,7 +158,7 @@ fn safe_curve_division(curve: &Curve, tol: f64) -> PolylineCurve<Point3> {
             let (ts, _) = leader.parameter_division((t0, t1), tol);
             let mut hint0 = None;
             let mut hint1 = None;
-            let max_drift = (tol * 4.0).max(0.05);
+            let max_drift = (tol * 4.0).max(1e-4);
             for (idx, &t) in ts.iter().enumerate() {
                 let seed = leader.subs(t);
                 let mut der = leader.der(t);
@@ -252,7 +252,9 @@ fn create_parameter_boundary(
             poly = PolylineCurve(vec![poly[0], curve.subs((t0 + t1) * 0.5), poly[1]]);
         }
 
-        let mut prev = *vec.last().unwrap();
+        let mut prev = *vec.last().ok_or_else(|| {
+            CoreError::InvalidParameter("brep boolean failed in divide_faces: empty UV loop".into())
+        })?;
         let mut step_uv = |q: &Point3| -> Result<Vec<Point2>> {
             let (mut u, mut v) = search_surface_uv(&surface, *q, Some((prev.x, prev.y)), near_tol)
                 .ok_or_else(|| {
@@ -301,8 +303,8 @@ fn create_parameter_boundary(
                 p.y -= shift;
             }
         }
-        let last = *vec.last().unwrap();
-        if !vec[0].near(&last)
+        if let Some(&last) = vec.last()
+            && !vec[0].near(&last)
             && (surface.uder(last.x, last.y).so_small() || surface.vder(last.x, last.y).so_small())
         {
             vec.push(vec[0]);
@@ -379,19 +381,30 @@ fn divide_one_face(
 
     let (mut pre_faces, mut negative_wires) = (Vec::new(), Vec::new());
     let mut map = HashMap::default();
+    let mut saw_zero_area = false;
     for wire in loops.iter() {
         let poly = create_parameter_boundary(face, wire, &mut map, tol)?;
         let area = poly.area();
-        if !area.is_finite() || area.abs() <= 1e-14 {
+        if !area.is_finite() {
             return Err(CoreError::InvalidParameter(
-                "brep boolean failed in divide_faces: wire bounds zero parametric area".into(),
+                "brep boolean failed in divide_faces: wire bounds non-finite parametric area"
+                    .into(),
             ));
+        }
+        if area.abs() <= 1e-14 {
+            saw_zero_area = true;
+            continue;
         }
         if area > 0.0 {
             pre_faces.push(vec![WireChunk { poly, wire }]);
         } else {
             negative_wires.push(WireChunk { poly, wire });
         }
+    }
+    if pre_faces.is_empty() && saw_zero_area {
+        return Err(CoreError::InvalidParameter(
+            "brep boolean failed in divide_faces: wire bounds zero parametric area".into(),
+        ));
     }
 
     let surface = face.surface();

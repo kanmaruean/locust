@@ -8,8 +8,8 @@ use truck_meshalgo::prelude::{
     IncludingPointInDomain, MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape,
 };
 use truck_modeling::{
-    BoundedCurve, Curve, InnerSpace, ParameterDivision1D, ParametricCurve, Point3, PolylineCurve,
-    Solid, Surface, TOLERANCE, Vector3,
+    BoundedCurve, Curve, InnerSpace, Matrix4, ParameterDivision1D, ParametricCurve, Point3,
+    PolylineCurve, Solid, Surface, TOLERANCE, Vector3, builder,
 };
 use truck_topology::Shell;
 
@@ -147,8 +147,13 @@ impl BBox3 {
             ));
         }
 
-        let diag = (bbox.max - bbox.min).magnitude().max(1.0);
-        let edge_tol = (diag * 0.02).clamp(1e-3, 0.5);
+        let raw_diag = (bbox.max - bbox.min).magnitude();
+        let diag = if raw_diag.is_finite() && raw_diag > 0.0 {
+            raw_diag
+        } else {
+            1.0
+        };
+        let edge_tol = (diag * 0.02).clamp(1e-5, 0.5);
         let has_curved_edge = solid
             .edge_iter()
             .any(|e| !matches!(e.curve(), Curve::Line(_)));
@@ -180,7 +185,7 @@ impl BBox3 {
             .face_iter()
             .any(|f| !matches!(f.surface(), Surface::Plane(_)));
         if has_curved_surface {
-            let mesh_tol = (diag * 0.05).clamp(1e-2, 1.0);
+            let mesh_tol = (diag * 0.05).clamp(1e-5, 1.0);
             let poly = solid.triangulation(mesh_tol).to_polygon();
             for &p in poly.positions() {
                 if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
@@ -214,9 +219,13 @@ fn best_interior_probe_point(comp: &Shell<Point3, Curve, Surface>, tol: f64) -> 
             let pos = poly.positions();
             for face in poly.face_iter() {
                 for i in 2..face.len() {
-                    let a = pos[face[0].pos];
-                    let b = pos[face[i - 1].pos];
-                    let c = pos[face[i].pos];
+                    let (Some(&a), Some(&b), Some(&c)) = (
+                        pos.get(face[0].pos),
+                        pos.get(face[i - 1].pos),
+                        pos.get(face[i].pos),
+                    ) else {
+                        continue;
+                    };
                     let area2 = (b - a).cross(c - a).magnitude2();
                     if area2.is_finite() && best.is_none_or(|(b_area, _)| area2 > b_area) {
                         let centroid = Point3::new(
@@ -259,7 +268,7 @@ fn best_interior_probe_point(comp: &Shell<Point3, Curve, Surface>, tol: f64) -> 
 
 fn is_component_inside_mesh(
     comp: &Shell<Point3, Curve, Surface>,
-    other_meshes: &[PolygonMesh],
+    other_meshes: &[(PolygonMesh, bool)],
     tol: f64,
 ) -> Result<bool> {
     let pt = best_interior_probe_point(comp, tol).ok_or_else(|| {
@@ -272,7 +281,10 @@ fn is_component_inside_mesh(
         let dir = Vector3::new(dx, dy, dz).normalize();
         let crossings: isize = other_meshes
             .iter()
-            .map(|mesh| mesh.signed_crossing_faces(pt, dir))
+            .map(|(mesh, oriented)| {
+                let sign = if *oriented { 1 } else { -1 };
+                sign * mesh.signed_crossing_faces(pt, dir)
+            })
             .sum();
         if crossings >= 1 {
             inside_votes += 1;
@@ -283,7 +295,7 @@ fn is_component_inside_mesh(
 
 fn classify_unknown_into(
     unknown: Shell<Point3, Curve, Surface>,
-    other_meshes: &[PolygonMesh],
+    other_meshes: &[(PolygonMesh, bool)],
     and_shell: &mut Shell<Point3, Curve, Surface>,
     or_shell: &mut Shell<Point3, Curve, Surface>,
     tol: f64,
@@ -330,7 +342,7 @@ pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Soli
                         "brep_union failed combining disjoint shells: {e}"
                     ))
                 })?;
-                Ok(maybe_promote(solid, tol))
+                maybe_promote(solid, tol)
             }
             BoolOp::Difference => Ok(a.clone()),
             BoolOp::Intersection => Err(CoreError::InvalidParameter(
@@ -339,6 +351,32 @@ pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Soli
         };
     }
 
+    let min_diag = (bbox_a.max - bbox_a.min)
+        .magnitude()
+        .min((bbox_b.max - bbox_b.min).magnitude());
+    if min_diag.is_finite() && min_diag > 1e-9 && min_diag < 0.25 {
+        let exp = (2.0 / min_diag).log2().ceil().clamp(1.0, 17.0) as i32;
+        let scale = 2.0_f64.powi(exp);
+        let inv_scale = 2.0_f64.powi(-exp);
+        let merged = bbox_a.merge(&bbox_b);
+        let pivot = Vector3::new(
+            (merged.min.x + merged.max.x) * 0.5,
+            (merged.min.y + merged.max.y) * 0.5,
+            (merged.min.z + merged.max.z) * 0.5,
+        );
+        let up = Matrix4::from_scale(scale) * Matrix4::from_translation(-pivot);
+        let down = Matrix4::from_translation(pivot) * Matrix4::from_scale(inv_scale);
+        let sa = builder::transformed(a, up);
+        let sb = builder::transformed(b, up);
+        let scaled_tol = (tol * scale).min(0.05);
+        let res = boolean_at_scale(&sa, &sb, op, scaled_tol)?;
+        return Ok(builder::transformed(&res, down));
+    }
+
+    boolean_at_scale(a, b, op, tol)
+}
+
+fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid> {
     let tess_tol = tol.max(TOLERANCE * 10.0);
     let shell0: Shell<Point3, Curve, Surface> = a.face_iter().cloned().collect();
     let shell1: Shell<Point3, Curve, Surface> = b.face_iter().cloned().collect();
@@ -361,16 +399,16 @@ pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Soli
     let [mut and1, mut or1, unknown1] = cls1.and_or_unknown();
 
     if !unknown0.is_empty() {
-        let meshes1: Vec<PolygonMesh> = poly_shell1
+        let meshes1: Vec<(PolygonMesh, bool)> = poly_shell1
             .face_iter()
-            .filter_map(|f| f.surface())
+            .filter_map(|f| f.surface().map(|mesh| (mesh, f.orientation())))
             .collect();
         classify_unknown_into(unknown0, &meshes1, &mut and0, &mut or0, tess_tol)?;
     }
     if !unknown1.is_empty() {
-        let meshes0: Vec<PolygonMesh> = poly_shell0
+        let meshes0: Vec<(PolygonMesh, bool)> = poly_shell0
             .face_iter()
-            .filter_map(|f| f.surface())
+            .filter_map(|f| f.surface().map(|mesh| (mesh, f.orientation())))
             .collect();
         classify_unknown_into(unknown1, &meshes0, &mut and1, &mut or1, tess_tol)?;
     }
@@ -413,16 +451,16 @@ pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Soli
         ))
     })?;
 
-    Ok(maybe_promote(solid, tess_tol))
+    maybe_promote(solid, tess_tol)
 }
 
-fn maybe_promote(solid: Solid, tol: f64) -> Solid {
+fn maybe_promote(solid: Solid, tol: f64) -> Result<Solid> {
     if solid
         .edge_iter()
         .any(|e| matches!(e.curve(), Curve::IntersectionCurve(_)))
     {
         promote_solid_curves(&solid, tol)
     } else {
-        solid
+        Ok(solid)
     }
 }

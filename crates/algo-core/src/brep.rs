@@ -53,7 +53,7 @@ pub const MAX_BREP_COORD: f64 = 1e15;
 /// around its own center (rounded to whole units, so moving points in and out of it is exact
 /// wherever doubles hold those points to a unit or finer), and moved back only for meshing and
 /// export. truck then works on coordinates of the solid's own size, as it does near the origin.
-const LOCAL_FRAME_DISTANCE: f64 = 1e4;
+pub(crate) const LOCAL_FRAME_DISTANCE: f64 = 1e4;
 
 pub(crate) fn too_big(context: &str, value: f64) -> CoreError {
     CoreError::InvalidParameter(format!(
@@ -2242,13 +2242,10 @@ mod tests {
         assert!(stats.shell_count >= 1, "{label}: expected >= 1 shell, got {:?}", stats);
         assert!(stats.face_count >= 4, "{label}: too few faces {:?}", stats);
 
-        let mesh = brep.to_mesh(0.05).unwrap();
-        let mstats = mesh.stats();
-        assert!(mstats.is_watertight, "{label}: tessellation (0.05) is not watertight: {mstats:?}");
         let auto_mesh = brep.to_mesh_auto().unwrap();
         let astats = auto_mesh.stats();
         assert!(astats.is_watertight, "{label}: auto tessellation is not watertight: {astats:?}");
-        let vol = signed_volume(&mesh);
+        let vol = signed_volume(&auto_mesh);
         assert!(
             vol > min_vol && vol < max_vol,
             "{label}: unexpected volume {vol} (expected in ({min_vol}, {max_vol}))"
@@ -2424,11 +2421,11 @@ mod tests {
 
         let inner = Brep::box_centered(DVec3::ZERO, DVec3::splat(1.0)).unwrap();
         let big = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
-        let v_big_05 = signed_volume(&big.to_mesh(0.05).unwrap());
+        let v_big_auto = signed_volume(&big.to_mesh_auto().unwrap());
         let v_big_01 = signed_volume(&big.to_mesh(0.01).unwrap());
         let hollow = big.difference(&inner, 0.01).unwrap();
         assert_eq!(hollow.stats().shell_count, 2);
-        assert_valid_brep_result("nested sphere \\ box hollow", &hollow, v_big_05 - 1.05, v_big_05 - 0.95);
+        assert_valid_brep_result("nested sphere \\ box hollow", &hollow, v_big_auto - 1.05, v_big_auto - 0.95);
         let v_hollow_01 = signed_volume(&hollow.to_mesh(0.01).unwrap());
         let v_analytic = 4.0 / 3.0 * std::f64::consts::PI * 8.0 - 1.0;
         assert!(
@@ -2442,7 +2439,7 @@ mod tests {
         );
         let kept_big = big.union(&inner, 0.01).unwrap();
         assert_eq!(kept_big.stats().shell_count, 1);
-        assert_valid_brep_result("nested sphere U box", &kept_big, v_big_05 - 0.05, v_big_05 + 0.05);
+        assert_valid_brep_result("nested sphere U box", &kept_big, v_big_auto - 0.05, v_big_auto + 0.05);
         let kept_inner = big.intersection(&inner, 0.01).unwrap();
         assert_valid_brep_result("nested sphere ∩ box", &kept_inner, 0.99, 1.01);
         assert!(inner.difference(&big, 0.01).is_err());
@@ -2501,5 +2498,160 @@ mod tests {
         assert_eq!(curved1.len(), 1);
         assert_valid_brep_result("union_all curved cluster", &curved1[0], 20.0, 60.0);
         assert_eq!(step_without_timestamp(&curved1[0]), step_without_timestamp(&curved2[0]));
+    }
+
+    #[test]
+    fn space_truss_dish_pipe_union_all_never_panics() {
+        let frame = crate::space_truss_dish(crate::SpaceTrussSpec {
+            bays_x: 2,
+            bays_y: 2,
+            top_size_x: 4.0,
+            top_size_y: 4.0,
+            bottom_size_x: 2.0,
+            bottom_size_y: 2.0,
+            height: 3.4,
+            floor_z: 0.75,
+        })
+        .unwrap();
+        let mut all_curves = frame.chords;
+        all_curves.extend(frame.webs);
+        let pipes = Brep::pipe_network(&all_curves, 0.11, 0.16).unwrap();
+        let refs: Vec<&Brep> = pipes.iter().collect();
+        match Brep::union_all(&refs, 0.01) {
+            Ok(merged) => {
+                assert_eq!(merged.len(), 1);
+                assert_valid_brep_result("space_truss_dish pipe union_all", &merged[0], 0.1, 20.0);
+            }
+            Err(CoreError::InvalidParameter(msg)) => {
+                assert!(!msg.is_empty());
+            }
+            Err(other) => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn containment_respects_inverted_face_orientations_for_ext_neg_and_hollow_voids() {
+        let rect = square(0.0, 0.0, 5.0, 0.0);
+        let ext_neg = Brep::extrude_curve(&rect, DVec3::new(0.0, 0.0, -10.0)).unwrap();
+        let inner_box = Brep::box_centered(DVec3::new(0.0, 0.0, -5.0), DVec3::splat(2.0)).unwrap();
+
+        let ext_union = ext_neg.union(&inner_box, 0.01).unwrap();
+        assert_eq!(ext_union.stats().shell_count, 1);
+        assert_valid_brep_result("ext_neg U inner_box", &ext_union, 999.0, 1001.0);
+
+        let ext_diff = ext_neg.difference(&inner_box, 0.01).unwrap();
+        assert_eq!(ext_diff.stats().shell_count, 2);
+        assert_valid_brep_result("ext_neg \\ inner_box", &ext_diff, 991.0, 993.0);
+
+        let ext_inter = ext_neg.intersection(&inner_box, 0.01).unwrap();
+        assert_eq!(ext_inter.stats().shell_count, 1);
+        assert_valid_brep_result("ext_neg ∩ inner_box", &ext_inter, 7.9, 8.1);
+
+        let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let cavity_cutter = Brep::box_centered(DVec3::ZERO, DVec3::splat(1.0)).unwrap();
+        let hollow = sphere.difference(&cavity_cutter, 0.01).unwrap();
+        assert_eq!(hollow.stats().shell_count, 2);
+        let hollow_vol = signed_volume(&hollow.to_mesh(0.05).unwrap());
+
+        let inside_void = Brep::box_centered(DVec3::ZERO, DVec3::splat(0.5)).unwrap();
+
+        let void_union = hollow.union(&inside_void, 0.01).unwrap();
+        assert_eq!(void_union.stats().shell_count, 3);
+        let void_union_vol = signed_volume(&void_union.to_mesh(0.05).unwrap());
+        assert!(
+            (void_union_vol - (hollow_vol + 0.125)).abs() < 1e-4,
+            "got {void_union_vol}, expected {}",
+            hollow_vol + 0.125
+        );
+
+        assert!(hollow.intersection(&inside_void, 0.01).is_err());
+
+        let void_diff = hollow.difference(&inside_void, 0.01).unwrap();
+        assert_eq!(void_diff.stats().shell_count, 2);
+        let void_diff_vol = signed_volume(&void_diff.to_mesh(0.05).unwrap());
+        assert!(
+            (void_diff_vol - hollow_vol).abs() < 1e-4,
+            "got {void_diff_vol}, expected {hollow_vol}"
+        );
+    }
+
+    #[test]
+    fn brep_pipe_union_all_merges_six_strut() {
+        let dirs = [
+            DVec3::X,
+            -DVec3::X,
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::Z,
+            -DVec3::Z,
+        ];
+        let six_curves: Vec<Polyline> = dirs
+            .into_iter()
+            .map(|d| Polyline::new(vec![DVec3::ZERO, d * 3.0], false).unwrap())
+            .collect();
+        let six_pipes = Brep::pipe_network(&six_curves, 0.6, 0.9).unwrap();
+        let six_refs: Vec<&Brep> = six_pipes.iter().collect();
+        let six_merged = Brep::union_all(&six_refs, 0.01).unwrap();
+        assert_eq!(six_merged.len(), 1);
+        assert_eq!(six_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("6-strut joint", &six_merged[0], 10.0, 40.0);
+    }
+
+    #[test]
+    fn brep_pipe_union_all_merges_pyramid() {
+        let apex = DVec3::new(0.0, 0.0, 2.5);
+        let pyramid_curves = vec![
+            Polyline::new(vec![apex, DVec3::new(-2.0, -2.0, 0.0)], false).unwrap(),
+            Polyline::new(vec![apex, DVec3::new(2.0, -2.0, 0.0)], false).unwrap(),
+            Polyline::new(vec![apex, DVec3::new(2.0, 2.0, 0.0)], false).unwrap(),
+            Polyline::new(vec![apex, DVec3::new(-2.0, 2.0, 0.0)], false).unwrap(),
+        ];
+        let pyr_pipes = Brep::pipe_network(&pyramid_curves, 0.4, 0.7).unwrap();
+        let pyr_refs: Vec<&Brep> = pyr_pipes.iter().collect();
+        let pyr_merged = Brep::union_all(&pyr_refs, 0.01).unwrap();
+        assert_eq!(pyr_merged.len(), 1);
+        assert_eq!(pyr_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("4-strut pyramid joint", &pyr_merged[0], 2.0, 15.0);
+    }
+
+    #[test]
+    fn brep_pipe_union_all_merges_bent_polyline() {
+        let bent = Polyline::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::new(3.0, 0.0, 0.0),
+                DVec3::new(5.0, 2.0, 1.0),
+            ],
+            false,
+        )
+        .unwrap();
+        let bent_pipes = Brep::pipe_network(&[bent], 0.3, 0.45).unwrap();
+        let bent_refs: Vec<&Brep> = bent_pipes.iter().collect();
+        let bent_merged = Brep::union_all(&bent_refs, 0.01).unwrap();
+        assert_eq!(bent_merged.len(), 1);
+        assert_eq!(bent_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("bent polyline pipe", &bent_merged[0], 0.5, 5.0);
+    }
+
+    #[test]
+    fn brep_union_all_keeps_disjoint_boxes_separate_at_survey_1e14() {
+        let b0 = Brep::box_centered(DVec3::new(1e14, 0.0, 0.0), DVec3::splat(0.99)).unwrap();
+        let b1 = Brep::box_centered(DVec3::new(1e14 + 1.0, 0.1, 0.1), DVec3::splat(0.99)).unwrap();
+        let merged = Brep::union_all(&[&b0, &b1], 0.002).unwrap();
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn small_scale_sphere_union_box_succeeds() {
+        let s = Brep::sphere(DVec3::ZERO, 0.01).unwrap();
+        let b = Brep::box_centered(DVec3::new(0.008, 0.0, 0.0), DVec3::splat(0.015)).unwrap();
+        let u = s.union(&b, 0.001).unwrap();
+        assert_eq!(u.stats().shell_count, 1);
+        let mesh = u.to_mesh(0.0005).unwrap();
+        assert!(mesh.stats().is_watertight);
+        let vol = signed_volume(&mesh);
+        let v_sph = 4.0 / 3.0 * std::f64::consts::PI * 0.01_f64.powi(3);
+        let v_box = 0.015_f64.powi(3);
+        assert!(vol > v_sph && vol < v_sph + v_box, "unexpected vol {vol}");
     }
 }

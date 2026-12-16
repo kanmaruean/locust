@@ -7,6 +7,8 @@ use truck_modeling::{
     SearchParameter, Solid, SquareMatrix, Surface, TOLERANCE, Tolerance, Vector3,
 };
 
+use crate::error::{CoreError, Result};
+
 use super::polyline::construct_polylines;
 
 #[derive(Debug, Clone)]
@@ -62,7 +64,7 @@ where
     ) -> Option<Self> {
         let poly = clean_polyline(&poly)?;
         let is_closed = poly[0].near(&poly[poly.len() - 1]);
-        let max_drift = (4.0 * tol).max(0.05);
+        let max_drift = (4.0 * tol).max(1e-4);
 
         let mut polyline = PolylineCurve(Vec::with_capacity(poly.len()));
         let mut params0 = PolylineCurve(Vec::with_capacity(poly.len()));
@@ -138,30 +140,57 @@ where
 
     pub(crate) fn leader_status(&self) -> Option<bool> {
         let (t0, t1) = self.ic.range_tuple();
-        let t = (t0 + t1) * 0.5;
-        let uv0 = self.params0.subs(t);
-        let uv1 = self.params1.subs(t);
-        let mut der = self.ic.leader().der(t);
-        if !is_finite_vec(der) || der.magnitude2() <= 1e-24 {
-            let p = self.ic.leader();
-            if p.len() >= 2 {
-                der = p[p.len() - 1] - p[0];
+        let span = t1 - t0;
+        if !span.is_finite() || span <= 1e-12 {
+            return None;
+        }
+        let tol = (self.ic.tolerance() * 4.0).max(1e-4);
+        let p = self.ic.leader();
+        let chord_fallback = if p.len() >= 2 {
+            p[p.len() - 1] - p[0]
+        } else {
+            Vector3::new(0.0, 0.0, 0.0)
+        };
+        let dt = (span * 0.1).max(1e-3).min(span * 0.45);
+        let mut or_votes = 0isize;
+        let mut samples = 0usize;
+        for frac in [0.5, 0.25, 0.75] {
+            let t = t0 + span * frac;
+            let mut der =
+                self.ic.leader().subs((t + dt).min(t1)) - self.ic.leader().subs((t - dt).max(t0));
+            if !is_finite_vec(der) || der.magnitude2() <= 1e-24 {
+                der = self.ic.leader().der(t);
+            }
+            if (!is_finite_vec(der) || der.magnitude2() <= 1e-24)
+                && chord_fallback.magnitude2() > 1e-24
+            {
+                der = chord_fallback;
+            }
+            let Some(unit) = safe_unit(der) else {
+                continue;
+            };
+            let uv0 = self.params0.subs(t);
+            let uv1 = self.params1.subs(t);
+            let Some((_, p0, p1)) = double_projection_with_fallback(
+                SurfaceSeed::new(self.ic.surface0(), Some((uv0.x, uv0.y))),
+                SurfaceSeed::new(self.ic.surface1(), Some((uv1.x, uv1.y))),
+                self.ic.leader().subs(t),
+                unit,
+                100,
+                tol,
+            )
+            .or_else(|| self.ic.search_triple(t)) else {
+                continue;
+            };
+            let normal0 = self.ic.surface0().normal(p0.x, p0.y);
+            let normal1 = self.ic.surface1().normal(p1.x, p1.y);
+            let sign = normal0.cross(der).dot(normal1);
+            if sign.is_finite() && sign.abs() > 1e-18 {
+                samples += 1;
+                or_votes += if sign > 0.0 { 1 } else { -1 };
             }
         }
-        let unit = safe_unit(der)?;
-        let tol = (self.ic.tolerance() * 4.0).max(0.05);
-        let (_, p0, p1) = double_projection_with_fallback(
-            SurfaceSeed::new(self.ic.surface0(), Some((uv0.x, uv0.y))),
-            SurfaceSeed::new(self.ic.surface1(), Some((uv1.x, uv1.y))),
-            self.ic.leader().subs(t),
-            unit,
-            100,
-            tol,
-        )
-        .or_else(|| self.ic.search_triple(t))?;
-        let normal0 = self.ic.surface0().normal(p0.x, p0.y);
-        let normal1 = self.ic.surface1().normal(p1.x, p1.y);
-        Some(normal0.cross(der).dot(normal1) > 0.0)
+        (samples > 0).then_some(or_votes > 0)
     }
 
     pub(crate) fn into_ic(self) -> IntersectionCurve<PolylineCurve<Point3>, S> {
@@ -376,7 +405,7 @@ pub(crate) fn promote_intersection_curve(
     tol: f64,
     start_clearance: f64,
     end_clearance: f64,
-) -> Curve {
+) -> Result<Curve> {
     let poly = ic.leader();
     if let Some((a, b)) = straight_ends_if_linear(
         ic.surface0(),
@@ -384,7 +413,7 @@ pub(crate) fn promote_intersection_curve(
         poly,
         start_clearance.max(end_clearance),
     ) {
-        return Curve::Line(Line(a, b));
+        return Ok(Curve::Line(Line(a, b)));
     }
     if let Some(bsp) = fit_smooth_bspline_from_surfaces(
         ic.surface0(),
@@ -394,31 +423,43 @@ pub(crate) fn promote_intersection_curve(
         start_clearance,
         end_clearance,
     ) {
-        return Curve::BSplineCurve(bsp);
+        return Ok(Curve::BSplineCurve(bsp));
     }
-    Curve::BSplineCurve(polyline_as_bspline(poly))
+    polyline_as_bspline(poly)
+        .map(Curve::BSplineCurve)
+        .ok_or_else(|| {
+            CoreError::InvalidParameter(
+                "brep boolean failed constructing B-spline from intersection polyline".into(),
+            )
+        })
 }
 
-pub(crate) fn promote_solid_curves(solid: &Solid, tol: f64) -> Solid {
-    solid.mapped(|p| *p, |c| promote_curve(c, tol), |s| s.clone())
+pub(crate) fn promote_solid_curves(solid: &Solid, tol: f64) -> Result<Solid> {
+    solid
+        .try_mapped(|p| Some(*p), |c| promote_curve(c, tol), |s| Some(s.clone()))
+        .ok_or_else(|| {
+            CoreError::InvalidParameter(
+                "brep boolean failed promoting intersection curve to B-spline".into(),
+            )
+        })
 }
 
-fn promote_curve(curve: &Curve, tol: f64) -> Curve {
+fn promote_curve(curve: &Curve, tol: f64) -> Option<Curve> {
     let Curve::IntersectionCurve(ic) = curve else {
-        return curve.clone();
+        return Some(curve.clone());
     };
     match ic.leader() {
-        Leader::BSpline(bsp) => Curve::BSplineCurve(bsp.clone()),
+        Leader::BSpline(bsp) => Some(Curve::BSplineCurve(bsp.clone())),
         Leader::Polyline(poly) => {
             if let Some((a, b)) = straight_ends_if_linear(ic.surface0(), ic.surface1(), poly, 0.0) {
-                return Curve::Line(Line(a, b));
+                return Some(Curve::Line(Line(a, b)));
             }
             if let Some(bsp) =
                 fit_smooth_bspline_from_surfaces(ic.surface0(), ic.surface1(), poly, tol, 0.0, 0.0)
             {
-                return Curve::BSplineCurve(bsp);
+                return Some(Curve::BSplineCurve(bsp));
             }
-            Curve::BSplineCurve(polyline_as_bspline(poly))
+            polyline_as_bspline(poly).map(Curve::BSplineCurve)
         }
     }
 }
@@ -495,20 +536,25 @@ fn filter_polyline_points(
     start_clearance: f64,
     end_clearance: f64,
 ) -> Vec<Point3> {
+    if poly.len() < 2 {
+        return poly.iter().copied().collect();
+    }
+    let first = poly[0];
+    let last = poly[poly.len() - 1];
     let mut raw = Vec::with_capacity(poly.len());
-    raw.push(poly[0]);
+    raw.push(first);
     let min_step = 1e-5;
     let start_step = (start_clearance * 2.5).max(min_step);
     let end_step = (end_clearance * 2.5).max(min_step);
     for &p in &poly[1..poly.len() - 1] {
         let prev_req = if raw.len() == 1 { start_step } else { min_step };
-        if p.distance(*raw.last().unwrap()) > prev_req
-            && p.distance(poly[poly.len() - 1]) > end_step
+        if raw.last().is_some_and(|prev| p.distance(*prev) > prev_req)
+            && p.distance(last) > end_step
         {
             raw.push(p);
         }
     }
-    raw.push(poly[poly.len() - 1]);
+    raw.push(last);
     raw
 }
 
@@ -706,7 +752,7 @@ fn refine_hermite_span(
     out.push(b);
 }
 
-fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
+fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> Option<BSplineCurve<Point3>> {
     let mut pts: Vec<Point3> = Vec::with_capacity(poly.len());
     for &p in poly.iter() {
         if pts.last().is_none_or(|prev| p.distance2(*prev) > 1e-24) {
@@ -721,7 +767,7 @@ fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
     let mut knots = vec![0.0];
     knots.extend((0..pts.len()).map(|i| i as f64));
     knots.push(pts.len() as f64 - 1.0);
-    BSplineCurve::new(KnotVec::from(knots), pts)
+    BSplineCurve::try_new(KnotVec::from(knots), pts).ok()
 }
 
 fn is_finite_pt(p: Point3) -> bool {
