@@ -206,6 +206,8 @@ pub(crate) struct CoplanarInfo {
     pub(crate) partners1: Vec<Vec<(usize, bool)>>,
     pub(crate) faces0: Vec<Option<PlanarFace2D>>,
     pub(crate) faces1: Vec<Option<PlanarFace2D>>,
+    touched0: Vec<bool>,
+    touched1: Vec<bool>,
 }
 
 impl CoplanarInfo {
@@ -215,7 +217,18 @@ impl CoplanarInfo {
             partners1: vec![Vec::new(); len1],
             faces0: vec![None; len0],
             faces1: vec![None; len1],
+            touched0: vec![false; len0],
+            touched1: vec![false; len1],
         }
+    }
+
+    pub(crate) fn has_any_coplanar(&self) -> bool {
+        self.partners0.iter().any(|ps| !ps.is_empty())
+    }
+
+    pub(crate) fn pair_touches_coplanar(&self, face0: usize, face1: usize) -> bool {
+        self.touched0.get(face0).copied().unwrap_or(false)
+            || self.touched1.get(face1).copied().unwrap_or(false)
     }
 
     pub(crate) fn are_coplanar(&self, face0: usize, face1: usize) -> bool {
@@ -1174,7 +1187,8 @@ pub(crate) fn imprint_coplanar_faces(
         tol,
     } = *input;
     let mut info = CoplanarInfo::empty(shell0.len(), shell1.len());
-    let tol_plane = (TOLERANCE * 10.0).max(1e-5);
+    let tol_plane = TOLERANCE;
+    let snap_tol = snap_tol.min(tol_plane);
 
     let planar0: Vec<Option<PlanarFace2D>> = shell0
         .iter()
@@ -1276,7 +1290,7 @@ pub(crate) fn imprint_coplanar_faces(
 
     let snap0 = snapshot_wires(stores.geom0, stores.poly0);
     let snap1 = snapshot_wires(stores.geom1, stores.poly1);
-    let boundary_tol = (snap_tol * 2.0).max(1e-5);
+    let boundary_tol = (snap_tol * 2.0).max(TOLERANCE * 2.0);
 
     imprint_interior_side(
         &info.faces0,
@@ -1296,6 +1310,46 @@ pub(crate) fn imprint_coplanar_faces(
         stores.poly1,
         boundary_tol,
     )?;
+
+    let mut coplanar_verts = HashSet::new();
+    for (idx, partners) in info.partners0.iter().enumerate() {
+        if !partners.is_empty() {
+            for wire in stores.geom0[idx].iter() {
+                for edge in wire.iter() {
+                    coplanar_verts.insert(edge.front().id());
+                    coplanar_verts.insert(edge.back().id());
+                }
+            }
+        }
+    }
+    for (idx, partners) in info.partners1.iter().enumerate() {
+        if !partners.is_empty() {
+            for wire in stores.geom1[idx].iter() {
+                for edge in wire.iter() {
+                    coplanar_verts.insert(edge.front().id());
+                    coplanar_verts.insert(edge.back().id());
+                }
+            }
+        }
+    }
+    for idx in 0..info.touched0.len() {
+        info.touched0[idx] = !info.partners0[idx].is_empty()
+            || stores.geom0[idx].iter().any(|w| {
+                w.iter().any(|e| {
+                    coplanar_verts.contains(&e.front().id())
+                        || coplanar_verts.contains(&e.back().id())
+                })
+            });
+    }
+    for idx in 0..info.touched1.len() {
+        info.touched1[idx] = !info.partners1[idx].is_empty()
+            || stores.geom1[idx].iter().any(|w| {
+                w.iter().any(|e| {
+                    coplanar_verts.contains(&e.front().id())
+                        || coplanar_verts.contains(&e.back().id())
+                })
+            });
+    }
 
     Ok(info)
 }
@@ -1375,7 +1429,7 @@ pub(crate) struct GrazingTols {
 
 impl GrazingTols {
     pub(crate) fn for_leader(tol: f64) -> Self {
-        let vertex_tol = (TOLERANCE * 50.0).max(5e-5);
+        let vertex_tol = TOLERANCE * 2.0;
         Self {
             vertex_tol,
             curved_end_tol: (tol * 0.5).max(5e-4),

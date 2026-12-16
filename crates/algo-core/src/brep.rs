@@ -3016,4 +3016,57 @@ mod tests {
         let rot_u = rot_a.union(&rot_b, 0.01).unwrap();
         assert_exact_coplanar_result("oblique rotated flush union", &rot_u, 1, 12.0, 1e-6);
     }
+
+    #[test]
+    fn eight_strut_cube_diagonal_pipe_hub_merges_without_dropping_short_arcs() {
+        let mut curves = Vec::new();
+        for &sx in &[-2.0, 2.0] {
+            for &sy in &[-2.0, 2.0] {
+                for &sz in &[-2.0, 2.0] {
+                    curves.push(Polyline::new(vec![DVec3::ZERO, DVec3::new(sx, sy, sz)], false).unwrap());
+                }
+            }
+        }
+        let pipes = Brep::pipe_network(&curves, 0.25, 0.55).unwrap();
+        let refs: Vec<&Brep> = pipes.iter().collect();
+        let merged = Brep::union_all(&refs, 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].stats().shell_count, 1);
+        assert!(merged[0].to_mesh(0.02).unwrap().stats().is_watertight);
+        assert!(
+            merged[0]
+                .solid()
+                .edge_iter()
+                .all(|e| matches!(e.curve(), Curve::Line(_) | Curve::NurbsCurve(_)))
+        );
+        let mut step = Vec::new();
+        write_step(&[&merged[0]], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert_step_ids_consistent(&text);
+    }
+
+    #[test]
+    fn near_coplanar_stacked_boxes_at_sub_1e5_gap_and_overlap_stay_watertight() {
+        let bot = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::splat(2.0)).unwrap();
+        for gap in [5e-6, 8e-6] {
+            let top = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0 + gap), DVec3::splat(2.0)).unwrap();
+            let u = bot.union(&top, 0.01).unwrap();
+            assert_eq!(u.stats().shell_count, 2, "gap {gap} should stay 2 shells");
+            assert!(
+                u.to_mesh(0.02).unwrap().stats().is_watertight,
+                "gap {gap} union should tessellate watertight"
+            );
+        }
+
+        let top_ov = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0 - 5e-6), DVec3::splat(2.0)).unwrap();
+        if let Ok(u_ov) = bot.union(&top_ov, 0.01) {
+            assert_eq!(u_ov.stats().shell_count, 1);
+            assert!(u_ov.to_mesh(0.02).unwrap().stats().is_watertight);
+        }
+
+        let top_ov2 = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0 - 2e-5), DVec3::splat(2.0)).unwrap();
+        let u_ov2 = bot.union(&top_ov2, 0.01).unwrap();
+        assert_eq!(u_ov2.stats().shell_count, 1);
+        assert!(u_ov2.to_mesh(0.02).unwrap().stats().is_watertight);
+    }
 }

@@ -903,6 +903,15 @@ pub(crate) fn create_loops_stores(
         )?
     };
 
+    let pre_transverse = coplanar.has_any_coplanar().then(|| {
+        (
+            geom_loops_store0.clone(),
+            poly_loops_store0.clone(),
+            geom_loops_store1.clone(),
+            poly_loops_store1.clone(),
+        )
+    });
+
     for face_index0 in 0..store0_len {
         for face_index1 in 0..store1_len {
             if coplanar.are_coplanar(face_index0, face_index1) {
@@ -934,20 +943,27 @@ pub(crate) fn create_loops_stores(
                 tol,
             );
             for (polyline, maybe_ic) in curves {
-                let face0_ref = FaceLoopRef {
-                    geom: &geom_loops_store0[face_index0],
-                    poly: &poly_loops_store0[face_index0],
-                };
-                let face1_ref = FaceLoopRef {
-                    geom: &geom_loops_store1[face_index1],
-                    poly: &poly_loops_store1[face_index1],
-                };
-                let (check_poly, grazing_tols) = match maybe_ic.as_ref() {
-                    Some(ic_with_params) => (ic_with_params.leader(), GrazingTols::for_leader(tol)),
-                    None => (&polyline, GrazingTols::for_mesh_polyline(tol)),
-                };
-                if is_boundary_grazing_polyline(face0_ref, face1_ref, check_poly, grazing_tols) {
-                    continue;
+                if let Some((ref pre_g0, ref pre_p0, ref pre_g1, ref pre_p1)) = pre_transverse
+                    && coplanar.pair_touches_coplanar(face_index0, face_index1)
+                {
+                    let face0_ref = FaceLoopRef {
+                        geom: &pre_g0[face_index0],
+                        poly: &pre_p0[face_index0],
+                    };
+                    let face1_ref = FaceLoopRef {
+                        geom: &pre_g1[face_index1],
+                        poly: &pre_p1[face_index1],
+                    };
+                    let (check_poly, grazing_tols) = match maybe_ic.as_ref() {
+                        Some(ic_with_params) => {
+                            (ic_with_params.leader(), GrazingTols::for_leader(tol))
+                        }
+                        None => (&polyline, GrazingTols::for_mesh_polyline(tol)),
+                    };
+                    if is_boundary_grazing_polyline(face0_ref, face1_ref, check_poly, grazing_tols)
+                    {
+                        continue;
+                    }
                 }
                 let ic_with_params = maybe_ic.ok_or_else(|| {
                     CoreError::InvalidParameter(format!(
