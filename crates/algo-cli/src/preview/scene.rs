@@ -41,7 +41,7 @@ impl Positions {
     }
 
     fn shift(&mut self, origin: [f64; 3]) {
-        for xyz in self.0.chunks_exact_mut(3) {
+        for xyz in self.0.as_chunks_mut::<3>().0 {
             for (v, o) in xyz.iter_mut().zip(origin) {
                 *v -= o;
             }
@@ -352,7 +352,7 @@ mod tests {
         let origin = place_scene(&mut layers);
         assert_eq!(origin, [5e8, 3e8, 2.0]);
         let positions = layers[0].mesh.as_ref().unwrap().positions.as_f32();
-        for (v, p) in mesh.vertices().iter().zip(positions.chunks_exact(3)) {
+        for (v, p) in mesh.vertices().iter().zip(positions.as_chunks::<3>().0) {
             let back = DVec3::new(f64::from(p[0]) + origin[0], f64::from(p[1]) + origin[1], f64::from(p[2]) + origin[2]);
             assert!(back.distance(*v) < 1e-6, "{v} came back as {back}");
         }
