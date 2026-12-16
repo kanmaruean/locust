@@ -110,7 +110,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - If the graph outputs both `brep` solids and `mesh` values → STEP export stops with an error (an exact STEP file can hold only the solids). Export the solids alone to STEP, or everything to `.glb`/`.stl`/`.obj`.
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
 
-**Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin.
+**Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
 ## 5. Operator Quick Reference (97 Operators)
 

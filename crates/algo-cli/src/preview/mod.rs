@@ -38,7 +38,7 @@ use serde_json::{Value as JsonValue, json};
 use self::http::{Request, Response};
 use self::link::{SessionFile, SessionInfo, TOKEN_HEADER};
 use self::live::{Live, Working};
-use self::scene::{Budget, Layer, build_layer};
+use self::scene::{Budget, Layer, build_layer, place_scene};
 use self::terminal::{Spawn, Terminals};
 use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes};
 use crate::text_inputs;
@@ -794,6 +794,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     for (ep, tree) in &preview_outputs {
         layers.push(build_layer(ep, "preview", tree, &mut budget));
     }
+    let origin = place_scene(&mut layers);
 
     let summary = |outputs: Vec<(String, DataTree<Value>)>| {
         EvalOutput {
@@ -811,6 +812,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
             "eval_ms": eval_ms,
             "triangles": budget.triangles,
             "layers": layers,
+            "origin": origin,
             "report": summary(declared_outputs),
             "preview_report": summary(preview_outputs).outputs,
             "notes": notes,

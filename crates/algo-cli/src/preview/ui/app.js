@@ -940,7 +940,7 @@ function showResult(r) {
   const hadErrors = S.lastResult && !S.lastResult.ok;
   S.lastResult = r;
   if (r.ok) {
-    viewer.setLayers(r.layers);
+    viewer.setLayers(r.layers, r.origin);
     fitModelOnce();
     $('view').classList.remove('stale');
   } else {
@@ -954,7 +954,7 @@ function showResult(r) {
   const msg = $('view-msg');
   if (r.ok && !r.layers.some((l) => l.bbox)) {
     msg.hidden = false;
-    msg.textContent = 'The outputs hold no geometry to draw. Their values are listed under Outputs. Press Show on a node to draw its geometry.';
+    msg.textContent = 'The outputs hold no geometry to draw. Their values are listed under Outputs. To draw a node\'s geometry, click the circle (○) in its header in the graph, or right-click the node and choose Show or hide in the 3D view.';
   } else {
     msg.hidden = true;
   }
@@ -1132,6 +1132,9 @@ const viewer = (() => {
   const gl = canvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: false });
   const cam = { target: [0, 0, 0], dist: 30, yaw: -Math.PI / 3, pitch: 0.5 };
   let sceneBox = null;
+  // World point the positions are measured from: zero, or the scene's center when f32 would
+  // round a model far from the origin (survey coordinates) out of shape.
+  let origin = [0, 0, 0];
   let objects = [];  // { endpoint, kind, vao, count, color, hasColors }
   let grid = null;
   let frame = 0;
@@ -1286,12 +1289,17 @@ const viewer = (() => {
     return { endpoint, kind, vao, count, buffers, color: rgba, indexed: !!indices };
   }
 
-  function setLayers(layers) {
+  function setLayers(layers, sceneOrigin) {
+    const o = sceneOrigin || [0, 0, 0];
+    // Keep the camera on the same world spot when the origin moves.
+    for (let k = 0; k < 3; k++) cam.target[k] += origin[k] - o[k];
+    origin = o;
     const next = [];
     let box = null;
     layers.forEach((layer, k) => {
       if (layer.bbox) {
-        const [lo, hi] = layer.bbox;
+        const lo = layer.bbox[0].map((x, i) => x - origin[i]);
+        const hi = layer.bbox[1].map((x, i) => x - origin[i]);
         box = box ? [box[0].map((x, i) => Math.min(x, lo[i])), box[1].map((x, i) => Math.max(x, hi[i]))] : [lo.slice(), hi.slice()];
       }
       const preview = layer.source === 'preview';
@@ -1312,6 +1320,7 @@ const viewer = (() => {
     const box = sceneBox || [[-10, -10, 0], [10, 10, 0]];
     const size = Math.max(box[1][0] - box[0][0], box[1][1] - box[0][1], 1e-6);
     const step = niceStep(size / 10);
+    if (origin.some((x) => x !== 0)) { buildGridAround(box, step); return; }
     const reach = Math.max(Math.abs(box[0][0]), Math.abs(box[1][0]), Math.abs(box[0][1]), Math.abs(box[1][1])) + step * 2;
     const n = Math.min(200, Math.ceil(reach / step));
     const ext = n * step;
@@ -1324,6 +1333,30 @@ const viewer = (() => {
       minor: lineObject('grid', minor, null, [0.45, 0.48, 0.52, 0.35], 'grid'),
       xAxis: lineObject('grid', [-ext, 0, 0, ext, 0, 0], null, [0.78, 0.3, 0.27, 0.9], 'grid'),
       yAxis: lineObject('grid', [0, -ext, 0, 0, ext, 0], null, [0.3, 0.62, 0.35, 0.9], 'grid'),
+    };
+  }
+
+  // A scene far from the world origin: grid lines on world multiples of the step around the
+  // model, in the viewer's coordinates, and the axes only where they pass through it.
+  function buildGridAround(box, step) {
+    const span = [0, 1].map((k) => {
+      let i0 = Math.floor((box[0][k] + origin[k]) / step) - 2;
+      let i1 = Math.ceil((box[1][k] + origin[k]) / step) + 2;
+      if (i1 - i0 > 400) { const mid = Math.round((i0 + i1) / 2); i0 = mid - 200; i1 = mid + 200; }
+      return [i0, i1];
+    });
+    const at = (k, i) => i * step - origin[k];
+    const z = -origin[2];
+    const [x0, x1] = span[0].map((i) => at(0, i));
+    const [y0, y1] = span[1].map((i) => at(1, i));
+    const minor = [];
+    for (let i = span[0][0]; i <= span[0][1]; i++) if (i !== 0) minor.push(at(0, i), y0, z, at(0, i), y1, z);
+    for (let j = span[1][0]; j <= span[1][1]; j++) if (j !== 0) minor.push(x0, at(1, j), z, x1, at(1, j), z);
+    const inside = (k) => span[k][0] <= 0 && span[k][1] >= 0;
+    grid = {
+      minor: lineObject('grid', minor, null, [0.45, 0.48, 0.52, 0.35], 'grid'),
+      xAxis: lineObject('grid', inside(1) ? [x0, -origin[1], z, x1, -origin[1], z] : [], null, [0.78, 0.3, 0.27, 0.9], 'grid'),
+      yAxis: lineObject('grid', inside(0) ? [-origin[0], y0, z, -origin[0], y1, z] : [], null, [0.3, 0.62, 0.35, 0.9], 'grid'),
     };
   }
 

@@ -62,8 +62,11 @@ fn check_stl_precision(mesh: &Mesh) -> Result<()> {
     let size = (hi - lo).max_element();
     if step > F32_STEP_ALWAYS_OK && step > size * STL_MAX_RELATIVE_STEP {
         let distance = lo.abs().max(hi.abs()).max_element();
+        // `step` is a safe upper bound (up to twice the real spacing); tell the user the real one.
+        let far = distance as f32;
+        let spacing = f64::from(far.next_up() - far);
         return Err(CoreError::InvalidParameter(format!(
-            "STL stores 32-bit coordinates, which round to steps of up to {step:.3e} at {distance:.3e} from the origin, \
+            "STL stores 32-bit coordinates, which round to steps of {spacing:.3e} at {distance:.3e} from the origin, \
              too coarse for a model {size:.3e} across; move the model nearer the origin, or export OBJ, GLB or STEP instead"
         )));
     }
@@ -528,6 +531,8 @@ mod tests {
         let mut stl = Vec::new();
         let err = write_stl_binary(&mesh, &mut stl).unwrap_err().to_string();
         assert!(err.contains("STL stores 32-bit coordinates"), "{err}");
+        // The real f32 spacing at 5e8 is 32, not the bound's 59.6.
+        assert!(err.contains("steps of 3.200e1 at 5.000e8"), "{err}");
         assert!(stl.is_empty(), "nothing is written before the check");
     }
 
