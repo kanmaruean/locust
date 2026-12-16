@@ -326,9 +326,21 @@ fn plane_deviation(points: impl Iterator<Item = DVec3> + Clone) -> f64 {
     points.map(|p| (p - c).dot(n).abs()).fold(0.0, f64::max)
 }
 
-/// Signed volume enclosed by triangles over particle positions.
+/// Mean of the faces' corners (a corner counted once per face), or the origin for no faces.
+/// Volumes are measured from here: from the origin, a mesh at survey coordinates (~1e6) makes
+/// products of ~1e18 whose small sum cancels away in double precision.
+fn corner_centre(faces: &[[usize; 3]], pos: &[DVec3]) -> DVec3 {
+    if faces.is_empty() {
+        return DVec3::ZERO;
+    }
+    faces.iter().flatten().map(|&i| pos[i]).sum::<DVec3>() / (3 * faces.len()) as f64
+}
+
+/// Signed volume enclosed by triangles over particle positions (measured from the corners'
+/// centre, which gives the same volume for a closed mesh without the far-origin rounding).
 fn signed_volume(faces: &[[usize; 3]], pos: &[DVec3]) -> f64 {
-    faces.iter().map(|f| pos[f[0]].dot(pos[f[1]].cross(pos[f[2]]))).sum::<f64>() / 6.0
+    let c = corner_centre(faces, pos);
+    faces.iter().map(|f| (pos[f[0]] - c).dot((pos[f[1]] - c).cross(pos[f[2]] - c))).sum::<f64>() / 6.0
 }
 
 /// True if every directed edge appears once and its reverse once (closed, consistently
@@ -995,9 +1007,12 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
         }
         for g in &shapes {
             if let Some((target, strength)) = g.volume {
+                // Relative to the mesh's own centre, so it stays exact far from the origin;
+                // the gradient of a closed mesh's volume does not depend on the point used.
+                let c = corner_centre(&g.faces, &pos);
                 let mut volume = 0.0;
                 for f in &g.faces {
-                    let (p0, p1, p2) = (pos[f[0]], pos[f[1]], pos[f[2]]);
+                    let (p0, p1, p2) = (pos[f[0]] - c, pos[f[1]] - c, pos[f[2]] - c);
                     volume += p0.dot(p1.cross(p2));
                     gradient[f[0]] += p1.cross(p2);
                     gradient[f[1]] += p2.cross(p0);
@@ -1549,6 +1564,35 @@ mod tests {
             shape,
         }];
         assert!(form_find(&input).unwrap_err().to_string().contains("closed mesh"));
+    }
+
+    #[test]
+    fn volume_goal_works_far_from_the_origin() {
+        // The inflated pillow example (a refined 2 x 2 x 0.2 box held at 2.5 times its volume),
+        // run at the origin and at survey-sized coordinates: the shape must come out the same.
+        let pillow = Mesh::box_centered(DVec3::ZERO, DVec3::new(2.0, 2.0, 0.2)).unwrap().subdivide_loop(3).unwrap();
+        let run = |offset: DVec3| {
+            let mut input = base(Vec::new());
+            input.meshes = vec![FormMesh {
+                vertices: pillow.vertices().iter().map(|&v| v + offset).collect(),
+                faces: pillow.faces().to_vec(),
+                goals: goals(1.0, 100.0),
+                shape: MeshGoals { volume_factor: 2.5, volume_strength: 1000.0, ..MeshGoals::default() },
+            }];
+            input.merge_tolerance = 1e-3;
+            input.converge_tolerance = 1e-7 * DVec3::new(2.0, 2.0, 0.2).length();
+            input.max_iterations = 20_000;
+            form_find(&input).unwrap()
+        };
+        let home = run(DVec3::ZERO);
+        assert!(home.converged);
+        for offset in [DVec3::new(500_000.0, 1_500_000.0, 0.0), DVec3::new(2_000_000.0, 3_000_000.0, 100.0)] {
+            let far = run(offset);
+            assert!(far.converged, "not converged at {offset:?} after {} iterations", far.iterations);
+            assert!((far.volumes[0] / home.volumes[0] - 1.0).abs() < 1e-6, "{} vs {}", far.volumes[0], home.volumes[0]);
+            let worst = home.particles.iter().zip(&far.particles).map(|(&a, &b)| (b - offset).distance(a)).fold(0.0, f64::max);
+            assert!(worst < 1e-6, "particles off by {worst} at {offset:?}");
+        }
     }
 
     #[test]
