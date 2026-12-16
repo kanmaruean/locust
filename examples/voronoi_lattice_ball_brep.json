@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "voronoi_lattice_ball_brep",
-  "description": "Editable CAD version of voronoi_lattice_ball (mm): the same 60-seed Voronoi struts, cut at a 30 mm radius sphere, built as exact NURBS B-Rep cylinders (1.2 mm radius) with spheres at the joints instead of a voxel mesh. Exports a compact NURBS STEP (a few faces per strut, one body per strut or joint) that CAD tools import as real solids; combine the bodies there. Joints are sharp, not blended: use voronoi_lattice_ball for the smooth printable mesh.",
+  "description": "Editable CAD version of voronoi_lattice_ball in millimetres. The 60-seed Voronoi struts are cut at a 30 mm radius sphere and merged by brep_pipe (radius 1.2 mm, node_radius 1.5 mm, merge true) into one closed exact NURBS solid. Exports one editable solid in exact STEP. Joints are spherical rather than blended. Use voronoi_lattice_ball for a smooth printable mesh.",
   "nodes": [
     {
       "id": "ball",
@@ -38,7 +38,8 @@
       "op": "brep_pipe",
       "inputs": {
         "radius": 1.2,
-        "node_radius": 1.2
+        "node_radius": 1.5,
+        "merge": true
       }
     }
   ],

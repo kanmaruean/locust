@@ -158,7 +158,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `spline_vase.json` — Closed cubic B-Spline lofted vessel with Loop subdivision
   - `lattice_bracket.json` — B-Rep block with a bolt hole, filled with an octet lattice and closed with a skin (→ `.stl`)
   - `voronoi_lattice_ball.json` — Open Voronoi foam ball from seeded points
-  - `voronoi_lattice_ball_brep.json` — The same Voronoi struts as exact NURBS cylinders (`brep_pipe` → editable `.step`)
+  - `voronoi_lattice_ball_brep.json` — The same Voronoi struts merged into one exact NURBS solid (`brep_pipe` with `merge: true`, editable `.step`)
   - `gyroid_cylinder.json` — Cylinder filled with gyroid walls
   - `lattice_column_analysis.json` — Octet lattice column checked with `truss_analysis`
 
