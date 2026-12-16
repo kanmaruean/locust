@@ -75,14 +75,14 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Branch matching**: A single-branch tree `{0}` broadcasts across every branch of a multi-branch tree (e.g. `grid_2d` columns `{0;0}..{0;N}`).
 - **Access modes** (shown in `catalog --json`):
   - `item`: runs per matched item across branches (e.g. `distance`, `rotate_curve`, `box`).
-  - `list`: consumes an entire branch at once (e.g. `loft`, `remap`, `merge_mesh`, `multipipe`, `brep_pipe`, `dispatch`).
+  - `list`: consumes an entire branch at once (e.g. `loft`, `remap`, `merge_mesh`, `multipipe`, `brep_pipe`, `brep_union_all`, `dispatch`).
   - `tree`: transforms branch topology (`flatten`, `graft`).
 
 ### Common Pitfalls & Best Practices
 - **`grid_2d` is grouped by column** (`{0;ix}`). Insert a `flatten` node before `remap` or `merge_mesh` if you want global remapping or a single merged mesh.
 - **Units are explicit in port names**: `math_sin` / `math_cos` take `radians`; `rotate_curve` / `rotate_mesh` / `rotate_brep` / `brep_revolve` take `angle_deg`.
 - **Per-floor scaling/rotation**: When scaling or rotating a stack of curves at different Z heights, wire each curve's center point into `origin` — otherwise scaling around `[0, 0, 0]` scales Z heights too.
-- **B-Rep booleans (`brep_union`, `brep_difference`, `brep_intersection`)**: Avoid exact coplanar overlapping faces between solids. Extend cutters slightly past the base solid (e.g. bore `z = -0.5` through a plate at `z = 0..2`) and extend unioned bosses slightly inside the base.
+- **B-Rep booleans (`brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`)**: Avoid exact coplanar overlapping faces between solids. Extend cutters slightly past the base solid (e.g. bore `z = -0.5` through a plate at `z = 0..2`) and extend unioned bosses slightly inside the base. Use `brep_union_all` to merge a list of solids (such as `brep_pipe.breps`) into one solid per overlapping cluster while disjoint solids stay separate.
 - **Plates with many windows or holes**: use `brep_extrude_holes` (outline on `curve`, every hole on `holes`) instead of chaining `brep_difference` once per hole. It builds one face with inner loops and sweeps it once: a 185 mm plate with 74 holes takes 0.08 s instead of 17 s of chained booleans, its preview mesh is watertight, and every edge stays a straight line. All the holes for one outline must arrive in the same branch: `flatten` (or `merge_lists`) them first, and `flatten` each side before `merge_lists` when one side comes from `grid_2d`, or the other side is repeated per branch.
 - **`loft` / `brep_loft`**: All input curves must have identical vertex counts and matching `closed` state.
 - **B-Rep size range**: a `brep_*` solid may reach at most 1e6 model units from its own center, and every length given to a `brep_*` operation (radius, height, extrude vector, the distance from a revolve profile to its axis) must stay within 1e6 (the CAD kernel works to a fixed 1e-6 tolerance, so a bigger solid loses precision and can stall). Where the solid sits does not matter: solids far from the origin, such as site or survey coordinates, are built around their own center and come out where you placed them, up to 1e15 from the origin. Model in metres rather than millimetres for a single solid over a kilometre across. Mesh `csg_*` booleans have no size limit: meshes far from the origin are cut in their own local coordinates.
@@ -95,7 +95,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 | Goal | Operators to Use | Best Export Formats |
 | --- | --- | --- |
-| CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`/`difference`/`intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
+| CNC / Mechanical CAD (exact cylinders, planes, spheres, NURBS) | `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection` | `.step` (`advanced_nurbs_brep`), `.glb`, `.stl`, `.obj` |
 | Space frames / MultiPipe strut networks | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Lattice-filled parts (unit cells, Voronoi foam, gyroid infill) | `unit_cell_lattice`, `populate_solid` + `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`; `brep_pipe` for exact struts | `.stl`, `.glb`, `.obj`; `.step` via `brep_pipe` (exact) or `faceted_brep` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
@@ -112,7 +112,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin.
 
-## 5. Operator Quick Reference (96 Operators)
+## 5. Operator Quick Reference (97 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
@@ -123,7 +123,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Transform**: `move_curve`, `rotate_curve`, `scale_curve`, `move_mesh`, `rotate_mesh`, `scale_mesh`, `move_brep`, `rotate_brep`, `scale_brep`
 - **Mesh**: `box`, `mesh_plane`, `mesh_boundary_points`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
-- **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
+- **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
 - **Structure**: `truss_analysis`
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Physics**: `form_find`

@@ -19,9 +19,9 @@ thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 png = "0.17"
 base64 = "0.22"
+truck-geometry = "0.5"
 truck-modeling = "0.6"
 truck-meshalgo = "0.4"
-truck-shapeops = "0.4"
 truck-stepio = "0.3"
 truck-topology = "0.6"
 # Pure-Rust embedded scripting for the `script` nodes. No default features: no random hash

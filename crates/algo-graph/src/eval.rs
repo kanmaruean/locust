@@ -947,6 +947,104 @@ mod tests {
     }
 
     #[test]
+    fn brep_union_all_merges_overlapping_clusters_and_keeps_disjoint_separate() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    {
+                        "id": "boxes",
+                        "op": "brep_box",
+                        "inputs": {
+                            "center": [[0.0, 0.0, 1.0], [1.2, 0.1, 1.05], [0.0, 10.0, 1.0]],
+                            "size_x": [2.0, 2.0, 2.0],
+                            "size_y": [2.0, 1.6, 2.0],
+                            "size_z": [2.0, 1.7, 2.0]
+                        }
+                    },
+                    { "id": "merged", "op": "brep_union_all" }
+                ],
+                "wires": [
+                    { "from": "boxes.brep", "to": "merged.breps" }
+                ],
+                "outputs": ["merged.breps"]
+            }"#,
+        )
+        .unwrap();
+
+        let (report, _) = validate(&doc, &default_registry());
+        assert!(report.valid, "{:?}", report.issues);
+
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let breps = out.collect_breps().unwrap();
+        assert_eq!(breps.len(), 2);
+        for (i, b) in breps.iter().enumerate() {
+            assert_eq!(b.stats().shell_count, 1, "solid {i} shell count");
+            assert!(
+                b.to_mesh(0.05).unwrap().stats().is_watertight,
+                "solid {i} should tessellate watertight"
+            );
+        }
+
+        let mesh = out.collect_merged_mesh().unwrap();
+        assert!(mesh.stats().is_watertight);
+        let v = mesh.vertices();
+        let volume: f64 = mesh
+            .faces()
+            .iter()
+            .map(|&[a, b, c]| v[a as usize].dot(v[b as usize].cross(v[c as usize])) / 6.0)
+            .sum();
+        let expected = (8.0 + 2.0 * 1.6 * 1.7 - 0.8 * 1.6 * 1.7) + 8.0;
+        assert!((volume - expected).abs() < 1e-6, "got {volume}, expected {expected}");
+    }
+
+    #[test]
+    fn brep_union_all_merges_three_strut_pipe_joint_into_one_solid() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    {
+                        "id": "struts",
+                        "op": "line",
+                        "inputs": {
+                            "start": [0.0, 0.0, 0.0],
+                            "end": [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]]
+                        }
+                    },
+                    {
+                        "id": "pipes",
+                        "op": "brep_pipe",
+                        "inputs": { "radius": 1.2, "node_radius": 1.6 }
+                    },
+                    { "id": "joint", "op": "brep_union_all" }
+                ],
+                "wires": [
+                    { "from": "struts.curve", "to": "pipes.curves" },
+                    { "from": "pipes.breps", "to": "joint.breps" }
+                ],
+                "outputs": ["joint.breps"]
+            }"#,
+        )
+        .unwrap();
+
+        let (report, _) = validate(&doc, &default_registry());
+        assert!(report.valid, "{:?}", report.issues);
+
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let breps = out.collect_breps().unwrap();
+        assert_eq!(breps.len(), 1);
+        assert_eq!(breps[0].stats().shell_count, 1);
+        let mesh = breps[0].to_mesh(0.05).unwrap();
+        assert!(mesh.stats().is_watertight);
+        let v = mesh.vertices();
+        let volume: f64 = mesh
+            .faces()
+            .iter()
+            .map(|&[a, b, c]| v[a as usize].dot(v[b as usize].cross(v[c as usize])) / 6.0)
+            .sum();
+        assert!(volume > 50.0 && volume < 130.0, "unexpected pipe joint volume {volume}");
+    }
+
+    #[test]
     fn omitted_outputs_falls_back_to_sink_nodes_consistently() {
         let doc: GraphDoc = serde_json::from_str(
             r#"{
