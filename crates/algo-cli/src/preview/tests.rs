@@ -144,6 +144,7 @@ fn evaluates_with_layers_and_previewed_nodes() {
     assert_eq!(layers[1]["source"], "preview");
     assert_eq!(layers[1]["lines"]["indices"].as_array().unwrap().len(), 12, "closed hexagon");
     assert_eq!(layers[2]["points"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(r["origin"], json!([0.0, 0.0, 0.0]), "a model near the origin is sent as is");
     // The report covers the declared outputs only; the shown nodes get their own.
     assert_eq!(r["report"]["outputs"].as_array().unwrap().len(), 1);
     assert_eq!(r["preview_report"].as_array().unwrap().len(), 2);
