@@ -4,7 +4,7 @@ use std::io::Write;
 
 use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
-use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh};
+use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape};
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, Face, InnerSpace, Invertible, KnotVec,
     Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Rad, Shell, Solid, Surface,
@@ -16,7 +16,7 @@ use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFa
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
 
-fn to_pt3(v: DVec3) -> Point3 {
+pub(crate) fn to_pt3(v: DVec3) -> Point3 {
     Point3::new(v.x, v.y, v.z)
 }
 
@@ -88,7 +88,7 @@ fn check_local(v: DVec3, context: &'static str) -> Result<()> {
 }
 
 /// A length given to a B-Rep operation (radius, height): finite and at most `MAX_BREP_SIZE`.
-fn check_length(x: f64, context: &'static str) -> Result<()> {
+pub(crate) fn check_length(x: f64, context: &'static str) -> Result<()> {
     check_finite_f64(x, context)?;
     if x.abs() > MAX_BREP_SIZE {
         return Err(too_big(context, x));
@@ -97,7 +97,7 @@ fn check_length(x: f64, context: &'static str) -> Result<()> {
 }
 
 /// Every point of a curve given to a B-Rep operation, as `check_coord`.
-fn check_curve(curve: &Polyline, context: &'static str) -> Result<()> {
+pub(crate) fn check_curve(curve: &Polyline, context: &'static str) -> Result<()> {
     curve
         .points()
         .iter()
@@ -483,6 +483,17 @@ impl Brep {
         }
 
         Ok(breps)
+    }
+
+    /// Build one merged, closed, watertight exact NURBS B-Rep solid per connected component
+    /// of `curves` using local-cluster booleans and circular-rim tube stitching.
+    pub fn pipe_network_merged(
+        curves: &[Polyline],
+        radius: f64,
+        node_radius: f64,
+        tolerance: f64,
+    ) -> Result<Vec<Self>> {
+        crate::brep_bool::pipe_network_merged(curves, radius, node_radius, tolerance)
     }
 
     /// Extrude a closed planar polyline curve along `vector` into an exact B-Rep solid.
@@ -951,7 +962,10 @@ impl Brep {
             )));
         }
 
-        let poly = self.solid.triangulation(tolerance).to_polygon();
+        let mut poly = truck_meshalgo::prelude::PolygonMesh::default();
+        for shell in self.solid.boundaries() {
+            poly.merge(triangulate_shell_robust(shell, tolerance).to_polygon());
+        }
         let positions = poly.positions();
 
         // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
@@ -1035,6 +1049,8 @@ impl Brep {
         }
 
         reconcile_manifold_winding(&mut faces);
+        resolve_overloaded_edges(&vertices, &mut faces);
+        close_tessellation_pinholes(&self.solid, &vertices, &mut faces);
 
         if self.origin != DVec3::ZERO {
             for v in &mut vertices {
@@ -1042,6 +1058,518 @@ impl Brep {
             }
         }
         Mesh::new(vertices, faces)
+    }
+}
+
+fn snap_robust_face_boundaries(
+    orig: &truck_modeling::Face,
+    poly: &mut truck_meshalgo::prelude::PolygonMesh,
+    tol: f64,
+) {
+    let mut boundary_pts: Vec<Point3> = Vec::new();
+    for wire in orig.absolute_boundaries() {
+        for edge in wire.edge_iter() {
+            let curve = edge.curve();
+            let poly_curve = PolylineCurve::from_curve(&curve, curve.range_tuple(), tol);
+            boundary_pts.extend(poly_curve.iter().copied());
+        }
+    }
+    if boundary_pts.is_empty() {
+        return;
+    }
+
+    let mut half_edges: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    let mut record_face = |ring: &[usize]| {
+        let len = ring.len();
+        for i in 0..len {
+            half_edges.insert((ring[i], ring[(i + 1) % len]));
+        }
+    };
+    for tri in poly.tri_faces() {
+        record_face(&[tri[0].pos, tri[1].pos, tri[2].pos]);
+    }
+    for quad in poly.quad_faces() {
+        record_face(&[quad[0].pos, quad[1].pos, quad[2].pos, quad[3].pos]);
+    }
+    for other in poly.other_faces() {
+        if other.len() >= 3 {
+            let ring: Vec<usize> = other.iter().map(|v| v.pos).collect();
+            record_face(&ring);
+        }
+    }
+
+    let mut boundary_verts = vec![false; poly.positions().len()];
+    for &(u, v) in &half_edges {
+        if !half_edges.contains(&(v, u)) {
+            if let Some(slot) = boundary_verts.get_mut(u) {
+                *slot = true;
+            }
+            if let Some(slot) = boundary_verts.get_mut(v) {
+                *slot = true;
+            }
+        }
+    }
+
+    let snap_tol2 = (tol * 0.5).clamp(1e-4, 1e-2).powi(2);
+    let positions = poly.positions_mut();
+    for (vi, &is_bdry) in boundary_verts.iter().enumerate() {
+        if !is_bdry {
+            continue;
+        }
+        let p = positions[vi];
+        let mut best_d2 = snap_tol2;
+        let mut best_q = None;
+        for &q in &boundary_pts {
+            let dx = p.x - q.x;
+            let dy = p.y - q.y;
+            let dz = p.z - q.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_q = Some(q);
+            }
+        }
+        if let Some(q) = best_q {
+            positions[vi] = q;
+        }
+    }
+}
+
+pub(crate) fn triangulate_shell_robust(
+    shell: &Shell,
+    tol: f64,
+) -> truck_topology::Shell<Point3, PolylineCurve<Point3>, Option<truck_meshalgo::prelude::PolygonMesh>> {
+    let meshed = shell.triangulation(tol);
+    if meshed.face_iter().any(|f| f.surface().is_none()) {
+        for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
+            if dst.surface().is_none() {
+                let single = Shell::from(vec![orig.clone()]).robust_triangulation(tol);
+                if let Some(mut poly) = single.face_iter().next().and_then(|f| f.surface()) {
+                    snap_robust_face_boundaries(orig, &mut poly, tol);
+                    dst.set_surface(Some(poly));
+                }
+            }
+        }
+    }
+    meshed
+}
+
+fn push_pinhole_tri(
+    tri: [u32; 3],
+    faces: &mut Vec<[u32; 3]>,
+    directed: &mut HashMap<(u32, u32), usize>,
+) {
+    faces.push(tri);
+    for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+        *directed.entry((u, v)).or_insert(0) += 1;
+    }
+}
+
+fn split_longest_edge_triangle(
+    faces: &mut Vec<[u32; 3]>,
+    directed: &mut HashMap<(u32, u32), usize>,
+    vertices: &[DVec3],
+    cycle: [u32; 3],
+) -> bool {
+    let pairs = [(0, 1, 2), (1, 2, 0), (2, 0, 1)];
+    let (pi, qi, mi) = pairs
+        .into_iter()
+        .max_by(|&(a0, b0, _), &(a1, b1, _)| {
+            let d0 = vertices[cycle[a0] as usize].distance_squared(vertices[cycle[b0] as usize]);
+            let d1 = vertices[cycle[a1] as usize].distance_squared(vertices[cycle[b1] as usize]);
+            d0.total_cmp(&d1)
+        })
+        .unwrap_or((0, 1, 2));
+    let (p, q, m) = (cycle[pi], cycle[qi], cycle[mi]);
+    for tri in faces.iter_mut() {
+        for edge_pos in 0..3 {
+            let a = tri[edge_pos];
+            let b = tri[(edge_pos + 1) % 3];
+            let opp = tri[(edge_pos + 2) % 3];
+            if a == q && b == p && opp != m {
+                for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    if let Some(cnt) = directed.get_mut(&(u, v)) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                }
+                let t0 = [q, m, opp];
+                let t1 = [m, p, opp];
+                *tri = t0;
+                for (u, v) in [(t0[0], t0[1]), (t0[1], t0[2]), (t0[2], t0[0])] {
+                    *directed.entry((u, v)).or_insert(0) += 1;
+                }
+                push_pinhole_tri(t1, faces, directed);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pick_ccw_pinhole_turn(
+    prev: u32,
+    curr: u32,
+    unused: &[u32],
+    vertices: &[DVec3],
+    vertex_normals: &HashMap<u32, DVec3>,
+) -> Option<u32> {
+    let n = vertex_normals
+        .get(&curr)
+        .copied()
+        .unwrap_or(DVec3::ZERO)
+        .normalize_or_zero();
+    if n.length_squared() < 1e-12 {
+        return None;
+    }
+    let ref_axis = if n.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
+    let ex = ref_axis.cross(n).normalize_or_zero();
+    let ey = n.cross(ex).normalize_or_zero();
+    let pc = vertices[curr as usize];
+    let d_prev = vertices[prev as usize] - pc;
+    let a_prev = d_prev.dot(ey).atan2(d_prev.dot(ex));
+
+    let mut best: Option<(f64, u32)> = None;
+    for &w in unused {
+        let dw = vertices[w as usize] - pc;
+        let aw = dw.dot(ey).atan2(dw.dot(ex));
+        let mut delta = (aw - a_prev).rem_euclid(std::f64::consts::TAU);
+        if delta < 1e-12 {
+            delta = std::f64::consts::TAU;
+        }
+        if best.is_none_or(|(bd, _)| delta < bd) {
+            best = Some((delta, w));
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
+fn fill_pinhole_polygon(
+    poly: Vec<u32>,
+    vertices: &[DVec3],
+    faces: &mut Vec<[u32; 3]>,
+    directed: &mut HashMap<(u32, u32), usize>,
+) {
+    if poly.len() == 3 {
+        let tri = [poly[0], poly[1], poly[2]];
+        let area = 0.5
+            * (vertices[tri[1] as usize] - vertices[tri[0] as usize])
+                .cross(vertices[tri[2] as usize] - vertices[tri[0] as usize])
+                .length();
+        if area > 1e-12 || !split_longest_edge_triangle(faces, directed, vertices, tri) {
+            push_pinhole_tri(tri, faces, directed);
+        }
+        return;
+    }
+
+    let pts: Vec<DVec3> = poly.iter().map(|&v| vertices[v as usize]).collect();
+    let Some(normal) = newell_normal(&pts) else {
+        return;
+    };
+    let has_edge = |u: u32, v: u32, dir: &HashMap<(u32, u32), usize>| -> bool {
+        dir.get(&(u, v)).copied().unwrap_or(0) > 0
+            || dir.get(&(v, u)).copied().unwrap_or(0) > 0
+    };
+
+    if poly.len() == 4 {
+        let [a, b, c, d] = [poly[0], poly[1], poly[2], poly[3]];
+        let eval_diag = |d0: u32, d1: u32, t0: [u32; 3], t1: [u32; 3]| -> (bool, bool, f64) {
+            let free = !has_edge(d0, d1, directed);
+            let c0 = (vertices[t0[1] as usize] - vertices[t0[0] as usize])
+                .cross(vertices[t0[2] as usize] - vertices[t0[0] as usize]);
+            let c1 = (vertices[t1[1] as usize] - vertices[t1[0] as usize])
+                .cross(vertices[t1[2] as usize] - vertices[t1[0] as usize]);
+            let valid = c0.dot(normal) > 0.0 && c1.dot(normal) > 0.0;
+            let min_area = 0.5 * c0.length().min(c1.length());
+            (free, valid, min_area)
+        };
+        let p_ac = ([a, b, c], [a, c, d]);
+        let p_bd = ([b, c, d], [b, d, a]);
+        let s_ac = eval_diag(a, c, p_ac.0, p_ac.1);
+        let s_bd = eval_diag(b, d, p_bd.0, p_bd.1);
+        let use_ac = match (s_ac.0, s_bd.0) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => match (s_ac.1, s_bd.1) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => s_ac.2 >= s_bd.2,
+            },
+        };
+        let chosen = if use_ac { p_ac } else { p_bd };
+        push_pinhole_tri(chosen.0, faces, directed);
+        push_pinhole_tri(chosen.1, faces, directed);
+        return;
+    }
+
+    let mut rem = poly;
+    let ref_axis = if normal.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
+    let ex = ref_axis.cross(normal).normalize_or_zero();
+    let ey = normal.cross(ex).normalize_or_zero();
+    while rem.len() > 3 {
+        let m = rem.len();
+        let mut best_ear: Option<(usize, f64)> = None;
+        for i in 0..m {
+            let ip = (i + m - 1) % m;
+            let inx = (i + 1) % m;
+            let pa = vertices[rem[ip] as usize];
+            let pb = vertices[rem[i] as usize];
+            let pc = vertices[rem[inx] as usize];
+            let cross = (pb - pa).cross(pc - pa);
+            let area = 0.5 * cross.length();
+            if area <= 1e-12 || cross.dot(normal) <= 0.0 || has_edge(rem[ip], rem[inx], directed) {
+                continue;
+            }
+            let a2 = DVec2::new(pa.dot(ex), pa.dot(ey));
+            let b2 = DVec2::new(pb.dot(ex), pb.dot(ey));
+            let c2 = DVec2::new(pc.dot(ex), pc.dot(ey));
+            let has_inside = (0..m).any(|k| {
+                k != ip && k != i && k != inx && {
+                    let pk = vertices[rem[k] as usize];
+                    point_in_2d_tri(DVec2::new(pk.dot(ex), pk.dot(ey)), a2, b2, c2)
+                }
+            });
+            if !has_inside && best_ear.is_none_or(|(_, ba)| area > ba) {
+                best_ear = Some((i, area));
+            }
+        }
+        let ear_idx = best_ear.map(|(i, _)| i).unwrap_or(0);
+        let ip = (ear_idx + m - 1) % m;
+        let inx = (ear_idx + 1) % m;
+        push_pinhole_tri([rem[ip], rem[ear_idx], rem[inx]], faces, directed);
+        rem.remove(ear_idx);
+    }
+    if rem.len() == 3 {
+        push_pinhole_tri([rem[0], rem[1], rem[2]], faces, directed);
+    }
+}
+
+fn point_in_2d_tri(p: DVec2, a: DVec2, b: DVec2, c: DVec2) -> bool {
+    let c0 = (b - a).perp_dot(p - a);
+    let c1 = (c - b).perp_dot(p - b);
+    let c2 = (a - c).perp_dot(p - c);
+    c0 >= -1e-12 && c1 >= -1e-12 && c2 >= -1e-12
+}
+
+struct EdgeTriRef {
+    fi: usize,
+    opp: u32,
+    fwd: bool,
+}
+
+struct QuadFlip {
+    f0: usize,
+    f1: usize,
+    t0: [u32; 3],
+    t1: [u32; 3],
+    score: f64,
+}
+
+/// Resolve internal-quad overloaded mesh edges (count > 2) produced when a flat B-Rep face
+/// shares a diagonal chord with an adjacent topological edge, preserving local surface normals.
+fn resolve_overloaded_edges(vertices: &[DVec3], faces: &mut [[u32; 3]]) {
+    let mut edge_tris: HashMap<(u32, u32), Vec<EdgeTriRef>> =
+        HashMap::with_capacity(faces.len() * 3 / 2);
+    let mut all_edges: HashMap<(u32, u32), usize> = HashMap::with_capacity(faces.len() * 3 / 2);
+
+    for (fi, &[a, b, c]) in faces.iter().enumerate() {
+        for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let (key, fwd) = if u < v { ((u, v), true) } else { ((v, u), false) };
+            *all_edges.entry(key).or_insert(0) += 1;
+            edge_tris
+                .entry(key)
+                .or_default()
+                .push(EdgeTriRef { fi, opp, fwd });
+        }
+    }
+
+    let mut overloaded: Vec<(u32, u32)> = all_edges
+        .iter()
+        .filter_map(|(&k, &cnt)| (cnt > 2).then_some(k))
+        .collect();
+    overloaded.sort_unstable();
+
+    let mut used_faces = vec![false; faces.len()];
+    let tri_normal = |t: [u32; 3]| -> DVec3 {
+        let va = vertices[t[0] as usize];
+        let vb = vertices[t[1] as usize];
+        let vc = vertices[t[2] as usize];
+        (vb - va).cross(vc - va)
+    };
+
+    for (u, v) in overloaded {
+        let Some(entries) = edge_tris.get(&(u, v)) else {
+            continue;
+        };
+        if entries.len() < 4 {
+            continue;
+        }
+        let mut best_flip: Option<QuadFlip> = None;
+        for (i, e0) in entries.iter().enumerate() {
+            if used_faces[e0.fi] {
+                continue;
+            }
+            for e1 in &entries[(i + 1)..] {
+                if used_faces[e1.fi] || e0.fi == e1.fi || e0.opp == e1.opp || e0.fwd == e1.fwd {
+                    continue;
+                }
+                let diag_key = if e0.opp < e1.opp {
+                    (e0.opp, e1.opp)
+                } else {
+                    (e1.opp, e0.opp)
+                };
+                if all_edges.contains_key(&diag_key) {
+                    continue;
+                }
+                let (t0, t1, nt0, nt1) = if e0.fwd {
+                    (
+                        [e0.opp, u, v],
+                        [e1.opp, v, u],
+                        [e0.opp, u, e1.opp],
+                        [e0.opp, e1.opp, v],
+                    )
+                } else {
+                    (
+                        [e0.opp, v, u],
+                        [e1.opp, u, v],
+                        [e0.opp, v, e1.opp],
+                        [e0.opp, e1.opp, u],
+                    )
+                };
+                let u0 = tri_normal(t0).normalize_or_zero();
+                let u1 = tri_normal(t1).normalize_or_zero();
+                if u0.dot(u1) < 0.7 {
+                    continue;
+                }
+                let n0_new = tri_normal(nt0);
+                let n1_new = tri_normal(nt1);
+                let a0 = 0.5 * n0_new.length();
+                let a1 = 0.5 * n1_new.length();
+                if a0 <= 1e-12 || a1 <= 1e-12 {
+                    continue;
+                }
+                if n0_new.normalize_or_zero().dot(u0) < 0.7
+                    || n1_new.normalize_or_zero().dot(u1) < 0.7
+                {
+                    continue;
+                }
+                let score = a0.min(a1);
+                if best_flip.as_ref().is_none_or(|b| score > b.score) {
+                    best_flip = Some(QuadFlip {
+                        f0: e0.fi,
+                        f1: e1.fi,
+                        t0: nt0,
+                        t1: nt1,
+                        score,
+                    });
+                }
+            }
+        }
+        if let Some(flip) = best_flip {
+            faces[flip.f0] = flip.t0;
+            faces[flip.f1] = flip.t1;
+            used_faces[flip.f0] = true;
+            used_faces[flip.f1] = true;
+            let diag_key = if flip.t0[0] < flip.t1[1] {
+                (flip.t0[0], flip.t1[1])
+            } else {
+                (flip.t1[1], flip.t0[0])
+            };
+            all_edges.insert(diag_key, 2);
+        }
+    }
+}
+
+/// Close small dropped-CDT boundary pinholes (3..=12 edges) left by per-face 2D triangulation
+/// when `solid` is topologically closed, preserving outward winding.
+fn close_tessellation_pinholes(solid: &Solid, vertices: &[DVec3], faces: &mut Vec<[u32; 3]>) {
+    if !solid
+        .boundaries()
+        .iter()
+        .all(|s| s.shell_condition() == truck_topology::shell::ShellCondition::Closed)
+    {
+        return;
+    }
+
+    let mut directed: HashMap<(u32, u32), usize> = HashMap::with_capacity(faces.len() * 3);
+    let mut vertex_normals: HashMap<u32, DVec3> = HashMap::new();
+    for &[a, b, c] in faces.iter() {
+        *directed.entry((a, b)).or_insert(0) += 1;
+        *directed.entry((b, c)).or_insert(0) += 1;
+        *directed.entry((c, a)).or_insert(0) += 1;
+        let cross = (vertices[b as usize] - vertices[a as usize])
+            .cross(vertices[c as usize] - vertices[a as usize]);
+        for v in [a, b, c] {
+            *vertex_normals.entry(v).or_insert(DVec3::ZERO) += cross;
+        }
+    }
+
+    let mut open_edges: Vec<(u32, u32)> = directed
+        .iter()
+        .filter_map(|(&(u, v), &cnt)| {
+            (cnt == 1 && !directed.contains_key(&(v, u))).then_some((u, v))
+        })
+        .collect();
+    if open_edges.is_empty() {
+        return;
+    }
+    open_edges.sort_unstable();
+
+    let mut next_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(u, v) in &open_edges {
+        next_map.entry(u).or_default().push(v);
+    }
+
+    let mut used_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    for &(start_u, start_v) in &open_edges {
+        if used_edges.contains(&(start_u, start_v)) {
+            continue;
+        }
+        let mut forward = vec![start_u];
+        let mut path_edges = vec![(start_u, start_v)];
+        let mut prev = start_u;
+        let mut curr = start_v;
+        let mut ok = true;
+        while curr != start_u {
+            if forward.len() >= 12 || forward.contains(&curr) {
+                ok = false;
+                break;
+            }
+            let Some(cands) = next_map.get(&curr) else {
+                ok = false;
+                break;
+            };
+            let unused: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&w| !used_edges.contains(&(curr, w)))
+                .collect();
+            let next_v = if unused.len() == 1 {
+                unused[0]
+            } else if unused.len() > 1 {
+                let Some(w) = pick_ccw_pinhole_turn(prev, curr, &unused, vertices, &vertex_normals)
+                else {
+                    ok = false;
+                    break;
+                };
+                w
+            } else {
+                ok = false;
+                break;
+            };
+            forward.push(curr);
+            path_edges.push((curr, next_v));
+            prev = curr;
+            curr = next_v;
+        }
+        if !ok || forward.len() < 3 {
+            continue;
+        }
+        for e in path_edges {
+            used_edges.insert(e);
+        }
+        forward.reverse();
+        fill_pinhole_polygon(forward, vertices, faces, &mut directed);
     }
 }
 
@@ -3068,5 +3596,289 @@ mod tests {
         let u_ov2 = bot.union(&top_ov2, 0.01).unwrap();
         assert_eq!(u_ov2.stats().shell_count, 1);
         assert!(u_ov2.to_mesh(0.02).unwrap().stats().is_watertight);
+    }
+
+    #[test]
+    fn pipe_network_merged_single_strut_has_exact_volume() {
+        let len = 6.0;
+        let r = 0.5;
+        let nr = 0.8;
+        let strut = Polyline::new(vec![DVec3::ZERO, DVec3::new(len, 0.0, 0.0)], false).unwrap();
+        let merged = Brep::pipe_network_merged(&[strut], r, nr, 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].stats().shell_count, 1);
+
+        let h = (nr * nr - r * r).sqrt();
+        let v_cyl = std::f64::consts::PI * r * r * (len - 2.0 * h);
+        let v_cap = std::f64::consts::PI * (nr + h).powi(2) * (2.0 * nr - h) / 3.0;
+        let expected_vol = v_cyl + 2.0 * v_cap;
+
+        assert!(merged[0].solid().is_geometric_consistent());
+        assert_valid_brep_result(
+            "single strut merged",
+            &merged[0],
+            expected_vol * 0.9,
+            expected_vol * 1.1,
+        );
+        let fine = merged[0].to_mesh(0.001).unwrap();
+        assert!(fine.stats().is_watertight);
+        let fine_vol = signed_volume(&fine);
+        assert!(
+            (fine_vol - expected_vol).abs() < 0.05,
+            "expected {expected_vol:.4}, got {fine_vol:.4}"
+        );
+    }
+
+    #[test]
+    fn pipe_network_merged_joints_and_grid_produce_single_watertight_solids() {
+        let tripod = vec![
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 4.0, 0.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(0.0, 0.0, 4.0)], false).unwrap(),
+        ];
+        let tripod_merged = Brep::pipe_network_merged(&tripod, 0.6, 0.85, 0.01).unwrap();
+        assert_eq!(tripod_merged.len(), 1);
+        assert_eq!(tripod_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("tripod merged", &tripod_merged[0], 10.0, 30.0);
+
+        let cross: Vec<Polyline> = [
+            DVec3::X,
+            -DVec3::X,
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::Z,
+            -DVec3::Z,
+        ]
+        .into_iter()
+        .map(|d| Polyline::new(vec![DVec3::ZERO, d * 3.5], false).unwrap())
+        .collect();
+        let cross_merged = Brep::pipe_network_merged(&cross, 0.5, 0.75, 0.01).unwrap();
+        assert_eq!(cross_merged.len(), 1);
+        assert_eq!(cross_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("6-strut cross merged", &cross_merged[0], 10.0, 30.0);
+
+        let mut eight = Vec::with_capacity(8);
+        for &sx in &[-2.5, 2.5] {
+            for &sy in &[-2.5, 2.5] {
+                for &sz in &[-2.5, 2.5] {
+                    eight.push(Polyline::new(vec![DVec3::ZERO, DVec3::new(sx, sy, sz)], false).unwrap());
+                }
+            }
+        }
+        let eight_merged = Brep::pipe_network_merged(&eight, 0.28, 0.55, 0.01).unwrap();
+        assert_eq!(eight_merged.len(), 1);
+        assert_eq!(eight_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("8-strut cube-diagonal merged", &eight_merged[0], 3.0, 20.0);
+
+        let mut grid = Vec::new();
+        let step = 3.0;
+        for ix in 0..=1 {
+            for iy in 0..=1 {
+                for iz in 0..=1 {
+                    let p = DVec3::new(ix as f64 * step, iy as f64 * step, iz as f64 * step);
+                    if ix == 0 {
+                        grid.push(Polyline::new(vec![p, p + DVec3::X * step], false).unwrap());
+                    }
+                    if iy == 0 {
+                        grid.push(Polyline::new(vec![p, p + DVec3::Y * step], false).unwrap());
+                    }
+                    if iz == 0 {
+                        grid.push(Polyline::new(vec![p, p + DVec3::Z * step], false).unwrap());
+                    }
+                }
+            }
+        }
+        let grid_merged = Brep::pipe_network_merged(&grid, 0.3, 0.45, 0.01).unwrap();
+        assert_eq!(grid_merged.len(), 1);
+        assert_eq!(grid_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("2x2 cubic grid merged", &grid_merged[0], 5.0, 25.0);
+    }
+
+    #[test]
+    fn pipe_network_merged_keeps_disconnected_components_separate() {
+        let tri_a = Polyline::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(3.0, 0.0, 0.0),
+                DVec3::new(1.5, 2.5, 0.0),
+            ],
+            true,
+        )
+        .unwrap();
+        let tri_b = Polyline::new(
+            vec![
+                DVec3::new(10.0, 0.0, 0.0),
+                DVec3::new(13.0, 0.0, 0.0),
+                DVec3::new(11.5, 2.5, 0.0),
+            ],
+            true,
+        )
+        .unwrap();
+        let merged = Brep::pipe_network_merged(&[tri_a, tri_b], 0.25, 0.35, 0.01).unwrap();
+        assert_eq!(merged.len(), 2);
+        for (i, b) in merged.iter().enumerate() {
+            assert_eq!(b.stats().shell_count, 1);
+            assert_valid_brep_result(&format!("disconnected triangle {i}"), b, 0.5, 5.0);
+        }
+    }
+
+    #[test]
+    fn pipe_network_merged_validates_node_radius_gt_radius_without_panic() {
+        let seg = Polyline::new(vec![DVec3::ZERO, DVec3::new(3.0, 0.0, 0.0)], false).unwrap();
+        let err_eq = Brep::pipe_network_merged(std::slice::from_ref(&seg), 0.5, 0.5, 0.01)
+            .unwrap_err()
+            .to_string();
+        assert!(err_eq.contains("node_radius > radius"), "got {err_eq}");
+
+        let err_lt = Brep::pipe_network_merged(&[seg], 0.5, 0.3, 0.01)
+            .unwrap_err()
+            .to_string();
+        assert!(err_lt.contains("node_radius > radius"), "got {err_lt}");
+    }
+
+    #[test]
+    fn pipe_network_merged_handles_survey_coordinates_at_1e12() {
+        let base_pts = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(4.0, 0.0, 0.0),
+            DVec3::new(0.0, 4.0, 0.0),
+        ];
+        let origin_curves = vec![
+            Polyline::new(vec![base_pts[0], base_pts[1]], false).unwrap(),
+            Polyline::new(vec![base_pts[0], base_pts[2]], false).unwrap(),
+        ];
+        let offset = DVec3::splat(1e12);
+        let far_curves = vec![
+            Polyline::new(vec![base_pts[0] + offset, base_pts[1] + offset], false).unwrap(),
+            Polyline::new(vec![base_pts[0] + offset, base_pts[2] + offset], false).unwrap(),
+        ];
+        let origin_res = Brep::pipe_network_merged(&origin_curves, 0.3, 0.45, 0.01).unwrap();
+        let far_res = Brep::pipe_network_merged(&far_curves, 0.3, 0.45, 0.01).unwrap();
+        assert_eq!(origin_res.len(), 1);
+        assert_eq!(far_res.len(), 1);
+        assert_eq!(origin_res[0].stats(), far_res[0].stats());
+        assert_eq!(
+            far_res[0].origin(),
+            DVec3::new(1e12 + 2.0, 1e12 + 2.0, 1e12)
+        );
+        let origin_mesh = origin_res[0].to_mesh(0.02).unwrap();
+        let v_orig = signed_volume(&origin_mesh);
+        let far_mesh = far_res[0].to_mesh(0.02).unwrap();
+        assert!(far_mesh.stats().is_watertight);
+        let far_local_vol = signed_volume(
+            &Brep::from_solid(far_res[0].solid().clone())
+                .to_mesh(0.02)
+                .unwrap(),
+        );
+        assert!((far_local_vol - v_orig).abs() < 1e-3);
+        let mut step = Vec::new();
+        write_step(&[&far_res[0]], &mut step).unwrap();
+        assert_step_ids_consistent(&String::from_utf8(step).unwrap());
+        assert!(v_orig > 1.0);
+    }
+
+    #[test]
+    fn pipe_network_merged_small_truss_and_voronoi_succeed_in_debug() {
+        let frame = crate::space_truss_dish(crate::SpaceTrussSpec {
+            bays_x: 2,
+            bays_y: 2,
+            top_size_x: 4.0,
+            top_size_y: 4.0,
+            bottom_size_x: 2.0,
+            bottom_size_y: 2.0,
+            height: 2.0,
+            floor_z: 0.5,
+        })
+        .unwrap();
+        let mut curves = frame.chords;
+        curves.extend(frame.webs);
+        let merged = Brep::pipe_network_merged(&curves, 0.11, 0.16, 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].stats().shell_count, 1);
+        assert!(merged[0].to_mesh(0.005).unwrap().stats().is_watertight);
+
+        let ball = crate::Mesh::sphere(DVec3::new(0.0, 0.0, 20.0), 20.0, 24, 12).unwrap();
+        let solid = crate::Solid::from_mesh(&ball).unwrap();
+        let seeds = crate::populate_solid(&solid, 6, 3, true).unwrap();
+        let lat = crate::voronoi_lattice(&solid, &seeds, crate::TrimMode::Clip, 0.0).unwrap();
+        let v_curves = lat.curves().unwrap();
+        let v_merged = Brep::pipe_network_merged(&v_curves, 1.0, 1.35, 0.01).unwrap();
+        assert_eq!(v_merged.len(), 1);
+        assert_eq!(v_merged[0].stats().shell_count, 1);
+        assert!(v_merged[0].to_mesh(0.02).unwrap().stats().is_watertight);
+    }
+
+    #[test]
+    #[ignore = "heavy 200-strut stress test; run with cargo test --release -p algo-core -- --ignored"]
+    fn pipe_network_merged_space_frame_basket_cad_stress_test() {
+        let frame = crate::space_truss_dish(crate::SpaceTrussSpec {
+            bays_x: 5,
+            bays_y: 5,
+            top_size_x: 12.0,
+            top_size_y: 12.0,
+            bottom_size_x: 8.0,
+            bottom_size_y: 8.0,
+            height: 3.3,
+            floor_z: 0.65,
+        })
+        .unwrap();
+        let mut all_curves = frame.chords;
+        all_curves.extend(frame.webs);
+
+        for node_r in [0.15, 0.16] {
+            let t0 = std::time::Instant::now();
+            let merged = Brep::pipe_network_merged(&all_curves, 0.11, node_r, 0.01).unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(merged.len(), 1, "space_frame nr={node_r}");
+            let stats = merged[0].stats();
+            assert_eq!(stats.shell_count, 1, "space_frame nr={node_r}: {stats:?}");
+            let mesh = merged[0].to_mesh(0.005).unwrap();
+            let fine_stats = mesh.stats();
+            assert!(fine_stats.is_watertight, "space_frame nr={node_r}: {fine_stats:?}");
+            let mut step = Vec::new();
+            write_step(&[&merged[0]], &mut step).unwrap();
+            let step_text = String::from_utf8(step).unwrap();
+            assert_step_ids_consistent(&step_text);
+            assert!(!step_text.contains("INTERSECTION_CURVE"));
+            eprintln!(
+                "space_frame_basket_cad (nr={node_r}): time={elapsed:.3?}, shells={}, faces={}, step_bytes={}",
+                stats.shell_count,
+                stats.face_count,
+                step_text.len()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "heavy 400-strut stress test; run with cargo test --release -p algo-core -- --ignored"]
+    fn pipe_network_merged_voronoi_lattice_ball_stress_test() {
+        let ball = crate::Mesh::sphere(DVec3::new(0.0, 0.0, 30.0), 30.0, 48, 24).unwrap();
+        let solid = crate::Solid::from_mesh(&ball).unwrap();
+        let seeds = crate::populate_solid(&solid, 60, 3, true).unwrap();
+        let lat = crate::voronoi_lattice(&solid, &seeds, crate::TrimMode::Clip, 0.0).unwrap();
+        let curves = lat.curves().unwrap();
+
+        for node_r in [1.5, 1.6] {
+            let t0 = std::time::Instant::now();
+            let merged = Brep::pipe_network_merged(&curves, 1.2, node_r, 0.01).unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(merged.len(), 1, "voronoi nr={node_r}");
+            let stats = merged[0].stats();
+            assert_eq!(stats.shell_count, 1, "voronoi nr={node_r}: {stats:?}");
+            let mesh = merged[0].to_mesh(0.02).unwrap();
+            let fine_stats = mesh.stats();
+            assert!(fine_stats.is_watertight, "voronoi nr={node_r}: {fine_stats:?}");
+            let mut step = Vec::new();
+            write_step(&[&merged[0]], &mut step).unwrap();
+            let step_text = String::from_utf8(step).unwrap();
+            assert_step_ids_consistent(&step_text);
+            assert!(!step_text.contains("INTERSECTION_CURVE"));
+            eprintln!(
+                "voronoi_lattice_ball (nr={node_r}): time={elapsed:.3?}, shells={}, faces={}, step_bytes={}",
+                stats.shell_count,
+                stats.face_count,
+                step_text.len()
+            );
+        }
     }
 }
