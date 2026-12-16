@@ -1080,10 +1080,12 @@ fn decompose_component(
         }
     }
 
-    let (_, _, clusters) = build_clusters(nodes.len(), edges, &state);
+    let clusters = vec![(0..nodes.len()).collect()];
     let roles = vec![EdgeRole::Internal; edges.len()];
     (roles, clusters)
 }
+
+const FULL_REVOLUTION: Rad<f64> = Rad(7.0);
 
 fn build_aligned_cylinder(
     origin: DVec3,
@@ -1093,7 +1095,7 @@ fn build_aligned_cylinder(
     frame_x: DVec3,
 ) -> Result<Solid> {
     let v0 = builder::vertex(to_pt3(origin + frame_x * radius));
-    let circle: Wire = builder::rsweep(&v0, to_pt3(origin), to_vec3(dir), Rad(7.0));
+    let circle: Wire = builder::rsweep(&v0, to_pt3(origin), to_vec3(dir), FULL_REVOLUTION);
     let disk = builder::try_attach_plane(&[circle]).map_err(|e| {
         CoreError::InvalidParameter(format!("failed to cap aligned cylinder base: {e}"))
     })?;
@@ -1106,7 +1108,7 @@ fn build_oriented_sphere(center: DVec3, radius: f64, ex: DVec3, ez: DVec3) -> Re
     let v_south = builder::vertex(to_pt3(center + ex * eps - ez * z_pole));
     let v_north = builder::vertex(to_pt3(center + ex * eps + ez * z_pole));
     let arc = builder::circle_arc(&v_north, &v_south, to_pt3(center + ex * radius));
-    let side_shell: Shell = builder::rsweep(&arc, to_pt3(center), to_vec3(ez), Rad(7.0));
+    let side_shell: Shell = builder::rsweep(&arc, to_pt3(center), to_vec3(ez), FULL_REVOLUTION);
     let mut faces: Vec<_> = side_shell.face_iter().cloned().collect();
     for bwire in side_shell.extract_boundaries() {
         let cap = builder::try_attach_plane(&[bwire.inverse()])
@@ -1141,7 +1143,8 @@ fn build_tip_dome(
         center + frame_x * (node_radius * phi_mid.cos()) + dir_out * (node_radius * phi_mid.sin());
 
     let meridian = builder::circle_arc(&v_entry, &v_back, to_pt3(p_mid));
-    let side_shell: Shell = builder::rsweep(&meridian, to_pt3(center), to_vec3(dir_out), Rad(7.0));
+    let side_shell: Shell =
+        builder::rsweep(&meridian, to_pt3(center), to_vec3(dir_out), FULL_REVOLUTION);
     let mut faces: Vec<_> = side_shell.face_iter().cloned().collect();
     for bwire in side_shell.extract_boundaries() {
         let cap = builder::try_attach_plane(&[bwire.inverse()]).map_err(|e| {
@@ -1399,13 +1402,8 @@ fn solve_cluster(
         base_cyls.push((false, cyl));
     }
 
-    let mut attempts: Vec<(usize, f64)> = Vec::new();
-    for rot in 0..8 {
-        attempts.push((rot, eff_tol));
-    }
-
     let mut last_err = None;
-    for (rot_idx, try_tol) in attempts {
+    for rot_idx in 0..8 {
         let mut items: Vec<(bool, Solid)> =
             Vec::with_capacity(cluster_nodes.len() + base_cyls.len());
         let mut sphere_ok = true;
@@ -1430,7 +1428,7 @@ fn solve_cluster(
         }
         items.extend(base_cyls.iter().cloned());
 
-        match union_cluster_items(&items, try_tol) {
+        match union_cluster_items(&items, eff_tol) {
             Ok(solid) => {
                 let xform = Matrix4::from_translation(to_vec3(cluster_center))
                     * Matrix4::from_scale(1.0 / scale);

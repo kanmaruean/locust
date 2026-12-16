@@ -1333,7 +1333,9 @@ fn fill_pinhole_polygon(
                 best_ear = Some((i, area));
             }
         }
-        let ear_idx = best_ear.map(|(i, _)| i).unwrap_or(0);
+        let Some((ear_idx, _)) = best_ear else {
+            return;
+        };
         let ip = (ear_idx + m - 1) % m;
         let inx = (ear_idx + 1) % m;
         push_pinhole_tri([rem[ip], rem[ear_idx], rem[inx]], faces, directed);
@@ -1365,8 +1367,6 @@ struct QuadFlip {
     score: f64,
 }
 
-/// Resolve internal-quad overloaded mesh edges (count > 2) produced when a flat B-Rep face
-/// shares a diagonal chord with an adjacent topological edge, preserving local surface normals.
 fn resolve_overloaded_edges(vertices: &[DVec3], faces: &mut [[u32; 3]]) {
     let mut edge_tris: HashMap<(u32, u32), Vec<EdgeTriRef>> =
         HashMap::with_capacity(faces.len() * 3 / 2);
@@ -1480,8 +1480,6 @@ fn resolve_overloaded_edges(vertices: &[DVec3], faces: &mut [[u32; 3]]) {
     }
 }
 
-/// Close small dropped-CDT boundary pinholes (3..=12 edges) left by per-face 2D triangulation
-/// when `solid` is topologically closed, preserving outward winding.
 fn close_tessellation_pinholes(solid: &Solid, vertices: &[DVec3], faces: &mut Vec<[u32; 3]>) {
     if !solid
         .boundaries()
