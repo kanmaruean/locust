@@ -205,6 +205,10 @@ impl IntersectionCurveWithParameters {
         (samples > 0).then_some(or_votes > 0)
     }
 
+    pub(crate) fn leader(&self) -> &PolylineCurve<Point3> {
+        self.ic.leader()
+    }
+
     pub(crate) fn into_ic(self) -> IntersectionCurve<PolylineCurve<Point3>, Surface> {
         self.ic
     }

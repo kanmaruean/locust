@@ -927,7 +927,8 @@ impl Brep {
     }
 
     /// Union a slice of B-Rep solids by clustering overlapping bounding boxes deterministically
-    /// and merging each overlapping cluster in a balanced binary tree.
+    /// and merging each overlapping cluster hub-first when compact revolved hubs are present,
+    /// otherwise in a balanced binary tree.
     pub fn union_all(breps: &[&Brep], tolerance: f64) -> Result<Vec<Brep>> {
         crate::brep_bool::union_all(breps, tolerance)
     }
@@ -2830,5 +2831,189 @@ mod tests {
         let (_, bsp, _, ic) = count_curve_kinds(&merged);
         assert_eq!(ic, 0);
         assert!(bsp > 0, "non-analytic twisted loft faces should fall back to BSplineCurve");
+    }
+
+    fn assert_exact_coplanar_result(label: &str, brep: &Brep, expected_shells: usize, expected_vol: f64, tol: f64) {
+        assert_eq!(
+            brep.stats().shell_count,
+            expected_shells,
+            "{label}: unexpected shell count {:?}",
+            brep.stats()
+        );
+        let auto_tol = (expected_vol * 0.02).max(tol).max(0.1);
+        assert_valid_brep_result(label, brep, expected_vol - auto_tol, expected_vol + auto_tol);
+        let mesh = brep.to_mesh(0.001).unwrap();
+        assert!(mesh.stats().is_watertight, "{label}: fine mesh not watertight");
+        let vol = signed_volume(&mesh);
+        assert!(
+            (vol - expected_vol).abs() <= tol,
+            "{label}: expected volume {expected_vol} +- {tol}, got {vol}"
+        );
+    }
+
+    #[test]
+    fn coplanar_flush_side_boxes_succeed_for_all_boolean_ops() {
+        let a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let b = Brep::box_centered(DVec3::new(1.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let u = a.union(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("flush-side union", &u, 1, 12.0, 1e-6);
+
+        let d = a.difference(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("flush-side difference", &d, 1, 4.0, 1e-6);
+
+        let i = a.intersection(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("flush-side intersection", &i, 1, 4.0, 1e-6);
+    }
+
+    #[test]
+    fn coplanar_stacked_flush_boxes_handle_opposite_normals() {
+        let bottom = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let top = Brep::box_centered(DVec3::new(0.0, 0.0, 3.0), DVec3::new(1.0, 1.0, 2.0)).unwrap();
+
+        let u = bottom.union(&top, 0.01).unwrap();
+        assert_exact_coplanar_result("stacked flush union", &u, 1, 10.0, 1e-6);
+
+        let d = bottom.difference(&top, 0.01).unwrap();
+        assert_exact_coplanar_result("stacked flush difference", &d, 1, 8.0, 1e-6);
+
+        let i_err = bottom.intersection(&top, 0.01).unwrap_err().to_string();
+        assert!(i_err.contains("empty"), "expected empty intersection error, got {i_err}");
+    }
+
+    #[test]
+    fn coplanar_flush_through_hole_box_cutter_works() {
+        let outer = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let cutter = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let d = outer.difference(&cutter, 0.01).unwrap();
+        assert_exact_coplanar_result("flush box through-hole diff", &d, 1, 24.0, 1e-6);
+
+        let u = outer.union(&cutter, 0.01).unwrap();
+        assert_exact_coplanar_result("flush box through-hole union", &u, 1, 32.0, 1e-6);
+
+        let i = outer.intersection(&cutter, 0.01).unwrap();
+        assert_exact_coplanar_result("flush box through-hole inter", &i, 1, 8.0, 1e-6);
+    }
+
+    #[test]
+    fn coplanar_flush_cylinder_through_hole_in_box_preserves_nurbs_circles() {
+        let outer = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let cyl = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+
+        let d = outer.difference(&cyl, 0.01).unwrap();
+        let expected_vol = 32.0 - 2.0 * std::f64::consts::PI;
+        assert_exact_coplanar_result("flush cylinder through-hole diff", &d, 1, expected_vol, 0.05);
+        let (_, bsp, nurbs, ic) = count_curve_kinds(&d);
+        assert_eq!((bsp, ic), (0, 0));
+        assert!(nurbs >= 4, "expected exact NURBS circle arcs on hole rims, got {nurbs}");
+
+        let mut step = Vec::new();
+        write_step(&[&d], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert!(text.contains("RATIONAL_B_SPLINE_CURVE"));
+    }
+
+    #[test]
+    fn coplanar_stacked_stepped_flush_cylinders_union_cleanly() {
+        let lower = Brep::cylinder(DVec3::ZERO, 2.0, 2.0).unwrap();
+        let upper = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 1.0, 2.0).unwrap();
+
+        let u = lower.union(&upper, 0.01).unwrap();
+        let expected_vol = 10.0 * std::f64::consts::PI;
+        assert_exact_coplanar_result("stacked stepped cylinders union", &u, 1, expected_vol, 0.1);
+        let (_, bsp, nurbs, ic) = count_curve_kinds(&u);
+        assert_eq!((bsp, ic), (0, 0));
+        assert!(nurbs >= 8);
+
+        let same_r = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 2.0, 2.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Z, 45.0)
+            .unwrap();
+        let u_same = lower.union(&same_r, 0.01).unwrap();
+        assert_exact_coplanar_result(
+            "stacked equal rotated cylinders union",
+            &u_same,
+            1,
+            16.0 * std::f64::consts::PI,
+            0.15,
+        );
+    }
+
+    #[test]
+    fn coplanar_identical_boxes_behave_cleanly() {
+        let a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+        let b = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let u = a.union(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("identical union", &u, 1, 8.0, 1e-6);
+
+        let i = a.intersection(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("identical intersection", &i, 1, 8.0, 1e-6);
+
+        let d_err = a.difference(&b, 0.01).unwrap_err().to_string();
+        assert!(d_err.contains("empty"), "expected empty difference error, got {d_err}");
+    }
+
+    #[test]
+    fn coplanar_l_shaped_flush_multi_box_union_all_merges_into_one_solid() {
+        let b0 = Brep::box_centered(DVec3::new(1.0, 0.5, 0.5), DVec3::new(2.0, 1.0, 1.0)).unwrap();
+        let b1 = Brep::box_centered(DVec3::new(2.5, 0.5, 0.5), DVec3::new(1.0, 1.0, 1.0)).unwrap();
+        let b2 = Brep::box_centered(DVec3::new(0.5, 2.0, 0.5), DVec3::new(1.0, 2.0, 1.0)).unwrap();
+
+        let merged = Brep::union_all(&[&b0, &b1, &b2], 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_exact_coplanar_result("L-bracket union_all", &merged[0], 1, 5.0, 1e-6);
+    }
+
+    #[test]
+    fn non_coplanar_close_parallel_boxes_are_not_falsely_merged() {
+        let a = Brep::box_centered(DVec3::new(0.0, 0.0, 0.5), DVec3::new(2.0, 2.0, 1.0)).unwrap();
+        let b = Brep::box_centered(DVec3::new(0.0, 0.0, 1.505), DVec3::new(2.0, 2.0, 1.0)).unwrap();
+
+        let u = a.union(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("close parallel boxes union", &u, 2, 8.0, 1e-6);
+
+        let d = a.difference(&b, 0.01).unwrap();
+        assert_exact_coplanar_result("close parallel boxes diff", &d, 1, 4.0, 1e-6);
+
+        assert!(a.intersection(&b, 0.01).is_err());
+    }
+
+    #[test]
+    fn coplanar_curved_intersections_and_oblique_stepped_assemblies_work() {
+        let box_a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let half_cyl = Brep::cylinder(DVec3::new(2.0, 0.0, 0.0), 1.5, 2.0).unwrap();
+        let u_half = box_a.union(&half_cyl, 0.01).unwrap();
+        let expected_u = 32.0 + std::f64::consts::PI * 2.25;
+        assert_exact_coplanar_result("box U flush side cylinder", &u_half, 1, expected_u, 0.08);
+        let d_half = box_a.difference(&half_cyl, 0.01).unwrap();
+        let expected_d = 32.0 - std::f64::consts::PI * 2.25;
+        assert_exact_coplanar_result("box \\ flush side cylinder", &d_half, 1, expected_d, 0.08);
+
+        let c_bot = Brep::cylinder(DVec3::ZERO, 2.0, 2.0).unwrap();
+        let c_top = Brep::cylinder(DVec3::new(1.5, 0.0, 2.0), 1.5, 2.0).unwrap();
+        let u_off = c_bot.union(&c_top, 0.01).unwrap();
+        let expected_c = 8.0 * std::f64::consts::PI + 4.5 * std::f64::consts::PI;
+        assert_exact_coplanar_result("offset stacked cylinders union", &u_off, 1, expected_c, 0.15);
+
+        let tower = Brep::box_centered(DVec3::new(1.0, 0.0, 2.0), DVec3::new(2.0, 2.0, 4.0)).unwrap();
+        let u_step = box_a.union(&tower, 0.01).unwrap();
+        assert_exact_coplanar_result("mixed coplanar+transversal union", &u_step, 1, 40.0, 1e-6);
+        let d_step = box_a.difference(&tower, 0.01).unwrap();
+        assert_exact_coplanar_result("mixed coplanar+transversal diff", &d_step, 1, 24.0, 1e-6);
+        let i_step = box_a.intersection(&tower, 0.01).unwrap();
+        assert_exact_coplanar_result("mixed coplanar+transversal inter", &i_step, 1, 8.0, 1e-6);
+
+        let rot_a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0))
+            .unwrap()
+            .rotate_axis(DVec3::new(1.0, 2.0, 3.0), DVec3::new(1.0, 1.0, 1.0), 37.0)
+            .unwrap();
+        let rot_b = Brep::box_centered(DVec3::new(1.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0))
+            .unwrap()
+            .rotate_axis(DVec3::new(1.0, 2.0, 3.0), DVec3::new(1.0, 1.0, 1.0), 37.0)
+            .unwrap();
+        let rot_u = rot_a.union(&rot_b, 0.01).unwrap();
+        assert_exact_coplanar_result("oblique rotated flush union", &rot_u, 1, 12.0, 1e-6);
     }
 }

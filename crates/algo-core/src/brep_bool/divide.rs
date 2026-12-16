@@ -13,10 +13,38 @@ use crate::error::{CoreError, Result};
 use super::intersection::{SurfaceSeed, double_projection_with_fallback};
 use super::loops::{BoundaryWire, Loops, LoopsStore, ShapesOpStatus};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaceClassification {
+    Unknown,
+    And,
+    Or,
+    CoplanarSame,
+    CoplanarOpposite,
+}
+
+impl From<ShapesOpStatus> for FaceClassification {
+    fn from(status: ShapesOpStatus) -> Self {
+        match status {
+            ShapesOpStatus::Unknown => Self::Unknown,
+            ShapesOpStatus::And => Self::And,
+            ShapesOpStatus::Or => Self::Or,
+        }
+    }
+}
+
+pub(crate) struct ClassifiedShells<P, C, S> {
+    pub(crate) and: Shell<P, C, S>,
+    pub(crate) or: Shell<P, C, S>,
+    pub(crate) unknown: Shell<P, C, S>,
+    pub(crate) coplanar_same: Shell<P, C, S>,
+    pub(crate) coplanar_opposite: Shell<P, C, S>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct FacesClassification<P, C, S> {
     shell: Shell<P, C, S>,
-    status: HashMap<FaceID<S>, ShapesOpStatus>,
+    status: HashMap<FaceID<S>, FaceClassification>,
+    source_face: HashMap<FaceID<S>, usize>,
 }
 
 impl<P, C, S> Default for FacesClassification<P, C, S> {
@@ -24,6 +52,7 @@ impl<P, C, S> Default for FacesClassification<P, C, S> {
         Self {
             shell: Default::default(),
             status: HashMap::default(),
+            source_face: HashMap::default(),
         }
     }
 }
@@ -69,30 +98,58 @@ pub(crate) fn shell_connected_components<P, C, S>(shell: &Shell<P, C, S>) -> Vec
 }
 
 impl<P, C, S> FacesClassification<P, C, S> {
-    pub(crate) fn push(&mut self, face: Face<P, C, S>, status: ShapesOpStatus) {
-        self.status.insert(face.id(), status);
+    pub(crate) fn push(&mut self, face: Face<P, C, S>, status: FaceClassification, source: usize) {
+        let id = face.id();
+        self.status.insert(id, status);
+        self.source_face.insert(id, source);
         self.shell.push(face);
     }
 
-    pub(crate) fn and_or_unknown(&self) -> [Shell<P, C, S>; 3] {
-        let [mut and, mut or, mut unknown] = <[Shell<P, C, S>; 3]>::default();
+    pub(crate) fn faces(&self) -> &Shell<P, C, S> {
+        &self.shell
+    }
+
+    pub(crate) fn source_of(&self, id: &FaceID<S>) -> Option<usize> {
+        self.source_face.get(id).copied()
+    }
+
+    pub(crate) fn set_status(&mut self, id: FaceID<S>, status: FaceClassification) {
+        self.status.insert(id, status);
+    }
+
+    pub(crate) fn partition_shells(&self) -> ClassifiedShells<P, C, S> {
+        let mut and = Shell::new();
+        let mut or = Shell::new();
+        let mut unknown = Shell::new();
+        let mut coplanar_same = Shell::new();
+        let mut coplanar_opposite = Shell::new();
         for face in &self.shell {
             match self
                 .status
                 .get(&face.id())
                 .copied()
-                .unwrap_or(ShapesOpStatus::Unknown)
+                .unwrap_or(FaceClassification::Unknown)
             {
-                ShapesOpStatus::And => and.push(face.clone()),
-                ShapesOpStatus::Or => or.push(face.clone()),
-                ShapesOpStatus::Unknown => unknown.push(face.clone()),
+                FaceClassification::And => and.push(face.clone()),
+                FaceClassification::Or => or.push(face.clone()),
+                FaceClassification::Unknown => unknown.push(face.clone()),
+                FaceClassification::CoplanarSame => coplanar_same.push(face.clone()),
+                FaceClassification::CoplanarOpposite => coplanar_opposite.push(face.clone()),
             }
         }
-        [and, or, unknown]
+        ClassifiedShells {
+            and,
+            or,
+            unknown,
+            coplanar_same,
+            coplanar_opposite,
+        }
     }
 
     pub(crate) fn integrate_by_component(&mut self) {
-        let [and, or, unknown] = self.and_or_unknown();
+        let ClassifiedShells {
+            and, or, unknown, ..
+        } = self.partition_shells();
         if unknown.is_empty() {
             return;
         }
@@ -124,8 +181,8 @@ impl<P, C, S> FacesClassification<P, C, S> {
                 .any(|edge| or_edges.contains(&edge.id()));
 
             let target = match (touches_and, touches_or) {
-                (true, false) => Some(ShapesOpStatus::And),
-                (false, true) => Some(ShapesOpStatus::Or),
+                (true, false) => Some(FaceClassification::And),
+                (false, true) => Some(FaceClassification::Or),
                 _ => None,
             };
             if let Some(status) = target {
@@ -460,21 +517,42 @@ fn divide_one_face(
     Ok(out)
 }
 
+fn wire_edges_match_face(
+    face: &Face<Point3, Curve, Surface>,
+    loops: &Loops<Point3, Curve>,
+) -> bool {
+    let orig = face.absolute_boundaries();
+    if orig.len() != loops.len() {
+        return false;
+    }
+    orig.iter().zip(loops.iter()).all(|(ow, bw)| {
+        ow.len() == bw.len()
+            && ow
+                .edge_iter()
+                .zip(bw.iter())
+                .all(|(oe, le)| oe.id() == le.id() && oe.orientation() == le.orientation())
+    })
+}
+
 pub(crate) fn divide_faces(
     shell: &Shell<Point3, Curve, Surface>,
     loops_store: &LoopsStore<Point3, Curve>,
+    coplanar_involved: &[bool],
     tol: f64,
 ) -> Result<FacesClassification<Point3, Curve, Surface>> {
     let mut res = FacesClassification::<Point3, Curve, Surface>::default();
     for (face_idx, (face, loops)) in shell.iter().zip(loops_store).enumerate() {
-        if loops
-            .iter()
-            .all(|wire| wire.status() == ShapesOpStatus::Unknown)
+        let is_coplanar = coplanar_involved.get(face_idx).copied().unwrap_or(false);
+        if !is_coplanar
+            && loops
+                .iter()
+                .all(|wire| wire.status() == ShapesOpStatus::Unknown)
+            && wire_edges_match_face(face, loops)
         {
-            res.push(face.clone(), ShapesOpStatus::Unknown);
+            res.push(face.clone(), FaceClassification::Unknown, face_idx);
         } else {
             for (new_face, status) in divide_one_face(face_idx, face, loops, tol)? {
-                res.push(new_face, status);
+                res.push(new_face, FaceClassification::from(status), face_idx);
             }
         }
     }
