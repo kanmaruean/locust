@@ -2654,4 +2654,181 @@ mod tests {
         let v_box = 0.015_f64.powi(3);
         assert!(vol > v_sph && vol < v_sph + v_box, "unexpected vol {vol}");
     }
+
+    fn count_curve_kinds(brep: &Brep) -> (usize, usize, usize, usize) {
+        let mut seen = std::collections::HashSet::new();
+        let (mut lines, mut bsp, mut nurbs, mut ic) = (0, 0, 0, 0);
+        for e in brep.solid().edge_iter() {
+            if !seen.insert(e.id()) {
+                continue;
+            }
+            match e.curve() {
+                Curve::Line(_) => lines += 1,
+                Curve::BSplineCurve(_) => bsp += 1,
+                Curve::NurbsCurve(_) => nurbs += 1,
+                Curve::IntersectionCurve(_) => ic += 1,
+            }
+        }
+        (lines, bsp, nurbs, ic)
+    }
+
+    #[test]
+    fn analytic_plane_sphere_produces_exact_nurbs_circle_arcs() {
+        let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let cutter = Brep::box_centered(DVec3::new(1.5, 0.0, 0.0), DVec3::new(2.5, 2.5, 2.5)).unwrap();
+
+        for (label, res, min_v, max_v) in [
+            ("sphere U box", sphere.union(&cutter, 0.01).unwrap(), 30.0, 50.0),
+            ("sphere \\ box", sphere.difference(&cutter, 0.01).unwrap(), 10.0, 35.0),
+        ] {
+            assert_valid_brep_result(label, &res, min_v, max_v);
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&res);
+            assert_eq!(ic, 0, "{label}: expected 0 intersection curves");
+            assert_eq!(bsp, 0, "{label}: expected 0 BSplineCurve fallbacks");
+            assert!(nurbs > 0, "{label}: expected NurbsCurve circular arcs");
+            for e in res.solid().edge_iter() {
+                if let Curve::NurbsCurve(nc) = e.curve() {
+                    assert_eq!(nc.degree(), 2, "{label}: expected degree-2 rational conic");
+                    let (t0, t1) = nc.range_tuple();
+                    let p = nc.subs((t0 + t1) * 0.5);
+                    let r = DVec3::new(p.x, p.y, p.z).length();
+                    assert!((r - 2.0).abs() < 1e-6, "{label}: curve drifted off sphere: r={r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_oblique_plane_cylinder_produces_exact_nurbs_ellipses() {
+        let cyl = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 1.1, 6.0)
+            .unwrap()
+            .rotate_axis(DVec3::ZERO, DVec3::Y, 35.0)
+            .unwrap();
+        let slab = Brep::box_centered(DVec3::ZERO, DVec3::new(6.0, 6.0, 2.0)).unwrap();
+
+        let clipped = cyl.intersection(&slab, 0.01).unwrap();
+        assert_valid_brep_result("oblique cyl ∩ slab", &clipped, 5.0, 15.0);
+        let (_, bsp, nurbs, ic) = count_curve_kinds(&clipped);
+        assert_eq!(ic, 0);
+        assert_eq!(bsp, 0, "oblique plane-cylinder ellipse should not fall back to BSplineCurve");
+        assert!(nurbs >= 6, "expected elliptical NurbsCurve arcs, got {nurbs}");
+
+        let axis = DVec3::new(35.0_f64.to_radians().sin(), 0.0, 35.0_f64.to_radians().cos());
+        let mut saw_elliptical_z1 = false;
+        for e in clipped.solid().edge_iter() {
+            if let Curve::NurbsCurve(nc) = e.curve() {
+                assert_eq!(nc.degree(), 2);
+                let (t0, t1) = nc.range_tuple();
+                let p = nc.subs((t0 + t1) * 0.5);
+                let dv = DVec3::new(p.x, p.y, p.z);
+                let radial = (dv - axis * dv.dot(axis)).length();
+                assert!((radial - 1.1).abs() < 1e-6, "off oblique cylinder: radial={radial}");
+                if (dv.z - 1.0).abs() < 1e-6 || (dv.z + 1.0).abs() < 1e-6 {
+                    saw_elliptical_z1 = true;
+                }
+            }
+        }
+        assert!(saw_elliptical_z1);
+
+        let notched = slab.difference(&cyl, 0.01).unwrap();
+        assert_valid_brep_result("slab \\ oblique cyl", &notched, 55.0, 72.0);
+        let (_, bsp2, nurbs2, ic2) = count_curve_kinds(&notched);
+        assert_eq!((bsp2, ic2), (0, 0));
+        assert!(nurbs2 >= 6);
+
+        let vert_cyl = Brep::cylinder(DVec3::ZERO, 1.5, 4.0).unwrap();
+        let par_box = Brep::box_centered(DVec3::new(1.5, 0.0, 2.0), DVec3::new(2.0, 1.6, 2.0)).unwrap();
+        let par_inter = vert_cyl.intersection(&par_box, 0.01).unwrap();
+        assert_valid_brep_result("vert cyl ∩ parallel box", &par_inter, 1.0, 8.0);
+        let (lines_p, bsp_p, nurbs_p, ic_p) = count_curve_kinds(&par_inter);
+        assert_eq!((bsp_p, ic_p), (0, 0));
+        assert!(lines_p >= 4, "parallel plane-cylinder cuts should promote to Line");
+        assert!(nurbs_p >= 2, "perpendicular cap cuts should promote to NurbsCurve");
+    }
+
+    #[test]
+    fn analytic_sphere_sphere_produces_exact_nurbs_circles() {
+        let s0 = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
+        let c1 = DVec3::new(1.8, 0.4, 0.3);
+        let s1 = Brep::sphere(c1, 1.6).unwrap();
+
+        let cases = [
+            ("sphere U sphere", s0.union(&s1, 0.01).unwrap(), 33.0, 52.0),
+            ("sphere \\ sphere", s0.difference(&s1, 0.01).unwrap(), 18.0, 34.0),
+            ("sphere ∩ sphere", s0.intersection(&s1, 0.01).unwrap(), 2.0, 17.0),
+        ];
+        for (label, res, min_v, max_v) in cases {
+            assert_valid_brep_result(label, &res, min_v, max_v);
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&res);
+            assert_eq!(ic, 0, "{label}");
+            assert_eq!(bsp, 0, "{label}: expected zero BSplineCurve fallbacks");
+            assert!(nurbs > 0, "{label}: expected NurbsCurve circular seams");
+            for e in res.solid().edge_iter() {
+                if let Curve::NurbsCurve(nc) = e.curve() {
+                    assert_eq!(nc.degree(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_pipe_six_and_eight_strut_joints_produce_exact_nurbs_seams() {
+        let six_dirs = [DVec3::X, -DVec3::X, DVec3::Y, -DVec3::Y, DVec3::Z, -DVec3::Z];
+        let six_curves: Vec<Polyline> = six_dirs
+            .into_iter()
+            .map(|d| Polyline::new(vec![DVec3::ZERO, d * 3.0], false).unwrap())
+            .collect();
+        let six_pipes = Brep::pipe_network(&six_curves, 0.6, 0.9).unwrap();
+        let six_refs: Vec<&Brep> = six_pipes.iter().collect();
+        let six_merged = Brep::union_all(&six_refs, 0.01).unwrap();
+        assert_eq!(six_merged.len(), 1);
+        let (_, bsp6, nurbs6, ic6) = count_curve_kinds(&six_merged[0]);
+        assert_eq!((bsp6, ic6), (0, 0), "6-strut joint should use exact analytic NurbsCurve seams");
+        assert!(nurbs6 >= 18);
+
+        let mut eight_curves = Vec::with_capacity(8);
+        for sx in [-1.0_f64, 1.0] {
+            for sy in [-1.0_f64, 1.0] {
+                for sz in [-1.0_f64, 1.0] {
+                    let dir = DVec3::new(sx, sy, sz).normalize();
+                    eight_curves.push(Polyline::new(vec![DVec3::ZERO, dir * 2.5], false).unwrap());
+                }
+            }
+        }
+        let eight_pipes = Brep::pipe_network(&eight_curves, 0.32, 0.72).unwrap();
+        let eight_refs: Vec<&Brep> = eight_pipes.iter().collect();
+        let eight_merged = Brep::union_all(&eight_refs, 0.01).unwrap();
+        assert_eq!(eight_merged.len(), 1);
+        assert_eq!(eight_merged[0].stats().shell_count, 1);
+        assert_valid_brep_result("8-strut hub joint", &eight_merged[0], 3.0, 22.0);
+        let (_, bsp8, nurbs8, ic8) = count_curve_kinds(&eight_merged[0]);
+        assert_eq!((bsp8, ic8), (0, 0), "8-strut joint should use exact analytic NurbsCurve seams");
+        assert!(nurbs8 >= 24);
+    }
+
+    #[test]
+    fn non_analytic_freeform_loft_still_works_via_marching_fallback() {
+        let mut sections = Vec::with_capacity(9);
+        for i in 0..=8 {
+            let t = i as f64 / 8.0;
+            let z = 3.0 * t;
+            let twist = (24.0 * t).to_radians();
+            let half = 1.5 - 0.35 * t + 0.15 * (std::f64::consts::PI * t).sin();
+            let (s, c) = twist.sin_cos();
+            let pts = square(0.0, 0.0, half, z)
+                .points()
+                .iter()
+                .map(|&p| DVec3::new(p.x * c - p.y * s, p.x * s + p.y * c, p.z))
+                .collect();
+            sections.push(Polyline::new(pts, true).unwrap());
+        }
+        let twisted_loft = Brep::loft_curves(&sections).unwrap();
+        let bx = Brep::box_centered(DVec3::new(1.0, 0.0, 1.5), DVec3::new(2.0, 2.0, 2.0)).unwrap();
+
+        let merged = twisted_loft.union(&bx, 0.01).unwrap();
+        assert_valid_brep_result("twisted loft U box", &merged, 12.0, 35.0);
+        let (_, bsp, _, ic) = count_curve_kinds(&merged);
+        assert_eq!(ic, 0);
+        assert!(bsp > 0, "non-analytic twisted loft faces should fall back to BSplineCurve");
+    }
 }

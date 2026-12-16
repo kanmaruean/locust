@@ -1,3 +1,4 @@
+mod analytic;
 mod divide;
 mod intersection;
 mod loops;

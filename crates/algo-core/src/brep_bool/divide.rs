@@ -139,7 +139,7 @@ impl<P, C, S> FacesClassification<P, C, S> {
     }
 }
 
-fn unwrap_period(val: f64, prev: f64, period: Option<f64>) -> f64 {
+pub(crate) fn unwrap_period(val: f64, prev: f64, period: Option<f64>) -> f64 {
     let Some(period) = period else {
         return val;
     };
@@ -391,7 +391,7 @@ fn divide_one_face(
                     .into(),
             ));
         }
-        if area.abs() <= 1e-14 {
+        if area.abs() <= 1e-12 {
             saw_zero_area = true;
             continue;
         }

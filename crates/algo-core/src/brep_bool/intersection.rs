@@ -9,17 +9,18 @@ use truck_modeling::{
 
 use crate::error::{CoreError, Result};
 
+use super::analytic::{build_analytic_curve_for_polyline, project_polyline_to_analytic};
 use super::polyline::construct_polylines;
 
 #[derive(Debug, Clone)]
-pub(crate) struct IntersectionCurveWithParameters<S> {
-    ic: IntersectionCurve<PolylineCurve<Point3>, S>,
+pub(crate) struct IntersectionCurveWithParameters {
+    ic: IntersectionCurve<PolylineCurve<Point3>, Surface>,
     params0: PolylineCurve<Point2>,
     params1: PolylineCurve<Point2>,
 }
 
-impl<S> From<IntersectionCurveWithParameters<S>> for IntersectionCurve<PolylineCurve<Point3>, S> {
-    fn from(a: IntersectionCurveWithParameters<S>) -> Self {
+impl From<IntersectionCurveWithParameters> for IntersectionCurve<PolylineCurve<Point3>, Surface> {
+    fn from(a: IntersectionCurveWithParameters) -> Self {
         a.ic
     }
 }
@@ -52,17 +53,28 @@ fn clean_polyline(poly: &PolylineCurve<Point3>) -> Option<PolylineCurve<Point3>>
     (pts.len() >= 2).then_some(PolylineCurve(pts))
 }
 
-impl<S> IntersectionCurveWithParameters<S>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+impl IntersectionCurveWithParameters {
     pub(crate) fn try_new(
-        surface0: S,
-        surface1: S,
+        surface0: Surface,
+        surface1: Surface,
         poly: PolylineCurve<Point3>,
         tol: f64,
     ) -> Option<Self> {
         let poly = clean_polyline(&poly)?;
+        if let Some((polyline, params0, params1)) =
+            project_polyline_to_analytic(&surface0, &surface1, &poly, tol)
+        {
+            return Some(Self {
+                ic: IntersectionCurve::new_unchecked(
+                    Box::new(surface0),
+                    Box::new(surface1),
+                    polyline,
+                    tol,
+                ),
+                params0,
+                params1,
+            });
+        }
         let is_closed = poly[0].near(&poly[poly.len() - 1]);
         let max_drift = (4.0 * tol).max(1e-4);
 
@@ -193,7 +205,7 @@ where
         (samples > 0).then_some(or_votes > 0)
     }
 
-    pub(crate) fn into_ic(self) -> IntersectionCurve<PolylineCurve<Point3>, S> {
+    pub(crate) fn into_ic(self) -> IntersectionCurve<PolylineCurve<Point3>, Surface> {
         self.ic
     }
 }
@@ -370,19 +382,16 @@ where
     None
 }
 
-pub(crate) fn intersection_curves<S>(
-    surface0: S,
+pub(crate) fn intersection_curves(
+    surface0: Surface,
     polygon0: &PolygonMesh,
-    surface1: S,
+    surface1: Surface,
     polygon1: &PolygonMesh,
     tol: f64,
 ) -> Vec<(
     PolylineCurve<Point3>,
-    Option<IntersectionCurveWithParameters<S>>,
-)>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+    Option<IntersectionCurveWithParameters>,
+)> {
     let interferences = polygon0.extract_interference(polygon1);
     let snap_tol = TOLERANCE;
     let polylines = construct_polylines(&interferences, snap_tol);
@@ -407,6 +416,10 @@ pub(crate) fn promote_intersection_curve(
     end_clearance: f64,
 ) -> Result<Curve> {
     let poly = ic.leader();
+    if let Some(curve) = build_analytic_curve_for_polyline(ic.surface0(), ic.surface1(), poly, tol)
+    {
+        return Ok(curve);
+    }
     if let Some((a, b)) = straight_ends_if_linear(
         ic.surface0(),
         ic.surface1(),
@@ -451,6 +464,11 @@ fn promote_curve(curve: &Curve, tol: f64) -> Option<Curve> {
     match ic.leader() {
         Leader::BSpline(bsp) => Some(Curve::BSplineCurve(bsp.clone())),
         Leader::Polyline(poly) => {
+            if let Some(curve) =
+                build_analytic_curve_for_polyline(ic.surface0(), ic.surface1(), poly, tol)
+            {
+                return Some(curve);
+            }
             if let Some((a, b)) = straight_ends_if_linear(ic.surface0(), ic.surface1(), poly, 0.0) {
                 return Some(Curve::Line(Line(a, b)));
             }
@@ -778,10 +796,7 @@ fn is_finite_vec(v: Vector3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
-impl<S> ParametricCurve for IntersectionCurveWithParameters<S>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+impl ParametricCurve for IntersectionCurveWithParameters {
     type Point = Point3;
     type Vector = Vector3;
 
@@ -806,15 +821,9 @@ where
     }
 }
 
-impl<S> BoundedCurve for IntersectionCurveWithParameters<S> where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>
-{
-}
+impl BoundedCurve for IntersectionCurveWithParameters {}
 
-impl<S> ParameterDivision1D for IntersectionCurveWithParameters<S>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+impl ParameterDivision1D for IntersectionCurveWithParameters {
     type Point = Point3;
 
     #[inline(always)]
@@ -823,7 +832,7 @@ where
     }
 }
 
-impl<S: Clone> Invertible for IntersectionCurveWithParameters<S> {
+impl Invertible for IntersectionCurveWithParameters {
     fn invert(&mut self) {
         self.ic.invert();
         self.params0.invert();
@@ -831,10 +840,7 @@ impl<S: Clone> Invertible for IntersectionCurveWithParameters<S> {
     }
 }
 
-impl<S> SearchParameter<D1> for IntersectionCurveWithParameters<S>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+impl SearchParameter<D1> for IntersectionCurveWithParameters {
     type Point = Point3;
 
     fn search_parameter<H: Into<truck_modeling::SPHint1D>>(
@@ -847,10 +853,7 @@ where
     }
 }
 
-impl<S> SearchNearestParameter<D1> for IntersectionCurveWithParameters<S>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+impl SearchNearestParameter<D1> for IntersectionCurveWithParameters {
     type Point = Point3;
 
     fn search_nearest_parameter<H: Into<truck_modeling::SPHint1D>>(
