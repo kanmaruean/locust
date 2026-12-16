@@ -736,9 +736,11 @@ fn try_extend_bridge_pair(
 fn try_extend_bridge_vs_internal(
     i: usize,
     si: f64,
+    j_node: usize,
     seg_j: (DVec3, DVec3),
     view: &DecompView<'_>,
     state: &mut DecompState,
+    uf: &mut ClusterUnionFind,
 ) -> bool {
     let (aj, bj) = seg_j;
     let nodes = view.nodes;
@@ -763,6 +765,8 @@ fn try_extend_bridge_vs_internal(
             let m_new = nodes[ei.u].pos + ei.dir * c_new;
             if segment_to_segment_distance(m_new, mi_v, aj, bj) > req_cyl {
                 state.extra_cut_u[i] = state.extra_cut_u[i].max(c_new);
+                state.forced_unions.push((ei.u, j_node));
+                uf.union(ei.u, j_node);
                 return true;
             }
         }
@@ -782,6 +786,8 @@ fn try_extend_bridge_vs_internal(
         let m_new = nodes[ei.v].pos - ei.dir * c_new;
         if segment_to_segment_distance(mi_u, m_new, aj, bj) > req_cyl {
             state.extra_cut_v[i] = state.extra_cut_v[i].max(c_new);
+            state.forced_unions.push((ei.v, j_node));
+            uf.union(ei.v, j_node);
             return true;
         }
     }
@@ -812,7 +818,10 @@ fn resolve_edge_pair_clearances(
         let (cu_i, cv_i) = tentative_cuts[i];
         let mi_u = nodes[ei.u].pos + ei.dir * cu_i;
         let mi_v = nodes[ei.v].pos - ei.dir * cv_i;
-        for j in (i + 1)..edges.len() {
+        for j in 0..edges.len() {
+            if j == i || (j < i && !state.is_internal[j]) {
+                continue;
+            }
             let ej = edges[j];
             if ei.u == ej.u || ei.u == ej.v || ei.v == ej.u || ei.v == ej.v {
                 continue;
@@ -834,7 +843,7 @@ fn resolve_edge_pair_clearances(
                 continue;
             }
             let resolved = if state.is_internal[j] {
-                try_extend_bridge_vs_internal(i, si, (aj, bj), &view, state)
+                try_extend_bridge_vs_internal(i, si, ej.u, (aj, bj), &view, state, uf)
             } else {
                 try_extend_bridge_pair(i, j, (si, sj), &view, state, uf)
             };
@@ -848,6 +857,7 @@ fn resolve_edge_pair_clearances(
                 uf.union(ej.u, ej.v);
                 uf.union(ei.u, ej.u);
                 changed = true;
+                break;
             }
         }
     }

@@ -1111,7 +1111,7 @@ fn snap_robust_face_boundaries(
         }
     }
 
-    let snap_tol2 = (tol * 0.5).clamp(1e-4, 1e-2).powi(2);
+    let snap_tol2 = (tol * 0.5).min(1e-2).powi(2);
     let positions = poly.positions_mut();
     for (vi, &is_bdry) in boundary_verts.iter().enumerate() {
         if !is_bdry {
@@ -1187,7 +1187,12 @@ fn split_longest_edge_triangle(
             let a = tri[edge_pos];
             let b = tri[(edge_pos + 1) % 3];
             let opp = tri[(edge_pos + 2) % 3];
-            if a == q && b == p && opp != m {
+            if a == q
+                && b == p
+                && opp != m
+                && directed.get(&(m, opp)).copied().unwrap_or(0) == 0
+                && directed.get(&(opp, m)).copied().unwrap_or(0) == 0
+            {
                 for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
                     if let Some(cnt) = directed.get_mut(&(u, v)) {
                         *cnt = cnt.saturating_sub(1);
@@ -1287,6 +1292,9 @@ fn fill_pinhole_polygon(
         let p_bd = ([b, c, d], [b, d, a]);
         let s_ac = eval_diag(a, c, p_ac.0, p_ac.1);
         let s_bd = eval_diag(b, d, p_bd.0, p_bd.1);
+        if !s_ac.0 && !s_bd.0 {
+            return;
+        }
         let use_ac = match (s_ac.0, s_bd.0) {
             (true, false) => true,
             (false, true) => false,
@@ -1303,6 +1311,8 @@ fn fill_pinhole_polygon(
     }
 
     let mut rem = poly;
+    let mut pending_tris: Vec<[u32; 3]> = Vec::with_capacity(rem.len().saturating_sub(2));
+    let mut added_edges: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
     let ref_axis = if normal.z.abs() < 0.9 { DVec3::Z } else { DVec3::Y };
     let ex = ref_axis.cross(normal).normalize_or_zero();
     let ey = normal.cross(ex).normalize_or_zero();
@@ -1317,7 +1327,12 @@ fn fill_pinhole_polygon(
             let pc = vertices[rem[inx] as usize];
             let cross = (pb - pa).cross(pc - pa);
             let area = 0.5 * cross.length();
-            if area <= 1e-12 || cross.dot(normal) <= 0.0 || has_edge(rem[ip], rem[inx], directed) {
+            if area <= 1e-12
+                || cross.dot(normal) <= 0.0
+                || has_edge(rem[ip], rem[inx], directed)
+                || added_edges.contains(&(rem[ip], rem[inx]))
+                || added_edges.contains(&(rem[inx], rem[ip]))
+            {
                 continue;
             }
             let a2 = DVec2::new(pa.dot(ex), pa.dot(ey));
@@ -1338,11 +1353,15 @@ fn fill_pinhole_polygon(
         };
         let ip = (ear_idx + m - 1) % m;
         let inx = (ear_idx + 1) % m;
-        push_pinhole_tri([rem[ip], rem[ear_idx], rem[inx]], faces, directed);
+        pending_tris.push([rem[ip], rem[ear_idx], rem[inx]]);
+        added_edges.insert((rem[ip], rem[inx]));
         rem.remove(ear_idx);
     }
     if rem.len() == 3 {
-        push_pinhole_tri([rem[0], rem[1], rem[2]], faces, directed);
+        pending_tris.push([rem[0], rem[1], rem[2]]);
+        for tri in pending_tris {
+            push_pinhole_tri(tri, faces, directed);
+        }
     }
 }
 
@@ -3773,6 +3792,48 @@ mod tests {
         write_step(&[&far_res[0]], &mut step).unwrap();
         assert_step_ids_consistent(&String::from_utf8(step).unwrap());
         assert!(v_orig > 1.0);
+    }
+
+    #[test]
+    fn pipe_network_merged_internal_vs_bridge_crossing_is_orientation_invariant() {
+        let build = |swap_xy: bool| -> (usize, f64, f64) {
+            let pt = |x: f64, y: f64, z: f64| {
+                if swap_xy {
+                    DVec3::new(y, x, z)
+                } else {
+                    DVec3::new(x, y, z)
+                }
+            };
+            let curves = vec![
+                Polyline::new(vec![pt(0.0, 0.0, 0.0), pt(4.0, 0.0, 0.0)], false).unwrap(),
+                Polyline::new(vec![pt(0.0, 0.0, 0.0), pt(4.0, 0.4, 0.0)], false).unwrap(),
+                Polyline::new(vec![pt(2.0, -4.0, 0.15), pt(2.0, 4.0, 0.15)], false).unwrap(),
+                Polyline::new(vec![pt(2.0, -4.0, 0.15), pt(4.0, 0.0, 0.0)], false).unwrap(),
+            ];
+            let merged = Brep::pipe_network_merged(&curves, 0.3, 0.45, 0.01).unwrap();
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].stats().shell_count, 1);
+            let mesh = merged[0].to_mesh(0.005).unwrap();
+            assert!(mesh.stats().is_watertight);
+            let area = mesh.stats().surface_area;
+            let vol = signed_volume(&mesh);
+            (merged[0].stats().face_count, area, vol)
+        };
+
+        let (faces_a, area_a, vol_a) = build(false);
+        let (faces_b, area_b, vol_b) = build(true);
+        assert!(
+            (area_a - area_b).abs() < 0.01,
+            "mirror surface areas diverged: {area_a} ({faces_a} faces) vs {area_b} ({faces_b} faces)"
+        );
+        assert!(
+            (vol_a - vol_b).abs() < 0.01,
+            "mirror volumes diverged: {vol_a} ({faces_a} faces) vs {vol_b} ({faces_b} faces)"
+        );
+        assert!(
+            area_a < 35.5 && area_b < 35.5,
+            "crossing bridge was not booleaned into internal struts: area_a={area_a}, area_b={area_b}"
+        );
     }
 
     #[test]
