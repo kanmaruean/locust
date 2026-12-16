@@ -2299,27 +2299,41 @@ impl NodeOp for BrepPipeNode {
         NodeMeta {
             op: "brep_pipe".into(),
             category: "brep".into(),
-            description: "Build exact NURBS cylindrical struts along a curve network with optional deduplicated NURBS spheres at nodes (exports compact NURBS STEP).".into(),
+            description: "Build exact NURBS cylindrical struts along a curve network with optional deduplicated NURBS spheres at nodes, or merge each connected component into one closed exact NURBS solid when `merge` is true (exports compact NURBS STEP).".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, None, "Strut / wireframe curves"),
                 port("radius", ValueType::Number, ParamAccess::Item, Some(json!(0.11)), "Cylindrical strut radius (> 0)"),
-                port("node_radius", ValueType::Number, ParamAccess::Item, Some(json!(0.15)), "Optional sphere radius at unique vertices (0 disables spheres)"),
+                port("node_radius", ValueType::Number, ParamAccess::Item, Some(json!(0.15)), "Optional sphere radius at unique vertices (0 disables spheres; must be > radius when merge is true)"),
+                port("merge", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "When true, merge each connected component into one single closed exact NURBS solid (requires node_radius > radius)"),
+                port("tolerance", ValueType::Number, ParamAccess::Item, Some(json!(0.01)), "Intersection tolerance (> 0) used when merge is true"),
             ],
-            outputs: vec![out_port("breps", ValueType::Brep, "Exact NURBS cylindrical struts and optional node spheres")],
+            outputs: vec![out_port("breps", ValueType::Brep, "Exact NURBS cylindrical struts and optional node spheres, or one merged solid per connected component when merge is true")],
         }
     }
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-        eval_list_node(inputs, "curves", &["radius", "node_radius"], "breps", |list, row| {
-            let curves: Vec<Polyline> = list
-                .iter()
-                .map(|v| v.as_curve().cloned())
-                .collect::<Result<_, _>>()?;
-            let radius = row[0].as_number()?;
-            let node_radius = row[1].as_number()?;
-            let solids = Brep::pipe_network(&curves, radius, node_radius)?;
-            Ok(solids.into_iter().map(Value::Brep).collect())
-        })
+        eval_list_node(
+            inputs,
+            "curves",
+            &["radius", "node_radius", "merge", "tolerance"],
+            "breps",
+            |list, row| {
+                let curves: Vec<Polyline> = list
+                    .iter()
+                    .map(|v| v.as_curve().cloned())
+                    .collect::<Result<_, _>>()?;
+                let radius = row[0].as_number()?;
+                let node_radius = row[1].as_number()?;
+                let merge = row[2].as_bool()?;
+                let tolerance = row[3].as_number()?;
+                let solids = if merge {
+                    Brep::pipe_network_merged(&curves, radius, node_radius, tolerance)?
+                } else {
+                    Brep::pipe_network(&curves, radius, node_radius)?
+                };
+                Ok(solids.into_iter().map(Value::Brep).collect())
+            },
+        )
     }
 }
 

@@ -1045,6 +1045,108 @@ mod tests {
     }
 
     #[test]
+    fn brep_pipe_merge_builds_single_watertight_solid_for_tripod_and_triangle() {
+        let make_doc = |merge: bool| -> GraphDoc {
+            serde_json::from_str(&format!(
+                r#"{{
+                    "nodes": [
+                        {{
+                            "id": "struts",
+                            "op": "line",
+                            "inputs": {{
+                                "start": [
+                                    [0.0, 0.0, 4.0],
+                                    [0.0, 0.0, 4.0],
+                                    [0.0, 0.0, 4.0],
+                                    [4.0, 0.0, 0.0],
+                                    [-2.0, 3.5, 0.0],
+                                    [-2.0, -3.5, 0.0]
+                                ],
+                                "end": [
+                                    [4.0, 0.0, 0.0],
+                                    [-2.0, 3.5, 0.0],
+                                    [-2.0, -3.5, 0.0],
+                                    [-2.0, 3.5, 0.0],
+                                    [-2.0, -3.5, 0.0],
+                                    [4.0, 0.0, 0.0]
+                                ]
+                            }}
+                        }},
+                        {{
+                            "id": "pipes",
+                            "op": "brep_pipe",
+                            "inputs": {{
+                                "radius": 0.4,
+                                "node_radius": 0.6,
+                                "merge": {merge}
+                            }}
+                        }}
+                    ],
+                    "wires": [
+                        {{ "from": "struts.curve", "to": "pipes.curves" }}
+                    ],
+                    "outputs": ["pipes.breps"]
+                }}"#
+            ))
+            .unwrap()
+        };
+
+        let unmerged_doc = make_doc(false);
+        let (unmerged_report, _) = validate(&unmerged_doc, &default_registry());
+        assert!(unmerged_report.valid, "{:?}", unmerged_report.issues);
+        let unmerged_out = evaluate(&unmerged_doc, &default_registry()).unwrap();
+        let unmerged_breps = unmerged_out.collect_breps().unwrap();
+        assert_eq!(unmerged_breps.len(), 10, "expected 6 struts + 4 node spheres");
+
+        let merged_doc = make_doc(true);
+        let (merged_report, _) = validate(&merged_doc, &default_registry());
+        assert!(merged_report.valid, "{:?}", merged_report.issues);
+        let merged_out = evaluate(&merged_doc, &default_registry()).unwrap();
+        let merged_breps = merged_out.collect_breps().unwrap();
+        assert_eq!(merged_breps.len(), 1);
+        assert_eq!(merged_breps[0].stats().shell_count, 1);
+        let mesh = merged_breps[0].to_mesh(0.05).unwrap();
+        assert!(mesh.stats().is_watertight);
+    }
+
+    #[test]
+    fn brep_pipe_merge_rejects_equal_node_and_strut_radius_without_panic() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    {
+                        "id": "struts",
+                        "op": "line",
+                        "inputs": {
+                            "start": [0.0, 0.0, 0.0],
+                            "end": [4.0, 0.0, 0.0]
+                        }
+                    },
+                    {
+                        "id": "pipes",
+                        "op": "brep_pipe",
+                        "inputs": {
+                            "radius": 0.5,
+                            "node_radius": 0.5,
+                            "merge": true
+                        }
+                    }
+                ],
+                "wires": [
+                    { "from": "struts.curve", "to": "pipes.curves" }
+                ],
+                "outputs": ["pipes.breps"]
+            }"#,
+        )
+        .unwrap();
+
+        let (report, _) = validate(&doc, &default_registry());
+        assert!(report.valid, "{:?}", report.issues);
+        let err = evaluate(&doc, &default_registry()).unwrap_err().to_string();
+        assert!(err.contains("node_radius > radius"), "{err}");
+    }
+
+    #[test]
     fn omitted_outputs_falls_back_to_sink_nodes_consistently() {
         let doc: GraphDoc = serde_json::from_str(
             r#"{

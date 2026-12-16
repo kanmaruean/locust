@@ -4,6 +4,7 @@ mod divide;
 mod intersection;
 mod loops;
 mod multi;
+mod pipe;
 mod polyline;
 
 use truck_meshalgo::prelude::{
@@ -15,6 +16,7 @@ use truck_modeling::{
 };
 use truck_topology::Shell;
 
+use crate::brep::triangulate_shell_robust;
 use crate::error::{CoreError, Result};
 
 use coplanar::CoplanarInfo;
@@ -26,6 +28,7 @@ use intersection::promote_solid_curves;
 use loops::{LoopsStoreQuadruple, create_loops_stores};
 
 pub(crate) use multi::union_all;
+pub(crate) use pipe::pipe_network_merged;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoolOp {
@@ -442,8 +445,8 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
     let shell0: Shell<Point3, Curve, Surface> = a.face_iter().cloned().collect();
     let shell1: Shell<Point3, Curve, Surface> = b.face_iter().cloned().collect();
 
-    let poly_shell0 = shell0.triangulation(tess_tol);
-    let poly_shell1 = shell1.triangulation(tess_tol);
+    let poly_shell0 = triangulate_shell_robust(&shell0, tess_tol);
+    let poly_shell1 = triangulate_shell_robust(&shell1, tess_tol);
 
     let LoopsStoreQuadruple {
         geom_loops_store0: loops_store0,
