@@ -612,6 +612,57 @@ fn ssi_cylinder_sphere(
     ]
 }
 
+/// The two ellipses where two cylinders of the same radius meet when their axes cross.
+///
+/// A point on both cylinders is as far from one axis as from the other, so its offset `d` from
+/// the crossing point has `(d·a0)² = (d·a1)²`: it lies in the plane through the crossing with
+/// normal `a0 - a1` or the one with normal `a0 + a1`. Each plane cuts the first cylinder in an
+/// ellipse, and that ellipse lies on the second cylinder too. Pipes of one radius that meet at
+/// a node give exactly this pair, and writing it as two conics keeps the edge exact and small
+/// in a STEP file, where a fitted curve needs dozens of control points or more.
+///
+/// Cylinders of different radii, or whose axes are parallel or pass each other by, meet in a
+/// quartic curve that is no conic, so they give no candidates here.
+fn ssi_cylinder_cylinder(
+    o0: DVec3,
+    a0: DVec3,
+    r0: f64,
+    o1: DVec3,
+    a1: DVec3,
+    r1: f64,
+) -> Vec<AnalyticCurve> {
+    let r = r0.max(r1);
+    if !r.is_finite() || r <= 0.0 || (r0 - r1).abs() > 1e-7 * r {
+        return Vec::new();
+    }
+    let (Some(a0), Some(a1)) = (a0.try_normalize(), a1.try_normalize()) else {
+        return Vec::new();
+    };
+    let cross = a0.cross(a1);
+    let sin2 = cross.length_squared();
+    if !sin2.is_finite() || sin2 <= 1e-12 {
+        return Vec::new();
+    }
+    // The axes must cross: their closest points have to coincide.
+    let w = o0 - o1;
+    let b = a0.dot(a1);
+    let (d0, d1) = (a0.dot(w), a1.dot(w));
+    let t0 = (b * d1 - d0) / sin2;
+    let t1 = (d1 - b * d0) / sin2;
+    let p0 = o0 + a0 * t0;
+    let p1 = o1 + a1 * t1;
+    if !p0.is_finite() || !p1.is_finite() || p0.distance(p1) > 1e-7 * r {
+        return Vec::new();
+    }
+    let crossing = (p0 + p1) * 0.5;
+    [a0 - a1, a0 + a1]
+        .into_iter()
+        .filter_map(|n| n.try_normalize())
+        .flat_map(|n| ssi_plane_cylinder(crossing, n, crossing, a0, r))
+        .filter(|c| matches!(c, AnalyticCurve::Conic { .. }))
+        .collect()
+}
+
 pub(crate) fn analytic_ssi_candidates(
     a: AnalyticSurface,
     b: AnalyticSurface,
@@ -711,7 +762,20 @@ pub(crate) fn analytic_ssi_candidates(
                 ..
             },
         ) => ssi_cylinder_sphere(co, axis, r_cyl, sc, r_sph),
-        _ => Vec::new(),
+        (
+            AnalyticSurface::Cylinder {
+                origin: o0,
+                axis: a0,
+                radius: r0,
+                ..
+            },
+            AnalyticSurface::Cylinder {
+                origin: o1,
+                axis: a1,
+                radius: r1,
+                ..
+            },
+        ) => ssi_cylinder_cylinder(o0, a0, r0, o1, a1, r1),
     }
 }
 
@@ -1252,6 +1316,46 @@ mod tests {
             );
             assert!((p.x.hypot(p.y) - 1.0).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn crossing_cylinders_of_one_radius_meet_in_two_exact_ellipses() {
+        let crossing = DVec3::new(1.5, -0.7, 2.0);
+        let a0 = DVec3::new(0.3, 0.9, 0.2).normalize();
+        let a1 = DVec3::new(-0.6, 0.5, 0.7).normalize();
+        let r = 0.8;
+        let cyl = |axis: DVec3, along: f64, radius: f64| AnalyticSurface::Cylinder {
+            origin: crossing + axis * along,
+            axis,
+            radius,
+            outward: true,
+        };
+        let on_cylinder = |p: DVec3, axis: DVec3| {
+            let d = p - crossing;
+            ((d - axis * d.dot(axis)).length() - r).abs()
+        };
+
+        let cands = analytic_ssi_candidates(cyl(a0, 2.0, r), cyl(a1, -1.3, r));
+        assert_eq!(cands.len(), 2);
+        for conic in cands {
+            assert!(matches!(conic, AnalyticCurve::Conic { .. }));
+            for i in 0..32 {
+                let p = conic.point_at(TAU * (i as f64 / 32.0));
+                assert!(on_cylinder(p, a0) < 1e-12, "off the first cylinder at {p}");
+                assert!(on_cylinder(p, a1) < 1e-12, "off the second cylinder at {p}");
+            }
+        }
+
+        // Other radii, parallel axes and axes that pass each other by meet in no conic.
+        assert!(analytic_ssi_candidates(cyl(a0, 0.0, r), cyl(a1, 0.0, r * 1.1)).is_empty());
+        assert!(analytic_ssi_candidates(cyl(a0, 0.0, r), cyl(a0, 3.0, r)).is_empty());
+        let skew = AnalyticSurface::Cylinder {
+            origin: crossing + a0.cross(a1).normalize() * 0.2,
+            axis: a1,
+            radius: r,
+            outward: true,
+        };
+        assert!(analytic_ssi_candidates(cyl(a0, 0.0, r), skew).is_empty());
     }
 
     #[test]
