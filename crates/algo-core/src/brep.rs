@@ -2033,8 +2033,97 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
 
     let models: StepModels<_, _, _> = compressed.iter().collect();
     let display = CompleteStepDisplay::new(models, header);
-    write!(writer, "{display}")?;
+    writer.write_all(share_repeated_points(&display.to_string()).as_bytes())?;
     Ok(())
+}
+
+/// The STEP text with each repeated `CARTESIAN_POINT` or `DIRECTION` written once.
+///
+/// truck-stepio writes every curve's and surface's control points, and every vertex, as points of
+/// their own, so a corner shared by a vertex, its edges and the surfaces around it is written
+/// again and again: about two in five of the points of a pipe lattice. Records whose text
+/// matches, coordinates written digit for digit the same, are the same value: the first one is
+/// kept, the later ones dropped, and every reference to them points to the first. Only these
+/// two pure geometric values are shared, never topology, and entity ids may skip numbers, which
+/// ISO 10303-21 allows.
+fn share_repeated_points(text: &str) -> String {
+    let Some(data_start) = text.find("\nDATA;\n").map(|i| i + "\nDATA;\n".len()) else {
+        return text.to_string();
+    };
+    let (head, data) = text.split_at(data_start);
+
+    let mut first_with_value: HashMap<&str, &str> = HashMap::new();
+    let mut replacement: HashMap<&str, &str> = HashMap::new();
+    for line in data.lines() {
+        let Some((id, value)) = shareable_value(line) else {
+            continue;
+        };
+        let first = *first_with_value.entry(value).or_insert(id);
+        if first != id {
+            replacement.insert(id, first);
+        }
+    }
+    if replacement.is_empty() {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    out.push_str(head);
+    for line in data.split_inclusive('\n') {
+        if let Some((id, _)) = shareable_value(line.trim_end())
+            && replacement.contains_key(id)
+        {
+            continue;
+        }
+        push_with_ids_replaced(&mut out, line, &replacement);
+    }
+    out
+}
+
+/// The id (with its `#`) and the value text of a one-line `CARTESIAN_POINT` or `DIRECTION` record.
+fn shareable_value(line: &str) -> Option<(&str, &str)> {
+    let (id, rest) = line.split_once(" = ")?;
+    let digits = id.strip_prefix('#')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value = ["CARTESIAN_POINT('', (", "DIRECTION('', ("]
+        .iter()
+        .any(|kind| rest.starts_with(kind))
+        .then_some(rest)?;
+    (value.ends_with("));") && !value[..value.len() - 1].contains(';')).then_some((id, value))
+}
+
+/// Appends `line` with every `#id` outside quoted strings that `replacement` names swapped for its
+/// replacement.
+fn push_with_ids_replaced(out: &mut String, line: &str, replacement: &HashMap<&str, &str>) {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_string = !in_string,
+            b'#' if !in_string => {
+                let end = i
+                    + 1
+                    + bytes[i + 1..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                if let Some(first) = replacement.get(&line[i..end]) {
+                    out.push_str(&line[copied..i]);
+                    out.push_str(first);
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&line[copied..]);
 }
 
 #[cfg(test)]
@@ -2394,6 +2483,59 @@ mod tests {
         let raw_text = String::from_utf8(raw_step).unwrap();
         assert!(!raw_text.contains("INTERSECTION_CURVE"));
         assert_step_ids_consistent(&raw_text);
+    }
+
+    #[test]
+    fn step_writes_each_point_once() {
+        let block =
+            Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(6.0, 4.0, 2.0)).unwrap();
+        let rod = Brep::cylinder(DVec3::new(0.0, 0.0, -1.0), 0.8, 4.0).unwrap();
+        let drilled = block.difference(&rod, 0.01).unwrap();
+        let mut step = Vec::new();
+        write_step(&[&drilled, &block], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        assert_step_ids_consistent(&text);
+
+        let mut seen = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            if let Some((_, value)) = line.split_once(" = ")
+                && (value.starts_with("CARTESIAN_POINT(") || value.starts_with("DIRECTION("))
+            {
+                assert!(seen.insert(value), "{value} is written more than once");
+            }
+        }
+        // The box's corners are vertices of both solids and ends of their edges: one record each.
+        assert!(seen.contains("CARTESIAN_POINT('', (-3.0, -2.0, 0.0));"));
+    }
+
+    #[test]
+    fn step_point_sharing_leaves_quoted_text_and_other_records_alone() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_NAME('#3 here');\nENDSEC;\nDATA;\n\
+            #1 = CARTESIAN_POINT('', (1.0, 2.0, 3.0));\n\
+            #2 = VERTEX_POINT('', #1);\n\
+            #3 = CARTESIAN_POINT('', (1.0, 2.0, 3.0));\n\
+            #4 = VERTEX_POINT('#3', #3);\n\
+            #5 = VERTEX_POINT('', #1);\n\
+            #6 = LINE('', #3, #7);\n\
+            #7 = VECTOR('', #8, 1.0);\n\
+            #8 = DIRECTION('', (0.0, 0.0, 1.0));\n\
+            #9 = DIRECTION('', (0.0, 0.0, 1.0));\n\
+            #10 = AXIS1_PLACEMENT('', #3, #9);\n\
+            ENDSEC;\nEND-ISO-10303-21;\n";
+        let shared = share_repeated_points(text);
+        assert_eq!(
+            shared,
+            "ISO-10303-21;\nHEADER;\nFILE_NAME('#3 here');\nENDSEC;\nDATA;\n\
+            #1 = CARTESIAN_POINT('', (1.0, 2.0, 3.0));\n\
+            #2 = VERTEX_POINT('', #1);\n\
+            #4 = VERTEX_POINT('#3', #1);\n\
+            #5 = VERTEX_POINT('', #1);\n\
+            #6 = LINE('', #1, #7);\n\
+            #7 = VECTOR('', #8, 1.0);\n\
+            #8 = DIRECTION('', (0.0, 0.0, 1.0));\n\
+            #10 = AXIS1_PLACEMENT('', #1, #8);\n\
+            ENDSEC;\nEND-ISO-10303-21;\n"
+        );
     }
 
     /// The STEP text without its FILE_NAME line, which carries the export time.
@@ -3777,6 +3919,53 @@ mod tests {
         assert_eq!(grid_merged.len(), 1);
         assert_eq!(grid_merged[0].stats().shell_count, 1);
         assert_valid_brep_result("2x2 cubic grid merged", &grid_merged[0], 5.0, 25.0);
+    }
+
+    #[test]
+    fn pipe_network_merged_writes_pipe_to_pipe_seams_as_exact_ellipses() {
+        // Two struts 40 degrees apart: their tubes cut into each other outside the node sphere,
+        // where two cylinders of one radius meet in ellipses. Those seams must be written as
+        // exact conics, not as fitted curves with dozens of control points.
+        let (s, c) = 20_f64.to_radians().sin_cos();
+        let struts = vec![
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(4.0 * c, 4.0 * s, 0.0)], false).unwrap(),
+            Polyline::new(vec![DVec3::ZERO, DVec3::new(4.0 * c, -4.0 * s, 0.0)], false).unwrap(),
+        ];
+        let merged = Brep::pipe_network_merged(&struts, 0.6, 0.85, 0.01).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_valid_brep_result("40 degree pair merged", &merged[0], 3.0, 20.0);
+
+        let fitted = merged[0]
+            .solid()
+            .edge_iter()
+            .filter(|e| matches!(e.curve(), Curve::BSplineCurve(_)))
+            .count();
+        assert_eq!(fitted, 0, "every seam should be a line or an exact conic");
+
+        // The seam between the two tubes lies in the plane between the struts (y = 0), on both.
+        let axes = [DVec3::new(c, s, 0.0), DVec3::new(c, -s, 0.0)];
+        let mut seam_points = 0;
+        for edge in merged[0].solid().edge_iter() {
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            let pts: Vec<DVec3> = (0..=8)
+                .map(|i| {
+                    let p = curve.subs(t0 + (t1 - t0) * i as f64 / 8.0);
+                    DVec3::new(p.x, p.y, p.z) + merged[0].origin
+                })
+                .collect();
+            let on_tube = |p: DVec3, a: DVec3| (p - a * p.dot(a)).length() - 0.6;
+            if pts
+                .iter()
+                .all(|&p| on_tube(p, axes[0]).abs() < 1e-6 && on_tube(p, axes[1]).abs() < 1e-6)
+            {
+                for p in pts {
+                    assert!(p.y.abs() < 1e-9, "seam point {p} off the mid plane");
+                    seam_points += 1;
+                }
+            }
+        }
+        assert!(seam_points > 0, "expected a seam between the two tubes");
     }
 
     #[test]
