@@ -670,45 +670,60 @@ impl Brep {
         } else {
             Rad(angle_deg.to_radians())
         };
-        if curve.is_closed() {
-            let wire = polyline_to_wire(curve)?;
-            let face = builder::try_attach_plane(&[wire]).map_err(|e| {
-                CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
-            })?;
-            let solid =
-                ensure_outward_solid(builder::rsweep(&face, to_pt3(origin), to_vec3(norm_axis), rad));
-            Self::placed(solid, frame, "brep revolve")
+        // A closed profile drawn with one side along the axis (the usual way to draw a solid of
+        // revolution) would sweep that side into a face of zero area, leave zero-length edges at
+        // the poles, and give a shell that OpenCascade rejects and that every boolean fails on.
+        // Such a profile is revolved as the open profile that remains without that side.
+        let axis_profile = if curve.is_closed() {
+            profile_off_the_axis(curve, origin, norm_axis)?
         } else {
             if !is_full {
                 return Err(CoreError::InvalidParameter(
                     "open profile brep_revolve requires a full 360-degree revolution".into(),
                 ));
             }
-            // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
-            // zero-length circle there, so the shell stays open; `builder::cone` drops it. Snap
-            // the ends onto the axis so that truck's own on-axis test sees them there.
-            let mut pts = curve.points().to_vec();
-            let tol = 1e-6 * (1.0 + extent(&pts));
-            let last = pts.len() - 1;
-            for (i, end) in [(0, "start"), (last, "end")] {
-                let on_axis = origin + norm_axis * (pts[i] - origin).dot(norm_axis);
-                let off = pts[i].distance(on_axis);
-                if off > tol {
-                    return Err(CoreError::InvalidParameter(format!(
-                        "open profile brep_revolve needs both ends on the axis; its {end} point is {off} away"
-                    )));
-                }
-                pts[i] = on_axis;
-            }
-            let wire = polyline_to_wire(&Polyline::new(pts, false)?)?;
-            let shell: Shell = builder::cone(&wire, to_vec3(norm_axis), rad);
-            let solid = Solid::try_new(vec![shell]).map_err(|e| {
-                CoreError::InvalidParameter(format!(
-                    "open profile did not form a closed solid (only its ends may touch the axis): {e}"
-                ))
+            Some(curve.points().to_vec())
+        };
+        let Some(mut pts) = axis_profile else {
+            let wire = polyline_to_wire(curve)?;
+            let face = builder::try_attach_plane(&[wire]).map_err(|e| {
+                CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
             })?;
-            Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
+            let solid = ensure_outward_solid(builder::rsweep(
+                &face,
+                to_pt3(origin),
+                to_vec3(norm_axis),
+                rad,
+            ));
+            return Self::placed(solid, frame, "brep revolve");
+        };
+        // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
+        // zero-length circle there, so the shell stays open; `builder::cone` drops it. Snap
+        // the ends onto the axis so that truck's own on-axis test sees them there.
+        let tol = 1e-6 * (1.0 + extent(&pts));
+        let last = pts.len() - 1;
+        for (i, end) in [(0, "start"), (last, "end")] {
+            let on_axis = origin + norm_axis * (pts[i] - origin).dot(norm_axis);
+            let off = pts[i].distance(on_axis);
+            if off > tol {
+                return Err(CoreError::InvalidParameter(format!(
+                    "open profile brep_revolve needs both ends on the axis; its {end} point is {off} away"
+                )));
+            }
+            pts[i] = on_axis;
         }
+        let poles = [to_pt3(pts[0]), to_pt3(pts[last])];
+        let wire = polyline_to_wire(&Polyline::new(pts, false)?)?;
+        let mut shell: Shell = builder::cone(&wire, to_vec3(norm_axis), rad);
+        if !is_full {
+            close_partial_revolution(&mut shell, poles)?;
+        }
+        let solid = Solid::try_new(vec![shell]).map_err(|e| {
+            CoreError::InvalidParameter(format!(
+                "open profile did not form a closed solid (only its ends may touch the axis): {e}"
+            ))
+        })?;
+        Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
     }
 
     /// Loft an ordered sequence of closed planar curves (matching point counts) into a ruled B-Rep solid.
@@ -963,9 +978,22 @@ impl Brep {
         }
 
         let mut poly = truck_meshalgo::prelude::PolygonMesh::default();
+        // Merge the faces' meshes one by one, noting which face each position came from.
+        let mut position_face: Vec<usize> = Vec::new();
+        let mut face_count = 0;
         for shell in self.solid.boundaries() {
-            poly.merge(triangulate_shell_robust(shell, tolerance).to_polygon());
+            for face in triangulate_shell_robust(shell, tolerance).face_iter() {
+                if let Some(mut face_poly) = face.surface() {
+                    if !face.orientation() {
+                        face_poly.invert();
+                    }
+                    poly.merge(face_poly);
+                    position_face.resize(poly.positions().len(), face_count);
+                    face_count += 1;
+                }
+            }
         }
+        let interior = interior_positions(&poly);
         let positions = poly.positions();
 
         // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
@@ -990,8 +1018,13 @@ impl Brep {
         let mut weld_map: HashMap<(i64, i64, i64), Vec<u32>> =
             HashMap::with_capacity(positions.len());
         let mut remap = Vec::with_capacity(positions.len());
-        for p in positions {
+        // For each welded vertex: the face it came from if all its positions so far lie inside
+        // that face's mesh. Two such vertices from different faces are never welded: a face's grid
+        // point that happens to land exactly on a seam would otherwise fold the faces together.
+        let mut inside_face: Vec<Option<usize>> = Vec::with_capacity(positions.len());
+        for (pi, p) in positions.iter().enumerate() {
             let v = DVec3::new(p.x, p.y, p.z);
+            let own_inside = interior[pi].then_some(position_face[pi]);
             let key = (quant(v.x), quant(v.y), quant(v.z));
             let mut found: Option<(f64, u32)> = None;
             for dx in -1..=1 {
@@ -999,6 +1032,11 @@ impl Brep {
                     for dz in -1..=1 {
                         if let Some(bucket) = weld_map.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) {
                             for &cand in bucket {
+                                if let (Some(a), Some(b)) = (own_inside, inside_face[cand as usize])
+                                    && a != b
+                                {
+                                    continue;
+                                }
                                 let d2 = v.distance_squared(vertices[cand as usize]);
                                 if d2 <= weld_tol2 && found.is_none_or(|(best_d2, _)| d2 < best_d2) {
                                     found = Some((d2, cand));
@@ -1009,10 +1047,14 @@ impl Brep {
                 }
             }
             let idx = if let Some((_, existing)) = found {
+                if inside_face[existing as usize] != own_inside {
+                    inside_face[existing as usize] = None;
+                }
                 existing
             } else {
                 let next = u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
                 vertices.push(v);
+                inside_face.push(own_inside);
                 weld_map.entry(key).or_default().push(next);
                 next
             };
@@ -1059,6 +1101,33 @@ impl Brep {
         }
         Mesh::new(vertices, faces)
     }
+}
+
+/// Whether each position of `poly` lies inside the mesh: every edge around it is shared by two
+/// of its faces, one each way.
+fn interior_positions(poly: &truck_meshalgo::prelude::PolygonMesh) -> Vec<bool> {
+    let mut half_edges: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for face in poly.faces().face_iter() {
+        let len = face.len();
+        for i in 0..len {
+            half_edges.insert((face[i].pos, face[(i + 1) % len].pos));
+        }
+    }
+    let mut interior = vec![true; poly.positions().len()];
+    let mut used = vec![false; poly.positions().len()];
+    for &(u, v) in &half_edges {
+        used[u] = true;
+        used[v] = true;
+        if !half_edges.contains(&(v, u)) {
+            interior[u] = false;
+            interior[v] = false;
+        }
+    }
+    for (inside, used) in interior.iter_mut().zip(used) {
+        *inside &= used;
+    }
+    interior
 }
 
 fn snap_robust_face_boundaries(
@@ -1730,9 +1799,108 @@ fn without_repeated_corners(curve: &Polyline, tol: f64) -> Option<Polyline> {
     Polyline::new(kept, closed).ok()
 }
 
+/// The open profile left when the sides of a closed revolve profile that lie along the axis are
+/// taken away, running from one end of that stretch of axis around to the other; `None` if no
+/// side lies along the axis.
+///
+/// Corners that only touch the axis are left alone. A profile with sides along the axis in two
+/// places, or with every side on it, would give a pinched or empty solid, and is refused.
+fn profile_off_the_axis(
+    curve: &Polyline,
+    origin: DVec3,
+    axis: DVec3,
+) -> Result<Option<Vec<DVec3>>> {
+    let tol = 1e-6 * (1.0 + extent(curve.points()));
+    let Some(curve) = without_repeated_corners(curve, 1e-9 * (1.0 + extent(curve.points()))) else {
+        return Ok(None);
+    };
+    let pts = curve.points();
+    let n = pts.len();
+    let on_axis: Vec<bool> = pts
+        .iter()
+        .map(|&p| {
+            let d = p - origin;
+            (d - axis * d.dot(axis)).length() <= tol
+        })
+        .collect();
+    let along = |i: usize| on_axis[i] && on_axis[(i + 1) % n];
+    if (0..n).all(along) {
+        return Err(CoreError::InvalidParameter(
+            "brep_revolve profile lies entirely on the axis".into(),
+        ));
+    }
+    // Side `i` runs from point `i` to point `i + 1`; a stretch along the axis starts at a side
+    // along it whose previous side is not.
+    let starts: Vec<usize> = (0..n)
+        .filter(|&i| along(i) && !along((i + n - 1) % n))
+        .collect();
+    match starts.as_slice() {
+        [] => Ok(None),
+        [first] => {
+            let mut last = *first;
+            while along((last + 1) % n) {
+                last = (last + 1) % n;
+            }
+            // From the end of the stretch (point last + 1) forward to its start (point first).
+            let count = (first + n - (last + 1)) % n + 1;
+            Ok(Some((0..count).map(|k| pts[(last + 1 + k) % n]).collect()))
+        }
+        _ => Err(CoreError::InvalidParameter(
+            "brep_revolve profile has sides along the axis in more than one place; the solid would be pinched there".into(),
+        )),
+    }
+}
+
+/// Closes the open shell that `builder::cone` sweeps from an axis-to-axis profile through less
+/// than a full turn: the profile at the start and at the end of the sweep each become a planar
+/// face, closed by one straight edge along the axis that both of them share. `poles` are the
+/// profile's two ends, on the axis.
+fn close_partial_revolution(shell: &mut Shell, poles: [Point3; 2]) -> Result<()> {
+    use truck_modeling::Tolerance;
+    let fail = || {
+        CoreError::InvalidParameter(
+            "brep_revolve could not close the ends of the partial revolution".into(),
+        )
+    };
+    let boundaries = shell.extract_boundaries();
+    let [boundary] = boundaries.as_slice() else {
+        return Err(fail());
+    };
+    // The boundary runs along one copy of the profile from pole to pole and back along the other.
+    let mut edges: Vec<_> = boundary.edge_iter().cloned().collect();
+    let at = |e: &truck_modeling::Edge, pole: Point3| e.front().point().near(&pole);
+    let start = edges
+        .iter()
+        .position(|e| at(e, poles[0]))
+        .ok_or_else(fail)?;
+    edges.rotate_left(start);
+    let split = edges
+        .iter()
+        .position(|e| at(e, poles[1]))
+        .ok_or_else(fail)?;
+    if split == 0 || split == edges.len() {
+        return Err(fail());
+    }
+    let second = edges.split_off(split);
+    let pole_a = edges[0].front().clone();
+    let pole_b = second[0].front().clone();
+    // A cap runs along its profile against the shell's boundary, then along the axis.
+    let axis_edge = builder::line(&pole_a, &pole_b);
+    let mut wire0 = Wire::from(edges).inverse();
+    wire0.push_back(axis_edge.clone());
+    let mut wire1 = Wire::from(second).inverse();
+    wire1.push_back(axis_edge.inverse());
+    for wire in [wire0, wire1] {
+        shell.push(builder::try_attach_plane(&[wire]).map_err(|_| fail())?);
+    }
+    Ok(())
+}
+
 /// The largest distance from the first point to any other: the scale tolerances are set by.
 fn extent(pts: &[DVec3]) -> f64 {
-    pts.iter().map(|&p| (p - pts[0]).length()).fold(0.0, f64::max)
+    pts.iter()
+        .map(|&p| (p - pts[0]).length())
+        .fold(0.0, f64::max)
 }
 
 /// Signed area of a closed 2D polygon: positive when it winds counter-clockwise.
@@ -2303,6 +2471,183 @@ mod tests {
         assert!(err.contains("its start point is 0.5 away"), "{err}");
         let err = turn(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [1.0, 2.0]]).unwrap_err().to_string();
         assert!(err.contains("its end point is 1 away"), "{err}");
+    }
+
+    #[test]
+    fn closed_profile_with_a_side_on_the_axis_revolves_like_the_open_one() {
+        // A frustum drawn as a closed outline, with its side along the z axis, in any starting
+        // corner: the side on the axis adds no faces, edges or zero-length seams.
+        let frustum = [[0.0, 0.0], [1.0, 0.0], [0.4, 2.0], [0.0, 2.0]];
+        let turn = |pts: &[[f64; 2]], deg: f64| {
+            Brep::revolve_curve(&in_xz(pts, true), DVec3::ZERO, DVec3::Z, deg).unwrap()
+        };
+        let open =
+            Brep::revolve_curve(&in_xz(&frustum, false), DVec3::ZERO, DVec3::Z, 360.0).unwrap();
+        let exact = std::f64::consts::PI * 2.0 / 3.0 * (1.0 + 0.4 + 0.16);
+        for start in 0..4 {
+            let mut pts = frustum.to_vec();
+            pts.rotate_left(start);
+            let solid = turn(&pts, 360.0);
+            assert_eq!(solid.stats(), open.stats(), "start corner {start}");
+            let mut seen = std::collections::HashSet::new();
+            for edge in solid.solid.edge_iter().filter(|e| seen.insert(e.id())) {
+                let (p, q) = (edge.front().point(), edge.back().point());
+                let mid = edge
+                    .curve()
+                    .subs(0.5 * (edge.curve().range_tuple().0 + edge.curve().range_tuple().1));
+                assert!(
+                    (p - q).magnitude() > 1e-6 || (p - mid).magnitude() > 1e-6,
+                    "zero-length edge, start corner {start}"
+                );
+            }
+            let vol = signed_volume(&solid.to_mesh(0.01).unwrap());
+            assert!((vol - exact).abs() < 0.01 * exact, "volume {vol}");
+        }
+
+        // It cuts and joins like any other solid now.
+        let lid = Brep::box_centered(DVec3::new(0.0, 0.0, 2.2), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let cut = turn(&frustum, 360.0).difference(&lid, 0.01).unwrap();
+        let below = std::f64::consts::PI * 1.2 / 3.0 * (1.0 + 0.64 * 0.64 + 0.64);
+        let vol = signed_volume(&cut.to_mesh(0.01).unwrap());
+        assert!((vol - below).abs() < 0.01 * below, "cut volume {vol}");
+        let post = Brep::cylinder(DVec3::new(0.0, 0.0, -1.0), 0.3, 4.0).unwrap();
+        assert!(turn(&frustum, 360.0).union(&post, 0.01).is_ok());
+
+        // A partial turn gets flat ends that meet along the axis, and an outward volume.
+        for deg in [90.0, 180.0, -120.0, 270.0] {
+            let part = turn(&frustum, deg);
+            assert_eq!(part.stats().shell_count, 1);
+            let mesh = part.to_mesh(0.01).unwrap();
+            assert!(mesh.stats().is_watertight, "{deg} degrees");
+            let want = exact * f64::abs(deg) / 360.0;
+            let vol = signed_volume(&mesh);
+            assert!(
+                (vol - want).abs() < 0.02 * want,
+                "{deg} degrees: volume {vol}, want {want}"
+            );
+        }
+        assert!(turn(&frustum, 180.0).difference(&lid, 0.01).is_ok());
+
+        // Sides along the axis in two places would pinch the solid to a line.
+        let err = Brep::revolve_curve(
+            &in_xz(
+                &[
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [1.0, 1.0],
+                    [0.0, 1.0],
+                    [0.0, 1.2],
+                    [1.0, 1.2],
+                    [1.0, 2.0],
+                    [0.0, 2.0],
+                ],
+                true,
+            ),
+            DVec3::ZERO,
+            DVec3::Z,
+            360.0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("more than one place"), "{err}");
+    }
+
+    #[test]
+    fn cuts_along_a_cylinder_or_sphere_seam_close() {
+        // A cylinder and a sphere are made of three faces that meet along seams at 0, 120 and 240
+        // degrees. A box face through the axis at 30, 90 or 270 degrees lies on one of them.
+        let pi = std::f64::consts::PI;
+        let volume = |b: &Brep| {
+            let mesh = b.to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight);
+            signed_volume(&mesh)
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 0.01 * want;
+        let cylinder = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+        let sphere = Brep::sphere(DVec3::ZERO, 1.0).unwrap();
+        for deg in [30.0, 90.0, 270.0] {
+            // The 3 x 3 x 3 box covers the half of each solid on one side of the box face.
+            let half_space = Brep::box_centered(DVec3::new(1.5, 0.0, 1.0), DVec3::splat(3.0))
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, DVec3::Z, deg)
+                .unwrap();
+            let cyl = |r: Result<Brep>| volume(&r.unwrap_or_else(|e| panic!("{deg}: {e}")));
+            assert!(
+                near(cyl(cylinder.difference(&half_space, 0.01)), pi),
+                "{deg}"
+            );
+            assert!(
+                near(cyl(cylinder.intersection(&half_space, 0.01)), pi),
+                "{deg}"
+            );
+            assert!(
+                near(cyl(cylinder.union(&half_space, 0.01)), 27.0 + pi),
+                "{deg}"
+            );
+            assert!(
+                near(cyl(half_space.difference(&cylinder, 0.01)), 27.0 - pi),
+                "{deg}"
+            );
+            // The box's bottom face at z = -0.5 also cuts the sphere's seam partway down.
+            // Half of the 0.5 high cap under z = -0.5 stays with the half sphere.
+            let lower_half = 2.0 * pi / 3.0 + 0.5 * pi * 0.25 * (3.0 - 0.5) / 3.0;
+            let s = cyl(sphere.difference(&half_space, 0.01));
+            assert!(
+                near(s, lower_half),
+                "{deg}: sphere difference {s}, want {lower_half}"
+            );
+            let s = cyl(sphere.union(&half_space, 0.01));
+            assert!(near(s, 27.0 + lower_half), "{deg}: sphere union {s}");
+        }
+
+        // A box that only touches the cylinder along its seam leaves it whole, or joins it there.
+        let touching =
+            Brep::box_centered(DVec3::new(2.0, 1.0, 1.0), DVec3::new(2.0, 2.0, 3.0)).unwrap();
+        assert!(near(
+            volume(&cylinder.difference(&touching, 0.01).unwrap()),
+            2.0 * pi
+        ));
+        let lid = Brep::box_centered(DVec3::new(2.0, 0.0, 1.0), DVec3::new(2.0, 3.0, 1.0)).unwrap();
+        assert!(near(
+            volume(&cylinder.union(&lid, 0.01).unwrap()),
+            2.0 * pi + 6.0
+        ));
+    }
+
+    #[test]
+    fn collinear_cut_off_boundary_edge_is_not_dropped() {
+        // An L-bracket's top/bottom faces have a notch edge along y = 1 for x in [1, 5].
+        // A boss whose face lies on y = 1 for x in [0.2, 0.8] cuts strictly inside those faces
+        // on the infinite extension of that edge; runs_along_a_seam must clamp to the edge's
+        // parameter range and keep the cut.
+        let l_outline = Polyline::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(5.0, 0.0, 0.0),
+                DVec3::new(5.0, 1.0, 0.0),
+                DVec3::new(1.0, 1.0, 0.0),
+                DVec3::new(1.0, 5.0, 0.0),
+                DVec3::new(0.0, 5.0, 0.0),
+            ],
+            true,
+        )
+        .unwrap();
+        let bracket = Brep::extrude_curve(&l_outline, DVec3::new(0.0, 0.0, 1.0)).unwrap();
+        let boss =
+            Brep::box_centered(DVec3::new(0.5, 1.5, 0.5), DVec3::new(0.6, 1.0, 2.0)).unwrap();
+        for (label, result, want) in [
+            ("union", bracket.union(&boss, 0.01), 9.6),
+            ("difference", bracket.difference(&boss, 0.01), 8.4),
+        ] {
+            let solid = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let mesh = solid.to_mesh(0.01).unwrap();
+            assert!(mesh.stats().is_watertight, "{label}");
+            let got = signed_volume(&mesh);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{label}: volume {got}, want {want}"
+            );
+        }
     }
 
     #[test]
@@ -3358,6 +3703,127 @@ mod tests {
             }
         }
         (lines, bsp, nurbs, ic)
+    }
+
+    #[test]
+    fn cone_sections_are_exact_conics() {
+        // A frustum (radius 1 at z = 0 to 0.4 at z = 2) cut square and at a slant, and joined to
+        // a cylinder and a sphere on its axis: every new edge is a circle or an ellipse, written
+        // as an exact rational conic rather than a fitted curve.
+        let pi = std::f64::consts::PI;
+        let frustum = Brep::revolve_curve(
+            &in_xz(&[[0.0, 0.0], [1.0, 0.0], [0.4, 2.0], [0.0, 2.0]], true),
+            DVec3::ZERO,
+            DVec3::Z,
+            360.0,
+        )
+        .unwrap();
+        let lid = Brep::box_centered(DVec3::new(0.0, 0.0, 2.2), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let slanted_lid = lid
+            .rotate_axis(DVec3::new(0.0, 0.0, 1.2), DVec3::X, 20.0)
+            .unwrap();
+        let post = Brep::cylinder(DVec3::new(0.0, 0.0, 1.0), 0.6, 2.0).unwrap();
+        let ball = Brep::sphere(DVec3::new(0.0, 0.0, 2.0), 0.7).unwrap();
+        let plate =
+            Brep::box_centered(DVec3::new(0.0, 0.0, 0.5), DVec3::new(4.0, 4.0, 1.0)).unwrap();
+        let countersink = Brep::revolve_curve(
+            &in_xz(
+                &[
+                    [0.0, -1.0],
+                    [0.3, -1.0],
+                    [0.3, 0.7],
+                    [0.8, 1.2],
+                    [0.8, 2.0],
+                    [0.0, 2.0],
+                ],
+                true,
+            ),
+            DVec3::ZERO,
+            DVec3::Z,
+            360.0,
+        )
+        .unwrap();
+        // Volumes of the solids of revolution, from the radius at each height.
+        let cut_frustum = pi * 1.2 / 3.0 * (1.0 + 0.64 * 0.64 + 0.64);
+        let post_in_frustum = pi * 0.36 / 3.0 + pi * (0.6_f64.powi(3) - 0.4_f64.powi(3)) / 0.9;
+        let frustum_and_post = pi * 2.0 / 3.0 * 1.56 + pi * 0.36 * 2.0 - post_in_frustum;
+        // The hole is a 0.3 radius bore up to z = 0.7, then widens to 0.6 at the plate's top.
+        let plate_with_hole = 16.0 - pi * (0.09 * 0.7 + 0.1 * (0.09 + 0.18 + 0.36));
+        for (label, result, want) in [
+            (
+                "square cut",
+                frustum.difference(&lid, 0.01),
+                Some(cut_frustum),
+            ),
+            ("slanted cut", frustum.difference(&slanted_lid, 0.01), None),
+            (
+                "with a post",
+                frustum.union(&post, 0.01),
+                Some(frustum_and_post),
+            ),
+            ("with a ball", frustum.union(&ball, 0.01), None),
+            (
+                "countersunk plate",
+                plate.difference(&countersink, 0.01),
+                Some(plate_with_hole),
+            ),
+        ] {
+            let result = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&result);
+            assert_eq!((bsp, ic), (0, 0), "{label}: expected no fitted curves");
+            assert!(nurbs > 0, "{label}: expected conic edges");
+            let mesh = result.to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight, "{label}");
+            if let Some(want) = want {
+                let got = signed_volume(&mesh);
+                assert!(
+                    (got - want).abs() < 0.01 * want,
+                    "{label}: volume {got}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_equal_pipes_meet_in_exact_ellipses() {
+        // Two radius-1 pipes whose axes cross at right angles meet in two ellipses that cross at
+        // the points where the pipes touch, so every edge turns a corner there. Each edge is an
+        // exact arc of one ellipse joined to an arc of the other, never a curve fitted through
+        // the corner (which OpenCascade rejects).
+        let pi = std::f64::consts::PI;
+        let upright = Brep::cylinder(DVec3::new(0.0, 0.0, -2.0), 1.0, 4.0).unwrap();
+        let level = upright.rotate_axis(DVec3::ZERO, DVec3::Y, 90.0).unwrap();
+        let turned = level.rotate_axis(DVec3::ZERO, DVec3::Z, 10.0).unwrap();
+        // Volume shared by the pipes (a Steinmetz solid) is 16/3.
+        let shared = 16.0 / 3.0;
+        for (label, result, want) in [
+            ("union", upright.union(&level, 0.01), 8.0 * pi - shared),
+            (
+                "turned union",
+                upright.union(&turned, 0.01),
+                8.0 * pi - shared,
+            ),
+            (
+                "difference",
+                upright.difference(&level, 0.01),
+                4.0 * pi - shared,
+            ),
+            ("intersection", upright.intersection(&level, 0.01), shared),
+        ] {
+            let result = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&result);
+            assert_eq!((bsp, ic), (0, 0), "{label}: expected no fitted curves");
+            assert!(nurbs > 0, "{label}: expected conic edges");
+            for tolerance in [0.005, 0.002] {
+                let mesh = result.to_mesh(tolerance).unwrap();
+                assert!(mesh.stats().is_watertight, "{label} at {tolerance}");
+                let got = signed_volume(&mesh);
+                assert!(
+                    (got - want).abs() < 0.01 * want,
+                    "{label}: volume {got}, want {want}"
+                );
+            }
+        }
     }
 
     #[test]

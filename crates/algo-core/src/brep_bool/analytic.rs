@@ -24,6 +24,14 @@ pub(crate) enum AnalyticSurface {
         radius: f64,
         outward: bool,
     },
+    /// A circular cone: the points whose offset `d` from `apex` has `d·axis = h > 0` and lies
+    /// `h * tan(half_angle)` from the axis. Only the nappe that opens along `axis` is meant.
+    Cone {
+        apex: DVec3,
+        axis: DVec3,
+        half_angle: f64,
+        outward: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -365,6 +373,83 @@ fn fit_cylinder(
     })
 }
 
+/// Fits a circular cone. Every normal of a cone makes the same angle with its axis, so the
+/// normals lie on a circle of the unit sphere whose centre direction is the axis; and every
+/// tangent plane passes through the apex, which pins the apex down by least squares.
+fn fit_cone(samples: &[(DVec3, DVec3)], scale: f64) -> Option<AnalyticSurface> {
+    let count = samples.len() as f64;
+    let mean_n = samples.iter().fold(DVec3::ZERO, |acc, &(_, n)| acc + n) / count;
+    let mut cov = [[0.0_f64; 3]; 3];
+    let mut nn = [[0.0_f64; 3]; 3];
+    let mut rhs = DVec3::ZERO;
+    for &(p, n) in samples {
+        let c = n - mean_n;
+        let carr = [c.x, c.y, c.z];
+        let narr = [n.x, n.y, n.z];
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[i][j] += carr[i] * carr[j];
+                nn[i][j] += narr[i] * narr[j];
+            }
+        }
+        rhs += n * n.dot(p);
+    }
+    let eig = symmetric_eigen_3x3(cov);
+    let max_ev = eig[2].0;
+    if !max_ev.is_finite() || max_ev <= 1e-12 || eig[0].0 > 1e-8 * max_ev {
+        return None;
+    }
+    let mut axis = eig[0].1.try_normalize()?;
+    // The normals' common component along the axis is minus the sine of the half-angle; none
+    // means a cylinder and all of it a plane, which the other fits handle.
+    let along = mean_n.dot(axis);
+    if !along.is_finite() || along.abs() <= 1e-6 || along.abs() >= 1.0 - 1e-6 {
+        return None;
+    }
+    let nn_eig = symmetric_eigen_3x3(nn);
+    if !nn_eig[2].0.is_finite() || nn_eig[0].0 <= 1e-10 * nn_eig[2].0 {
+        return None;
+    }
+    let mut apex = DVec3::ZERO;
+    for &(ev, vec) in &nn_eig {
+        let v = vec.try_normalize()?;
+        apex += v * (v.dot(rhs) / ev);
+    }
+    if !apex.is_finite() {
+        return None;
+    }
+    let mean_h = samples
+        .iter()
+        .map(|&(p, _)| (p - apex).dot(axis))
+        .sum::<f64>()
+        / count;
+    if !mean_h.is_finite() || mean_h.abs() <= 1e-9 * scale {
+        return None;
+    }
+    if mean_h < 0.0 {
+        axis = -axis;
+    }
+    let mut angle_sum = 0.0;
+    let mut sign_sum = 0.0;
+    for &(p, n) in samples {
+        let d = p - apex;
+        let h = d.dot(axis);
+        let radial = d - axis * h;
+        angle_sum += radial.length().atan2(h);
+        sign_sum += radial.dot(n);
+    }
+    let half_angle = angle_sum / count;
+    if !half_angle.is_finite() || half_angle <= 1e-6 || half_angle >= 0.5 * PI - 1e-6 {
+        return None;
+    }
+    Some(AnalyticSurface::Cone {
+        apex,
+        axis,
+        half_angle,
+        outward: sign_sum >= 0.0,
+    })
+}
+
 fn verify_analytic_surface(cand: AnalyticSurface, samples: &[(DVec3, DVec3)], scale: f64) -> bool {
     let pos_tol = 1e-6 * scale;
     for &(p, n) in samples {
@@ -397,6 +482,26 @@ fn verify_analytic_surface(cand: AnalyticSurface, samples: &[(DVec3, DVec3)], sc
                 }
                 let dir = radial / dist;
                 ((dist - radius).abs(), if outward { dir } else { -dir })
+            }
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                outward,
+            } => {
+                let d = p - apex;
+                let h = d.dot(axis);
+                let radial = d - axis * h;
+                let dist = radial.length();
+                if h <= 1e-12 * scale || dist <= 1e-12 * scale {
+                    return false;
+                }
+                let (sin, cos) = half_angle.sin_cos();
+                let dir = radial / dist * cos - axis * sin;
+                (
+                    (dist * cos - h * sin).abs(),
+                    if outward { dir } else { -dir },
+                )
             }
         };
         if !pos_err.is_finite()
@@ -448,6 +553,7 @@ pub(crate) fn recognize_surface(surface: &Surface) -> Option<AnalyticSurface> {
         fit_plane(&fit_samples, centroid),
         fit_sphere(&fit_samples, centroid, fit_scale),
         fit_cylinder(&fit_samples, centroid, fit_scale),
+        fit_cone(&fit_samples, fit_scale),
     ]
     .into_iter()
     .flatten()
@@ -666,6 +772,158 @@ fn ssi_cylinder_cylinder(
         .collect()
 }
 
+/// Where a plane meets a cone: an ellipse (a circle when the plane is square to the axis) when
+/// the plane cuts every generator, or the two generators in the plane when it passes through
+/// the apex. Parabolas and hyperbolas are no closed conic here and give no candidates.
+fn ssi_plane_cone(
+    po: DVec3,
+    pn: DVec3,
+    apex: DVec3,
+    axis: DVec3,
+    half_angle: f64,
+) -> Vec<AnalyticCurve> {
+    let (Some(n), Some(a)) = (pn.try_normalize(), axis.try_normalize()) else {
+        return Vec::new();
+    };
+    let k = half_angle.cos().powi(2);
+    let e1 = a
+        .cross(n)
+        .try_normalize()
+        .unwrap_or_else(|| a.any_orthonormal_vector());
+    let e2 = n.cross(e1);
+    let s = e2.dot(a);
+    let offset = (po - apex).dot(n);
+    let a_n = a.dot(n);
+    let scale = (po - apex).length().max(1.0);
+    if offset.abs() <= 1e-9 * scale {
+        // The plane holds the apex: the generators in it, if any.
+        if s * s <= k + 1e-12 {
+            return Vec::new();
+        }
+        let sin_phi = k.sqrt() / s;
+        let cos_phi = (1.0 - sin_phi * sin_phi).max(0.0).sqrt();
+        return [cos_phi, -cos_phi]
+            .into_iter()
+            .filter_map(|c| (e1 * c + e2 * sin_phi).try_normalize())
+            .map(|dir| AnalyticCurve::Line { origin: apex, dir })
+            .collect();
+    }
+    if a_n * a_n <= (1.0 - k) + 1e-9 {
+        return Vec::new();
+    }
+    // Where the plane crosses the axis, as a distance along it from the apex.
+    let t = offset / a_n;
+    let big_a = k - s * s;
+    let y0 = -t * s * (k - 1.0) / big_a;
+    let r = (t * s * (k - 1.0)).powi(2) / big_a + (1.0 - k) * t * t;
+    if !r.is_finite() || r <= 1e-18 * scale * scale {
+        return Vec::new();
+    }
+    let center = apex + a * t + e2 * y0;
+    if (center - apex).dot(a) <= 0.0 || !center.is_finite() {
+        return Vec::new();
+    }
+    vec![AnalyticCurve::Conic {
+        center,
+        u_axis: e1 * (r / k).sqrt(),
+        v_axis: e2 * (r / big_a).sqrt(),
+    }]
+}
+
+/// The circle a cone has at height `h` along its axis from the apex.
+fn cone_circle(apex: DVec3, axis: DVec3, half_angle: f64, h: f64) -> Option<AnalyticCurve> {
+    if !h.is_finite() || h <= 0.0 {
+        return None;
+    }
+    let radius = h * half_angle.tan();
+    let e1 = axis.any_orthonormal_vector();
+    let e2 = axis.cross(e1);
+    Some(AnalyticCurve::Conic {
+        center: apex + axis * h,
+        u_axis: e1 * radius,
+        v_axis: e2 * radius,
+    })
+}
+
+/// How far `point` lies from the line through `origin` along unit `axis`.
+fn off_axis(point: DVec3, origin: DVec3, axis: DVec3) -> f64 {
+    let d = point - origin;
+    (d - axis * d.dot(axis)).length()
+}
+
+/// The circle where a cone meets a cylinder around the same axis.
+fn ssi_cylinder_cone(
+    co: DVec3,
+    c_axis: DVec3,
+    r: f64,
+    apex: DVec3,
+    axis: DVec3,
+    half_angle: f64,
+) -> Vec<AnalyticCurve> {
+    if c_axis.cross(axis).length() > 1e-9 || off_axis(apex, co, axis) > 1e-7 * r.max(1.0) {
+        return Vec::new();
+    }
+    cone_circle(apex, axis, half_angle, r / half_angle.tan())
+        .into_iter()
+        .collect()
+}
+
+/// The circles where a cone meets a sphere centred on its axis.
+fn ssi_sphere_cone(
+    sc: DVec3,
+    sr: f64,
+    apex: DVec3,
+    axis: DVec3,
+    half_angle: f64,
+) -> Vec<AnalyticCurve> {
+    if off_axis(sc, apex, axis) > 1e-7 * sr.max(1.0) {
+        return Vec::new();
+    }
+    // A point at height h on the cone is h·tan from the axis, so it is on the sphere where
+    // (h - hc)² + h²·tan² = r².
+    let hc = (sc - apex).dot(axis);
+    let q = 1.0 + half_angle.tan().powi(2);
+    let disc = hc * hc - q * (hc * hc - sr * sr);
+    if !disc.is_finite() || disc <= 1e-18 * sr * sr {
+        return Vec::new();
+    }
+    let root = disc.sqrt();
+    [(hc - root) / q, (hc + root) / q]
+        .into_iter()
+        .filter_map(|h| cone_circle(apex, axis, half_angle, h))
+        .collect()
+}
+
+/// The circle where two cones around the same axis meet.
+fn ssi_cone_cone(
+    apex0: DVec3,
+    axis0: DVec3,
+    half0: f64,
+    apex1: DVec3,
+    axis1: DVec3,
+    half1: f64,
+) -> Vec<AnalyticCurve> {
+    let sigma = axis0.dot(axis1);
+    let scale = (apex1 - apex0).length().max(1.0);
+    if (sigma.abs() - 1.0).abs() > 1e-9 || off_axis(apex1, apex0, axis0) > 1e-7 * scale {
+        return Vec::new();
+    }
+    let sigma = sigma.signum();
+    let (t0, t1) = (half0.tan(), half1.tan());
+    let delta = (apex1 - apex0).dot(axis0);
+    // At height z on the first cone, the second is at height σ(z - δ): the radii agree where
+    // z·t0 = σ(z - δ)·t1.
+    let denom = t0 - sigma * t1;
+    if denom.abs() <= 1e-12 {
+        return Vec::new();
+    }
+    let z = -sigma * delta * t1 / denom;
+    if sigma * (z - delta) <= 0.0 {
+        return Vec::new();
+    }
+    cone_circle(apex0, axis0, half0, z).into_iter().collect()
+}
+
 pub(crate) fn analytic_ssi_candidates(
     a: AnalyticSurface,
     b: AnalyticSurface,
@@ -779,6 +1037,98 @@ pub(crate) fn analytic_ssi_candidates(
                 ..
             },
         ) => ssi_cylinder_cylinder(o0, a0, r0, o1, a1, r1),
+        (
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            },
+        )
+        | (
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            },
+            AnalyticSurface::Plane {
+                origin: po,
+                normal: pn,
+            },
+        ) => ssi_plane_cone(po, pn, apex, axis, half_angle),
+        (
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis: c_axis,
+                radius: r,
+                ..
+            },
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            },
+        )
+        | (
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            },
+            AnalyticSurface::Cylinder {
+                origin: co,
+                axis: c_axis,
+                radius: r,
+                ..
+            },
+        ) => ssi_cylinder_cone(co, c_axis, r, apex, axis, half_angle),
+        (
+            AnalyticSurface::Sphere {
+                center: sc,
+                radius: sr,
+                ..
+            },
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            },
+        )
+        | (
+            AnalyticSurface::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            },
+            AnalyticSurface::Sphere {
+                center: sc,
+                radius: sr,
+                ..
+            },
+        ) => ssi_sphere_cone(sc, sr, apex, axis, half_angle),
+        (
+            AnalyticSurface::Cone {
+                apex: apex0,
+                axis: axis0,
+                half_angle: half0,
+                ..
+            },
+            AnalyticSurface::Cone {
+                apex: apex1,
+                axis: axis1,
+                half_angle: half1,
+                ..
+            },
+        ) => ssi_cone_cone(apex0, axis0, half0, apex1, axis1, half1),
     }
 }
 
@@ -1055,6 +1405,28 @@ fn build_conic_nurbs_for_polyline(
     Some(Curve::NurbsCurve(nurbs))
 }
 
+/// Joins two NURBS curves of one degree where the first ends and the second starts, sharing
+/// that control point, with the knot there repeated `degree` times: a corner, but one that
+/// STEP readers accept, unlike a knot repeated once more as `Concat` leaves it.
+fn join_at_corner(a: &NurbsCurve<Vector4>, b: &NurbsCurve<Vector4>) -> Option<NurbsCurve<Vector4>> {
+    let degree = a.degree();
+    if b.degree() != degree || !a.back().near(&b.front()) {
+        return None;
+    }
+    let (ka, kb) = (a.knot_vec(), b.knot_vec());
+    if (ka[ka.len() - 1] - kb[0]).abs() > 1e-12 {
+        return None;
+    }
+    let (pa, pb) = (a.control_points(), b.control_points());
+    let scale = pa.last()?.w / pb.first()?.w;
+    let mut knots: Vec<f64> = ka[..ka.len() - 1].to_vec();
+    knots.extend_from_slice(&kb[degree + 1..]);
+    let mut points = pa.clone();
+    points.extend(pb[1..].iter().map(|p| *p * scale));
+    let bsp = BSplineCurve::try_new(KnotVec::try_from(knots).ok()?, points).ok()?;
+    Some(NurbsCurve::new(bsp))
+}
+
 fn curve_adheres_to_surfaces(s0: &Surface, s1: &Surface, curve: &Curve, surf_tol: f64) -> bool {
     let (t0, t1) = curve.range_tuple();
     for frac in [0.25, 0.5, 0.75] {
@@ -1076,10 +1448,10 @@ pub(crate) fn build_analytic_curve_for_polyline(
 ) -> Option<Curve> {
     let match_tol = (tol * 2.0).max(1e-3);
     let end_tol = 1e-5;
-    let ranked = ranked_analytic_candidates(s0, s1, poly, match_tol, Some(end_tol))?;
+    let ranked = ranked_analytic_candidates(s0, s1, poly, match_tol, Some(end_tol));
 
     let surf_tol = (TOLERANCE * 10.0).max(1e-5);
-    for (_, d_front, d_back, cand) in ranked {
+    for (_, d_front, d_back, cand) in ranked.into_iter().flatten() {
         let curve = match cand {
             AnalyticCurve::Line { .. } => build_line_for_polyline(cand, poly, end_tol),
             AnalyticCurve::Conic { .. } => {
@@ -1090,6 +1462,101 @@ pub(crate) fn build_analytic_curve_for_polyline(
             && curve_adheres_to_surfaces(s0, s1, &c, surf_tol)
         {
             return Some(c);
+        }
+    }
+    build_cornered_conics_for_polyline(s0, s1, poly, match_tol, end_tol)
+        .filter(|c| curve_adheres_to_surfaces(s0, s1, c, surf_tol))
+}
+
+/// Where two surfaces meet in two conics that cross, as two cylinders of one radius do where
+/// they touch, an edge of a boolean result can run along one conic up to the crossing and turn
+/// onto the other there. No single conic fits it, and a fitted curve rounds the corner off the
+/// surfaces, so build it as the two arcs joined at the exact crossing point.
+fn build_cornered_conics_for_polyline(
+    s0: &Surface,
+    s1: &Surface,
+    poly: &PolylineCurve<Point3>,
+    match_tol: f64,
+    end_tol: f64,
+) -> Option<Curve> {
+    if poly.len() < 3 || poly.front().near(&poly.back()) {
+        return None;
+    }
+    let conics: Vec<AnalyticCurve> =
+        analytic_ssi_candidates(recognize_surface(s0)?, recognize_surface(s1)?)
+            .into_iter()
+            .filter(|c| matches!(c, AnalyticCurve::Conic { .. }))
+            .collect();
+    let pts: Vec<DVec3> = poly.iter().map(|&p| to_dvec3(p)).collect();
+    for (i, &first) in conics.iter().enumerate() {
+        for (j, &second) in conics.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let d0: Vec<f64> = pts.iter().map(|&p| first.distance_to_point(p)).collect();
+            let d1: Vec<f64> = pts.iter().map(|&p| second.distance_to_point(p)).collect();
+            if d0[0] > end_tol || d1[pts.len() - 1] > end_tol {
+                continue;
+            }
+            // Walk from the vertex closest to both conics onto the point they both pass through.
+            let m =
+                (1..pts.len() - 1).min_by(|&a, &b| (d0[a] + d1[a]).total_cmp(&(d0[b] + d1[b])))?;
+            let mut corner = pts[m];
+            for _ in 0..200 {
+                let next = first.closest_point(second.closest_point(corner));
+                let moved = next.distance(corner);
+                corner = next;
+                if moved <= 1e-15 {
+                    break;
+                }
+            }
+            let (to_front, to_back) =
+                (pts[0].distance(corner), pts[pts.len() - 1].distance(corner));
+            if !corner.is_finite()
+                || second.distance_to_point(corner) > 1e-9 * to_front.max(to_back).max(1.0)
+            {
+                continue;
+            }
+            // The surfaces touch at the corner, so the traced points stray near it: they cut
+            // across it, or run on along the first conic and come back. Away from it they have
+            // to follow the first conic, then the second.
+            let reach = to_front.min(to_back);
+            let follows = |own: &[f64], other: &[f64], range: std::ops::Range<usize>| {
+                range.into_iter().all(|k| {
+                    let from_corner = pts[k].distance(corner);
+                    own[k] <= match_tol
+                        || from_corner <= 0.25 * reach
+                        || (from_corner <= 0.5 * reach && other[k] <= match_tol)
+                })
+            };
+            if reach <= end_tol
+                || pts[m].distance(corner) > 0.25 * reach
+                || !follows(&d0, &d1, 0..m)
+                || !follows(&d1, &d0, m + 1..pts.len())
+            {
+                continue;
+            }
+            let corner_pt = to_pt3(corner);
+            let mut head: Vec<Point3> = poly[..m].to_vec();
+            head.push(corner_pt);
+            let mut tail = vec![corner_pt];
+            tail.extend_from_slice(&poly[m + 1..]);
+            let head = PolylineCurve(head);
+            let tail = PolylineCurve(tail);
+            let Some(Curve::NurbsCurve(arc0)) =
+                build_conic_nurbs_for_polyline(first, &head, d0[0], 0.0)
+            else {
+                continue;
+            };
+            let Some(Curve::NurbsCurve(mut arc1)) =
+                build_conic_nurbs_for_polyline(second, &tail, 0.0, d1[pts.len() - 1])
+            else {
+                continue;
+            };
+            arc1.knot_translate(arc0.range_tuple().1 - arc1.range_tuple().0);
+            if let Some(joined) = join_at_corner(&arc0, &arc1) {
+                return Some(Curve::NurbsCurve(joined));
+            }
         }
     }
     None
@@ -1194,14 +1661,19 @@ mod tests {
         .map_err(|e| e.to_string())?;
         let cone = Brep::revolve_curve(&cone_profile, DVec3::ZERO, DVec3::Z, 360.0)
             .map_err(|e| e.to_string())?;
-        let mut saw_rejected_cone_face = false;
+        // A cone's side faces are cones now, with the apex at the profile's tip.
+        let mut saw_cone_face = false;
         for f in cone.solid().face_iter() {
-            let s = f.surface();
-            if recognize_surface(&s).is_none() {
-                saw_rejected_cone_face = true;
+            match recognize_surface(&f.surface()) {
+                Some(AnalyticSurface::Cone { apex, .. }) => {
+                    saw_cone_face = true;
+                    assert!((apex - DVec3::new(0.0, 0.0, 3.0)).length() < 1e-9, "{apex}");
+                }
+                Some(AnalyticSurface::Plane { .. }) => {}
+                other => return Err(format!("unexpected cone face classification: {other:?}")),
             }
         }
-        assert!(saw_rejected_cone_face);
+        assert!(saw_cone_face);
 
         let twisted = Surface::BSplineSurface(BSplineSurface::new(
             (KnotVec::bezier_knot(1), KnotVec::bezier_knot(1)),
@@ -1226,6 +1698,187 @@ mod tests {
             assert!(recognize_surface(&f.surface()).is_none());
         }
         Ok(())
+    }
+
+    fn on_cone(p: DVec3, cone: AnalyticSurface) -> bool {
+        let AnalyticSurface::Cone {
+            apex,
+            axis,
+            half_angle,
+            ..
+        } = cone
+        else {
+            return false;
+        };
+        let d = p - apex;
+        let h = d.dot(axis);
+        h > 0.0 && ((d - axis * h).length() - h * half_angle.tan()).abs() < 1e-9
+    }
+
+    #[test]
+    fn recognizes_cones_and_rejects_elliptic_ones() -> std::result::Result<(), String> {
+        // A frustum from radius 1 at z = 0 to 0.4 at z = 2: its apex is at z = 10/3 and it
+        // opens downward, 0.3 out for every unit down.
+        let profile = crate::Polyline::new(
+            vec![
+                DVec3::ZERO,
+                DVec3::new(1.0, 0.0, 0.0),
+                DVec3::new(0.4, 0.0, 2.0),
+                DVec3::new(0.0, 0.0, 2.0),
+            ],
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let frustum = Brep::revolve_curve(&profile, DVec3::ZERO, DVec3::Z, 360.0)
+            .map_err(|e| e.to_string())?;
+        let moved = frustum
+            .rotate_axis(DVec3::new(1.0, 2.0, 0.0), DVec3::new(1.0, 1.0, 0.5), 35.0)
+            .map_err(|e| e.to_string())?;
+        let mut cones = 0;
+        for (brep, apex, axis) in [
+            (&frustum, DVec3::new(0.0, 0.0, 10.0 / 3.0), -DVec3::Z),
+            (&moved, DVec3::NAN, DVec3::NAN),
+        ] {
+            for f in brep.solid().face_iter() {
+                match recognize_surface(&f.surface()) {
+                    Some(AnalyticSurface::Cone {
+                        apex: got_apex,
+                        axis: got_axis,
+                        half_angle,
+                        ..
+                    }) => {
+                        cones += 1;
+                        assert!((half_angle - 0.3_f64.atan()).abs() < 1e-9, "{half_angle}");
+                        if apex.is_finite() {
+                            assert!((got_apex - apex).length() < 1e-9, "{got_apex}");
+                            assert!(got_axis.dot(axis) > 1.0 - 1e-12, "{got_axis}");
+                        }
+                    }
+                    Some(AnalyticSurface::Plane { .. }) => {}
+                    other => return Err(format!("unexpected frustum face: {other:?}")),
+                }
+            }
+        }
+        // Three side faces each, as a full revolution is swept in thirds.
+        assert_eq!(cones, 6);
+
+        let squashed = frustum
+            .scale_about(DVec3::ZERO, DVec3::new(1.5, 1.0, 1.0))
+            .map_err(|e| e.to_string())?;
+        for f in squashed.solid().face_iter() {
+            let got = recognize_surface(&f.surface());
+            assert!(
+                matches!(got, None | Some(AnalyticSurface::Plane { .. })),
+                "{got:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cone_sections_ssi_math_is_exact() {
+        let cone = AnalyticSurface::Cone {
+            apex: DVec3::new(0.3, -0.2, 1.0),
+            axis: DVec3::new(0.2, 0.1, 1.0).normalize(),
+            half_angle: 0.4,
+            outward: true,
+        };
+        let along = |c: AnalyticCurve| (0..12).map(move |i| c.point_at(i as f64 * TAU / 12.0));
+        // Planes square to the axis and slanted less steeply than the generators: one ellipse
+        // that lies in the plane and on the cone. The same planes the other way up miss.
+        for (normal, through) in [
+            (DVec3::new(0.2, 0.1, 1.0), 2.0),
+            (DVec3::new(0.0, 0.3, 1.0), 2.5),
+            (DVec3::new(-0.3, 0.2, 1.0), 1.7),
+        ] {
+            let plane = AnalyticSurface::Plane {
+                origin: DVec3::new(0.0, 0.0, through),
+                normal: normal.normalize(),
+            };
+            let curves = analytic_ssi_candidates(plane, cone);
+            assert_eq!(curves.len(), 1, "{normal}");
+            for p in along(curves[0]) {
+                assert!(on_cone(p, cone), "{normal}: {p}");
+                assert!(
+                    ((p.z - through) * normal.z + p.x * normal.x + p.y * normal.y).abs() < 1e-9
+                );
+            }
+            let below = AnalyticSurface::Plane {
+                origin: DVec3::new(0.0, 0.0, 0.0),
+                normal: normal.normalize(),
+            };
+            assert!(analytic_ssi_candidates(cone, below).is_empty());
+        }
+        // A plane steeper than the generators cuts a hyperbola: no conic candidate.
+        let steep = AnalyticSurface::Plane {
+            origin: DVec3::new(0.8, 0.0, 2.0),
+            normal: DVec3::X,
+        };
+        assert!(analytic_ssi_candidates(steep, cone).is_empty());
+        // A plane through the apex and the axis holds two generators.
+        let AnalyticSurface::Cone { apex, axis, .. } = cone else {
+            unreachable!()
+        };
+        let through_axis = AnalyticSurface::Plane {
+            origin: apex,
+            normal: axis.cross(DVec3::X).normalize(),
+        };
+        let lines = analytic_ssi_candidates(cone, through_axis);
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            assert!(on_cone(line.point_at(1.5), cone));
+        }
+        // A cylinder, a sphere and another cone around the same axis meet it in circles.
+        let cylinder = AnalyticSurface::Cylinder {
+            origin: apex - axis * 3.0,
+            axis: -axis,
+            radius: 0.8,
+            outward: true,
+        };
+        let sphere = AnalyticSurface::Sphere {
+            center: apex + axis * 1.5,
+            radius: 1.0,
+            outward: true,
+        };
+        let other_cone = AnalyticSurface::Cone {
+            apex: apex + axis * 4.0,
+            axis: -axis,
+            half_angle: 0.3,
+            outward: false,
+        };
+        for (other, count) in [(cylinder, 1), (sphere, 2), (other_cone, 1)] {
+            let curves = analytic_ssi_candidates(other, cone);
+            assert_eq!(curves.len(), count, "{other:?}");
+            for c in curves {
+                for p in along(c) {
+                    assert!(on_cone(p, cone), "{other:?}: {p}");
+                    let on_other = match other {
+                        AnalyticSurface::Cylinder {
+                            origin,
+                            axis,
+                            radius,
+                            ..
+                        } => {
+                            let d = p - origin;
+                            ((d - axis * d.dot(axis)).length() - radius).abs() < 1e-9
+                        }
+                        AnalyticSurface::Sphere { center, radius, .. } => {
+                            ((p - center).length() - radius).abs() < 1e-9
+                        }
+                        _ => on_cone(p, other),
+                    };
+                    assert!(on_other, "{other:?}: {p}");
+                }
+            }
+        }
+        // Off the axis, a cylinder meets a cone in no conic.
+        let off_axis = AnalyticSurface::Cylinder {
+            origin: apex + DVec3::X * 0.1,
+            axis,
+            radius: 0.8,
+            outward: true,
+        };
+        assert!(analytic_ssi_candidates(cone, off_axis).is_empty());
     }
 
     #[test]
