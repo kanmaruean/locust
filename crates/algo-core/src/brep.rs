@@ -3616,6 +3616,85 @@ mod tests {
     }
 
     #[test]
+    fn cone_sections_are_exact_conics() {
+        // A frustum (radius 1 at z = 0 to 0.4 at z = 2) cut square and at a slant, and joined to
+        // a cylinder and a sphere on its axis: every new edge is a circle or an ellipse, written
+        // as an exact rational conic rather than a fitted curve.
+        let pi = std::f64::consts::PI;
+        let frustum = Brep::revolve_curve(
+            &in_xz(&[[0.0, 0.0], [1.0, 0.0], [0.4, 2.0], [0.0, 2.0]], true),
+            DVec3::ZERO,
+            DVec3::Z,
+            360.0,
+        )
+        .unwrap();
+        let lid = Brep::box_centered(DVec3::new(0.0, 0.0, 2.2), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let slanted_lid = lid
+            .rotate_axis(DVec3::new(0.0, 0.0, 1.2), DVec3::X, 20.0)
+            .unwrap();
+        let post = Brep::cylinder(DVec3::new(0.0, 0.0, 1.0), 0.6, 2.0).unwrap();
+        let ball = Brep::sphere(DVec3::new(0.0, 0.0, 2.0), 0.7).unwrap();
+        let plate =
+            Brep::box_centered(DVec3::new(0.0, 0.0, 0.5), DVec3::new(4.0, 4.0, 1.0)).unwrap();
+        let countersink = Brep::revolve_curve(
+            &in_xz(
+                &[
+                    [0.0, -1.0],
+                    [0.3, -1.0],
+                    [0.3, 0.7],
+                    [0.8, 1.2],
+                    [0.8, 2.0],
+                    [0.0, 2.0],
+                ],
+                true,
+            ),
+            DVec3::ZERO,
+            DVec3::Z,
+            360.0,
+        )
+        .unwrap();
+        // Volumes of the solids of revolution, from the radius at each height.
+        let cut_frustum = pi * 1.2 / 3.0 * (1.0 + 0.64 * 0.64 + 0.64);
+        let post_in_frustum = pi * 0.36 / 3.0 + pi * (0.6_f64.powi(3) - 0.4_f64.powi(3)) / 0.9;
+        let frustum_and_post = pi * 2.0 / 3.0 * 1.56 + pi * 0.36 * 2.0 - post_in_frustum;
+        // The hole is a 0.3 radius bore up to z = 0.7, then widens to 0.6 at the plate's top.
+        let plate_with_hole = 16.0 - pi * (0.09 * 0.7 + 0.1 * (0.09 + 0.18 + 0.36));
+        for (label, result, want) in [
+            (
+                "square cut",
+                frustum.difference(&lid, 0.01),
+                Some(cut_frustum),
+            ),
+            ("slanted cut", frustum.difference(&slanted_lid, 0.01), None),
+            (
+                "with a post",
+                frustum.union(&post, 0.01),
+                Some(frustum_and_post),
+            ),
+            ("with a ball", frustum.union(&ball, 0.01), None),
+            (
+                "countersunk plate",
+                plate.difference(&countersink, 0.01),
+                Some(plate_with_hole),
+            ),
+        ] {
+            let result = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&result);
+            assert_eq!((bsp, ic), (0, 0), "{label}: expected no fitted curves");
+            assert!(nurbs > 0, "{label}: expected conic edges");
+            let mesh = result.to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight, "{label}");
+            if let Some(want) = want {
+                let got = signed_volume(&mesh);
+                assert!(
+                    (got - want).abs() < 0.01 * want,
+                    "{label}: volume {got}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn analytic_plane_sphere_produces_exact_nurbs_circle_arcs() {
         let sphere = Brep::sphere(DVec3::ZERO, 2.0).unwrap();
         let cutter = Brep::box_centered(DVec3::new(1.5, 0.0, 0.0), DVec3::new(2.5, 2.5, 2.5)).unwrap();
