@@ -631,7 +631,10 @@ fn ssi_cylinder_cylinder(
     a1: DVec3,
     r1: f64,
 ) -> Vec<AnalyticCurve> {
-    let r = r0.max(r1);
+    if !r0.is_finite() || !r1.is_finite() {
+        return Vec::new();
+    }
+    let r = 0.5 * (r0 + r1);
     if !r.is_finite() || r <= 0.0 || (r0 - r1).abs() > 1e-7 * r {
         return Vec::new();
     }
