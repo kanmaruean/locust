@@ -4,8 +4,9 @@ use std::ops::{Deref, DerefMut};
 use truck_geometry::prelude::IntersectionCurve;
 use truck_meshalgo::prelude::PolygonMesh;
 use truck_modeling::{
-    BoundedCurve, Curve, Cut, D1, MetricSpace, ParametricCurve, Point3, PolylineCurve,
-    SearchNearestParameter, SearchParameter, Surface, TOLERANCE, Tolerance,
+    BoundedCurve, Curve, Cut, D1, InnerSpace, MetricSpace, ParametricCurve, ParametricSurface,
+    ParametricSurface3D, Point3, PolylineCurve, SearchNearestParameter, SearchParameter, Surface,
+    TOLERANCE, Tolerance,
 };
 use truck_topology::{Edge, EdgeID, Face, Shell, Vertex, Wire};
 
@@ -965,6 +966,14 @@ pub(crate) fn create_loops_stores(
                         continue;
                     }
                 }
+                if let Some(ic) = maybe_ic.as_ref()
+                    && runs_along_a_seam(
+                        ic.leader(),
+                        [&geom_shell0[face_index0], &geom_shell1[face_index1]],
+                    )
+                {
+                    continue;
+                }
                 let ic_with_params = maybe_ic.ok_or_else(|| {
                     CoreError::InvalidParameter(format!(
                         "brep boolean failed in intersection_curves between faces ({face_index0}, {face_index1})"
@@ -1093,9 +1102,185 @@ pub(crate) fn create_loops_stores(
         }
     }
 
+    close_slits_along_seams(
+        [&mut geom_loops_store0, &mut geom_loops_store1],
+        [geom_shell0, geom_shell1],
+        tol,
+    );
+    close_slits_along_seams(
+        [&mut geom_loops_store1, &mut geom_loops_store0],
+        [geom_shell1, geom_shell0],
+        tol,
+    );
+
     Ok(LoopsStoreQuadruple {
         geom_loops_store0,
         geom_loops_store1,
         coplanar,
+    })
+}
+
+/// Closes the open ends of a cut with an edge the other solid already has.
+///
+/// When a face cuts the other solid exactly along one of its seams (the line where two faces of a
+/// cylinder meet, or a meridian of a sphere), the intersection runs along a face boundary and is
+/// not found, so the cut on this face stops short at both ends of the seam. The seam edge itself
+/// is the missing piece: if it joins two loose ends and lies on this face, it is added here with
+/// the same in/out status an intersection curve along it would have, and the other solid's faces
+/// along the seam, which no curve divided, get that status too, so the two sides of the seam are
+/// not taken as one piece.
+///
+/// `stores[0]` and `shells[0]` are the side whose faces are cut; they may be either operand.
+fn close_slits_along_seams(
+    stores: [&mut LoopsStore<Point3, Curve>; 2],
+    shells: [&Shell<Point3, Curve, Surface>; 2],
+    tol: f64,
+) {
+    let [store, other_store] = stores;
+    let [shell, other] = shells;
+    let on_tol = tol.max(TOLERANCE * 10.0);
+    for (face_index, face) in shell.face_iter().enumerate() {
+        loop {
+            let tips = slit_tips(&store[face_index]);
+            if tips.is_empty() {
+                break;
+            }
+            let wires = || store[face_index].iter().flat_map(|wire| wire.edge_iter());
+            let corners: Vec<Vertex<Point3>> = wires().map(|e| e.front().clone()).collect();
+            let held: Vec<EdgeID<Curve>> = wires().map(|e| e.id()).collect();
+            // The other solid's edges as its loops hold them now, split where cuts ended on them.
+            let found = other_store
+                .iter()
+                .enumerate()
+                .find_map(|(other_index, loops)| {
+                    let other_face = &other[other_index];
+                    loops
+                        .iter()
+                        .flat_map(|wire| wire.edge_iter())
+                        .find_map(|edge| {
+                            // It starts at a loose end and ends at another, or on the face's boundary.
+                            let (front, back) = (edge.front(), edge.back());
+                            let joins = (tips.contains(front) && corners.contains(back))
+                                || (tips.contains(back) && corners.contains(front));
+                            if !joins || front == back || held.contains(&edge.id()) {
+                                return None;
+                            }
+                            let statuses = seam_status(face, other_face, edge, on_tol)?;
+                            Some((edge.clone(), statuses))
+                        })
+                });
+            let Some((edge, (status, other_status))) = found else {
+                break;
+            };
+            if store[face_index].add_edge(edge.clone(), status).is_err() {
+                break;
+            }
+            for loops in other_store.iter_mut() {
+                for wire in loops.iter_mut() {
+                    if wire.status != ShapesOpStatus::Unknown {
+                        continue;
+                    }
+                    if let Some(along) = wire.edge_iter().find(|e| e.id() == edge.id()) {
+                        let same = along.orientation() == edge.orientation();
+                        wire.status = if same {
+                            other_status
+                        } else {
+                            other_status.not()
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether an intersection curve runs all the way along a boundary edge of one of the faces it
+/// was found on, as where a cut grazes a seam of a curved face. Such a piece is part of an edge
+/// the face already has; when the cut needs it, `close_slits_along_seams` puts that edge in.
+///
+/// `leader` holds points refined onto both surfaces, so along a seam they sit on its edge to
+/// rounding error; a real crossing that only comes close to a seam stays clear of it by far more.
+fn runs_along_a_seam(
+    leader: &PolylineCurve<Point3>,
+    faces: [&Face<Point3, Curve, Surface>; 2],
+) -> bool {
+    if leader.len() < 2 || leader.front().near(&leader.back()) {
+        return false;
+    }
+    let on_tol = TOLERANCE * 10.0;
+    faces.iter().any(|face| {
+        face.boundaries().iter().flatten().any(|edge| {
+            let curve = edge.curve();
+            leader.iter().all(|&p| {
+                curve
+                    .search_nearest_parameter(p, None, 100)
+                    .is_some_and(|t| curve.subs(t).distance(p) <= on_tol)
+            })
+        })
+    })
+}
+
+/// The loose ends of the cuts in one face's loops: where a wire runs out along an edge and turns
+/// straight back along it.
+fn slit_tips(loops: &Loops<Point3, Curve>) -> Vec<Vertex<Point3>> {
+    let mut tips = Vec::new();
+    for wire in loops.iter() {
+        let edges: Vec<_> = wire.edge_iter().collect();
+        let n = edges.len();
+        for i in 0..n {
+            let (a, b) = (edges[i], edges[(i + 1) % n]);
+            if n >= 2 && a.id() == b.id() && a.orientation() != b.orientation() {
+                tips.push(a.back().clone());
+            }
+        }
+    }
+    tips
+}
+
+/// The statuses an intersection curve running along `edge` would give `face` and `other_face`,
+/// or `None` if `edge` does not lie on `face`'s surface.
+fn seam_status(
+    face: &Face<Point3, Curve, Surface>,
+    other_face: &Face<Point3, Curve, Surface>,
+    edge: &Edge<Point3, Curve>,
+    on_tol: f64,
+) -> Option<(ShapesOpStatus, ShapesOpStatus)> {
+    let curve = edge.oriented_curve();
+    let (t0, t1) = curve.range_tuple();
+    let surface = face.surface();
+    let other_surface = other_face.surface();
+    let mut normals = None;
+    for frac in [0.25, 0.5, 0.75] {
+        let t = t0 + (t1 - t0) * frac;
+        let pt = curve.subs(t);
+        let (u, v) = surface.search_nearest_parameter(pt, None, 100)?;
+        if surface.subs(u, v).distance(pt) > on_tol {
+            return None;
+        }
+        if frac == 0.5 {
+            let (ou, ov) = other_surface.search_nearest_parameter(pt, None, 100)?;
+            normals = Some((
+                surface.normal(u, v),
+                other_surface.normal(ou, ov),
+                curve.der(t),
+            ));
+        }
+    }
+    let (normal, other_normal, der) = normals?;
+    // The same rule as for an intersection curve between the two faces.
+    let sign = normal.cross(der).dot(other_normal);
+    if !sign.is_finite() || sign.abs() <= 1e-18 {
+        return None;
+    }
+    let status = if sign > 0.0 {
+        ShapesOpStatus::Or
+    } else {
+        ShapesOpStatus::And
+    };
+    Some(match (face.orientation(), other_face.orientation()) {
+        (true, true) => (status, status.not()),
+        (true, false) => (status.not(), status.not()),
+        (false, true) => (status, status),
+        (false, false) => (status.not(), status),
     })
 }

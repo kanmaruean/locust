@@ -2499,6 +2499,68 @@ mod tests {
     }
 
     #[test]
+    fn cuts_along_a_cylinder_or_sphere_seam_close() {
+        // A cylinder and a sphere are made of three faces that meet along seams at 0, 120 and 240
+        // degrees. A box face through the axis at 30, 90 or 270 degrees lies on one of them.
+        let pi = std::f64::consts::PI;
+        let volume = |b: &Brep| {
+            let mesh = b.to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight);
+            signed_volume(&mesh)
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 0.01 * want;
+        let cylinder = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+        let sphere = Brep::sphere(DVec3::ZERO, 1.0).unwrap();
+        for deg in [30.0, 90.0, 270.0] {
+            // The 3 x 3 x 3 box covers the half of each solid on one side of the box face.
+            let half_space = Brep::box_centered(DVec3::new(1.5, 0.0, 1.0), DVec3::splat(3.0))
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, DVec3::Z, deg)
+                .unwrap();
+            let cyl = |r: Result<Brep>| volume(&r.unwrap_or_else(|e| panic!("{deg}: {e}")));
+            assert!(
+                near(cyl(cylinder.difference(&half_space, 0.01)), pi),
+                "{deg}"
+            );
+            assert!(
+                near(cyl(cylinder.intersection(&half_space, 0.01)), pi),
+                "{deg}"
+            );
+            assert!(
+                near(cyl(cylinder.union(&half_space, 0.01)), 27.0 + pi),
+                "{deg}"
+            );
+            assert!(
+                near(cyl(half_space.difference(&cylinder, 0.01)), 27.0 - pi),
+                "{deg}"
+            );
+            // The box's bottom face at z = -0.5 also cuts the sphere's seam partway down.
+            // Half of the 0.5 high cap under z = -0.5 stays with the half sphere.
+            let lower_half = 2.0 * pi / 3.0 + 0.5 * pi * 0.25 * (3.0 - 0.5) / 3.0;
+            let s = cyl(sphere.difference(&half_space, 0.01));
+            assert!(
+                near(s, lower_half),
+                "{deg}: sphere difference {s}, want {lower_half}"
+            );
+            let s = cyl(sphere.union(&half_space, 0.01));
+            assert!(near(s, 27.0 + lower_half), "{deg}: sphere union {s}");
+        }
+
+        // A box that only touches the cylinder along its seam leaves it whole, or joins it there.
+        let touching =
+            Brep::box_centered(DVec3::new(2.0, 1.0, 1.0), DVec3::new(2.0, 2.0, 3.0)).unwrap();
+        assert!(near(
+            volume(&cylinder.difference(&touching, 0.01).unwrap()),
+            2.0 * pi
+        ));
+        let lid = Brep::box_centered(DVec3::new(2.0, 0.0, 1.0), DVec3::new(2.0, 3.0, 1.0)).unwrap();
+        assert!(near(
+            volume(&cylinder.union(&lid, 0.01).unwrap()),
+            2.0 * pi + 6.0
+        ));
+    }
+
+    #[test]
     fn loft_leaves_out_points_that_every_curve_repeats() {
         let loft = |curves: &[Polyline]| Brep::loft_curves(curves).unwrap();
         let volume = |b: &Brep| signed_volume(&b.to_mesh(0.05).unwrap());
