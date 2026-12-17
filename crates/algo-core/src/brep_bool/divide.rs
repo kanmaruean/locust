@@ -6,7 +6,7 @@ use truck_modeling::{
     ParametricSurface, Point2, Point3, PolylineCurve, SearchNearestParameter, SearchParameter,
     Surface, TOLERANCE, Tolerance,
 };
-use truck_topology::{EdgeID, Face, FaceID, Shell, Wire};
+use truck_topology::{Edge, EdgeID, Face, FaceID, Shell, Wire};
 
 use crate::error::{CoreError, Result};
 
@@ -58,6 +58,14 @@ impl<P, C, S> Default for FacesClassification<P, C, S> {
 }
 
 pub(crate) fn shell_connected_components<P, C, S>(shell: &Shell<P, C, S>) -> Vec<Shell<P, C, S>> {
+    shell_components_split_at(shell, &HashSet::new())
+}
+
+/// The connected components of `shell`, with faces joined only across edges not in `blocked`.
+pub(crate) fn shell_components_split_at<P, C, S>(
+    shell: &Shell<P, C, S>,
+    blocked: &HashSet<EdgeID<C>>,
+) -> Vec<Shell<P, C, S>> {
     let n = shell.len();
     if n == 0 {
         return Vec::new();
@@ -65,6 +73,9 @@ pub(crate) fn shell_connected_components<P, C, S>(shell: &Shell<P, C, S>) -> Vec
     let mut edge_faces: HashMap<EdgeID<C>, Vec<usize>> = HashMap::new();
     for (fi, face) in shell.iter().enumerate() {
         for edge in face.edge_iter() {
+            if blocked.contains(&edge.id()) {
+                continue;
+            }
             edge_faces.entry(edge.id()).or_default().push(fi);
         }
     }
@@ -146,7 +157,9 @@ impl<P, C, S> FacesClassification<P, C, S> {
         }
     }
 
-    pub(crate) fn integrate_by_component(&mut self) {
+    /// Gives each unknown component the status of the classified faces it borders, where it
+    /// borders only one kind. Faces are not joined, nor take a status, across `blocked` edges.
+    pub(crate) fn integrate_by_component(&mut self, blocked: &HashSet<EdgeID<C>>) {
         let ClassifiedShells {
             and, or, unknown, ..
         } = self.partition_shells();
@@ -166,18 +179,21 @@ impl<P, C, S> FacesClassification<P, C, S> {
             .map(|e| e.id())
             .collect();
 
-        for comp in shell_connected_components(&unknown) {
+        for comp in shell_components_split_at(&unknown, blocked) {
             let boundary = comp.extract_boundaries();
             if boundary.is_empty() {
                 continue;
             }
+            let open = |edge: &&Edge<P, C>| !blocked.contains(&edge.id());
             let touches_and = boundary
                 .iter()
                 .flatten()
+                .filter(open)
                 .any(|edge| and_edges.contains(&edge.id()));
             let touches_or = boundary
                 .iter()
                 .flatten()
+                .filter(open)
                 .any(|edge| or_edges.contains(&edge.id()));
 
             let target = match (touches_and, touches_or) {
@@ -369,6 +385,52 @@ fn create_parameter_boundary(
     }
 
     Ok(PolylineCurve(vec))
+}
+
+/// The parameter domain of a face: tells whether a point of its surface lies inside it.
+pub(crate) struct FaceDomain {
+    surface: Surface,
+    wires: Vec<PolylineCurve<Point2>>,
+    near_tol: f64,
+}
+
+impl FaceDomain {
+    pub(crate) fn new(face: &Face<Point3, Curve, Surface>, tol: f64) -> Option<Self> {
+        let mut polys = HashMap::new();
+        let wires = face
+            .boundaries()
+            .iter()
+            .map(|wire| create_parameter_boundary(face, wire, &mut polys, tol).ok())
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            surface: face.surface(),
+            wires,
+            near_tol: (tol * 0.1).max(TOLERANCE * 100.0),
+        })
+    }
+
+    /// Whether `point`, which lies on the face's surface, is inside the face.
+    pub(crate) fn contains(&self, point: Point3) -> bool {
+        let Some((u, v)) = search_surface_uv(&self.surface, point, None, self.near_tol) else {
+            return false;
+        };
+        let (up, vp) = (self.surface.u_period(), self.surface.v_period());
+        let ku_range = if up.is_some() { -1..=1 } else { 0..=0 };
+        let kv_range = if vp.is_some() { -1..=1 } else { 0..=0 };
+        let (up, vp) = (up.unwrap_or(0.0), vp.unwrap_or(0.0));
+        let crossings = self
+            .wires
+            .iter()
+            .filter(|wire| {
+                ku_range.clone().any(|ku| {
+                    kv_range
+                        .clone()
+                        .any(|kv| wire.include(Point2::new(u + ku as f64 * up, v + kv as f64 * vp)))
+                })
+            })
+            .count();
+        crossings % 2 == 1
+    }
 }
 
 #[derive(Clone, Debug)]

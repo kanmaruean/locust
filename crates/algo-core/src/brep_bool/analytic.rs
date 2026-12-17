@@ -34,6 +34,42 @@ pub(crate) enum AnalyticSurface {
     },
 }
 
+impl AnalyticSurface {
+    /// Unsigned distance from `point` to the full analytic surface (free of patch-domain poles).
+    pub(crate) fn distance_to_point(self, point: Point3) -> f64 {
+        let p = to_dvec3(point);
+        match self {
+            Self::Plane { origin, normal } => (p - origin).dot(normal).abs(),
+            Self::Sphere { center, radius, .. } => (p.distance(center) - radius).abs(),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+                ..
+            } => {
+                let d = p - origin;
+                ((d - axis * d.dot(axis)).length() - radius).abs()
+            }
+            Self::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            } => {
+                let d = p - apex;
+                let h = d.dot(axis);
+                if h < 0.0 {
+                    d.length()
+                } else {
+                    let dist = (d - axis * h).length();
+                    let (sin, cos) = half_angle.sin_cos();
+                    (dist * cos - h * sin).abs()
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AnalyticCurve {
     Line {
@@ -922,6 +958,162 @@ fn ssi_cone_cone(
         return Vec::new();
     }
     cone_circle(apex0, axis0, half0, z).into_iter().collect()
+}
+
+/// How two analytic surfaces meet when they neither miss nor cross.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceContact {
+    /// The same surface: same sphere, same cylinder, same cone.
+    Coincident,
+    /// They touch without crossing, along a curve (a cylinder and a sphere of its radius
+    /// centered on its axis, parallel cylinders side by side, a plane on a cylinder) or at a
+    /// point (nested or touching spheres, a plane on a sphere).
+    Tangent,
+}
+
+/// Whether two analytic surfaces are the same surface or only touch.
+///
+/// Neither divides the other where they meet: coincident surfaces share a whole region, and
+/// tangent ones stay on one side of each other. The mesh of one then grazes the mesh of the
+/// other, so an intersection traced from the meshes there is noise. Planes are left out: two
+/// planes are coplanar or cross, and coplanar faces have their own overlay.
+pub(crate) fn surface_contact(a: AnalyticSurface, b: AnalyticSurface) -> Option<SurfaceContact> {
+    use AnalyticSurface::*;
+    const PARALLEL: f64 = 1e-9;
+    let near = |x: f64, y: f64, scale: f64| (x - y).abs() <= 1e-7 * scale.max(1e-9);
+    let off_axis = |p: DVec3, o: DVec3, axis: DVec3| {
+        let d = p - o;
+        (d - axis * d.dot(axis)).length()
+    };
+    match (a, b) {
+        (Plane { .. }, Plane { .. }) => None,
+        (Plane { origin, normal }, Sphere { center, radius, .. })
+        | (Sphere { center, radius, .. }, Plane { origin, normal }) => {
+            near((center - origin).dot(normal).abs(), radius, radius)
+                .then_some(SurfaceContact::Tangent)
+        }
+        (
+            Plane { origin, normal },
+            Cylinder {
+                origin: co,
+                axis,
+                radius,
+                ..
+            },
+        )
+        | (
+            Cylinder {
+                origin: co,
+                axis,
+                radius,
+                ..
+            },
+            Plane { origin, normal },
+        ) => (axis.dot(normal).abs() <= PARALLEL
+            && near((co - origin).dot(normal).abs(), radius, radius))
+        .then_some(SurfaceContact::Tangent),
+        (
+            Sphere {
+                center: c0,
+                radius: r0,
+                ..
+            },
+            Sphere {
+                center: c1,
+                radius: r1,
+                ..
+            },
+        ) => {
+            let scale = r0 + r1;
+            let d = c0.distance(c1);
+            if near(d, 0.0, scale) {
+                near(r0, r1, scale).then_some(SurfaceContact::Coincident)
+            } else {
+                (near(d, r0 + r1, scale) || near(d, (r0 - r1).abs(), scale))
+                    .then_some(SurfaceContact::Tangent)
+            }
+        }
+        (
+            Cylinder {
+                origin,
+                axis,
+                radius: rc,
+                ..
+            },
+            Sphere {
+                center, radius: rs, ..
+            },
+        )
+        | (
+            Sphere {
+                center, radius: rs, ..
+            },
+            Cylinder {
+                origin,
+                axis,
+                radius: rc,
+                ..
+            },
+        ) => {
+            // Off the axis by `rc + rs`, or by `rc - rs` with the sphere the smaller, the sphere
+            // touches the cylinder at one point; on the axis with one radius, all round a circle.
+            // Off by `rs - rc` it is no tangency: the sphere crosses the cylinder in a curve.
+            let scale = rc + rs;
+            let delta = off_axis(center, origin, axis);
+            let touches = (near(delta, 0.0, scale) && near(rc, rs, scale))
+                || near(delta, rc + rs, scale)
+                || (rc > rs && near(delta, rc - rs, scale));
+            touches.then_some(SurfaceContact::Tangent)
+        }
+        (
+            Cylinder {
+                origin: o0,
+                axis: a0,
+                radius: r0,
+                ..
+            },
+            Cylinder {
+                origin: o1,
+                axis: a1,
+                radius: r1,
+                ..
+            },
+        ) => {
+            if a0.cross(a1).length() > PARALLEL {
+                return None;
+            }
+            let scale = r0 + r1;
+            let d = off_axis(o1, o0, a0);
+            if near(d, 0.0, scale) {
+                near(r0, r1, scale).then_some(SurfaceContact::Coincident)
+            } else {
+                (near(d, r0 + r1, scale) || near(d, (r0 - r1).abs(), scale))
+                    .then_some(SurfaceContact::Tangent)
+            }
+        }
+        (
+            Cone {
+                apex: p0,
+                axis: a0,
+                half_angle: h0,
+                ..
+            },
+            Cone {
+                apex: p1,
+                axis: a1,
+                half_angle: h1,
+                ..
+            },
+        ) => {
+            let scale = 1.0 + p0.length().max(p1.length());
+            (a0.dot(a1) > 0.0
+                && a0.cross(a1).length() <= PARALLEL
+                && near(p0.distance(p1), 0.0, scale)
+                && (h0 - h1).abs() <= 1e-9)
+                .then_some(SurfaceContact::Coincident)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn analytic_ssi_candidates(
