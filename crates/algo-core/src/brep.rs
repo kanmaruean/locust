@@ -3491,19 +3491,66 @@ mod tests {
         // cylinder's top circle sample for sample. The shared circle must not be split
         // at every sample point.
         let lower = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
-        let upper = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 1.0, 2.0).unwrap();
+        for angle_deg in [0.0, 17.0, 45.0] {
+            let upper = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 1.0, 2.0)
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, DVec3::Z, angle_deg)
+                .unwrap();
 
+            let u = lower.union(&upper, 0.01).unwrap();
+            let expected_vol = 4.0 * std::f64::consts::PI;
+            assert_exact_coplanar_result(
+                &format!("stacked equal cylinders union ({angle_deg} deg)"),
+                &u,
+                1,
+                expected_vol,
+                0.1,
+            );
+            let (lines, bsp, nurbs, ic) = count_curve_kinds(&u);
+            assert_eq!((bsp, ic), (0, 0));
+            let edges = lines + nurbs;
+            assert!(
+                edges <= 24,
+                "shared circle was split into tiny edges at {angle_deg} deg: {edges} edges, {:?}",
+                u.stats()
+            );
+        }
+    }
+
+    #[test]
+    fn coplanar_offset_cylinders_crossing_at_sample_midpoints_still_union() {
+        use truck_modeling::ParameterDivision1D;
+        let lower = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+        let div_tol = (0.01_f64 * 0.05).clamp(1e-4, 2e-3);
+        let top_edge = lower
+            .solid()
+            .edge_iter()
+            .find(|e| {
+                !matches!(e.curve(), Curve::Line(_))
+                    && (e.front().point().z - 2.0).abs() < 1e-6
+                    && (e.back().point().z - 2.0).abs() < 1e-6
+            })
+            .expect("top rim curved edge");
+        let curve = top_edge.curve();
+        let (params, _) = curve.parameter_division(curve.range_tuple(), div_tol);
+        // Pick two distinct segment midpoints on the same curved edge; a second radius-1 circle
+        // passing through both midpoints crosses `top_edge` transversely at those two midpoints.
+        let mid_idx = params.len() / 2;
+        let offset = (params.len() / 6).max(2);
+        let m0 = curve.subs(0.5 * (params[mid_idx - offset] + params[mid_idx - offset + 1]));
+        let m1 = curve.subs(0.5 * (params[mid_idx + offset - 1] + params[mid_idx + offset]));
+        let p0 = DVec2::new(m0.x, m0.y);
+        let p1 = DVec2::new(m1.x, m1.y);
+        let center2 = p0 + p1;
+        assert!(center2.length() > 0.1 && center2.length() < 1.99);
+
+        let upper = Brep::cylinder(DVec3::new(center2.x, center2.y, 2.0), 1.0, 2.0)
+            .unwrap()
+            .rotate_axis(DVec3::new(center2.x, center2.y, 2.0), DVec3::Z, 180.0)
+            .unwrap();
         let u = lower.union(&upper, 0.01).unwrap();
         let expected_vol = 4.0 * std::f64::consts::PI;
-        assert_exact_coplanar_result("stacked equal cylinders union", &u, 1, expected_vol, 0.1);
-        let (lines, bsp, nurbs, ic) = count_curve_kinds(&u);
-        assert_eq!((bsp, ic), (0, 0));
-        let edges = lines + nurbs;
-        assert!(
-            edges <= 24,
-            "shared circle was split into tiny edges: {edges} edges, {:?}",
-            u.stats()
-        );
+        assert_exact_coplanar_result("midpoint-crossing offset cylinders union", &u, 1, expected_vol, 0.1);
     }
 
     #[test]

@@ -480,30 +480,28 @@ fn newton_intersect_2d(
     let pad0 = span0 * 1e-4;
     let pad1 = span1 * 1e-4;
 
-    for _ in 0..16 {
-        let p0 = frame.project(c0.subs(t0));
-        let p1 = frame.project(c1.subs(t1));
-        let f = p0 - p1;
-        if f.length() <= 1e-12 {
-            let tc0 = t0.clamp(r0_lo, r0_hi);
-            let tc1 = t1.clamp(r1_lo, r1_hi);
-            let q0 = c0.subs(tc0);
-            let q1 = c1.subs(tc1);
-            if q0.distance(q1) <= snap_tol {
-                return Some((tc0, tc1, q0));
-            }
-            return None;
-        }
-        let dv0 = c0.der(t0);
-        let dv1 = c1.der(t1);
+    let tangent_jacobian = |u0: f64, u1: f64| {
+        let dv0 = c0.der(u0);
+        let dv1 = c1.der(u1);
         let d0_3 = DVec3::new(dv0.x, dv0.y, dv0.z);
         let d1_3 = DVec3::new(dv1.x, dv1.y, dv1.z);
         let j0 = DVec2::new(d0_3.dot(frame.u_axis), d0_3.dot(frame.v_axis));
         let j1 = DVec2::new(-d1_3.dot(frame.u_axis), -d1_3.dot(frame.v_axis));
         let det = j0.x * j1.y - j0.y * j1.x;
         let norm = (j0.length() * j1.length()).max(1e-18);
+        (j0, j1, det, norm)
+    };
+
+    for _ in 0..16 {
+        let p0 = frame.project(c0.subs(t0));
+        let p1 = frame.project(c1.subs(t1));
+        let f = p0 - p1;
+        let (j0, j1, det, norm) = tangent_jacobian(t0, t1);
         if !det.is_finite() || det.abs() <= 1e-9 * norm {
             return None;
+        }
+        if f.length() <= 1e-12 {
+            break;
         }
         let dt0 = (f.x * j1.y - f.y * j1.x) / det;
         let dt1 = (j0.x * f.y - j0.y * f.x) / det;
@@ -512,6 +510,12 @@ fn newton_intersect_2d(
     }
     let tc0 = t0.clamp(r0_lo, r0_hi);
     let tc1 = t1.clamp(r1_lo, r1_hi);
+    // Reject tangent or coincident hits (e.g. equal stacked cylinder rims that share every
+    // sample point); their only real splits are each other's endpoints.
+    let (_, _, cdet, cnorm) = tangent_jacobian(tc0, tc1);
+    if !cdet.is_finite() || cdet.abs() <= 1e-6 * cnorm {
+        return None;
+    }
     let q0 = c0.subs(tc0);
     let q1 = c1.subs(tc1);
     (q0.distance(q1) <= snap_tol).then_some((tc0, tc1, q0))
@@ -545,13 +549,6 @@ fn find_edge_pair_splits(
 
     let is_line0 = matches!(c0, Curve::Line(_));
     let is_line1 = matches!(c1, Curve::Line(_));
-
-    // Two edges along the same curve (the equal circles where same-radius cylinders stack)
-    // share every sample point, so the crossing search below would split them at each one.
-    // Their only real split points are each other's ends, found above.
-    if !is_line0 && !is_line1 && runs_along(s0, &c0, &c1, snap_tol) {
-        return;
-    }
 
     for i0 in 0..(s0.pts_2d.len().saturating_sub(1)) {
         let a0 = s0.pts_2d[i0];
@@ -628,16 +625,6 @@ fn find_edge_pair_splits(
             }
         }
     }
-}
-
-/// Whether at least two of `s0`'s segment midpoints lie on `c1`: the two edges run along the
-/// same curve rather than crossing it.
-fn runs_along(s0: &EdgeSample2D, c0: &Curve, c1: &Curve, snap_tol: f64) -> bool {
-    s0.params
-        .windows(2)
-        .filter(|w| curve_point_distance(c1, c0.subs(0.5 * (w[0] + w[1]))) <= snap_tol)
-        .nth(1)
-        .is_some()
 }
 
 fn find_param_on_tail(curve: &Curve, pt: Point3) -> Option<f64> {
