@@ -670,45 +670,60 @@ impl Brep {
         } else {
             Rad(angle_deg.to_radians())
         };
-        if curve.is_closed() {
-            let wire = polyline_to_wire(curve)?;
-            let face = builder::try_attach_plane(&[wire]).map_err(|e| {
-                CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
-            })?;
-            let solid =
-                ensure_outward_solid(builder::rsweep(&face, to_pt3(origin), to_vec3(norm_axis), rad));
-            Self::placed(solid, frame, "brep revolve")
+        // A closed profile drawn with one side along the axis (the usual way to draw a solid of
+        // revolution) would sweep that side into a face of zero area, leave zero-length edges at
+        // the poles, and give a shell that OpenCascade rejects and that every boolean fails on.
+        // Such a profile is revolved as the open profile that remains without that side.
+        let axis_profile = if curve.is_closed() {
+            profile_off_the_axis(curve, origin, norm_axis)?
         } else {
             if !is_full {
                 return Err(CoreError::InvalidParameter(
                     "open profile brep_revolve requires a full 360-degree revolution".into(),
                 ));
             }
-            // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
-            // zero-length circle there, so the shell stays open; `builder::cone` drops it. Snap
-            // the ends onto the axis so that truck's own on-axis test sees them there.
-            let mut pts = curve.points().to_vec();
-            let tol = 1e-6 * (1.0 + extent(&pts));
-            let last = pts.len() - 1;
-            for (i, end) in [(0, "start"), (last, "end")] {
-                let on_axis = origin + norm_axis * (pts[i] - origin).dot(norm_axis);
-                let off = pts[i].distance(on_axis);
-                if off > tol {
-                    return Err(CoreError::InvalidParameter(format!(
-                        "open profile brep_revolve needs both ends on the axis; its {end} point is {off} away"
-                    )));
-                }
-                pts[i] = on_axis;
-            }
-            let wire = polyline_to_wire(&Polyline::new(pts, false)?)?;
-            let shell: Shell = builder::cone(&wire, to_vec3(norm_axis), rad);
-            let solid = Solid::try_new(vec![shell]).map_err(|e| {
-                CoreError::InvalidParameter(format!(
-                    "open profile did not form a closed solid (only its ends may touch the axis): {e}"
-                ))
+            Some(curve.points().to_vec())
+        };
+        let Some(mut pts) = axis_profile else {
+            let wire = polyline_to_wire(curve)?;
+            let face = builder::try_attach_plane(&[wire]).map_err(|e| {
+                CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
             })?;
-            Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
+            let solid = ensure_outward_solid(builder::rsweep(
+                &face,
+                to_pt3(origin),
+                to_vec3(norm_axis),
+                rad,
+            ));
+            return Self::placed(solid, frame, "brep revolve");
+        };
+        // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
+        // zero-length circle there, so the shell stays open; `builder::cone` drops it. Snap
+        // the ends onto the axis so that truck's own on-axis test sees them there.
+        let tol = 1e-6 * (1.0 + extent(&pts));
+        let last = pts.len() - 1;
+        for (i, end) in [(0, "start"), (last, "end")] {
+            let on_axis = origin + norm_axis * (pts[i] - origin).dot(norm_axis);
+            let off = pts[i].distance(on_axis);
+            if off > tol {
+                return Err(CoreError::InvalidParameter(format!(
+                    "open profile brep_revolve needs both ends on the axis; its {end} point is {off} away"
+                )));
+            }
+            pts[i] = on_axis;
         }
+        let poles = [to_pt3(pts[0]), to_pt3(pts[last])];
+        let wire = polyline_to_wire(&Polyline::new(pts, false)?)?;
+        let mut shell: Shell = builder::cone(&wire, to_vec3(norm_axis), rad);
+        if !is_full {
+            close_partial_revolution(&mut shell, poles)?;
+        }
+        let solid = Solid::try_new(vec![shell]).map_err(|e| {
+            CoreError::InvalidParameter(format!(
+                "open profile did not form a closed solid (only its ends may touch the axis): {e}"
+            ))
+        })?;
+        Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
     }
 
     /// Loft an ordered sequence of closed planar curves (matching point counts) into a ruled B-Rep solid.
@@ -1730,9 +1745,108 @@ fn without_repeated_corners(curve: &Polyline, tol: f64) -> Option<Polyline> {
     Polyline::new(kept, closed).ok()
 }
 
+/// The open profile left when the sides of a closed revolve profile that lie along the axis are
+/// taken away, running from one end of that stretch of axis around to the other; `None` if no
+/// side lies along the axis.
+///
+/// Corners that only touch the axis are left alone. A profile with sides along the axis in two
+/// places, or with every side on it, would give a pinched or empty solid, and is refused.
+fn profile_off_the_axis(
+    curve: &Polyline,
+    origin: DVec3,
+    axis: DVec3,
+) -> Result<Option<Vec<DVec3>>> {
+    let tol = 1e-6 * (1.0 + extent(curve.points()));
+    let Some(curve) = without_repeated_corners(curve, 1e-9 * (1.0 + extent(curve.points()))) else {
+        return Ok(None);
+    };
+    let pts = curve.points();
+    let n = pts.len();
+    let on_axis: Vec<bool> = pts
+        .iter()
+        .map(|&p| {
+            let d = p - origin;
+            (d - axis * d.dot(axis)).length() <= tol
+        })
+        .collect();
+    let along = |i: usize| on_axis[i] && on_axis[(i + 1) % n];
+    if (0..n).all(along) {
+        return Err(CoreError::InvalidParameter(
+            "brep_revolve profile lies entirely on the axis".into(),
+        ));
+    }
+    // Side `i` runs from point `i` to point `i + 1`; a stretch along the axis starts at a side
+    // along it whose previous side is not.
+    let starts: Vec<usize> = (0..n)
+        .filter(|&i| along(i) && !along((i + n - 1) % n))
+        .collect();
+    match starts.as_slice() {
+        [] => Ok(None),
+        [first] => {
+            let mut last = *first;
+            while along((last + 1) % n) {
+                last = (last + 1) % n;
+            }
+            // From the end of the stretch (point last + 1) forward to its start (point first).
+            let count = (first + n - (last + 1)) % n + 1;
+            Ok(Some((0..count).map(|k| pts[(last + 1 + k) % n]).collect()))
+        }
+        _ => Err(CoreError::InvalidParameter(
+            "brep_revolve profile has sides along the axis in more than one place; the solid would be pinched there".into(),
+        )),
+    }
+}
+
+/// Closes the open shell that `builder::cone` sweeps from an axis-to-axis profile through less
+/// than a full turn: the profile at the start and at the end of the sweep each become a planar
+/// face, closed by one straight edge along the axis that both of them share. `poles` are the
+/// profile's two ends, on the axis.
+fn close_partial_revolution(shell: &mut Shell, poles: [Point3; 2]) -> Result<()> {
+    use truck_modeling::Tolerance;
+    let fail = || {
+        CoreError::InvalidParameter(
+            "brep_revolve could not close the ends of the partial revolution".into(),
+        )
+    };
+    let boundaries = shell.extract_boundaries();
+    let [boundary] = boundaries.as_slice() else {
+        return Err(fail());
+    };
+    // The boundary runs along one copy of the profile from pole to pole and back along the other.
+    let mut edges: Vec<_> = boundary.edge_iter().cloned().collect();
+    let at = |e: &truck_modeling::Edge, pole: Point3| e.front().point().near(&pole);
+    let start = edges
+        .iter()
+        .position(|e| at(e, poles[0]))
+        .ok_or_else(fail)?;
+    edges.rotate_left(start);
+    let split = edges
+        .iter()
+        .position(|e| at(e, poles[1]))
+        .ok_or_else(fail)?;
+    if split == 0 || split == edges.len() {
+        return Err(fail());
+    }
+    let second = edges.split_off(split);
+    let pole_a = edges[0].front().clone();
+    let pole_b = second[0].front().clone();
+    // A cap runs along its profile against the shell's boundary, then along the axis.
+    let axis_edge = builder::line(&pole_a, &pole_b);
+    let mut wire0 = Wire::from(edges).inverse();
+    wire0.push_back(axis_edge.clone());
+    let mut wire1 = Wire::from(second).inverse();
+    wire1.push_back(axis_edge.inverse());
+    for wire in [wire0, wire1] {
+        shell.push(builder::try_attach_plane(&[wire]).map_err(|_| fail())?);
+    }
+    Ok(())
+}
+
 /// The largest distance from the first point to any other: the scale tolerances are set by.
 fn extent(pts: &[DVec3]) -> f64 {
-    pts.iter().map(|&p| (p - pts[0]).length()).fold(0.0, f64::max)
+    pts.iter()
+        .map(|&p| (p - pts[0]).length())
+        .fold(0.0, f64::max)
 }
 
 /// Signed area of a closed 2D polygon: positive when it winds counter-clockwise.
@@ -2303,6 +2417,85 @@ mod tests {
         assert!(err.contains("its start point is 0.5 away"), "{err}");
         let err = turn(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [1.0, 2.0]]).unwrap_err().to_string();
         assert!(err.contains("its end point is 1 away"), "{err}");
+    }
+
+    #[test]
+    fn closed_profile_with_a_side_on_the_axis_revolves_like_the_open_one() {
+        // A frustum drawn as a closed outline, with its side along the z axis, in any starting
+        // corner: the side on the axis adds no faces, edges or zero-length seams.
+        let frustum = [[0.0, 0.0], [1.0, 0.0], [0.4, 2.0], [0.0, 2.0]];
+        let turn = |pts: &[[f64; 2]], deg: f64| {
+            Brep::revolve_curve(&in_xz(pts, true), DVec3::ZERO, DVec3::Z, deg).unwrap()
+        };
+        let open =
+            Brep::revolve_curve(&in_xz(&frustum, false), DVec3::ZERO, DVec3::Z, 360.0).unwrap();
+        let exact = std::f64::consts::PI * 2.0 / 3.0 * (1.0 + 0.4 + 0.16);
+        for start in 0..4 {
+            let mut pts = frustum.to_vec();
+            pts.rotate_left(start);
+            let solid = turn(&pts, 360.0);
+            assert_eq!(solid.stats(), open.stats(), "start corner {start}");
+            let mut seen = std::collections::HashSet::new();
+            for edge in solid.solid.edge_iter().filter(|e| seen.insert(e.id())) {
+                let (p, q) = (edge.front().point(), edge.back().point());
+                let mid = edge
+                    .curve()
+                    .subs(0.5 * (edge.curve().range_tuple().0 + edge.curve().range_tuple().1));
+                assert!(
+                    (p - q).magnitude() > 1e-6 || (p - mid).magnitude() > 1e-6,
+                    "zero-length edge, start corner {start}"
+                );
+            }
+            let vol = signed_volume(&solid.to_mesh(0.01).unwrap());
+            assert!((vol - exact).abs() < 0.01 * exact, "volume {vol}");
+        }
+
+        // It cuts and joins like any other solid now.
+        let lid = Brep::box_centered(DVec3::new(0.0, 0.0, 2.2), DVec3::new(4.0, 4.0, 2.0)).unwrap();
+        let cut = turn(&frustum, 360.0).difference(&lid, 0.01).unwrap();
+        let below = std::f64::consts::PI * 1.2 / 3.0 * (1.0 + 0.64 * 0.64 + 0.64);
+        let vol = signed_volume(&cut.to_mesh(0.01).unwrap());
+        assert!((vol - below).abs() < 0.01 * below, "cut volume {vol}");
+        let post = Brep::cylinder(DVec3::new(0.0, 0.0, -1.0), 0.3, 4.0).unwrap();
+        assert!(turn(&frustum, 360.0).union(&post, 0.01).is_ok());
+
+        // A partial turn gets flat ends that meet along the axis, and an outward volume.
+        for deg in [90.0, 180.0, -120.0, 270.0] {
+            let part = turn(&frustum, deg);
+            assert_eq!(part.stats().shell_count, 1);
+            let mesh = part.to_mesh(0.01).unwrap();
+            assert!(mesh.stats().is_watertight, "{deg} degrees");
+            let want = exact * f64::abs(deg) / 360.0;
+            let vol = signed_volume(&mesh);
+            assert!(
+                (vol - want).abs() < 0.02 * want,
+                "{deg} degrees: volume {vol}, want {want}"
+            );
+        }
+        assert!(turn(&frustum, 180.0).difference(&lid, 0.01).is_ok());
+
+        // Sides along the axis in two places would pinch the solid to a line.
+        let err = Brep::revolve_curve(
+            &in_xz(
+                &[
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [1.0, 1.0],
+                    [0.0, 1.0],
+                    [0.0, 1.2],
+                    [1.0, 1.2],
+                    [1.0, 2.0],
+                    [0.0, 2.0],
+                ],
+                true,
+            ),
+            DVec3::ZERO,
+            DVec3::Z,
+            360.0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("more than one place"), "{err}");
     }
 
     #[test]
