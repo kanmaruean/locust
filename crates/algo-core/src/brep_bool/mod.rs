@@ -7,22 +7,25 @@ mod multi;
 mod pipe;
 mod polyline;
 
+use std::collections::{HashMap, HashSet};
 use truck_meshalgo::prelude::{
     IncludingPointInDomain, MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape,
 };
 use truck_modeling::{
-    BoundedCurve, Curve, InnerSpace, Matrix4, ParameterDivision1D, ParametricCurve, Point3,
-    PolylineCurve, Solid, Surface, TOLERANCE, Vector3, builder,
+    BoundedCurve, Curve, InnerSpace, Matrix4, ParameterDivision1D, ParametricCurve,
+    ParametricSurface, ParametricSurface3D, Point3, PolylineCurve, SearchNearestParameter, Solid,
+    Surface, TOLERANCE, Vector3, builder,
 };
-use truck_topology::Shell;
+
+use truck_topology::{EdgeID, Face, Shell};
 
 use crate::brep::triangulate_shell_robust;
 use crate::error::{CoreError, Result};
 
 use coplanar::CoplanarInfo;
 use divide::{
-    ClassifiedShells, FaceClassification, FacesClassification, divide_faces,
-    shell_connected_components,
+    ClassifiedShells, FaceClassification, FaceDomain, FacesClassification, divide_faces,
+    shell_components_split_at, shell_connected_components,
 };
 use intersection::promote_solid_curves;
 use loops::{LoopsStoreQuadruple, create_loops_stores};
@@ -357,14 +360,85 @@ fn classify_coplanar_subfaces(
     Ok(())
 }
 
+/// Marks the pieces of faces that lie on the same curved surface as a face of the other solid,
+/// and inside that face, as shared with it: same way out or opposite.
+fn classify_cosurface_subfaces(
+    cls: &mut FacesClassification<Point3, Curve, Surface>,
+    side: usize,
+    cosurface: &[(usize, usize)],
+    other_shell: &Shell<Point3, Curve, Surface>,
+    tess_tol: f64,
+) -> Result<()> {
+    if cosurface.is_empty() {
+        return Ok(());
+    }
+    let mut domains: HashMap<usize, Option<FaceDomain>> = HashMap::new();
+    let faces: Vec<_> = cls.faces().iter().cloned().collect();
+    for face in faces {
+        let Some(orig_idx) = cls.source_of(&face.id()) else {
+            continue;
+        };
+        let partners: Vec<usize> = cosurface
+            .iter()
+            .filter_map(|&(i0, i1)| match side {
+                0 if i0 == orig_idx => Some(i1),
+                1 if i1 == orig_idx => Some(i0),
+                _ => None,
+            })
+            .collect();
+        if partners.is_empty() {
+            continue;
+        }
+        let single: Shell<Point3, Curve, Surface> = Shell::from(vec![face.clone()]);
+        let Some(probe) = best_interior_probe_point(&single, tess_tol) else {
+            continue;
+        };
+        let Some((pt, normal)) = outward_normal_at(&face, probe) else {
+            continue;
+        };
+        for partner in partners {
+            let other = &other_shell[partner];
+            let inside = domains
+                .entry(partner)
+                .or_insert_with(|| FaceDomain::new(other, tess_tol))
+                .as_ref()
+                .is_some_and(|domain| domain.contains(pt));
+            if !inside {
+                continue;
+            }
+            let Some((_, other_normal)) = outward_normal_at(other, pt) else {
+                continue;
+            };
+            let status = if normal.dot(other_normal) > 0.0 {
+                FaceClassification::CoplanarSame
+            } else {
+                FaceClassification::CoplanarOpposite
+            };
+            cls.set_status(face.id(), status);
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The point of the face's surface nearest `pt`, and the face's outward normal there.
+fn outward_normal_at(face: &Face<Point3, Curve, Surface>, pt: Point3) -> Option<(Point3, Vector3)> {
+    let surface = face.surface();
+    let (u, v) = surface.search_nearest_parameter(pt, None, 100)?;
+    let normal = surface.normal(u, v);
+    let normal = if face.orientation() { normal } else { -normal };
+    Some((surface.subs(u, v), normal))
+}
+
 fn classify_unknown_into(
     unknown: Shell<Point3, Curve, Surface>,
     other_meshes: &[(PolygonMesh, bool)],
     and_shell: &mut Shell<Point3, Curve, Surface>,
     or_shell: &mut Shell<Point3, Curve, Surface>,
+    blocked: &HashSet<EdgeID<Curve>>,
     tol: f64,
 ) -> Result<()> {
-    for comp in shell_connected_components(&unknown) {
+    for comp in shell_components_split_at(&unknown, blocked) {
         if is_component_inside_mesh(&comp, other_meshes, tol)? {
             for face in comp.face_into_iter() {
                 and_shell.push(face);
@@ -452,6 +526,8 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
         geom_loops_store0: loops_store0,
         geom_loops_store1: loops_store1,
         coplanar,
+        cosurface,
+        contact_edges,
     } = create_loops_stores(&shell0, &poly_shell0, &shell1, &poly_shell1, tess_tol)?;
 
     let meshes1: Vec<(PolygonMesh, bool)> = poly_shell1
@@ -468,20 +544,36 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
 
     let mut cls0 = divide_faces(&shell0, &loops_store0, &flags0, tess_tol)?;
     classify_coplanar_subfaces(&mut cls0, 0, &coplanar, &meshes1, tess_tol)?;
-    cls0.integrate_by_component();
+    classify_cosurface_subfaces(&mut cls0, 0, &cosurface, &shell1, tess_tol)?;
+    cls0.integrate_by_component(&contact_edges);
 
     let mut cls1 = divide_faces(&shell1, &loops_store1, &flags1, tess_tol)?;
     classify_coplanar_subfaces(&mut cls1, 1, &coplanar, &meshes0, tess_tol)?;
-    cls1.integrate_by_component();
+    classify_cosurface_subfaces(&mut cls1, 1, &cosurface, &shell0, tess_tol)?;
+    cls1.integrate_by_component(&contact_edges);
 
     let mut s0: ClassifiedShells<Point3, Curve, Surface> = cls0.partition_shells();
     let mut s1: ClassifiedShells<Point3, Curve, Surface> = cls1.partition_shells();
 
     if !s0.unknown.is_empty() {
-        classify_unknown_into(s0.unknown, &meshes1, &mut s0.and, &mut s0.or, tess_tol)?;
+        classify_unknown_into(
+            s0.unknown,
+            &meshes1,
+            &mut s0.and,
+            &mut s0.or,
+            &contact_edges,
+            tess_tol,
+        )?;
     }
     if !s1.unknown.is_empty() {
-        classify_unknown_into(s1.unknown, &meshes0, &mut s1.and, &mut s1.or, tess_tol)?;
+        classify_unknown_into(
+            s1.unknown,
+            &meshes0,
+            &mut s1.and,
+            &mut s1.or,
+            &contact_edges,
+            tess_tol,
+        )?;
     }
 
     let mut combined = Shell::new();

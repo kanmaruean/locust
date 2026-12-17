@@ -2051,6 +2051,31 @@ fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
 
 type StepShell = CompressedShell<Point3, Curve, Surface>;
 
+/// The same shell with every face on a surface of revolution written the way it faces.
+///
+/// A STEP `SURFACE_OF_REVOLUTION` turns the other way round from truck's revolved surface, so its
+/// normal points the other way: truck-stepio gets this right for the surface type itself but
+/// writes truck's general `Surface` as if every kind faced like its STEP entity. Every face on a
+/// revolved surface that truck has not inverted was written facing inward while its neighbours
+/// faced outward, and OpenCascade turned the inconsistent shell whichever way it guessed: a 270°
+/// revolution, for one, came out inside out. Turning such a face over and walking its loops the
+/// other way gives the same face, with the `same_sense` it is written with now matching the side
+/// it faces; the loops still run the same way round it.
+fn revolutions_in_step_sense(mut shell: StepShell) -> StepShell {
+    for face in &mut shell.faces {
+        if matches!(&face.surface, Surface::RevolutedCurve(surface) if surface.orientation()) {
+            face.orientation = !face.orientation;
+            for boundary in &mut face.boundaries {
+                boundary.reverse();
+                for edge in boundary.iter_mut() {
+                    edge.orientation = !edge.orientation;
+                }
+            }
+        }
+    }
+    shell
+}
+
 /// Orders points by x, then y, then z.
 fn cmp_points(a: &Point3, b: &Point3) -> Ordering {
     a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z))
@@ -2173,8 +2198,10 @@ fn canonical_solid(solid: &Solid, origin: DVec3) -> CompressedSolid<Point3, Curv
     } else {
         builder::transformed(solid, Matrix4::from_translation(to_vec3(origin))).compress()
     };
-    let mut boundaries: Vec<(bool, StepShell)> =
-        is_void.into_iter().zip(compressed.boundaries.into_iter().map(canonical_shell)).collect();
+    let mut boundaries: Vec<(bool, StepShell)> = is_void
+        .into_iter()
+        .zip(compressed.boundaries.into_iter().map(|shell| canonical_shell(revolutions_in_step_sense(shell))))
+        .collect();
     boundaries.sort_by(|(void_a, a), (void_b, b)| {
         void_a.cmp(void_b).then_with(|| cmp_point_lists(&a.vertices, &b.vertices))
     });
@@ -2612,6 +2639,131 @@ mod tests {
             volume(&cylinder.union(&lid, 0.01).unwrap()),
             2.0 * pi + 6.0
         ));
+    }
+
+    #[test]
+    fn booleans_of_touching_and_coinciding_curved_faces_close() {
+        // Faces that touch without crossing (a sphere inside another, a cap on a cylinder's end)
+        // or lie on the same cylinder or sphere left no intersection curve to cut along, and these
+        // all stopped with an internal error. Seams at 0, 120 and 240 degrees are lined up in the
+        // first cases, and turned 50 degrees apart in the last ones.
+        let pi = std::f64::consts::PI;
+        let ball = |r: f64| 4.0 / 3.0 * pi * r * r * r;
+        let rod = |r: f64, h: f64| pi * r * r * h;
+        let cylinder = |z: f64, r: f64, h: f64| Brep::cylinder(DVec3::new(0.0, 0.0, z), r, h).unwrap();
+        let sphere = |c: DVec3, r: f64| Brep::sphere(c, r).unwrap();
+        let turned = |b: Brep| b.rotate_axis(DVec3::ZERO, DVec3::Z, 50.0).unwrap();
+
+        let big = sphere(DVec3::ZERO, 2.0);
+        let inside = sphere(DVec3::new(1.0, 0.0, 0.0), 1.0);
+        let rod_a = cylinder(0.0, 1.0, 3.0);
+        let rod_b = cylinder(2.0, 1.0, 3.0);
+        let body = cylinder(0.0, 1.0, 2.0);
+        let (end0, end1) = (sphere(DVec3::ZERO, 1.0), sphere(DVec3::new(0.0, 0.0, 2.0), 1.0));
+        let unit = sphere(DVec3::ZERO, 1.0);
+
+        let cases: Vec<(&str, Result<Brep>, f64)> = vec![
+            ("sphere inside, union", big.union(&inside, 0.01), ball(2.0)),
+            ("sphere inside, intersection", big.intersection(&inside, 0.01), ball(1.0)),
+            ("sphere inside, difference", big.difference(&inside, 0.01), ball(2.0) - ball(1.0)),
+            (
+                "capsule",
+                body.union(&end0, 0.01).and_then(|b| b.union(&end1, 0.01)),
+                rod(1.0, 2.0) + ball(1.0),
+            ),
+            ("cylinder minus end sphere", body.difference(&end1, 0.01), rod(1.0, 2.0) - ball(1.0) / 2.0),
+            ("coaxial, union", rod_a.union(&rod_b, 0.01), rod(1.0, 5.0)),
+            ("coaxial, intersection", rod_a.intersection(&rod_b, 0.01), rod(1.0, 1.0)),
+            ("coaxial, difference", rod_a.difference(&rod_b, 0.01), rod(1.0, 2.0)),
+            ("same cylinder, union", rod_a.union(&rod_a.clone(), 0.01), rod(1.0, 3.0)),
+            ("same sphere, intersection", unit.intersection(&unit.clone(), 0.01), ball(1.0)),
+            (
+                "turned capsule",
+                turned(body.clone()).union(&end0, 0.01).and_then(|b| b.union(&end1, 0.01)),
+                rod(1.0, 2.0) + ball(1.0),
+            ),
+            ("turned coaxial, union", turned(rod_a.clone()).union(&rod_b, 0.01), rod(1.0, 5.0)),
+            ("turned coaxial, difference", turned(rod_a.clone()).difference(&rod_b, 0.01), rod(1.0, 2.0)),
+        ];
+        for (name, result, want) in cases {
+            let brep = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mesh = brep.to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight, "{name}: not watertight");
+            let got = signed_volume(&mesh);
+            assert!((got - want).abs() < 0.01 * want, "{name}: volume {got}, want {want}");
+            let mut step = Vec::new();
+            write_step(&[&brep], &mut step).unwrap();
+            assert_step_ids_consistent(&String::from_utf8(step).unwrap());
+        }
+
+        // Taking a solid away from one that holds nothing else leaves nothing: said plainly.
+        let err = rod_a.difference(&rod_a.clone(), 0.01).unwrap_err().to_string();
+        assert!(err.contains("completely contained"), "{err}");
+    }
+
+    #[test]
+    fn step_faces_on_surfaces_of_revolution_face_outward() {
+        // A STEP SURFACE_OF_REVOLUTION has the normal (axis x (P - C)) x curve direction at a point
+        // P of its curve, flipped where its face's same_sense is false. truck-stepio wrote every
+        // face on a revolved surface flipped, so readers saw a shell whose revolved faces pointed
+        // in and whose planes pointed out; OpenCascade turned a 270-degree frustum inside out.
+        let frustum = Polyline::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(2.0, 0.0, 0.0),
+                DVec3::new(1.0, 0.0, 2.0),
+                DVec3::new(0.0, 0.0, 2.0),
+            ],
+            true,
+        )
+        .unwrap();
+        let centre = DVec3::new(0.0, 0.0, 1.0);
+        for angle in [90.0, 180.0, 270.0, 360.0] {
+            let brep = Brep::revolve_curve(&frustum, DVec3::ZERO, DVec3::Z, angle).unwrap();
+            let mut step = Vec::new();
+            write_step(&[&brep], &mut step).unwrap();
+            let text = String::from_utf8(step).unwrap();
+            let records: HashMap<&str, &str> = text
+                .split("DATA;")
+                .nth(1)
+                .unwrap()
+                .split(";\n")
+                .filter_map(|r| r.trim().split_once(" = "))
+                .collect();
+            let args = |id: &str| -> Vec<String> {
+                let body = records[id];
+                let inner = &body[body.find('(').unwrap() + 1..body.rfind(')').unwrap()];
+                inner.split(", ").map(str::to_string).collect()
+            };
+            let numbers = |id: &str| -> DVec3 {
+                let body = records[id];
+                let inner = &body[body.rfind('(').unwrap() + 1..body.find(')').unwrap()];
+                let v: Vec<f64> = inner.split(", ").map(|x| x.parse().unwrap()).collect();
+                DVec3::new(v[0], v[1], v[2])
+            };
+            let mut revolved = 0;
+            for body in records.values().filter(|b| b.starts_with("FACE_SURFACE(")) {
+                let face_args: Vec<&str> = body.rsplit(", ").collect();
+                let (same_sense, surface) = (face_args[0].trim_end_matches(')'), face_args[1]);
+                if !records[surface].starts_with("SURFACE_OF_REVOLUTION(") {
+                    continue;
+                }
+                let surface_args = args(surface);
+                let (line, axis) = (args(&surface_args[1]), args(&surface_args[2]));
+                let vector = args(&line[2]);
+                let start = numbers(&line[1]);
+                let direction = numbers(&vector[1]);
+                let middle = start + direction * vector[2].parse::<f64>().unwrap() * 0.5;
+                let (axis_point, axis_dir) = (numbers(&axis[1]), numbers(&axis[2]));
+                let mut normal = axis_dir.cross(middle - axis_point).cross(direction);
+                if same_sense == ".F." {
+                    normal = -normal;
+                }
+                assert!(normal.dot(middle - centre) > 0.0, "{angle}: face {body} faces inward");
+                revolved += 1;
+            }
+            assert!(revolved >= 3, "{angle}: {revolved} revolved faces");
+        }
     }
 
     #[test]
