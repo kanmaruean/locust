@@ -2615,6 +2615,42 @@ mod tests {
     }
 
     #[test]
+    fn collinear_cut_off_boundary_edge_is_not_dropped() {
+        // An L-bracket's top/bottom faces have a notch edge along y = 1 for x in [1, 5].
+        // A boss whose face lies on y = 1 for x in [0.2, 0.8] cuts strictly inside those faces
+        // on the infinite extension of that edge; runs_along_a_seam must clamp to the edge's
+        // parameter range and keep the cut.
+        let l_outline = Polyline::new(
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(5.0, 0.0, 0.0),
+                DVec3::new(5.0, 1.0, 0.0),
+                DVec3::new(1.0, 1.0, 0.0),
+                DVec3::new(1.0, 5.0, 0.0),
+                DVec3::new(0.0, 5.0, 0.0),
+            ],
+            true,
+        )
+        .unwrap();
+        let bracket = Brep::extrude_curve(&l_outline, DVec3::new(0.0, 0.0, 1.0)).unwrap();
+        let boss =
+            Brep::box_centered(DVec3::new(0.5, 1.5, 0.5), DVec3::new(0.6, 1.0, 2.0)).unwrap();
+        for (label, result, want) in [
+            ("union", bracket.union(&boss, 0.01), 9.6),
+            ("difference", bracket.difference(&boss, 0.01), 8.4),
+        ] {
+            let solid = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let mesh = solid.to_mesh(0.01).unwrap();
+            assert!(mesh.stats().is_watertight, "{label}");
+            let got = signed_volume(&mesh);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{label}: volume {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
     fn loft_leaves_out_points_that_every_curve_repeats() {
         let loft = |curves: &[Polyline]| Brep::loft_curves(curves).unwrap();
         let volume = |b: &Brep| signed_volume(&b.to_mesh(0.05).unwrap());

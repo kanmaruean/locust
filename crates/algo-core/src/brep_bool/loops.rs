@@ -1166,22 +1166,24 @@ fn close_slits_along_seams(
                                 return None;
                             }
                             let statuses = seam_status(face, other_face, edge, on_tol)?;
-                            Some((edge.clone(), statuses))
+                            Some((edge.clone(), other_face.orientation(), statuses))
                         })
                 });
-            let Some((edge, (status, other_status))) = found else {
+            let Some((edge, other_ori, (status, other_status))) = found else {
                 break;
             };
             if store[face_index].add_edge(edge.clone(), status).is_err() {
                 break;
             }
-            for loops in other_store.iter_mut() {
+            for (other_index, loops) in other_store.iter_mut().enumerate() {
+                let face_ori = other[other_index].orientation();
                 for wire in loops.iter_mut() {
                     if wire.status != ShapesOpStatus::Unknown {
                         continue;
                     }
                     if let Some(along) = wire.edge_iter().find(|e| e.id() == edge.id()) {
-                        let same = along.orientation() == edge.orientation();
+                        let same = (along.orientation() == face_ori)
+                            == (edge.orientation() == other_ori);
                         wire.status = if same {
                             other_status
                         } else {
@@ -1211,10 +1213,11 @@ fn runs_along_a_seam(
     faces.iter().any(|face| {
         face.boundaries().iter().flatten().any(|edge| {
             let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
             leader.iter().all(|&p| {
                 curve
                     .search_nearest_parameter(p, None, 100)
-                    .is_some_and(|t| curve.subs(t).distance(p) <= on_tol)
+                    .is_some_and(|t| curve.subs(t.clamp(t0, t1)).distance(p) <= on_tol)
             })
         })
     })
