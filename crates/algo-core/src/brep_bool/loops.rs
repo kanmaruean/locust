@@ -1003,16 +1003,18 @@ pub(crate) fn create_loops_stores(
             // Where a boundary edge of one face lies on the other face's surface, the meshes
             // only graze along it and give broken pieces: take the edge itself instead.
             for side in 0..2 {
-                let (face_a, face_b, domain_b) = if side == 0 {
+                let (face_a, face_b, analytic_b, domain_b) = if side == 0 {
                     (
                         &geom_shell0[face_index0],
                         &geom_shell1[face_index1],
+                        &mut analytic1[face_index1],
                         &mut domains1[face_index1],
                     )
                 } else {
                     (
                         &geom_shell1[face_index1],
                         &geom_shell0[face_index0],
+                        &mut analytic0[face_index0],
                         &mut domains0[face_index0],
                     )
                 };
@@ -1022,13 +1024,14 @@ pub(crate) fn create_loops_stores(
                 if matches!(surface_b, Surface::Plane(_)) {
                     continue;
                 }
+                let analytic_b = face_analytic(analytic_b, face_b);
                 let Some(domain_b) = domain_b
                     .get_or_insert_with(|| FaceDomain::new(face_b, tol))
                     .as_ref()
                 else {
                     continue;
                 };
-                for piece in edge_pieces_on(face_a, &surface_b, domain_b) {
+                for piece in edge_pieces_on(face_a, &surface_b, analytic_b, domain_b) {
                     let ic = IntersectionCurveWithParameters::try_new(
                         surface0.clone(),
                         surface1.clone(),
@@ -1333,8 +1336,8 @@ fn put_vertex_on_boundary(
         let Some(t) = curve.search_nearest_parameter(p, None, 100) else {
             continue;
         };
-        let span = t1 - t0;
-        if t <= t0 + span * 1e-6 || t >= t1 - span * 1e-6 {
+        let margin = (t1 - t0).mul_add(1e-6, 0.0).max(TOLERANCE);
+        if t <= t0 + margin || t >= t1 - margin {
             continue;
         }
         let d = curve.subs(t).distance(p);
@@ -1345,13 +1348,13 @@ fn put_vertex_on_boundary(
     let Some((_, w, e, t_geom)) = best else {
         return Ok(());
     };
-    let geom_edge = geom[face][w][e].clone();
-    let poly_edge = poly[face][w][e].clone();
+    let geom_edge = geom[face][w][e].absolute_clone();
+    let poly_edge = poly[face][w][e].absolute_clone();
     let poly_curve = poly_edge.curve();
     let (pt0, pt1) = poly_curve.range_tuple();
     let Some(t_poly) = poly_curve
         .search_nearest_parameter(pv.point(), None, 100)
-        .filter(|&t| t > pt0 && t < pt1)
+        .filter(|&t| t > pt0 + TOLERANCE && t < pt1 - TOLERANCE)
     else {
         return Ok(());
     };
@@ -1383,15 +1386,17 @@ fn oriented<C: Clone>(edge: &Edge<Point3, C>, forward: bool) -> Edge<Point3, C> 
 fn edge_pieces_on(
     face: &Face<Point3, Curve, Surface>,
     surface: &Surface,
+    analytic: Option<AnalyticSurface>,
     domain: &FaceDomain,
 ) -> Vec<PolylineCurve<Point3>> {
     const SAMPLES: usize = 48;
     const PIECE_POINTS: usize = 32;
     let on_tol = TOLERANCE * 10.0;
-    let on_surface = |p: Point3| {
-        surface
+    let on_surface = |p: Point3| match analytic {
+        Some(s) => s.distance_to_point(p) <= on_tol,
+        None => surface
             .search_nearest_parameter(p, None, 100)
-            .is_some_and(|(u, v)| surface.subs(u, v).distance(p) <= on_tol)
+            .is_some_and(|(u, v)| surface.subs(u, v).distance(p) <= on_tol),
     };
     let mut pieces = Vec::new();
     for edge in face.boundaries().iter().flat_map(|w| w.edge_iter()) {
@@ -1402,9 +1407,11 @@ fn edge_pieces_on(
             continue;
         }
         let inside = |t: f64| domain.contains(curve.subs(t));
-        let flags: Vec<bool> = (0..SAMPLES)
-            .map(|i| inside(at((i as f64 + 0.5) / SAMPLES as f64)))
-            .collect();
+        let mut samples = Vec::with_capacity(SAMPLES + 2);
+        samples.push(at(1e-5));
+        samples.extend((0..SAMPLES).map(|i| at((i as f64 + 0.5) / SAMPLES as f64)));
+        samples.push(at(1.0 - 1e-5));
+        let flags: Vec<bool> = samples.iter().map(|&t| inside(t)).collect();
         let crossing = |mut t_in: f64, mut t_out: f64| {
             for _ in 0..50 {
                 let mid = (t_in + t_out) * 0.5;
@@ -1416,26 +1423,26 @@ fn edge_pieces_on(
             }
             (t_in + t_out) * 0.5
         };
+        let n = samples.len();
         let mut i = 0;
-        while i < SAMPLES {
+        while i < n {
             if !flags[i] {
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < SAMPLES && flags[i] {
+            while i < n && flags[i] {
                 i += 1;
             }
-            let sample = |k: usize| at((k as f64 + 0.5) / SAMPLES as f64);
             let ta = if start == 0 {
                 t0
             } else {
-                crossing(sample(start), sample(start - 1))
+                crossing(samples[start], samples[start - 1])
             };
-            let tb = if i == SAMPLES {
+            let tb = if i == n {
                 t1
             } else {
-                crossing(sample(i - 1), sample(i))
+                crossing(samples[i - 1], samples[i])
             };
             let closed = ta == t0 && tb == t1 && curve.subs(t0).near(&curve.subs(t1));
             let ranges = if closed {
@@ -1697,11 +1704,21 @@ fn runs_along_an_edge(
             return true;
         }
         // Across a corner of the face: every point, and the middle of every step, is on its edges.
+        // Straight edges have no chord sagitta, so only curved edges get the step-length slack.
         let near_edges = |p: Point3, tol: f64| curves.iter().any(|curve| distance(curve, p) <= tol);
         leader.iter().all(|&p| near_edges(p, on_tol))
             && leader.windows(2).all(|step| {
                 let (p, q) = (step[0], step[1]);
-                near_edges(p + (q - p) * 0.5, on_tol.max(p.distance(q) * 0.05))
+                let mid = p + (q - p) * 0.5;
+                let curved_tol = on_tol.max(p.distance(q) * 0.05);
+                curves.iter().any(|curve| {
+                    let tol = if matches!(curve, Curve::Line(_)) {
+                        on_tol
+                    } else {
+                        curved_tol
+                    };
+                    distance(curve, mid) <= tol
+                })
             })
     })
 }

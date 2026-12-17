@@ -34,6 +34,42 @@ pub(crate) enum AnalyticSurface {
     },
 }
 
+impl AnalyticSurface {
+    /// Unsigned distance from `point` to the full analytic surface (free of patch-domain poles).
+    pub(crate) fn distance_to_point(self, point: Point3) -> f64 {
+        let p = to_dvec3(point);
+        match self {
+            Self::Plane { origin, normal } => (p - origin).dot(normal).abs(),
+            Self::Sphere { center, radius, .. } => (p.distance(center) - radius).abs(),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+                ..
+            } => {
+                let d = p - origin;
+                ((d - axis * d.dot(axis)).length() - radius).abs()
+            }
+            Self::Cone {
+                apex,
+                axis,
+                half_angle,
+                ..
+            } => {
+                let d = p - apex;
+                let h = d.dot(axis);
+                if h < 0.0 {
+                    d.length()
+                } else {
+                    let dist = (d - axis * h).length();
+                    let (sin, cos) = half_angle.sin_cos();
+                    (dist * cos - h * sin).abs()
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AnalyticCurve {
     Line {

@@ -2684,6 +2684,11 @@ mod tests {
             ),
             ("turned coaxial, union", turned(rod_a.clone()).union(&rod_b, 0.01), rod(1.0, 5.0)),
             ("turned coaxial, difference", turned(rod_a.clone()).difference(&rod_b, 0.01), rod(1.0, 2.0)),
+            (
+                "1-deg turned coaxial, union",
+                rod_a.rotate_axis(DVec3::ZERO, DVec3::Z, 1.0).unwrap().union(&rod_b, 0.01),
+                rod(1.0, 5.0),
+            ),
         ];
         for (name, result, want) in cases {
             let brep = result.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2792,6 +2797,49 @@ mod tests {
             ("difference", bracket.difference(&boss, 0.01), 8.4),
         ] {
             let solid = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let mesh = solid.to_mesh(0.01).unwrap();
+            assert!(mesh.stats().is_watertight, "{label}");
+            let got = signed_volume(&mesh);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{label}: volume {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn shallow_angle_box_corner_cut_is_not_dropped() {
+        // A ~4-degree planar cut across a box corner has a 2-point straight intersection whose
+        // midpoint sits within 5% of its length from a boundary edge; runs_along_an_edge must not
+        // mistake that transverse cut for a boundary run around the corner.
+        let base = Brep::box_centered(DVec3::splat(1.0), DVec3::splat(2.0)).unwrap();
+        let want = 8.0 - 1.69 / 7.0;
+        for (label, pts) in [
+            (
+                "near (0, 0) corner",
+                vec![
+                    DVec3::new(-1.0, 0.20, -1.0),
+                    DVec3::new(3.0, -0.08, -1.0),
+                    DVec3::new(3.0, -2.08, -1.0),
+                    DVec3::new(-1.0, -1.80, -1.0),
+                ],
+            ),
+            (
+                "near (2, 0) corner",
+                vec![
+                    DVec3::new(-1.0, -0.08, -1.0),
+                    DVec3::new(3.0, 0.20, -1.0),
+                    DVec3::new(3.0, -1.80, -1.0),
+                    DVec3::new(-1.0, -2.08, -1.0),
+                ],
+            ),
+        ] {
+            let cutter =
+                Brep::extrude_curve(&Polyline::new(pts, true).unwrap(), DVec3::new(0.0, 0.0, 4.0))
+                    .unwrap();
+            let solid = base
+                .difference(&cutter, 0.01)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
             let mesh = solid.to_mesh(0.01).unwrap();
             assert!(mesh.stats().is_watertight, "{label}");
             let got = signed_volume(&mesh);
