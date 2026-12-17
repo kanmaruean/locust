@@ -978,9 +978,22 @@ impl Brep {
         }
 
         let mut poly = truck_meshalgo::prelude::PolygonMesh::default();
+        // Merge the faces' meshes one by one, noting which face each position came from.
+        let mut position_face: Vec<usize> = Vec::new();
+        let mut face_count = 0;
         for shell in self.solid.boundaries() {
-            poly.merge(triangulate_shell_robust(shell, tolerance).to_polygon());
+            for face in triangulate_shell_robust(shell, tolerance).face_iter() {
+                if let Some(mut face_poly) = face.surface() {
+                    if !face.orientation() {
+                        face_poly.invert();
+                    }
+                    poly.merge(face_poly);
+                    position_face.resize(poly.positions().len(), face_count);
+                    face_count += 1;
+                }
+            }
         }
+        let interior = interior_positions(&poly);
         let positions = poly.positions();
 
         // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
@@ -1005,8 +1018,13 @@ impl Brep {
         let mut weld_map: HashMap<(i64, i64, i64), Vec<u32>> =
             HashMap::with_capacity(positions.len());
         let mut remap = Vec::with_capacity(positions.len());
-        for p in positions {
+        // For each welded vertex: the face it came from if all its positions so far lie inside
+        // that face's mesh. Two such vertices from different faces are never welded: a face's grid
+        // point that happens to land exactly on a seam would otherwise fold the faces together.
+        let mut inside_face: Vec<Option<usize>> = Vec::with_capacity(positions.len());
+        for (pi, p) in positions.iter().enumerate() {
             let v = DVec3::new(p.x, p.y, p.z);
+            let own_inside = interior[pi].then_some(position_face[pi]);
             let key = (quant(v.x), quant(v.y), quant(v.z));
             let mut found: Option<(f64, u32)> = None;
             for dx in -1..=1 {
@@ -1014,6 +1032,11 @@ impl Brep {
                     for dz in -1..=1 {
                         if let Some(bucket) = weld_map.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) {
                             for &cand in bucket {
+                                if let (Some(a), Some(b)) = (own_inside, inside_face[cand as usize])
+                                    && a != b
+                                {
+                                    continue;
+                                }
                                 let d2 = v.distance_squared(vertices[cand as usize]);
                                 if d2 <= weld_tol2 && found.is_none_or(|(best_d2, _)| d2 < best_d2) {
                                     found = Some((d2, cand));
@@ -1024,10 +1047,14 @@ impl Brep {
                 }
             }
             let idx = if let Some((_, existing)) = found {
+                if inside_face[existing as usize] != own_inside {
+                    inside_face[existing as usize] = None;
+                }
                 existing
             } else {
                 let next = u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
                 vertices.push(v);
+                inside_face.push(own_inside);
                 weld_map.entry(key).or_default().push(next);
                 next
             };
@@ -1074,6 +1101,33 @@ impl Brep {
         }
         Mesh::new(vertices, faces)
     }
+}
+
+/// Whether each position of `poly` lies inside the mesh: every edge around it is shared by two
+/// of its faces, one each way.
+fn interior_positions(poly: &truck_meshalgo::prelude::PolygonMesh) -> Vec<bool> {
+    let mut half_edges: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for face in poly.faces().face_iter() {
+        let len = face.len();
+        for i in 0..len {
+            half_edges.insert((face[i].pos, face[(i + 1) % len].pos));
+        }
+    }
+    let mut interior = vec![true; poly.positions().len()];
+    let mut used = vec![false; poly.positions().len()];
+    for &(u, v) in &half_edges {
+        used[u] = true;
+        used[v] = true;
+        if !half_edges.contains(&(v, u)) {
+            interior[u] = false;
+            interior[v] = false;
+        }
+    }
+    for (inside, used) in interior.iter_mut().zip(used) {
+        *inside &= used;
+    }
+    interior
 }
 
 fn snap_robust_face_boundaries(
@@ -3685,6 +3739,48 @@ mod tests {
             let mesh = result.to_mesh(0.002).unwrap();
             assert!(mesh.stats().is_watertight, "{label}");
             if let Some(want) = want {
+                let got = signed_volume(&mesh);
+                assert!(
+                    (got - want).abs() < 0.01 * want,
+                    "{label}: volume {got}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_equal_pipes_meet_in_exact_ellipses() {
+        // Two radius-1 pipes whose axes cross at right angles meet in two ellipses that cross at
+        // the points where the pipes touch, so every edge turns a corner there. Each edge is an
+        // exact arc of one ellipse joined to an arc of the other, never a curve fitted through
+        // the corner (which OpenCascade rejects).
+        let pi = std::f64::consts::PI;
+        let upright = Brep::cylinder(DVec3::new(0.0, 0.0, -2.0), 1.0, 4.0).unwrap();
+        let level = upright.rotate_axis(DVec3::ZERO, DVec3::Y, 90.0).unwrap();
+        let turned = level.rotate_axis(DVec3::ZERO, DVec3::Z, 10.0).unwrap();
+        // Volume shared by the pipes (a Steinmetz solid) is 16/3.
+        let shared = 16.0 / 3.0;
+        for (label, result, want) in [
+            ("union", upright.union(&level, 0.01), 8.0 * pi - shared),
+            (
+                "turned union",
+                upright.union(&turned, 0.01),
+                8.0 * pi - shared,
+            ),
+            (
+                "difference",
+                upright.difference(&level, 0.01),
+                4.0 * pi - shared,
+            ),
+            ("intersection", upright.intersection(&level, 0.01), shared),
+        ] {
+            let result = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (_, bsp, nurbs, ic) = count_curve_kinds(&result);
+            assert_eq!((bsp, ic), (0, 0), "{label}: expected no fitted curves");
+            assert!(nurbs > 0, "{label}: expected conic edges");
+            for tolerance in [0.005, 0.002] {
+                let mesh = result.to_mesh(tolerance).unwrap();
+                assert!(mesh.stats().is_watertight, "{label} at {tolerance}");
                 let got = signed_volume(&mesh);
                 assert!(
                     (got - want).abs() < 0.01 * want,

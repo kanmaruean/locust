@@ -1405,6 +1405,28 @@ fn build_conic_nurbs_for_polyline(
     Some(Curve::NurbsCurve(nurbs))
 }
 
+/// Joins two NURBS curves of one degree where the first ends and the second starts, sharing
+/// that control point, with the knot there repeated `degree` times: a corner, but one that
+/// STEP readers accept, unlike a knot repeated once more as `Concat` leaves it.
+fn join_at_corner(a: &NurbsCurve<Vector4>, b: &NurbsCurve<Vector4>) -> Option<NurbsCurve<Vector4>> {
+    let degree = a.degree();
+    if b.degree() != degree || !a.back().near(&b.front()) {
+        return None;
+    }
+    let (ka, kb) = (a.knot_vec(), b.knot_vec());
+    if (ka[ka.len() - 1] - kb[0]).abs() > 1e-12 {
+        return None;
+    }
+    let (pa, pb) = (a.control_points(), b.control_points());
+    let scale = pa.last()?.w / pb.first()?.w;
+    let mut knots: Vec<f64> = ka[..ka.len() - 1].to_vec();
+    knots.extend_from_slice(&kb[degree + 1..]);
+    let mut points = pa.clone();
+    points.extend(pb[1..].iter().map(|p| *p * scale));
+    let bsp = BSplineCurve::try_new(KnotVec::try_from(knots).ok()?, points).ok()?;
+    Some(NurbsCurve::new(bsp))
+}
+
 fn curve_adheres_to_surfaces(s0: &Surface, s1: &Surface, curve: &Curve, surf_tol: f64) -> bool {
     let (t0, t1) = curve.range_tuple();
     for frac in [0.25, 0.5, 0.75] {
@@ -1426,10 +1448,10 @@ pub(crate) fn build_analytic_curve_for_polyline(
 ) -> Option<Curve> {
     let match_tol = (tol * 2.0).max(1e-3);
     let end_tol = 1e-5;
-    let ranked = ranked_analytic_candidates(s0, s1, poly, match_tol, Some(end_tol))?;
+    let ranked = ranked_analytic_candidates(s0, s1, poly, match_tol, Some(end_tol));
 
     let surf_tol = (TOLERANCE * 10.0).max(1e-5);
-    for (_, d_front, d_back, cand) in ranked {
+    for (_, d_front, d_back, cand) in ranked.into_iter().flatten() {
         let curve = match cand {
             AnalyticCurve::Line { .. } => build_line_for_polyline(cand, poly, end_tol),
             AnalyticCurve::Conic { .. } => {
@@ -1440,6 +1462,101 @@ pub(crate) fn build_analytic_curve_for_polyline(
             && curve_adheres_to_surfaces(s0, s1, &c, surf_tol)
         {
             return Some(c);
+        }
+    }
+    build_cornered_conics_for_polyline(s0, s1, poly, match_tol, end_tol)
+        .filter(|c| curve_adheres_to_surfaces(s0, s1, c, surf_tol))
+}
+
+/// Where two surfaces meet in two conics that cross, as two cylinders of one radius do where
+/// they touch, an edge of a boolean result can run along one conic up to the crossing and turn
+/// onto the other there. No single conic fits it, and a fitted curve rounds the corner off the
+/// surfaces, so build it as the two arcs joined at the exact crossing point.
+fn build_cornered_conics_for_polyline(
+    s0: &Surface,
+    s1: &Surface,
+    poly: &PolylineCurve<Point3>,
+    match_tol: f64,
+    end_tol: f64,
+) -> Option<Curve> {
+    if poly.len() < 3 || poly.front().near(&poly.back()) {
+        return None;
+    }
+    let conics: Vec<AnalyticCurve> =
+        analytic_ssi_candidates(recognize_surface(s0)?, recognize_surface(s1)?)
+            .into_iter()
+            .filter(|c| matches!(c, AnalyticCurve::Conic { .. }))
+            .collect();
+    let pts: Vec<DVec3> = poly.iter().map(|&p| to_dvec3(p)).collect();
+    for (i, &first) in conics.iter().enumerate() {
+        for (j, &second) in conics.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let d0: Vec<f64> = pts.iter().map(|&p| first.distance_to_point(p)).collect();
+            let d1: Vec<f64> = pts.iter().map(|&p| second.distance_to_point(p)).collect();
+            if d0[0] > end_tol || d1[pts.len() - 1] > end_tol {
+                continue;
+            }
+            // Walk from the vertex closest to both conics onto the point they both pass through.
+            let m =
+                (1..pts.len() - 1).min_by(|&a, &b| (d0[a] + d1[a]).total_cmp(&(d0[b] + d1[b])))?;
+            let mut corner = pts[m];
+            for _ in 0..200 {
+                let next = first.closest_point(second.closest_point(corner));
+                let moved = next.distance(corner);
+                corner = next;
+                if moved <= 1e-15 {
+                    break;
+                }
+            }
+            let (to_front, to_back) =
+                (pts[0].distance(corner), pts[pts.len() - 1].distance(corner));
+            if !corner.is_finite()
+                || second.distance_to_point(corner) > 1e-9 * to_front.max(to_back).max(1.0)
+            {
+                continue;
+            }
+            // The surfaces touch at the corner, so the traced points stray near it: they cut
+            // across it, or run on along the first conic and come back. Away from it they have
+            // to follow the first conic, then the second.
+            let reach = to_front.min(to_back);
+            let follows = |own: &[f64], other: &[f64], range: std::ops::Range<usize>| {
+                range.into_iter().all(|k| {
+                    let from_corner = pts[k].distance(corner);
+                    own[k] <= match_tol
+                        || from_corner <= 0.25 * reach
+                        || (from_corner <= 0.5 * reach && other[k] <= match_tol)
+                })
+            };
+            if reach <= end_tol
+                || pts[m].distance(corner) > 0.25 * reach
+                || !follows(&d0, &d1, 0..m)
+                || !follows(&d1, &d0, m + 1..pts.len())
+            {
+                continue;
+            }
+            let corner_pt = to_pt3(corner);
+            let mut head: Vec<Point3> = poly[..m].to_vec();
+            head.push(corner_pt);
+            let mut tail = vec![corner_pt];
+            tail.extend_from_slice(&poly[m + 1..]);
+            let head = PolylineCurve(head);
+            let tail = PolylineCurve(tail);
+            let Some(Curve::NurbsCurve(arc0)) =
+                build_conic_nurbs_for_polyline(first, &head, d0[0], 0.0)
+            else {
+                continue;
+            };
+            let Some(Curve::NurbsCurve(mut arc1)) =
+                build_conic_nurbs_for_polyline(second, &tail, 0.0, d1[pts.len() - 1])
+            else {
+                continue;
+            };
+            arc1.knot_translate(arc0.range_tuple().1 - arc1.range_tuple().0);
+            if let Some(joined) = join_at_corner(&arc0, &arc1) {
+                return Some(Curve::NurbsCurve(joined));
+            }
         }
     }
     None
