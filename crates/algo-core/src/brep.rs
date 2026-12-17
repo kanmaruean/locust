@@ -3486,6 +3486,27 @@ mod tests {
     }
 
     #[test]
+    fn coplanar_stacked_equal_cylinders_keep_their_shared_circle_whole() {
+        // Same radius, same seam: the bottom cap of the upper cylinder lies on the lower
+        // cylinder's top circle sample for sample. The shared circle must not be split
+        // at every sample point.
+        let lower = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+        let upper = Brep::cylinder(DVec3::new(0.0, 0.0, 2.0), 1.0, 2.0).unwrap();
+
+        let u = lower.union(&upper, 0.01).unwrap();
+        let expected_vol = 4.0 * std::f64::consts::PI;
+        assert_exact_coplanar_result("stacked equal cylinders union", &u, 1, expected_vol, 0.1);
+        let (lines, bsp, nurbs, ic) = count_curve_kinds(&u);
+        assert_eq!((bsp, ic), (0, 0));
+        let edges = lines + nurbs;
+        assert!(
+            edges <= 24,
+            "shared circle was split into tiny edges: {edges} edges, {:?}",
+            u.stats()
+        );
+    }
+
+    #[test]
     fn coplanar_identical_boxes_behave_cleanly() {
         let a = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();
         let b = Brep::box_centered(DVec3::new(0.0, 0.0, 1.0), DVec3::new(2.0, 2.0, 2.0)).unwrap();

@@ -546,6 +546,13 @@ fn find_edge_pair_splits(
     let is_line0 = matches!(c0, Curve::Line(_));
     let is_line1 = matches!(c1, Curve::Line(_));
 
+    // Two edges along the same curve (the equal circles where same-radius cylinders stack)
+    // share every sample point, so the crossing search below would split them at each one.
+    // Their only real split points are each other's ends, found above.
+    if !is_line0 && !is_line1 && runs_along(s0, &c0, &c1, snap_tol) {
+        return;
+    }
+
     for i0 in 0..(s0.pts_2d.len().saturating_sub(1)) {
         let a0 = s0.pts_2d[i0];
         let a1 = s0.pts_2d[i0 + 1];
@@ -621,6 +628,16 @@ fn find_edge_pair_splits(
             }
         }
     }
+}
+
+/// Whether at least two of `s0`'s segment midpoints lie on `c1`: the two edges run along the
+/// same curve rather than crossing it.
+fn runs_along(s0: &EdgeSample2D, c0: &Curve, c1: &Curve, snap_tol: f64) -> bool {
+    s0.params
+        .windows(2)
+        .filter(|w| curve_point_distance(c1, c0.subs(0.5 * (w[0] + w[1]))) <= snap_tol)
+        .nth(1)
+        .is_some()
 }
 
 fn find_param_on_tail(curve: &Curve, pt: Point3) -> Option<f64> {
