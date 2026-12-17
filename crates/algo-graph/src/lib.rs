@@ -10,7 +10,9 @@ pub mod schema;
 pub mod script;
 
 pub use error::{GraphError, Result, ValidationIssue, ValidationReport};
-pub use eval::{EvalOutput, InspectionReport, OutputSummary, evaluate, validate};
+pub use eval::{
+    EvalCache, EvalOutput, InspectionReport, OutputSummary, evaluate, evaluate_cached, validate,
+};
 pub use nodes::default_registry;
 pub use optimize::{OptimizeOutcome, OptimizeReport, OptimizeSpec, ParetoOutcome, ParetoReport, optimize, optimize_pareto};
 pub use registry::{NodeMeta, NodeOp, NodeRegistry, OutputPortSpec, ParamAccess, PortSpec};

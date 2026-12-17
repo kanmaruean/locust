@@ -55,6 +55,73 @@ pub struct OutputSummary {
     pub values: Option<Vec<serde_json::Value>>,
 }
 
+impl OutputSummary {
+    /// Summarize one output's tree. With `geometry` false the mesh and solid statistics are left
+    /// out, which skips tessellating solids and checking meshes (a quick summary).
+    pub fn of(endpoint: &str, tree: &DataTree<Value>, geometry: bool) -> OutputSummary {
+        let mut types = BTreeSet::new();
+        let mut meshes = Vec::new();
+        let mut brep_agg: Option<BrepStats> = None;
+        for v in tree.iter_items() {
+            types.insert(v.value_type().to_string());
+            match v {
+                Value::Mesh(m) if geometry => meshes.push(m.clone()),
+                Value::Brep(b) if geometry => {
+                    let s = b.stats();
+                    let entry = brep_agg.get_or_insert(BrepStats {
+                        shell_count: 0,
+                        face_count: 0,
+                        edge_count: 0,
+                        vertex_count: 0,
+                    });
+                    entry.shell_count += s.shell_count;
+                    entry.face_count += s.face_count;
+                    entry.edge_count += s.edge_count;
+                    entry.vertex_count += s.vertex_count;
+                    if let Ok(m) = b.to_mesh(DEFAULT_BREP_TESSELLATION_TOL) {
+                        meshes.push(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let combined_mesh_stats = if meshes.is_empty() {
+            None
+        } else {
+            let refs: Vec<&Mesh> = meshes.iter().collect();
+            Mesh::merge(&refs).ok().map(|m| m.stats())
+        };
+        let number_range = tree
+            .iter_items()
+            .filter_map(|v| match v {
+                Value::Number(n) => Some(*n),
+                Value::Int(i) => Some(*i as f64),
+                _ => None,
+            })
+            .fold(None, |acc: Option<[f64; 2]>, n| {
+                Some(acc.map_or([n, n], |[lo, hi]| [lo.min(n), hi.max(n)]))
+            });
+        let values = if tree.item_count() <= MAX_INLINE_VALUES {
+            let mut text_budget = MAX_INLINE_TEXT_BYTES;
+            tree.iter_items()
+                .map(|v| inline_value(v, &mut text_budget))
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        OutputSummary {
+            endpoint: endpoint.to_string(),
+            branches: tree.branch_count(),
+            items: tree.item_count(),
+            value_types: types.into_iter().collect(),
+            combined_mesh_stats,
+            brep_stats: brep_agg,
+            number_range,
+            values: values.filter(|v| !v.is_empty()),
+        }
+    }
+}
+
 /// Largest number of scalar, vector or text items an [`OutputSummary`] lists inline.
 pub const MAX_INLINE_VALUES: usize = 200;
 
@@ -138,72 +205,7 @@ impl EvalOutput {
     }
 
     pub fn inspection_report(&self, doc: &GraphDoc) -> InspectionReport {
-        let outputs = self
-            .outputs
-            .iter()
-            .map(|(endpoint, tree)| {
-                let mut types = BTreeSet::new();
-                let mut meshes = Vec::new();
-                let mut brep_agg: Option<BrepStats> = None;
-                for v in tree.iter_items() {
-                    types.insert(v.value_type().to_string());
-                    match v {
-                        Value::Mesh(m) => meshes.push(m.clone()),
-                        Value::Brep(b) => {
-                            let s = b.stats();
-                            let entry = brep_agg.get_or_insert(BrepStats {
-                                shell_count: 0,
-                                face_count: 0,
-                                edge_count: 0,
-                                vertex_count: 0,
-                            });
-                            entry.shell_count += s.shell_count;
-                            entry.face_count += s.face_count;
-                            entry.edge_count += s.edge_count;
-                            entry.vertex_count += s.vertex_count;
-                            if let Ok(m) = b.to_mesh(DEFAULT_BREP_TESSELLATION_TOL) {
-                                meshes.push(m);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let combined_mesh_stats = if meshes.is_empty() {
-                    None
-                } else {
-                    let refs: Vec<&Mesh> = meshes.iter().collect();
-                    Mesh::merge(&refs).ok().map(|m| m.stats())
-                };
-                let number_range = tree
-                    .iter_items()
-                    .filter_map(|v| match v {
-                        Value::Number(n) => Some(*n),
-                        Value::Int(i) => Some(*i as f64),
-                        _ => None,
-                    })
-                    .fold(None, |acc: Option<[f64; 2]>, n| {
-                        Some(acc.map_or([n, n], |[lo, hi]| [lo.min(n), hi.max(n)]))
-                    });
-                let values = if tree.item_count() <= MAX_INLINE_VALUES {
-                    let mut text_budget = MAX_INLINE_TEXT_BYTES;
-                    tree.iter_items()
-                        .map(|v| inline_value(v, &mut text_budget))
-                        .collect::<Option<Vec<_>>>()
-                } else {
-                    None
-                };
-                OutputSummary {
-                    endpoint: endpoint.clone(),
-                    branches: tree.branch_count(),
-                    items: tree.item_count(),
-                    value_types: types.into_iter().collect(),
-                    combined_mesh_stats,
-                    brep_stats: brep_agg,
-                    number_range,
-                    values: values.filter(|v| !v.is_empty()),
-                }
-            })
-            .collect();
+        let outputs = self.outputs.iter().map(|(endpoint, tree)| OutputSummary::of(endpoint, tree, true)).collect();
 
         InspectionReport {
             graph_name: doc.name.clone(),
@@ -575,11 +577,126 @@ fn split_needed(doc: &GraphDoc, plan: &LoopPlan, order: Vec<String>) -> (Vec<Str
     order.into_iter().partition(|id| needed.contains(id))
 }
 
+/// Node results kept from one evaluation of a graph to the next, for a graph that is edited and
+/// run again (`locust preview` runs it on every slider move).
+///
+/// Each node gets a signature: a hash of its op, its literal inputs and the signatures of the
+/// nodes wired into it. A node whose signature is the same as last time is not run again; its
+/// outputs are taken from the cache. Operators are deterministic, so this gives the same values a
+/// full run would. A `loop_end` is reused with its whole loop: its signature covers the body,
+/// which feeds it through wires.
+#[derive(Debug, Default)]
+pub struct EvalCache {
+    nodes: BTreeMap<String, CachedNode>,
+    signatures: BTreeMap<String, u64>,
+    ran: Vec<String>,
+    reused: Vec<String>,
+}
+
+#[derive(Debug)]
+struct CachedNode {
+    signature: u64,
+    /// Everything the node put in the values map: its outputs, and for a `loop_end`, its body's.
+    values: Vec<((String, String), DataTree<Value>)>,
+}
+
+impl EvalCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The signature a node had in the last evaluation, if it was needed then. Equal signatures
+    /// mean equal outputs, so callers can key their own derived data (tessellations) on it.
+    pub fn signature(&self, node_id: &str) -> Option<u64> {
+        self.signatures.get(node_id).copied()
+    }
+
+    /// Nodes that ran in the last evaluation (loop bodies are counted in their `loop_end`).
+    pub fn ran(&self) -> &[String] {
+        &self.ran
+    }
+
+    /// Nodes whose outputs the last evaluation took from the cache.
+    pub fn reused(&self) -> &[String] {
+        &self.reused
+    }
+
+    /// Number of nodes with results kept.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+/// Signatures for the nodes in `order` (topological), see [`EvalCache`].
+fn node_signatures(
+    doc: &GraphDoc,
+    order: &[String],
+    incoming: &BTreeMap<(String, String), Endpoint>,
+) -> BTreeMap<String, u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let nodes: BTreeMap<&str, &NodeSpecDoc> =
+        doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut wired: BTreeMap<&str, Vec<(&str, &Endpoint)>> = BTreeMap::new();
+    for ((dst, port), src) in incoming {
+        wired
+            .entry(dst.as_str())
+            .or_default()
+            .push((port.as_str(), src));
+    }
+    let mut sigs: BTreeMap<String, u64> = BTreeMap::new();
+    for id in order {
+        let Some(node) = nodes.get(id.as_str()) else {
+            continue;
+        };
+        // DefaultHasher::new() always starts from the same keys, so signatures compare across runs.
+        let mut h = DefaultHasher::new();
+        node.op.hash(&mut h);
+        // The literal inputs as JSON text: BTreeMap order, and the same number always prints the same.
+        serde_json::to_string(&node.inputs)
+            .unwrap_or_default()
+            .hash(&mut h);
+        for (port, src) in wired
+            .get(id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            port.hash(&mut h);
+            src.port.hash(&mut h);
+            sigs.get(&src.node_id).copied().unwrap_or(0).hash(&mut h);
+        }
+        sigs.insert(id.clone(), h.finish());
+    }
+    sigs
+}
+
 /// Validate and deterministically evaluate a graph document.
 ///
 /// With declared `outputs`, only the nodes those outputs depend on run (the others are listed in
 /// `EvalOutput::skipped_nodes`); validation still covers every node.
 pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
+    evaluate_inner(doc, registry, None)
+}
+
+/// [`evaluate`], reusing the results of nodes that did not change since the last evaluation with
+/// the same `cache`, and keeping this run's results in it for the next. The output is the same
+/// as [`evaluate`]'s.
+pub fn evaluate_cached(
+    doc: &GraphDoc,
+    registry: &NodeRegistry,
+    cache: &mut EvalCache,
+) -> Result<EvalOutput> {
+    evaluate_inner(doc, registry, Some(cache))
+}
+
+fn evaluate_inner(
+    doc: &GraphDoc,
+    registry: &NodeRegistry,
+    mut cache: Option<&mut EvalCache>,
+) -> Result<EvalOutput> {
     let (report, order) = validate(doc, registry);
     if !report.valid {
         return Err(GraphError::Validation(report));
@@ -602,13 +719,65 @@ pub fn evaluate(doc: &GraphDoc, registry: &NodeRegistry) -> Result<EvalOutput> {
         passes: 0,
     };
 
+    let signatures = match cache.as_deref_mut() {
+        Some(cache) => {
+            let sigs = node_signatures(doc, &eval_order, &ev.incoming);
+            cache.ran.clear();
+            cache.reused.clear();
+            // Results of nodes no longer in the graph are dropped; nodes not needed this time keep
+            // theirs for when they are needed again.
+            let ids: BTreeSet<&str> = doc.nodes.iter().map(|n| n.id.as_str()).collect();
+            cache.nodes.retain(|id, _| ids.contains(id.as_str()));
+            cache.signatures = sigs.clone();
+            sigs
+        }
+        None => BTreeMap::new(),
+    };
+
     let mut values: BTreeMap<(String, String), DataTree<Value>> = BTreeMap::new();
     for node_id in &eval_order {
         // Nodes inside a loop body run when their loop reaches its `loop_end`.
         if plan.owner.contains_key(node_id) {
             continue;
         }
+        let Some(cache) = cache.as_deref_mut() else {
+            ev.eval_node(node_id, &mut values)?;
+            continue;
+        };
+        let signature = signatures[node_id];
+        if let Some(hit) = cache.nodes.get(node_id)
+            && hit.signature == signature
+        {
+            for (key, tree) in &hit.values {
+                values.insert(key.clone(), tree.clone());
+            }
+            cache.reused.push(node_id.clone());
+            continue;
+        }
+        cache.nodes.remove(node_id);
         ev.eval_node(node_id, &mut values)?;
+        // A plain node sets only its own outputs; a loop_end also sets its loop_start's and its
+        // body's, as they stand after the last pass.
+        let touched = |id: &str| {
+            id == node_id
+                || plan
+                    .loops
+                    .get(node_id)
+                    .is_some_and(|l| l.start == id || l.body.contains(id))
+        };
+        let added = values
+            .iter()
+            .filter(|(key, _)| touched(&key.0))
+            .map(|(key, tree)| (key.clone(), tree.clone()))
+            .collect();
+        cache.nodes.insert(
+            node_id.clone(),
+            CachedNode {
+                signature,
+                values: added,
+            },
+        );
+        cache.ran.push(node_id.clone());
     }
 
     // Resolve declared outputs, or fall back deterministically to all sink-node outputs
@@ -805,6 +974,118 @@ fn levenshtein(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use crate::nodes::default_registry;
+
+    fn set_input(doc: &mut GraphDoc, node: &str, port: &str, value: serde_json::Value) {
+        let n = doc.nodes.iter_mut().find(|n| n.id == node).unwrap();
+        n.inputs.insert(port.to_string(), value);
+    }
+
+    fn assert_same(a: &EvalOutput, b: &EvalOutput) {
+        assert!(a.outputs == b.outputs, "the outputs differ");
+        let ka: Vec<_> = a.values.keys().collect();
+        let kb: Vec<_> = b.values.keys().collect();
+        assert_eq!(ka, kb);
+        for (k, v) in &a.values {
+            assert!(*v == b.values[k], "the values of {k:?} differ");
+        }
+        assert_eq!(a.eval_order, b.eval_order);
+        assert_eq!(a.skipped_nodes, b.skipped_nodes);
+    }
+
+    #[test]
+    fn cached_evaluation_reruns_only_what_changed() {
+        let reg = default_registry();
+        let mut doc: GraphDoc =
+            serde_json::from_str(include_str!("../../../examples/twisted_tower.json")).unwrap();
+        let mut cache = EvalCache::new();
+        let first = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&first, &evaluate(&doc, &reg).unwrap());
+        assert_eq!(cache.ran().len(), first.eval_order.len());
+        assert!(cache.reused().is_empty());
+
+        // Nothing changed: nothing runs, and the values are the same.
+        let again = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&again, &first);
+        assert!(cache.ran().is_empty());
+        assert_eq!(cache.reused().len(), first.eval_order.len());
+
+        // A node's position is layout only.
+        doc.nodes[0].pos = Some([10.0, 20.0]);
+        evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert!(cache.ran().is_empty());
+
+        // An input of the loft runs the loft alone.
+        set_input(&mut doc, "tower_mesh", "cap", serde_json::json!(false));
+        let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+        assert_eq!(cache.ran(), ["tower_mesh"]);
+
+        // The floor radius runs the floors and everything after them, and nothing before.
+        let before = cache.signature("scaled_floors").unwrap();
+        set_input(&mut doc, "base_floors", "radius", serde_json::json!(12.5));
+        let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+        assert_eq!(
+            cache.ran(),
+            [
+                "base_floors",
+                "scaled_floors",
+                "twisted_floors",
+                "tower_mesh"
+            ]
+        );
+        assert_ne!(cache.signature("scaled_floors").unwrap(), before);
+        assert!(cache.reused().contains(&"floor_z".to_string()));
+
+        // Values set back to the old ones give the old model again.
+        set_input(&mut doc, "base_floors", "radius", serde_json::json!(10.0));
+        set_input(&mut doc, "tower_mesh", "cap", serde_json::json!(true));
+        let back = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&back, &first);
+    }
+
+    #[test]
+    fn cached_evaluation_handles_loops_errors_and_removed_nodes() {
+        let reg = default_registry();
+        let mut doc: GraphDoc =
+            serde_json::from_str(include_str!("../../../examples/loop_shrinking_spiral.json"))
+                .unwrap();
+        let mut cache = EvalCache::new();
+        let first = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&first, &evaluate(&doc, &reg).unwrap());
+
+        // The loft after the loop runs alone; the loop and its body are reused, body values too.
+        set_input(&mut doc, "spiral", "cap", serde_json::json!(false));
+        let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+        assert_eq!(cache.ran(), ["spiral"]);
+
+        // A node inside the body reruns the loop.
+        set_input(&mut doc, "shrink", "factor", serde_json::json!(0.9));
+        let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+        assert!(cache.ran().contains(&"grow_end".to_string()));
+        assert!(cache.ran().contains(&"spiral".to_string()));
+        assert!(cache.reused().contains(&"base_ring".to_string()));
+
+        // A failing node is an error as before, and the next good run still reuses the rest.
+        set_input(&mut doc, "spiral", "cap", serde_json::json!("not a bool"));
+        assert!(evaluate_cached(&doc, &reg, &mut cache).is_err());
+        set_input(&mut doc, "spiral", "cap", serde_json::json!(true));
+        let fixed = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&fixed, &evaluate(&doc, &reg).unwrap());
+        assert_eq!(cache.ran(), ["spiral"]);
+
+        // Results of removed nodes are dropped.
+        let kept = cache.len();
+        doc.nodes.retain(|n| n.id != "spiral");
+        doc.wires
+            .retain(|w| !w.to.starts_with("spiral.") && !w.from.starts_with("spiral."));
+        doc.outputs = vec!["grow_end.iterations".into()];
+        evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_eq!(cache.len(), kept - 1);
+        assert!(cache.ran().is_empty());
+    }
 
     #[test]
     fn node_positions_are_layout_only_and_round_trip() {

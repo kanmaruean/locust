@@ -224,6 +224,8 @@ const S = {
   toastTimer: 0,
   fittedOnce: false,
   lastResult: null,
+  draftShown: false,    // the view shows a coarse model from a slider drag, to be redrawn in full
+  sendAll: false,       // ask for every layer's arrays, not only those the viewer lacks
 };
 
 function graphText() {
@@ -896,6 +898,8 @@ const releaseField = () => {
   if (!S.fieldDown) return;
   S.fieldDown = null;
   flushRenders();
+  // A drag drew coarse solids: run again in full now that the slider is let go.
+  if (S.draftShown) scheduleEval(true);
 };
 document.addEventListener('pointerup', releaseField, true);
 document.addEventListener('pointercancel', releaseField, true);
@@ -911,6 +915,11 @@ function scheduleEval(force) {
   S.evalTimer = setTimeout(runEval, 25);
 }
 
+// A slider held down: solids are drawn coarse until it is let go.
+function dragging() {
+  return !!(S.fieldDown && S.fieldDown.matches && S.fieldDown.matches('input[type=range]'));
+}
+
 async function runEval() {
   if (S.evalInFlight) { S.evalPending = true; return; }
   S.evalInFlight = true;
@@ -918,15 +927,51 @@ async function runEval() {
   $('busy').hidden = false;
   let result;
   try {
-    const res = await api('POST', '/api/eval', { graph: S.doc, preview: [...S.preview] });
-    result = await res.json();
+    const draft = dragging();
+    const have = S.sendAll ? [] : viewer.keys();
+    S.sendAll = false;
+    const res = await api('POST', '/api/eval', { graph: S.doc, preview: [...S.preview], format: 'binary', have, draft });
+    result = (res.headers.get('Content-Type') || '').startsWith('application/octet-stream')
+      ? decodeScene(await res.arrayBuffer())
+      : await res.json();
   } catch (e) {
     result = { ok: false, error: `The preview server did not answer (${e.message}). Is \`locust preview\` still running?` };
   }
   S.evalInFlight = false;
   if (S.evalPending) { runEval(); return; }
+  // A layer sent as "you have it" that the viewer no longer holds: ask again for all of them.
+  if (result.ok && result.layers.some((l) => l.reuse && !viewer.has(l.key))) {
+    S.sendAll = true;
+    runEval();
+    return;
+  }
   $('busy').hidden = true;
   showResult(result);
+  if (result.ok && result.draft && !dragging()) scheduleEval(true);
+}
+
+// The binary answer of /api/eval: "LCS1", the JSON part's length (u32), the JSON, padding to 4
+// bytes, then the arrays the JSON points into with { at, len }. Arrays become views, not copies.
+function decodeScene(buf) {
+  const bytes = new Uint8Array(buf);
+  if (String.fromCharCode(...bytes.subarray(0, 4)) !== 'LCS1') throw new Error('unknown answer format');
+  const len = new DataView(buf).getUint32(4, true);
+  const r = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + len)));
+  const bin = (8 + len + 3) & ~3;
+  const view = (Type, ref) => (ref ? new Type(buf, bin + ref.at, ref.len) : undefined);
+  for (const l of r.layers || []) {
+    if (l.mesh) {
+      l.mesh.positions = view(Float32Array, l.mesh.positions);
+      l.mesh.indices = view(Uint32Array, l.mesh.indices);
+      l.mesh.colors = view(Uint8Array, l.mesh.colors);
+    }
+    if (l.lines) {
+      l.lines.positions = view(Float32Array, l.lines.positions);
+      l.lines.indices = view(Uint32Array, l.lines.indices);
+    }
+    if (l.points) l.points.positions = view(Float32Array, l.points.positions);
+  }
+  return r;
 }
 
 // Fit the model the first time there is one to see and the view is on screen.
@@ -939,6 +984,7 @@ function fitModelOnce() {
 function showResult(r) {
   const hadErrors = S.lastResult && !S.lastResult.ok;
   S.lastResult = r;
+  S.draftShown = !!(r.ok && r.draft);
   if (r.ok) {
     viewer.setLayers(r.layers, r.origin);
     fitModelOnce();
@@ -971,14 +1017,14 @@ function renderLayers(layers) {
   const host = $('layers');
   host.replaceChildren();
   if (!layers) { host.append(el('p', { class: 'empty', text: 'Fix the problems below to see the model.' })); return; }
-  const drawable = layers.filter((l) => l.mesh || l.lines || (l.points && l.points.length) || (l.notes && l.notes.length));
+  const drawable = layers.filter((l) => l.mesh || l.lines || l.points || (l.notes && l.notes.length));
   if (!drawable.length) { host.append(el('p', { class: 'empty', text: 'Nothing to draw.' })); return; }
   layers.forEach((layer, k) => {
     if (!drawable.includes(layer)) return;
     const parts = [];
-    if (layer.mesh) parts.push(`${(layer.mesh.indices.length / 3).toLocaleString()} triangles`);
-    if (layer.lines) parts.push(`${(layer.lines.indices.length / 2).toLocaleString()} segments`);
-    if (layer.points && layer.points.length) parts.push(`${(layer.points.length / 3).toLocaleString()} points`);
+    if (layer.mesh) parts.push(`${layer.mesh.triangles.toLocaleString()} triangles`);
+    if (layer.lines) parts.push(`${layer.lines.segments.toLocaleString()} segments`);
+    if (layer.points) parts.push(`${layer.points.count.toLocaleString()} points`);
     const box = el('input', {
       type: 'checkbox',
       checked: !S.hiddenLayers.has(layer.endpoint),
@@ -1076,7 +1122,10 @@ function renderStatus(r) {
   host.replaceChildren();
   host.append(el('span', { text: S.path }));
   if (r && r.ok) {
-    host.append(el('span', { text: `${fmt(r.eval_ms, 1)} ms` }));
+    const t = r.timing;
+    const reused = t && t.nodes_reused ? ` (${t.nodes_reused} of ${t.nodes_run + t.nodes_reused} nodes kept)` : '';
+    host.append(el('span', { text: `${fmt(r.eval_ms, 1)} ms${reused}`, title: t ? `run ${fmt(t.eval_ms, 1)} ms, geometry ${fmt(t.layers_ms, 1)} ms; ${t.layers_reused} layer(s) kept` : '' }));
+    if (r.draft) host.append(el('span', { text: 'coarse while dragging' }));
     host.append(el('span', { text: `${r.triangles.toLocaleString()} triangles` }));
   } else if (r) {
     host.append(el('span', { class: 'error', text: 'The graph has problems: see Messages.' }));
@@ -1135,7 +1184,9 @@ const viewer = (() => {
   // World point the positions are measured from: zero, or the scene's center when f32 would
   // round a model far from the origin (survey coordinates) out of shape.
   let origin = [0, 0, 0];
-  let objects = [];  // { endpoint, kind, vao, count, color, hasColors }
+  let objects = [];  // { endpoint, kind, vao, count, buffers, ... } of the layers on screen
+  // Each layer's objects by the layer's key, so an unchanged layer keeps its GPU buffers.
+  let kept = new Map();
   let grid = null;
   let frame = 0;
 
@@ -1143,7 +1194,7 @@ const viewer = (() => {
     const msg = $('view-msg');
     msg.hidden = false;
     msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node editor, inputs and outputs still work.';
-    return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {} };
+    return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {}, keys() { return []; }, has() { return false; } };
   }
 
   function shader(type, src) {
@@ -1171,28 +1222,24 @@ const viewer = (() => {
   }
 
   // Flat-shaded triangles: the face normal comes from screen-space derivatives of the position,
-  // and the edge overlay from barycentric coordinates made from gl_VertexID.
+  // so triangles can share vertices. The colour is per triangle (an array) or one for the mesh
+  // (a constant attribute). Edges are drawn as lines on top.
   const meshProg = program(`#version 300 es
     layout(location=0) in vec3 aPos;
     layout(location=1) in vec3 aCol;
     uniform mat4 uMvp;
     out vec3 vPos;
     out vec3 vCol;
-    out vec3 vBary;
     void main() {
       vPos = aPos;
       vCol = aCol;
-      int k = gl_VertexID % 3;
-      vBary = k == 0 ? vec3(1.0, 0.0, 0.0) : (k == 1 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
       gl_Position = uMvp * vec4(aPos, 1.0);
     }`, `#version 300 es
     precision highp float;
     in vec3 vPos;
     in vec3 vCol;
-    in vec3 vBary;
     uniform vec3 uEye;
     uniform vec3 uLight;
-    uniform float uEdges;
     out vec4 outColor;
     void main() {
       vec3 n = normalize(cross(dFdx(vPos), dFdy(vPos)));
@@ -1201,12 +1248,6 @@ const viewer = (() => {
       float fill = max(dot(n, normalize(uEye - vPos)), 0.0);
       float sky = 0.5 + 0.5 * n.z;
       vec3 c = vCol * (0.28 + 0.18 * sky + 0.42 * key + 0.22 * fill);
-      if (uEdges > 0.5) {
-        vec3 w = fwidth(vBary);
-        vec3 a = smoothstep(vec3(0.0), w * 1.2, vBary);
-        float edge = 1.0 - min(min(a.x, a.y), a.z);
-        c = mix(c, vec3(0.12, 0.13, 0.15), edge * 0.75);
-      }
       outColor = vec4(c, 1.0);
     }`);
 
@@ -1232,8 +1273,9 @@ const viewer = (() => {
 
   function freeObjects(list) {
     for (const o of list) {
-      gl.deleteVertexArray(o.vao);
+      if (o.vao) gl.deleteVertexArray(o.vao);
       for (const b of o.buffers) gl.deleteBuffer(b);
+      if (o.edges) freeObjects([o.edges]);
     }
   }
 
@@ -1244,57 +1286,86 @@ const viewer = (() => {
     return b;
   }
 
-  function meshObject(layer, rgb) {
+  // An uncoloured mesh is uploaded as sent: shared vertices and an index buffer. A mesh with a
+  // colour per triangle gets its own copy of each corner, so each triangle can hold its colour.
+  function meshObject(layer) {
     const pos = layer.mesh.positions;
     const idx = layer.mesh.indices;
     const cols = layer.mesh.colors;
     const tris = idx.length / 3;
-    const p = new Float32Array(tris * 9);
-    const c = new Uint8Array(tris * 9);
-    const base = rgb.map((x) => Math.round(x * 255));
-    for (let t = 0; t < tris; t++) {
-      for (let k = 0; k < 3; k++) {
-        const v = idx[t * 3 + k] * 3;
-        const o = (t * 3 + k) * 3;
-        p[o] = pos[v]; p[o + 1] = pos[v + 1]; p[o + 2] = pos[v + 2];
-        if (cols) { c[o] = cols[t * 3]; c[o + 1] = cols[t * 3 + 1]; c[o + 2] = cols[t * 3 + 2]; }
-        else { c[o] = base[0]; c[o + 1] = base[1]; c[o + 2] = base[2]; }
-      }
-    }
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
-    const pb = buffer(gl.ARRAY_BUFFER, p);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-    const cb = buffer(gl.ARRAY_BUFFER, c);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+    let o;
+    if (!cols) {
+      const pb = buffer(gl.ARRAY_BUFFER, pos);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      const ib = buffer(gl.ELEMENT_ARRAY_BUFFER, idx);
+      o = { endpoint: layer.endpoint, kind: 'mesh', vao, count: tris * 3, buffers: [pb, ib], indexed: true, edgeSource: { positions: pos, indices: idx } };
+    } else {
+      const p = new Float32Array(tris * 9);
+      const c = new Uint8Array(tris * 9);
+      for (let t = 0; t < tris; t++) {
+        for (let k = 0; k < 3; k++) {
+          const v = idx[t * 3 + k] * 3;
+          const at = (t * 3 + k) * 3;
+          p[at] = pos[v]; p[at + 1] = pos[v + 1]; p[at + 2] = pos[v + 2];
+          c[at] = cols[t * 3]; c[at + 1] = cols[t * 3 + 1]; c[at + 2] = cols[t * 3 + 2];
+        }
+      }
+      const pb = buffer(gl.ARRAY_BUFFER, p);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      const cb = buffer(gl.ARRAY_BUFFER, c);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+      o = { endpoint: layer.endpoint, kind: 'mesh', vao, count: tris * 3, buffers: [pb, cb], indexed: false, colored: true, edgeSource: { positions: pos, indices: idx } };
+    }
     gl.bindVertexArray(null);
-    return { endpoint: layer.endpoint, kind: 'mesh', vao, count: tris * 3, buffers: [pb, cb] };
+    return o;
+  }
+
+  // The triangle edges of a mesh as lines, made the first time Edges is turned on. An edge two
+  // triangles share is drawn twice, which looks the same and costs less than finding pairs.
+  function edgeObject(o) {
+    if (o.edges || !o.edgeSource) return o.edges;
+    const { positions, indices } = o.edgeSource;
+    const tris = indices.length / 3;
+    const e = new Uint32Array(tris * 6);
+    for (let t = 0; t < tris; t++) {
+      const a = indices[t * 3], b = indices[t * 3 + 1], c = indices[t * 3 + 2];
+      e.set([a, b, b, c, c, a], t * 6);
+    }
+    o.edges = lineObject(o.endpoint, positions, e, [0.12, 0.13, 0.15, 0.75], 'edges');
+    o.edgeSource = null;
+    return o.edges;
   }
 
   function lineObject(endpoint, positions, indices, rgba, kind) {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
-    const pb = buffer(gl.ARRAY_BUFFER, new Float32Array(positions));
+    const pb = buffer(gl.ARRAY_BUFFER, positions instanceof Float32Array ? positions : new Float32Array(positions));
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     const buffers = [pb];
     let count = positions.length / 3;
     if (indices) {
-      buffers.push(buffer(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices)));
+      buffers.push(buffer(gl.ELEMENT_ARRAY_BUFFER, indices instanceof Uint32Array ? indices : new Uint32Array(indices)));
       count = indices.length;
     }
     gl.bindVertexArray(null);
     return { endpoint, kind, vao, count, buffers, color: rgba, indexed: !!indices };
   }
 
+  // Layers sent with arrays are uploaded; a layer sent as "reuse" keeps the buffers it had under
+  // the same key. Buffers of layers no longer in the scene are freed.
   function setLayers(layers, sceneOrigin) {
     const o = sceneOrigin || [0, 0, 0];
     // Keep the camera on the same world spot when the origin moves.
     for (let k = 0; k < 3; k++) cam.target[k] += origin[k] - o[k];
     origin = o;
     const next = [];
+    const nextKept = new Map();
     let box = null;
     layers.forEach((layer, k) => {
       if (layer.bbox) {
@@ -1304,15 +1375,36 @@ const viewer = (() => {
       }
       const preview = layer.source === 'preview';
       const color = hexToRgb(layerColor(layer, k));
-      if (layer.mesh) next.push(meshObject(layer, preview ? color.map((x) => 0.35 + 0.65 * x) : [0.84, 0.85, 0.83]));
-      if (layer.lines) next.push(lineObject(layer.endpoint, layer.lines.positions, layer.lines.indices, [...color, 1], 'lines'));
-      if (layer.points && layer.points.length) next.push(lineObject(layer.endpoint, layer.points, null, [...color, 1], 'points'));
+      let objs = layer.key ? (nextKept.get(layer.key) || kept.get(layer.key)) : null;
+      if (!objs) {
+        objs = [];
+        if (layer.mesh && layer.mesh.positions) objs.push(meshObject(layer));
+        if (layer.lines && layer.lines.positions) objs.push(lineObject(layer.endpoint, layer.lines.positions, layer.lines.indices, null, 'lines'));
+        if (layer.points && layer.points.positions) objs.push(lineObject(layer.endpoint, layer.points.positions, null, null, 'points'));
+      }
+      // Colours follow the layer's place in the list, so they are set on every run.
+      for (const obj of objs) {
+        if (obj.kind === 'mesh') obj.color = preview ? color.map((x) => 0.35 + 0.65 * x) : [0.84, 0.85, 0.83];
+        else obj.color = [...color, 1];
+      }
+      if (layer.key) nextKept.set(layer.key, objs);
+      next.push(...objs);
     });
-    freeObjects(objects);
+    const live = new Set(next);
+    freeObjects(objects.filter((obj) => !live.has(obj)));
     objects = next;
+    kept = nextKept;
     sceneBox = box;
     buildGrid();
     redraw();
+  }
+
+  function keys() {
+    return [...kept.keys()];
+  }
+
+  function has(key) {
+    return kept.has(key);
   }
 
   function buildGrid() {
@@ -1423,18 +1515,28 @@ const viewer = (() => {
     const ll = Math.hypot(...ld) || 1;
     // Key light from above and a little to the side of the camera.
     gl.uniform3fv(meshProg.u.uLight, [ld[0] / ll + 0.2, ld[1] / ll - 0.2, ld[2] / ll]);
-    gl.uniform1f(meshProg.u.uEdges, $('edges').checked ? 1 : 0);
     gl.enable(gl.POLYGON_OFFSET_FILL);
     gl.polygonOffset(1, 1);
     for (const o of visible) {
       if (o.kind !== 'mesh') continue;
       gl.bindVertexArray(o.vao);
-      gl.drawArrays(gl.TRIANGLES, 0, o.count);
+      if (o.indexed) {
+        // One colour for the whole mesh: attribute 1 has no array, so it reads this value.
+        gl.vertexAttrib3f(1, o.color[0], o.color[1], o.color[2]);
+        gl.drawElements(gl.TRIANGLES, o.count, gl.UNSIGNED_INT, 0);
+      } else {
+        gl.drawArrays(gl.TRIANGLES, 0, o.count);
+      }
     }
     gl.disable(gl.POLYGON_OFFSET_FILL);
 
     gl.useProgram(lineProg.p);
     gl.uniformMatrix4fv(lineProg.u.uMvp, false, mvp);
+    if ($('edges').checked) {
+      gl.depthMask(false);
+      for (const o of visible) if (o.kind === 'mesh') { const e = edgeObject(o); if (e) lineCall(e, 1); }
+      gl.depthMask(true);
+    }
     for (const o of visible) if (o.kind === 'lines') lineCall(o, 1);
     for (const o of visible) if (o.kind === 'points') lineCall(o, 7 * dpr);
     gl.bindVertexArray(null);
@@ -1507,7 +1609,7 @@ const viewer = (() => {
 
   buildGrid();
   redraw();
-  return { setLayers, fit, redraw, setView };
+  return { setLayers, fit, redraw, setView, keys, has };
 })();
 
 // ---------------------------------------------------------------------------------------------

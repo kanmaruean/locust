@@ -959,6 +959,13 @@ impl Brep {
         crate::brep_bool::union_all(breps, tolerance)
     }
 
+    /// Length of the diagonal of the box around the solid's vertices; 0 when it has none.
+    pub fn vertex_diagonal(&self) -> f64 {
+        let (lo, hi) = vertex_bounds(&self.solid);
+        let diag = (hi - lo).length();
+        if diag.is_finite() { diag } else { 0.0 }
+    }
+
     /// [`Brep::to_mesh`] with a chord tolerance of 0.2% of the diagonal of the solid's vertex
     /// bounding box, for using the solid as a shape (inside tests, lattice trimming).
     pub fn to_mesh_auto(&self) -> Result<Mesh> {
