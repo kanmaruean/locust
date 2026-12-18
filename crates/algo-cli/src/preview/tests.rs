@@ -637,3 +637,230 @@ fn node_positions_run_and_save() {
     assert_eq!(on_disk["nodes"][2]["pos"], json!([300, 48]));
     assert!(on_disk["nodes"][1].get("pos").is_none());
 }
+
+const TWO_SOLIDS: &str = r#"{
+  "version": "0.1",
+  "name": "two_solids",
+  "nodes": [
+    { "id": "a", "op": "brep_cylinder", "inputs": { "base": [0.0, 0.0, 0.0], "radius": 20.0, "height": 10.0 } },
+    { "id": "b", "op": "brep_cylinder", "inputs": { "base": [60.0, 0.0, 0.0], "radius": 5.0, "height": 8.0 } }
+  ],
+  "wires": [],
+  "outputs": ["a.brep", "b.brep"]
+}
+"#;
+
+/// The parts of a binary `/api/eval` answer: the JSON and the arrays.
+fn decode_binary(resp: &Response) -> (JsonValue, &[u8]) {
+    assert_eq!(resp.content_type, "application/octet-stream");
+    let b = &resp.body;
+    assert_eq!(&b[..4], scene::BINARY_MAGIC);
+    let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+    let meta: JsonValue = serde_json::from_slice(&b[8..8 + len]).unwrap();
+    (meta, &b[(8 + len).next_multiple_of(4)..])
+}
+
+fn f32s(bin: &[u8], r: &JsonValue) -> Vec<f32> {
+    let at = r["at"].as_u64().unwrap() as usize;
+    let len = r["len"].as_u64().unwrap() as usize;
+    assert_eq!(at % 4, 0, "arrays start 4-byte aligned");
+    bin[at..at + len * 4]
+        .chunks(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn u32s(bin: &[u8], r: &JsonValue) -> Vec<u32> {
+    let at = r["at"].as_u64().unwrap() as usize;
+    let len = r["len"].as_u64().unwrap() as usize;
+    assert_eq!(at % 4, 0, "arrays start 4-byte aligned");
+    bin[at..at + len * 4]
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_second_run_keeps_unchanged_nodes_and_layers() {
+    let (_dir, state) = state_with(TWO_SOLIDS, "keep");
+    let graph: JsonValue = serde_json::from_str(TWO_SOLIDS).unwrap();
+    let first = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": graph })),
+    ));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["timing"]["nodes_run"], 2);
+    assert_eq!(first["timing"]["layers_reused"], 0);
+    let second = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": graph })),
+    ));
+    assert_eq!(second["timing"]["nodes_run"], 0);
+    assert_eq!(second["timing"]["nodes_reused"], 2);
+    assert_eq!(second["timing"]["layers_reused"], 2);
+    assert_eq!(
+        first["layers"], second["layers"],
+        "kept layers are the same geometry, under the same keys"
+    );
+    assert_eq!(first["triangles"], second["triangles"]);
+    assert_eq!(first["report"], second["report"], "kept summaries are the same");
+    assert!(first["report"]["outputs"][0]["combined_mesh_stats"].is_object());
+
+    // Change one solid: only it runs and is tessellated again.
+    let mut changed = graph.clone();
+    changed["nodes"][0]["inputs"]["radius"] = json!(21.0);
+    let third = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": changed })),
+    ));
+    assert_eq!(third["timing"]["nodes_run"], 1);
+    assert_eq!(third["timing"]["layers_reused"], 1);
+    assert_ne!(third["layers"][0]["key"], second["layers"][0]["key"]);
+    assert_eq!(third["layers"][1]["key"], second["layers"][1]["key"]);
+    assert_ne!(third["layers"][0]["bbox"], second["layers"][0]["bbox"]);
+}
+
+#[test]
+fn binary_answers_hold_the_same_geometry_and_skip_layers_the_page_has() {
+    let (_dir, state) = state_with(TWO_SOLIDS, "binary");
+    let graph: JsonValue = serde_json::from_str(TWO_SOLIDS).unwrap();
+    let as_json = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": graph })),
+    ));
+    let resp = handle(
+        &state,
+        post("/api/eval", json!({ "graph": graph, "format": "binary" })),
+    );
+    let (meta, bin) = decode_binary(&resp);
+    assert_eq!(meta["ok"], true);
+    assert_eq!(meta["triangles"], as_json["triangles"]);
+    assert!(bin.len() < resp.body.len());
+    for (lj, lb) in as_json["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(meta["layers"].as_array().unwrap())
+    {
+        assert_eq!(lj["key"], lb["key"]);
+        assert_eq!(lj["bbox"], lb["bbox"]);
+        let pos = f32s(bin, &lb["mesh"]["positions"]);
+        let idx = u32s(bin, &lb["mesh"]["indices"]);
+        let json_pos: Vec<f32> = lj["mesh"]["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        let json_idx: Vec<u32> = lj["mesh"]["indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(pos, json_pos);
+        assert_eq!(idx, json_idx);
+        assert_eq!(
+            lb["mesh"]["triangles"].as_u64().unwrap() as usize,
+            idx.len() / 3
+        );
+        assert_eq!(
+            lb["mesh"]["vertices"].as_u64().unwrap() as usize,
+            pos.len() / 3
+        );
+        assert!(lb.get("reuse").is_none());
+    }
+
+    // The page already holds the first solid: it comes back as "reuse", counts but no arrays.
+    let have = vec![meta["layers"][0]["key"].clone()];
+    let resp = handle(
+        &state,
+        post(
+            "/api/eval",
+            json!({ "graph": graph, "format": "binary", "have": have }),
+        ),
+    );
+    let (again, bin2) = decode_binary(&resp);
+    let l0 = &again["layers"][0];
+    assert_eq!(l0["reuse"], true);
+    assert_eq!(
+        l0["mesh"]["triangles"],
+        meta["layers"][0]["mesh"]["triangles"]
+    );
+    assert!(l0["mesh"].get("positions").is_none() && l0["mesh"].get("indices").is_none());
+    assert!(again["layers"][1].get("reuse").is_none());
+    assert!(
+        bin2.len() < bin.len(),
+        "only the second solid's arrays are sent"
+    );
+
+    // A key the page made up, or one from another run, is never taken as a layer it holds.
+    let resp = handle(
+        &state,
+        post(
+            "/api/eval",
+            json!({ "graph": graph, "format": "binary", "have": ["0123456789abcdef"] }),
+        ),
+    );
+    let (fresh, _) = decode_binary(&resp);
+    assert!(
+        fresh["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l.get("reuse").is_none())
+    );
+
+    // Problems still come back as JSON.
+    let mut broken = graph.clone();
+    broken["wires"] = json!([{ "from": "nowhere.x", "to": "a.radius" }]);
+    let resp = handle(
+        &state,
+        post("/api/eval", json!({ "graph": broken, "format": "binary" })),
+    );
+    assert_eq!(body_json(&resp)["ok"], false);
+}
+
+#[test]
+fn draft_runs_draw_changed_solids_coarser_and_keep_the_rest_in_full() {
+    let (_dir, state) = state_with(TWO_SOLIDS, "draft");
+    let graph: JsonValue = serde_json::from_str(TWO_SOLIDS).unwrap();
+    let full = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": graph })),
+    ));
+    let mut moved = graph.clone();
+    moved["nodes"][0]["inputs"]["radius"] = json!(20.5);
+    let draft = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": moved, "draft": true })),
+    ));
+    assert_eq!(draft["draft"], true);
+    let tris =
+        |r: &JsonValue, k: usize| r["layers"][k]["mesh"]["indices"].as_array().unwrap().len() / 3;
+    assert!(
+        tris(&draft, 0) < tris(&full, 0),
+        "the dragged solid is coarse: {} vs {}",
+        tris(&draft, 0),
+        tris(&full, 0)
+    );
+    assert_eq!(
+        draft["layers"][1]["key"], full["layers"][1]["key"],
+        "the other solid keeps its full detail"
+    );
+    assert_eq!(draft["timing"]["layers_reused"], 1);
+
+    let released = body_json(&handle(
+        &state,
+        post("/api/eval", json!({ "graph": moved })),
+    ));
+    assert_eq!(released["draft"], false);
+    assert!(draft["report"]["outputs"][0]["combined_mesh_stats"].is_null(), "a quick summary while dragging");
+    assert!(draft["report"]["outputs"][1]["combined_mesh_stats"].is_object(), "the unchanged one keeps its own");
+    assert!(released["report"]["outputs"][0]["combined_mesh_stats"].is_object());
+    assert!(tris(&released, 0) > tris(&draft, 0));
+    assert_eq!(
+        released["timing"]["nodes_run"], 0,
+        "letting go only tessellates again"
+    );
+}

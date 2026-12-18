@@ -19,6 +19,7 @@ pub mod live;
 pub mod scene;
 pub mod terminal;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
@@ -29,7 +30,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use algo_core::{DataTree, Value};
-use algo_graph::{Endpoint, EvalOutput, GraphDoc, GraphError, NodeRegistry, evaluate};
+use algo_graph::{
+    Endpoint, EvalCache, EvalOutput, GraphDoc, GraphError, InspectionReport, NodeRegistry, OutputSummary,
+    evaluate_cached,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
@@ -38,7 +42,7 @@ use serde_json::{Value as JsonValue, json};
 use self::http::{Request, Response};
 use self::link::{SessionFile, SessionInfo, TOKEN_HEADER};
 use self::live::{Live, Working};
-use self::scene::{Budget, Layer, build_layer, place_scene};
+use self::scene::{Detail, SceneBuilder, SceneCache, encode_binary};
 use self::terminal::{Spawn, Terminals};
 use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes};
 use crate::text_inputs;
@@ -82,6 +86,12 @@ pub struct PreviewState {
     pub live: Live,
     /// Held from a save's stamp check to its rename, so overlapping saves run one at a time.
     save_lock: Mutex<()>,
+    /// Node results of the last run, so the next run only re-runs nodes whose inputs changed.
+    eval_cache: Mutex<EvalCache>,
+    /// Layers built in the last run, so unchanged ones are not tessellated again.
+    scene_cache: Mutex<SceneCache>,
+    /// Outputs summaries of the last run by endpoint and node signature, for the same reason.
+    summaries: Mutex<BTreeMap<(String, u64), OutputSummary>>,
 }
 
 impl PreviewState {
@@ -95,7 +105,22 @@ impl PreviewState {
             terminals: Some(Terminals::default()),
             live: Live::default(),
             save_lock: Mutex::new(()),
+            eval_cache: Mutex::new(EvalCache::default()),
+            scene_cache: Mutex::new(SceneCache::default()),
+            summaries: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Evaluate with the kept node results. Two runs at once each get a share: the second starts
+    /// from an empty cache (it is only slower), and the last to finish is kept.
+    fn evaluate(&self, doc: &GraphDoc) -> (Result<EvalOutput, GraphError>, EvalCache) {
+        let mut cache = std::mem::take(&mut *self.eval_cache.lock().unwrap_or_else(PoisonError::into_inner));
+        let result = evaluate_cached(doc, &self.registry, &mut cache);
+        (result, cache)
+    }
+
+    fn keep_eval_cache(&self, cache: EvalCache) {
+        *self.eval_cache.lock().unwrap_or_else(PoisonError::into_inner) = cache;
     }
 
     /// Turn the terminals off.
@@ -692,6 +717,15 @@ struct EvalRequest {
     graph: JsonValue,
     #[serde(default)]
     preview: Vec<String>,
+    /// `"binary"` for the binary answer (see [`scene::encode_binary`]); JSON otherwise.
+    #[serde(default)]
+    format: Option<String>,
+    /// Layer keys the page already holds (binary answers only): those layers come without arrays.
+    #[serde(default)]
+    have: Vec<String>,
+    /// Coarse solids, for quick redraws while a slider is dragged.
+    #[serde(default)]
+    draft: bool,
 }
 
 /// Parse a graph sent by the page and load the `--text` files into it.
@@ -760,11 +794,13 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     }
 
     let started = Instant::now();
-    let result = evaluate(&doc, &state.registry);
+    let (result, eval_cache) = state.evaluate(&doc);
     let eval_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (nodes_run, nodes_reused) = (eval_cache.ran().len(), eval_cache.reused().len());
     let out = match result {
         Ok(out) => out,
         Err(err) => {
+            state.keep_eval_cache(eval_cache);
             let mut payload = eval_error_json(&err);
             payload["eval_ms"] = json!(eval_ms);
             return Response::json(200, &payload);
@@ -786,38 +822,86 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
         })
         .collect();
 
-    let mut budget = Budget::default();
-    let mut layers: Vec<Layer> = Vec::new();
+    let built = Instant::now();
+    let detail = if body.draft { Detail::Draft } else { Detail::Full };
+    let mut scene_cache = std::mem::take(&mut *state.scene_cache.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut scene = SceneBuilder::new(&mut scene_cache, detail);
+    let signature = |ep: &str| Endpoint::parse(ep).and_then(|e| eval_cache.signature(&e.node_id));
     for (ep, tree) in &declared_outputs {
-        layers.push(build_layer(ep, "output", tree, &mut budget));
+        scene.add(ep, "output", tree, signature(ep));
     }
     for (ep, tree) in &preview_outputs {
-        layers.push(build_layer(ep, "preview", tree, &mut budget));
+        scene.add(ep, "preview", tree, signature(ep));
     }
-    let origin = place_scene(&mut layers);
+    let (layers, origin, budget, layers_reused) = scene.finish();
+    *state.scene_cache.lock().unwrap_or_else(PoisonError::into_inner) = scene_cache;
+    let layers_ms = built.elapsed().as_secs_f64() * 1000.0;
 
-    let summary = |outputs: Vec<(String, DataTree<Value>)>| {
-        EvalOutput {
-            values: Default::default(),
-            outputs,
-            eval_order: out.eval_order.clone(),
-            skipped_nodes: out.skipped_nodes.clone(),
-        }
-        .inspection_report(&doc)
+    // The Outputs summaries. A solid's statistics take a full tessellation, so each is kept for
+    // as long as its node is unchanged; while dragging, changed ones get a quick summary.
+    let summarized = Instant::now();
+    let mut kept = std::mem::take(&mut *state.summaries.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut next_kept = BTreeMap::new();
+    let mut summarize = |outputs: &[(String, DataTree<Value>)]| -> Vec<OutputSummary> {
+        outputs
+            .iter()
+            .map(|(ep, tree)| match signature(ep).map(|sig| (ep.clone(), sig)) {
+                Some(key) => {
+                    let found = kept.remove(&key).or_else(|| next_kept.get(&key).cloned());
+                    let s = match found {
+                        Some(s) => s,
+                        None if body.draft => return OutputSummary::of(ep, tree, false),
+                        None => OutputSummary::of(ep, tree, true),
+                    };
+                    next_kept.insert(key, s.clone());
+                    s
+                }
+                None => OutputSummary::of(ep, tree, !body.draft),
+            })
+            .collect()
     };
-    Response::json(
-        200,
-        &json!({
-            "ok": true,
+    let report = InspectionReport {
+        graph_name: doc.name.clone(),
+        node_count: doc.nodes.len(),
+        wire_count: doc.wires.len(),
+        eval_order: out.eval_order.clone(),
+        skipped_nodes: out.skipped_nodes.clone(),
+        outputs: summarize(&declared_outputs),
+    };
+    let preview_report = summarize(&preview_outputs);
+    *state.summaries.lock().unwrap_or_else(PoisonError::into_inner) = next_kept;
+    state.keep_eval_cache(eval_cache);
+    let report_ms = summarized.elapsed().as_secs_f64() * 1000.0;
+
+    let mut payload = json!({
+        "ok": true,
+        "eval_ms": eval_ms,
+        "triangles": budget.triangles,
+        "origin": origin,
+        "draft": body.draft,
+        "report": report,
+        "preview_report": preview_report,
+        "notes": notes,
+        "timing": {
             "eval_ms": eval_ms,
-            "triangles": budget.triangles,
-            "layers": layers,
-            "origin": origin,
-            "report": summary(declared_outputs),
-            "preview_report": summary(preview_outputs).outputs,
-            "notes": notes,
-        }),
-    )
+            "layers_ms": layers_ms,
+            "report_ms": report_ms,
+            "nodes_run": nodes_run,
+            "nodes_reused": nodes_reused,
+            "layers_reused": layers_reused,
+        },
+    });
+    if body.format.as_deref() == Some("binary") {
+        let have: BTreeSet<String> = body.have.into_iter().collect();
+        Response::new(
+            200,
+            "application/octet-stream",
+            encode_binary(payload, &layers, &have),
+        )
+    } else {
+        payload["layers"] = json!(layers);
+        Response::json(200, &payload)
+    }
 }
 
 #[derive(Deserialize)]
@@ -917,7 +1001,9 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         Ok(d) => d,
         Err(resp) => return resp.with_status(422),
     };
-    let out = match evaluate(&doc, &state.registry) {
+    let (result, cache) = state.evaluate(&doc);
+    state.keep_eval_cache(cache);
+    let out = match result {
         Ok(out) => out,
         Err(err) => return Response::json(422, &eval_error_json(&err)),
     };
