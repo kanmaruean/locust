@@ -135,7 +135,7 @@ fn into_frame(curve: &Polyline, frame: DVec3, context: &'static str) -> Result<P
 }
 
 /// Smallest box around every vertex of `solid` (a NaN coordinate counts as infinite).
-fn vertex_bounds(solid: &Solid) -> (DVec3, DVec3) {
+pub(crate) fn vertex_bounds(solid: &Solid) -> (DVec3, DVec3) {
     solid
         .boundaries()
         .iter()
@@ -984,123 +984,7 @@ impl Brep {
             )));
         }
 
-        let mut poly = truck_meshalgo::prelude::PolygonMesh::default();
-        // Merge the faces' meshes one by one, noting which face each position came from.
-        let mut position_face: Vec<usize> = Vec::new();
-        let mut face_count = 0;
-        for shell in self.solid.boundaries() {
-            for face in triangulate_shell_robust(shell, tolerance).face_iter() {
-                if let Some(mut face_poly) = face.surface() {
-                    if !face.orientation() {
-                        face_poly.invert();
-                    }
-                    poly.merge(face_poly);
-                    position_face.resize(poly.positions().len(), face_count);
-                    face_count += 1;
-                }
-            }
-        }
-        let interior = interior_positions(&poly);
-        let positions = poly.positions();
-
-        // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
-        // truck's 1e-6 tolerance) using 27-neighbor spatial hashing so boundary cells never split seams.
-        let (lo, hi) = vertex_bounds(&self.solid);
-        let diag = (hi - lo).length();
-        let weld_tol = if diag.is_finite() && diag > 0.0 {
-            3.0e-6_f64.min((diag * 1e-4).max(1e-9))
-        } else {
-            3.0e-6
-        };
-        let weld_tol2 = weld_tol * weld_tol;
-        let quant = |x: f64| -> i64 {
-            let scaled = (x / weld_tol).floor();
-            if scaled.is_finite() {
-                scaled.clamp(i64::MIN as f64 + 2.0, i64::MAX as f64 - 2.0) as i64
-            } else {
-                0
-            }
-        };
-        let mut vertices: Vec<DVec3> = Vec::with_capacity(positions.len());
-        let mut weld_map: HashMap<(i64, i64, i64), Vec<u32>> =
-            HashMap::with_capacity(positions.len());
-        let mut remap = Vec::with_capacity(positions.len());
-        // For each welded vertex: the face it came from if all its positions so far lie inside
-        // that face's mesh. Two such vertices from different faces are never welded: a face's grid
-        // point that happens to land exactly on a seam would otherwise fold the faces together.
-        let mut inside_face: Vec<Option<usize>> = Vec::with_capacity(positions.len());
-        for (pi, p) in positions.iter().enumerate() {
-            let v = DVec3::new(p.x, p.y, p.z);
-            let own_inside = interior[pi].then_some(position_face[pi]);
-            let key = (quant(v.x), quant(v.y), quant(v.z));
-            let mut found: Option<(f64, u32)> = None;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        if let Some(bucket) = weld_map.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) {
-                            for &cand in bucket {
-                                if let (Some(a), Some(b)) = (own_inside, inside_face[cand as usize])
-                                    && a != b
-                                {
-                                    continue;
-                                }
-                                let d2 = v.distance_squared(vertices[cand as usize]);
-                                if d2 <= weld_tol2 && found.is_none_or(|(best_d2, _)| d2 < best_d2) {
-                                    found = Some((d2, cand));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let idx = if let Some((_, existing)) = found {
-                if inside_face[existing as usize] != own_inside {
-                    inside_face[existing as usize] = None;
-                }
-                existing
-            } else {
-                let next = u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
-                vertices.push(v);
-                inside_face.push(own_inside);
-                weld_map.entry(key).or_default().push(next);
-                next
-            };
-            remap.push(idx);
-        }
-
-        let mut faces: Vec<[u32; 3]> = Vec::new();
-        let mut push_tri = |a: u32, b: u32, c: u32| {
-            if a != b && b != c && c != a {
-                faces.push([a, b, c]);
-            }
-        };
-
-        for tri in poly.tri_faces() {
-            push_tri(remap[tri[0].pos], remap[tri[1].pos], remap[tri[2].pos]);
-        }
-        for quad in poly.quad_faces() {
-            let (a, b, c, d) = (
-                remap[quad[0].pos],
-                remap[quad[1].pos],
-                remap[quad[2].pos],
-                remap[quad[3].pos],
-            );
-            push_tri(a, b, c);
-            push_tri(a, c, d);
-        }
-        for other in poly.other_faces() {
-            if other.len() >= 3 {
-                let i0 = remap[other[0].pos];
-                for k in 1..(other.len() - 1) {
-                    push_tri(i0, remap[other[k].pos], remap[other[k + 1].pos]);
-                }
-            }
-        }
-
-        reconcile_manifold_winding(&mut faces);
-        resolve_overloaded_edges(&vertices, &mut faces);
-        close_tessellation_pinholes(&self.solid, &vertices, &mut faces);
-
+        let (mut vertices, faces) = tessellate_solid(&self.solid, tolerance)?;
         if self.origin != DVec3::ZERO {
             for v in &mut vertices {
                 *v += self.origin;
@@ -1108,6 +992,130 @@ impl Brep {
         }
         Mesh::new(vertices, faces)
     }
+}
+
+/// Tessellate a solid into welded vertices and triangles, in the solid's own coordinates.
+pub(crate) fn tessellate_solid(
+    solid: &Solid,
+    tolerance: f64,
+) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
+    let mut poly = truck_meshalgo::prelude::PolygonMesh::default();
+    // Merge the faces' meshes one by one, noting which face each position came from.
+    let mut position_face: Vec<usize> = Vec::new();
+    let mut face_count = 0;
+    for shell in solid.boundaries() {
+        for face in triangulate_shell_robust(shell, tolerance).face_iter() {
+            if let Some(mut face_poly) = face.surface() {
+                if !face.orientation() {
+                    face_poly.invert();
+                }
+                poly.merge(face_poly);
+                position_face.resize(poly.positions().len(), face_count);
+                face_count += 1;
+            }
+        }
+    }
+    let interior = interior_positions(&poly);
+    let positions = poly.positions();
+
+    // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
+    // truck's 1e-6 tolerance) using 27-neighbor spatial hashing so boundary cells never split seams.
+    let (lo, hi) = vertex_bounds(solid);
+    let diag = (hi - lo).length();
+    let weld_tol = if diag.is_finite() && diag > 0.0 {
+        3.0e-6_f64.min((diag * 1e-4).max(1e-9))
+    } else {
+        3.0e-6
+    };
+    let weld_tol2 = weld_tol * weld_tol;
+    let quant = |x: f64| -> i64 {
+        let scaled = (x / weld_tol).floor();
+        if scaled.is_finite() {
+            scaled.clamp(i64::MIN as f64 + 2.0, i64::MAX as f64 - 2.0) as i64
+        } else {
+            0
+        }
+    };
+    let mut vertices: Vec<DVec3> = Vec::with_capacity(positions.len());
+    let mut weld_map: HashMap<(i64, i64, i64), Vec<u32>> =
+        HashMap::with_capacity(positions.len());
+    let mut remap = Vec::with_capacity(positions.len());
+    // For each welded vertex: the face it came from if all its positions so far lie inside
+    // that face's mesh. Two such vertices from different faces are never welded: a face's grid
+    // point that happens to land exactly on a seam would otherwise fold the faces together.
+    let mut inside_face: Vec<Option<usize>> = Vec::with_capacity(positions.len());
+    for (pi, p) in positions.iter().enumerate() {
+        let v = DVec3::new(p.x, p.y, p.z);
+        let own_inside = interior[pi].then_some(position_face[pi]);
+        let key = (quant(v.x), quant(v.y), quant(v.z));
+        let mut found: Option<(f64, u32)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = weld_map.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) {
+                        for &cand in bucket {
+                            if let (Some(a), Some(b)) = (own_inside, inside_face[cand as usize])
+                                && a != b
+                            {
+                                continue;
+                            }
+                            let d2 = v.distance_squared(vertices[cand as usize]);
+                            if d2 <= weld_tol2 && found.is_none_or(|(best_d2, _)| d2 < best_d2) {
+                                found = Some((d2, cand));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let idx = if let Some((_, existing)) = found {
+            if inside_face[existing as usize] != own_inside {
+                inside_face[existing as usize] = None;
+            }
+            existing
+        } else {
+            let next = u32::try_from(vertices.len()).map_err(|_| CoreError::VertexOverflow)?;
+            vertices.push(v);
+            inside_face.push(own_inside);
+            weld_map.entry(key).or_default().push(next);
+            next
+        };
+        remap.push(idx);
+    }
+
+    let mut faces: Vec<[u32; 3]> = Vec::new();
+    let mut push_tri = |a: u32, b: u32, c: u32| {
+        if a != b && b != c && c != a {
+            faces.push([a, b, c]);
+        }
+    };
+
+    for tri in poly.tri_faces() {
+        push_tri(remap[tri[0].pos], remap[tri[1].pos], remap[tri[2].pos]);
+    }
+    for quad in poly.quad_faces() {
+        let (a, b, c, d) = (
+            remap[quad[0].pos],
+            remap[quad[1].pos],
+            remap[quad[2].pos],
+            remap[quad[3].pos],
+        );
+        push_tri(a, b, c);
+        push_tri(a, c, d);
+    }
+    for other in poly.other_faces() {
+        if other.len() >= 3 {
+            let i0 = remap[other[0].pos];
+            for k in 1..(other.len() - 1) {
+                push_tri(i0, remap[other[k].pos], remap[other[k + 1].pos]);
+            }
+        }
+    }
+
+    reconcile_manifold_winding(&mut faces);
+    resolve_overloaded_edges(&vertices, &mut faces);
+    close_tessellation_pinholes(solid, &vertices, &mut faces);
+    Ok((vertices, faces))
 }
 
 /// Whether each position of `poly` lies inside the mesh: every edge around it is shared by two
@@ -2674,6 +2682,57 @@ mod tests {
         assert!(near(v, shared), "intersection {v}");
         let v = volume(band.difference(&cylinder, 0.01));
         assert!(near(v, 8.0 - shared), "box minus cylinder {v}");
+    }
+
+    #[test]
+    fn booleans_retry_when_the_two_meshes_line_up() {
+        // The second cylinder's top cap sits exactly halfway up the first one's side, in line
+        // with a row of its mesh, and the mesh crossing came back in two pieces with a gap:
+        // union failed with "unclosed slit". A finer mesh gives the whole curve.
+        let pi = std::f64::consts::PI;
+        let volume = |b: Result<Brep>| {
+            let mesh = b.unwrap().to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight);
+            signed_volume(&mesh)
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 0.01 * want;
+        let a = Brep::cylinder(DVec3::new(1.0, 0.5, 1.5), 1.0, 2.0).unwrap();
+        let b = Brep::cylinder(DVec3::new(0.5, 1.5, 0.5), 1.0, 2.0).unwrap();
+        // The discs overlap in a lens, over the 1 unit of height the cylinders share.
+        let d: f64 = (0.25_f64 + 1.0).sqrt();
+        let shared = 2.0 * (d / 2.0).acos() - d / 2.0 * (4.0 - d * d).sqrt();
+        let v = volume(a.union(&b, 0.01));
+        assert!(near(v, 4.0 * pi - shared), "union {v}");
+        let v = volume(a.difference(&b, 0.01));
+        assert!(near(v, 2.0 * pi - shared), "difference {v}");
+        let v = volume(a.intersection(&b, 0.01));
+        assert!(near(v, shared), "intersection {v}");
+    }
+
+    #[test]
+    fn box_faces_through_a_sphere_center_cut_along_its_seam() {
+        // The box's y = 1 and z = 1 faces both run through the sphere's center, and y = 1 holds
+        // the sphere's seam at 0 degrees, so the cut along the seam crosses that face from one
+        // edge to the other. All three booleans stopped with "not oriented and closed".
+        let pi = std::f64::consts::PI;
+        let volume = |b: Result<Brep>| {
+            let mesh = b.unwrap().to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight);
+            signed_volume(&mesh)
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 0.01 * want;
+        let sphere = Brep::sphere(DVec3::new(0.0, 1.0, 1.0), 1.5).unwrap();
+        let bar =
+            Brep::box_centered(DVec3::new(1.0, 0.5, 0.5), DVec3::new(3.0, 1.0, 1.0)).unwrap();
+        // The part of the sphere inside the box, by numerical integration.
+        let shared = 1.7455;
+        let ball = 4.0 / 3.0 * pi * 1.5_f64.powi(3);
+        let v = volume(sphere.union(&bar, 0.01));
+        assert!(near(v, ball + 3.0 - shared), "union {v}");
+        let v = volume(sphere.difference(&bar, 0.01));
+        assert!(near(v, ball - shared), "difference {v}");
+        let v = volume(sphere.intersection(&bar, 0.01));
+        assert!(near(v, shared), "intersection {v}");
     }
 
     #[test]

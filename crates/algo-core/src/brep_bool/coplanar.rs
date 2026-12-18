@@ -93,7 +93,7 @@ pub(crate) struct PlanarFace2D {
 }
 
 impl PlanarFace2D {
-    fn from_face(face: &Face<Point3, Curve, Surface>, tol: f64) -> Option<Self> {
+    pub(crate) fn from_face(face: &Face<Point3, Curve, Surface>, tol: f64) -> Option<Self> {
         let frame = PlaneFrame2D::from_face(face)?;
         let div_tol = (tol * 0.005).clamp(2e-5, 2e-4);
         let mut loops_2d = Vec::with_capacity(face.absolute_boundaries().len());
@@ -150,6 +150,16 @@ impl PlanarFace2D {
             boundary_curves,
             chord_margin,
         })
+    }
+
+    /// Whether `p_3d` lies in the face's plane, within `plane_tol`, and strictly inside the face,
+    /// clear of its boundary by `boundary_tol`.
+    pub(crate) fn holds(&self, p_3d: Point3, plane_tol: f64, boundary_tol: f64) -> bool {
+        (to_dvec3(p_3d) - self.frame.origin)
+            .dot(self.frame.outward_normal)
+            .abs()
+            <= plane_tol
+            && self.contains_strict(p_3d, boundary_tol)
     }
 
     pub(crate) fn contains_strict(&self, p_3d: Point3, boundary_tol: f64) -> bool {

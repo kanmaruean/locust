@@ -514,21 +514,117 @@ pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Soli
     boolean_at_scale(a, b, op, tol)
 }
 
+/// How the two solids are meshed to find where their faces cross.
+///
+/// The crossings come from intersecting tessellations, and when the two meshes line up exactly
+/// (a mesh row lying in the other solid's flat face, a vertex sitting on a seam) the mesh
+/// intersection comes back broken. The exact result does not depend on the meshes, so a failed
+/// attempt is repeated with finer meshes or with the second mesh nudged by a tiny fraction of
+/// the tolerance, which breaks those exact alignments.
+#[derive(Clone, Copy)]
+struct MeshAttempt {
+    /// Multiplier on the tessellation tolerance.
+    refine: f64,
+    /// Offset of the second mesh, as a fraction of the tolerance.
+    nudge: f64,
+}
+
+const MESH_ATTEMPTS: [MeshAttempt; 5] = [
+    MeshAttempt {
+        refine: 1.0,
+        nudge: 0.0,
+    },
+    MeshAttempt {
+        refine: 0.5,
+        nudge: 0.0,
+    },
+    MeshAttempt {
+        refine: 1.0,
+        nudge: 1e-4,
+    },
+    MeshAttempt {
+        refine: 0.25,
+        nudge: 0.0,
+    },
+    MeshAttempt {
+        refine: 0.5,
+        nudge: 1e-4,
+    },
+];
+
+/// Why one meshing attempt gave no solid.
+enum AttemptError {
+    /// The result is genuinely empty: another meshing would say the same.
+    Empty(CoreError),
+    /// The pipeline broke down, possibly because of how the meshes lined up.
+    Failed(CoreError),
+}
+
 fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid> {
+    let mut first_error = None;
+    for (index, attempt) in MESH_ATTEMPTS.into_iter().enumerate() {
+        match boolean_attempt(a, b, op, tol, attempt) {
+            // A retry only counts when its result closes up: the alignments that broke the first
+            // attempt can leave a solid that passes the topology checks but still has gaps.
+            Ok(solid) if index > 0 && !tessellates_closed(&solid, tol) => {}
+            Ok(solid) => return Ok(solid),
+            Err(AttemptError::Empty(e)) => return Err(e),
+            Err(AttemptError::Failed(e)) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_error.expect("at least one meshing attempt"))
+}
+
+/// Whether the solid tessellates into a closed mesh, as export and preview will see it.
+fn tessellates_closed(solid: &Solid, tol: f64) -> bool {
+    let (lo, hi) = crate::brep::vertex_bounds(solid);
+    // The finer of the boolean's tolerance and the automatic preview tessellation, and a much
+    // finer one: gaps along a short or grazing edge often show at one tolerance only.
+    let tolerance = tol.min((hi - lo).length() * 2e-3).max(TOLERANCE * 10.0);
+    [tolerance, (tolerance * 0.2).max(TOLERANCE * 10.0)]
+        .into_iter()
+        .all(|tolerance| {
+            crate::brep::tessellate_solid(solid, tolerance)
+                .and_then(|(vertices, faces)| crate::geometry::Mesh::new(vertices, faces))
+                .is_ok_and(|mesh| mesh.stats().is_watertight)
+        })
+}
+
+fn boolean_attempt(
+    a: &Solid,
+    b: &Solid,
+    op: BoolOp,
+    tol: f64,
+    attempt: MeshAttempt,
+) -> std::result::Result<Solid, AttemptError> {
     let tess_tol = tol.max(TOLERANCE * 10.0);
     let shell0: Shell<Point3, Curve, Surface> = a.face_iter().cloned().collect();
     let shell1: Shell<Point3, Curve, Surface> = b.face_iter().cloned().collect();
 
-    let poly_shell0 = triangulate_shell_robust(&shell0, tess_tol);
-    let poly_shell1 = triangulate_shell_robust(&shell1, tess_tol);
+    let poly_shell0 = triangulate_shell_robust(&shell0, tess_tol * attempt.refine);
+    let poly_shell1 = triangulate_shell_robust(&shell1, tess_tol * attempt.refine);
+    // A direction along no axis or face, so the nudge cannot create new alignments.
+    let nudge = Vector3::new(std::f64::consts::FRAC_1_PI, 0.577_215_664, 0.739_085_133)
+        * (tess_tol * attempt.nudge);
 
+    let failed = AttemptError::Failed;
     let LoopsStoreQuadruple {
         geom_loops_store0: loops_store0,
         geom_loops_store1: loops_store1,
         coplanar,
         cosurface,
         contact_edges,
-    } = create_loops_stores(&shell0, &poly_shell0, &shell1, &poly_shell1, tess_tol)?;
+    } = create_loops_stores(
+        &shell0,
+        &poly_shell0,
+        &shell1,
+        &poly_shell1,
+        tess_tol,
+        nudge,
+    )
+    .map_err(failed)?;
 
     let meshes1: Vec<(PolygonMesh, bool)> = poly_shell1
         .face_iter()
@@ -542,14 +638,14 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
     let flags0 = coplanar.coplanar_flags0();
     let flags1 = coplanar.coplanar_flags1();
 
-    let mut cls0 = divide_faces(&shell0, &loops_store0, &flags0, tess_tol)?;
-    classify_coplanar_subfaces(&mut cls0, 0, &coplanar, &meshes1, tess_tol)?;
-    classify_cosurface_subfaces(&mut cls0, 0, &cosurface, &shell1, tess_tol)?;
+    let mut cls0 = divide_faces(&shell0, &loops_store0, &flags0, tess_tol).map_err(failed)?;
+    classify_coplanar_subfaces(&mut cls0, 0, &coplanar, &meshes1, tess_tol).map_err(failed)?;
+    classify_cosurface_subfaces(&mut cls0, 0, &cosurface, &shell1, tess_tol).map_err(failed)?;
     cls0.integrate_by_component(&contact_edges);
 
-    let mut cls1 = divide_faces(&shell1, &loops_store1, &flags1, tess_tol)?;
-    classify_coplanar_subfaces(&mut cls1, 1, &coplanar, &meshes0, tess_tol)?;
-    classify_cosurface_subfaces(&mut cls1, 1, &cosurface, &shell0, tess_tol)?;
+    let mut cls1 = divide_faces(&shell1, &loops_store1, &flags1, tess_tol).map_err(failed)?;
+    classify_coplanar_subfaces(&mut cls1, 1, &coplanar, &meshes0, tess_tol).map_err(failed)?;
+    classify_cosurface_subfaces(&mut cls1, 1, &cosurface, &shell0, tess_tol).map_err(failed)?;
     cls1.integrate_by_component(&contact_edges);
 
     let mut s0: ClassifiedShells<Point3, Curve, Surface> = cls0.partition_shells();
@@ -563,7 +659,8 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
             &mut s0.or,
             &contact_edges,
             tess_tol,
-        )?;
+        )
+        .map_err(failed)?;
     }
     if !s1.unknown.is_empty() {
         classify_unknown_into(
@@ -573,7 +670,8 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
             &mut s1.or,
             &contact_edges,
             tess_tol,
-        )?;
+        )
+        .map_err(failed)?;
     }
 
     let mut combined = Shell::new();
@@ -598,7 +696,7 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
     }
 
     if combined.is_empty() {
-        return Err(CoreError::InvalidParameter(match op {
+        return Err(AttemptError::Empty(CoreError::InvalidParameter(match op {
             BoolOp::Intersection => {
                 "brep_intersection failed: solids have empty intersection".into()
             }
@@ -606,18 +704,20 @@ fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid>
                 "brep_difference failed: base solid is completely contained inside cutter (empty result)".into()
             }
             BoolOp::Union => "brep_union failed: resulting shell is empty".into(),
-        }));
+        })));
     }
 
     let components = shell_connected_components(&combined);
-    let solid = Solid::try_new(components).map_err(|e| {
-        CoreError::InvalidParameter(format!(
-            "{} failed constructing manifold solid: {e}",
-            op.op_name()
-        ))
-    })?;
+    let solid = Solid::try_new(components)
+        .map_err(|e| {
+            CoreError::InvalidParameter(format!(
+                "{} failed constructing manifold solid: {e}",
+                op.op_name()
+            ))
+        })
+        .map_err(failed)?;
 
-    maybe_promote(solid, tess_tol)
+    maybe_promote(solid, tess_tol).map_err(failed)
 }
 
 fn maybe_promote(solid: Solid, tol: f64) -> Result<Solid> {

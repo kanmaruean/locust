@@ -6,7 +6,7 @@ use truck_meshalgo::prelude::PolygonMesh;
 use truck_modeling::{
     BoundedCurve, Curve, Cut, D1, InnerSpace, MetricSpace, ParametricCurve, ParametricSurface,
     ParametricSurface3D, Point3, PolylineCurve, SearchNearestParameter, SearchParameter, Surface,
-    TOLERANCE, Tolerance,
+    TOLERANCE, Tolerance, Vector3,
 };
 use truck_topology::{Edge, EdgeID, Face, Shell, Vertex, Wire};
 
@@ -15,8 +15,8 @@ use crate::error::{CoreError, Result};
 use super::BBox3;
 use super::analytic::{AnalyticSurface, SurfaceContact, recognize_surface, surface_contact};
 use super::coplanar::{
-    CoplanarImprintInput, CoplanarInfo, FaceLoopRef, GrazingTols, imprint_coplanar_faces,
-    is_boundary_grazing_polyline,
+    CoplanarImprintInput, CoplanarInfo, FaceLoopRef, GrazingTols, PlanarFace2D,
+    imprint_coplanar_faces, is_boundary_grazing_polyline,
 };
 use super::divide::FaceDomain;
 use super::intersection::{
@@ -887,6 +887,7 @@ pub(crate) fn create_loops_stores(
     geom_shell1: &Shell<Point3, Curve, Surface>,
     poly_shell1: &Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
     tol: f64,
+    nudge: Vector3,
 ) -> Result<LoopsStoreQuadruple> {
     let mut geom_loops_store0: LoopsStore<_, _> = geom_shell0.face_iter().collect();
     let mut poly_loops_store0: LoopsStore<_, _> = poly_shell0.face_iter().collect();
@@ -996,6 +997,7 @@ pub(crate) fn create_loops_stores(
                 surface1.clone(),
                 &polygon1,
                 tol,
+                nudge,
             )
             .into_iter()
             .map(|(polyline, ic)| (polyline, ic, None))
@@ -1612,6 +1614,7 @@ fn close_slits_along_seams(
     let [shell, other] = shells;
     let on_tol = tol.max(TOLERANCE * 10.0);
     for (face_index, face) in shell.face_iter().enumerate() {
+        let flat = PlanarFace2D::from_face(face, tol);
         loop {
             let tips = slit_tips(&store[face_index]);
             let wires = || store[face_index].iter().flat_map(|wire| wire.edge_iter());
@@ -1619,15 +1622,24 @@ fn close_slits_along_seams(
             let held: Vec<EdgeID<Curve>> = wires().map(|e| e.id()).collect();
             let boundary: Vec<Curve> = wires().map(|e| e.curve()).collect();
             // A cut along a seam from one side of this face to the other leaves no loose end:
-            // the seam edge joins two corners on the face's boundary and crosses the face.
+            // the seam edge joins two corners on the face's boundary and crosses the face. A
+            // curved seam between two such corners can also leave the face: around one of its
+            // corners, or out of its plane where the seam only dips through it.
             let crosses_face = |edge: &Edge<Point3, Curve>| {
                 let curve = edge.curve();
                 let (t0, t1) = curve.range_tuple();
-                let mid = curve.subs(0.5 * (t0 + t1));
+                let at = |s: f64| curve.subs(t0 + (t1 - t0) * s);
+                let mid = at(0.5);
                 !boundary.iter().any(|b| {
                     let (b0, b1) = b.range_tuple();
                     b.search_nearest_parameter(mid, None, 100)
                         .is_some_and(|t| b.subs(t.clamp(b0, b1)).distance(mid) <= on_tol)
+                }) && flat.as_ref().is_some_and(|f| {
+                    // Exact curves: a seam that lies in the plane is in it to rounding error.
+                    let plane_tol = (TOLERANCE * 100.0).min(on_tol);
+                    [0.25, 0.5, 0.75]
+                        .iter()
+                        .all(|&s| f.holds(at(s), plane_tol, on_tol))
                 })
             };
             // The other solid's edges as its loops hold them now, split where cuts ended on them.
@@ -1642,14 +1654,16 @@ fn close_slits_along_seams(
                         .find_map(|edge| {
                             // It starts at a loose end and ends at another, or on the face's boundary.
                             let (front, back) = (edge.front(), edge.back());
-                            // Only a flat face against a cylinder: letting this apply to spheres
-                            // broke a sphere case.
+                            // Only a flat face against a cylinder or a sphere.
                             let joins = (tips.contains(front) && corners.contains(back))
                                 || (tips.contains(back) && corners.contains(front))
                                 || (matches!(face.surface(), Surface::Plane(_))
                                     && matches!(
                                         recognize_surface(&other_face.surface()),
-                                        Some(AnalyticSurface::Cylinder { .. })
+                                        Some(
+                                            AnalyticSurface::Cylinder { .. }
+                                                | AnalyticSurface::Sphere { .. }
+                                        )
                                     )
                                     && corners.contains(front)
                                     && corners.contains(back)
