@@ -606,8 +606,7 @@ fn boolean_attempt(
     let poly_shell0 = triangulate_shell_robust(&shell0, tess_tol * attempt.refine);
     let poly_shell1 = triangulate_shell_robust(&shell1, tess_tol * attempt.refine);
     // A direction along no axis or face, so the nudge cannot create new alignments.
-    let nudge = Vector3::new(std::f64::consts::FRAC_1_PI, 0.577_215_664, 0.739_085_133)
-        * (tess_tol * attempt.nudge);
+    let nudge = Vector3::new(std::f64::consts::FRAC_1_PI, 0.58, 0.74) * (tess_tol * attempt.nudge);
 
     let failed = AttemptError::Failed;
     let LoopsStoreQuadruple {
