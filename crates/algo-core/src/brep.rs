@@ -2642,6 +2642,34 @@ mod tests {
     }
 
     #[test]
+    fn box_face_through_a_cylinder_axis_cuts_a_band() {
+        // The box's y = 0 face runs through the cylinder's axis along the seam at 0 degrees, and
+        // the box covers only the middle band of the cylinder, so the cut along the seam runs from
+        // one edge of that face to the other and has no loose end. Union and difference stopped
+        // with "This shell is not oriented and closed".
+        let pi = std::f64::consts::PI;
+        let volume = |b: Result<Brep>| {
+            let mesh = b.unwrap().to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight);
+            signed_volume(&mesh)
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 0.01 * want;
+        let cylinder = Brep::cylinder(DVec3::ZERO, 1.0, 2.0).unwrap();
+        let band =
+            Brep::box_centered(DVec3::new(0.0, 1.0, 1.0), DVec3::new(4.0, 2.0, 1.0)).unwrap();
+        // The box holds half a disc of the cylinder, 1 high.
+        let shared = 0.5 * pi;
+        let v = volume(cylinder.union(&band, 0.01));
+        assert!(near(v, 2.0 * pi + 8.0 - shared), "union {v}");
+        let v = volume(cylinder.difference(&band, 0.01));
+        assert!(near(v, 2.0 * pi - shared), "difference {v}");
+        let v = volume(cylinder.intersection(&band, 0.01));
+        assert!(near(v, shared), "intersection {v}");
+        let v = volume(band.difference(&cylinder, 0.01));
+        assert!(near(v, 8.0 - shared), "box minus cylinder {v}");
+    }
+
+    #[test]
     fn booleans_of_touching_and_coinciding_curved_faces_close() {
         // Faces that touch without crossing (a sphere inside another, a cap on a cylinder's end)
         // or lie on the same cylinder or sphere left no intersection curve to cut along, and these

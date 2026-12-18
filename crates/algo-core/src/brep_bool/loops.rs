@@ -1614,12 +1614,22 @@ fn close_slits_along_seams(
     for (face_index, face) in shell.face_iter().enumerate() {
         loop {
             let tips = slit_tips(&store[face_index]);
-            if tips.is_empty() {
-                break;
-            }
             let wires = || store[face_index].iter().flat_map(|wire| wire.edge_iter());
             let corners: Vec<Vertex<Point3>> = wires().map(|e| e.front().clone()).collect();
             let held: Vec<EdgeID<Curve>> = wires().map(|e| e.id()).collect();
+            let boundary: Vec<Curve> = wires().map(|e| e.curve()).collect();
+            // A cut along a seam from one side of this face to the other leaves no loose end:
+            // the seam edge joins two corners on the face's boundary and crosses the face.
+            let crosses_face = |edge: &Edge<Point3, Curve>| {
+                let curve = edge.curve();
+                let (t0, t1) = curve.range_tuple();
+                let mid = curve.subs(0.5 * (t0 + t1));
+                !boundary.iter().any(|b| {
+                    let (b0, b1) = b.range_tuple();
+                    b.search_nearest_parameter(mid, None, 100)
+                        .is_some_and(|t| b.subs(t.clamp(b0, b1)).distance(mid) <= on_tol)
+                })
+            };
             // The other solid's edges as its loops hold them now, split where cuts ended on them.
             let found = other_store
                 .iter()
@@ -1632,8 +1642,18 @@ fn close_slits_along_seams(
                         .find_map(|edge| {
                             // It starts at a loose end and ends at another, or on the face's boundary.
                             let (front, back) = (edge.front(), edge.back());
+                            // Only a flat face against a cylinder: letting this apply to spheres
+                            // broke a sphere case.
                             let joins = (tips.contains(front) && corners.contains(back))
-                                || (tips.contains(back) && corners.contains(front));
+                                || (tips.contains(back) && corners.contains(front))
+                                || (matches!(face.surface(), Surface::Plane(_))
+                                    && matches!(
+                                        recognize_surface(&other_face.surface()),
+                                        Some(AnalyticSurface::Cylinder { .. })
+                                    )
+                                    && corners.contains(front)
+                                    && corners.contains(back)
+                                    && crosses_face(edge));
                             if !joins || front == back || held.contains(&edge.id()) {
                                 return None;
                             }
@@ -1654,8 +1674,8 @@ fn close_slits_along_seams(
                         continue;
                     }
                     if let Some(along) = wire.edge_iter().find(|e| e.id() == edge.id()) {
-                        let same = (along.orientation() == face_ori)
-                            == (edge.orientation() == other_ori);
+                        let same =
+                            (along.orientation() == face_ori) == (edge.orientation() == other_ori);
                         wire.status = if same {
                             other_status
                         } else {
