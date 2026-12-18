@@ -392,11 +392,22 @@ pub(crate) fn intersection_curves(
     surface1: Surface,
     polygon1: &PolygonMesh,
     tol: f64,
+    nudge: Vector3,
 ) -> Vec<(
     PolylineCurve<Point3>,
     Option<IntersectionCurveWithParameters>,
 )> {
-    let interferences = polygon0.extract_interference(polygon1);
+    // A nudged second mesh breaks exact alignments between the two tessellations; the
+    // polylines are projected back onto both exact surfaces below.
+    let interferences = if nudge == Vector3::new(0.0, 0.0, 0.0) {
+        polygon0.extract_interference(polygon1)
+    } else {
+        let mut moved = polygon1.clone();
+        for p in moved.positions_mut() {
+            *p += nudge;
+        }
+        polygon0.extract_interference(&moved)
+    };
     let snap_tol = TOLERANCE;
     let polylines = construct_polylines(&interferences, snap_tol);
     polylines
