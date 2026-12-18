@@ -911,7 +911,7 @@ impl Brep {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
         let other = self.in_my_frame(other)?;
-        let solid = crate::brep_bool::boolean(
+        let solid = crate::brep_bool::boolean_checked(
             &self.solid,
             &other,
             crate::brep_bool::BoolOp::Union,
@@ -927,7 +927,7 @@ impl Brep {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
         let other = self.in_my_frame(other)?;
-        let solid = crate::brep_bool::boolean(
+        let solid = crate::brep_bool::boolean_checked(
             &self.solid,
             &other,
             crate::brep_bool::BoolOp::Intersection,
@@ -943,7 +943,7 @@ impl Brep {
             return Err(CoreError::InvalidParameter("tolerance must be > 0".into()));
         }
         let other = self.in_my_frame(other)?;
-        let solid = crate::brep_bool::boolean(
+        let solid = crate::brep_bool::boolean_checked(
             &self.solid,
             &other,
             crate::brep_bool::BoolOp::Difference,
@@ -994,17 +994,38 @@ impl Brep {
     }
 }
 
+/// A shell with each face meshed on its own, as [`triangulate_shell_robust`] gives it.
+pub(crate) type MeshedShell = truck_topology::Shell<
+    Point3,
+    PolylineCurve<Point3>,
+    Option<truck_meshalgo::prelude::PolygonMesh>,
+>;
+
 /// Tessellate a solid into welded vertices and triangles, in the solid's own coordinates.
 pub(crate) fn tessellate_solid(
     solid: &Solid,
     tolerance: f64,
 ) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
+    let meshed: Vec<MeshedShell> = solid
+        .boundaries()
+        .iter()
+        .map(|shell| triangulate_shell_robust(shell, tolerance))
+        .collect();
+    weld_meshed_shells(solid, &meshed)
+}
+
+/// Welds the face meshes of `solid`'s shells, meshed by [`triangulate_shell_robust`], into one
+/// mesh of vertices and triangles.
+pub(crate) fn weld_meshed_shells(
+    solid: &Solid,
+    meshed: &[MeshedShell],
+) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
     let mut poly = truck_meshalgo::prelude::PolygonMesh::default();
     // Merge the faces' meshes one by one, noting which face each position came from.
     let mut position_face: Vec<usize> = Vec::new();
     let mut face_count = 0;
-    for shell in solid.boundaries() {
-        for face in triangulate_shell_robust(shell, tolerance).face_iter() {
+    for shell in meshed {
+        for face in shell.face_iter() {
             if let Some(mut face_poly) = face.surface() {
                 if !face.orientation() {
                     face_poly.invert();
@@ -1220,10 +1241,7 @@ fn snap_robust_face_boundaries(
     }
 }
 
-pub(crate) fn triangulate_shell_robust(
-    shell: &Shell,
-    tol: f64,
-) -> truck_topology::Shell<Point3, PolylineCurve<Point3>, Option<truck_meshalgo::prelude::PolygonMesh>> {
+pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
     let meshed = shell.triangulation(tol);
     if meshed.face_iter().any(|f| f.surface().is_none()) {
         for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
@@ -2733,6 +2751,59 @@ mod tests {
         assert!(near(v, ball - shared), "difference {v}");
         let v = volume(sphere.intersection(&bar, 0.01));
         assert!(near(v, shared), "intersection {v}");
+    }
+
+    #[test]
+    fn booleans_where_faces_only_touch_shift_off_the_contact() {
+        // Each pair touches without crossing there: two box faces run along a cylinder's side, a
+        // box face touches a sphere, and a sphere's seam pokes a hair outside a cylinder, leaving
+        // a sliver face that meshed as most of the sphere. Each stopped with an error or gave the
+        // wrong volume. Expected volumes come from numerical integration.
+        let pi = std::f64::consts::PI;
+        let volume = |what: &str, b: Result<Brep>| {
+            let mesh = b.unwrap_or_else(|e| panic!("{what}: {e}")).to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight, "{what} is not watertight");
+            signed_volume(&mesh)
+        };
+        let check = |what: &str, a: &Brep, b: &Brep, union: f64, difference: f64, shared: f64| {
+            let near = |got: f64, want: f64| (got - want).abs() < 0.01 * want;
+            let v = volume(what, a.union(b, 0.01));
+            assert!(near(v, union), "{what} union {v}, want {union}");
+            let v = volume(what, a.difference(b, 0.01));
+            assert!(near(v, difference), "{what} difference {v}, want {difference}");
+            let v = volume(what, a.intersection(b, 0.01));
+            assert!(near(v, shared), "{what} intersection {v}, want {shared}");
+        };
+
+        let bar = Brep::box_centered(DVec3::new(0.5, 1.0, 1.5), DVec3::new(1.0, 3.0, 1.0)).unwrap();
+        let rod = Brep::cylinder(DVec3::new(0.5, 1.5, 0.5), 0.5, 3.0).unwrap();
+        let (r, shared) = (pi * 0.25 * 3.0, pi * 0.25);
+        check("box along cylinder", &bar, &rod, 3.0 + r - shared, 3.0 - shared, shared);
+
+        // The box's x = 3 face touches the sphere's side and its top runs through the center.
+        let ball = Brep::sphere(DVec3::new(1.5, 2.0, 1.5), 1.5).unwrap();
+        let block =
+            Brep::box_centered(DVec3::new(2.0, 1.5, 0.5), DVec3::new(2.0, 3.0, 2.0)).unwrap();
+        let b = 4.0 / 3.0 * pi * 1.5_f64.powi(3);
+        let shared = 4.7978;
+        check("sphere against box face", &block, &ball, 12.0 + b - shared, 12.0 - shared, shared);
+
+        let r = 0.5689251878069492;
+        let ball = Brep::sphere(
+            DVec3::new(0.9288464672425054, 0.023916785595640144, 1.202298658526564),
+            r,
+        )
+        .unwrap();
+        let rod = Brep::cylinder(
+            DVec3::new(1.7061844415167609, 0.6343888225817413, 1.092234573457116),
+            1.0682676603049621,
+            0.6396977667195748,
+        )
+        .unwrap();
+        // The difference came out at 1.27 where it should be 0.50, from the sliver's mesh.
+        let want = 4.0 / 3.0 * pi * r.powi(3) - 0.27005;
+        let v = volume("sphere seam sliver", ball.difference(&rod, 0.01));
+        assert!((v - want).abs() < 0.01 * want, "sphere seam sliver difference {v}, want {want}");
     }
 
     #[test]

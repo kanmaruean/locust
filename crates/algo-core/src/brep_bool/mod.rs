@@ -19,7 +19,7 @@ use truck_modeling::{
 
 use truck_topology::{EdgeID, Face, Shell};
 
-use crate::brep::triangulate_shell_robust;
+use crate::brep::{MeshedShell, triangulate_shell_robust, weld_meshed_shells};
 use crate::error::{CoreError, Result};
 
 use coplanar::CoplanarInfo;
@@ -86,6 +86,15 @@ impl BBox3 {
             self.max.y += pad;
             self.max.z += pad;
         }
+    }
+
+    pub(crate) fn contains_box(&self, other: &Self) -> bool {
+        self.min.x <= other.min.x
+            && self.min.y <= other.min.y
+            && self.min.z <= other.min.z
+            && other.max.x <= self.max.x
+            && other.max.y <= self.max.y
+            && other.max.z <= self.max.z
     }
 
     pub(crate) fn overlaps(&self, other: &Self, tol: f64) -> bool {
@@ -452,7 +461,20 @@ fn classify_unknown_into(
     Ok(())
 }
 
+/// A boolean of two solids as the user asks for one: the result of the first meshing is checked
+/// for gaps and stray faces too, and solved another way when it has them.
+pub(crate) fn boolean_checked(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid> {
+    boolean_with(a, b, op, tol, true)
+}
+
+/// A boolean of two solids inside a larger operation, such as merging a pipe network or
+/// [`union_all`]. The result of the first meshing is trusted as it is: checking it means meshing
+/// the whole result, which on a growing union costs more than the booleans themselves.
 pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid> {
+    boolean_with(a, b, op, tol, false)
+}
+
+fn boolean_with(a: &Solid, b: &Solid, op: BoolOp, tol: f64, check_first: bool) -> Result<Solid> {
     if !tol.is_finite() || tol <= 0.0 {
         return Err(CoreError::InvalidParameter(format!(
             "{} failed: tolerance must be finite and > 0, got {tol}",
@@ -507,11 +529,11 @@ pub(crate) fn boolean(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Soli
         let sa = builder::transformed(a, up);
         let sb = builder::transformed(b, up);
         let scaled_tol = (tol * scale).min(0.05);
-        let res = boolean_at_scale(&sa, &sb, op, scaled_tol)?;
+        let res = boolean_at_scale(&sa, &sb, op, scaled_tol, check_first)?;
         return Ok(builder::transformed(&res, down));
     }
 
-    boolean_at_scale(a, b, op, tol)
+    boolean_at_scale(a, b, op, tol, check_first)
 }
 
 /// How the two solids are meshed to find where their faces cross.
@@ -560,36 +582,183 @@ enum AttemptError {
     Failed(CoreError),
 }
 
-fn boolean_at_scale(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Result<Solid> {
+fn boolean_at_scale(
+    a: &Solid,
+    b: &Solid,
+    op: BoolOp,
+    tol: f64,
+    check_first: bool,
+) -> Result<Solid> {
+    let mut rough = None;
+    let first_error = match boolean_with_meshes(a, b, op, tol, &MESH_ATTEMPTS, check_first, &mut rough)
+    {
+        Ok(solid) => return Ok(solid),
+        Err(AttemptError::Empty(e)) => return Err(e),
+        Err(AttemptError::Failed(e)) => e,
+    };
+    if let Some(result) = boolean_with_shift(a, b, op, tol) {
+        return result;
+    }
+    // Nothing better: keep the first meshing's result, gaps and all, as before these checks.
+    rough.ok_or(first_error)
+}
+
+/// Runs the meshing attempts in order and returns the first sound result. The first attempt's
+/// result is checked only with `check_first`; when it fails the check, it is kept in `rough`.
+fn boolean_with_meshes(
+    a: &Solid,
+    b: &Solid,
+    op: BoolOp,
+    tol: f64,
+    attempts: &[MeshAttempt],
+    check_first: bool,
+    rough: &mut Option<Solid>,
+) -> std::result::Result<Solid, AttemptError> {
     let mut first_error = None;
-    for (index, attempt) in MESH_ATTEMPTS.into_iter().enumerate() {
+    for (index, &attempt) in attempts.iter().enumerate() {
         match boolean_attempt(a, b, op, tol, attempt) {
-            // A retry only counts when its result closes up: the alignments that broke the first
-            // attempt can leave a solid that passes the topology checks but still has gaps.
-            Ok(solid) if index > 0 && !tessellates_closed(&solid, tol) => {}
+            // Mesh alignments can also leave a solid that passes the topology checks but has
+            // gaps, or a sliver face that meshes as the rest of its surface.
+            Ok(solid) if (index > 0 || check_first) && !result_is_sound(&solid, tol) => {
+                if index == 0 {
+                    *rough = Some(solid);
+                }
+            }
             Ok(solid) => return Ok(solid),
-            Err(AttemptError::Empty(e)) => return Err(e),
+            Err(AttemptError::Empty(e)) => return Err(AttemptError::Empty(e)),
             Err(AttemptError::Failed(e)) => {
                 first_error.get_or_insert(e);
             }
         }
     }
-    Err(first_error.expect("at least one meshing attempt"))
+    Err(AttemptError::Failed(first_error.unwrap_or_else(|| {
+        CoreError::InvalidParameter(format!(
+            "{} failed: the result does not close up",
+            op.op_name()
+        ))
+    })))
 }
 
-/// Whether the solid tessellates into a closed mesh, as export and preview will see it.
-fn tessellates_closed(solid: &Solid, tol: f64) -> bool {
+/// How far the second solid is moved when no meshing works, as fractions of the tolerance, and
+/// how the two solids are meshed for it. The last step meshes finely enough that a contact moved
+/// apart by the offset also shows apart in the meshes; it is slow, so it comes last.
+const SHIFT_STEPS: [(f64, &[MeshAttempt]); 3] = [
+    (0.02, &MESH_ATTEMPTS_COARSE),
+    (0.1, &MESH_ATTEMPTS_COARSE),
+    (
+        0.1,
+        &[MeshAttempt {
+            refine: 0.05,
+            nudge: 0.0,
+        }],
+    ),
+];
+
+const MESH_ATTEMPTS_COARSE: [MeshAttempt; 1] = [MESH_ATTEMPTS[0]];
+
+/// Directions of those offsets: three along no axis or face, then the axes, which keep faces
+/// that lie in axis planes in their planes.
+const SHIFT_DIRECTIONS: [[f64; 3]; 6] = [
+    [0.31, 0.58, 0.74],
+    [-0.62, 0.27, 0.71],
+    [0.55, -0.73, 0.38],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
+
+/// Solves the boolean with the second solid moved by a small fraction of the tolerance.
+///
+/// When faces of the two solids touch without crossing (a box face tangent to a cylinder, two
+/// cylinders touching along a line), the exact contact is too fine for the mesh-based crossing
+/// search and every meshing fails. Moving one solid by much less than the tolerance turns the
+/// contact into a clear crossing or a clear gap, and the result is still within the tolerance of
+/// the exact one. Each offset is tried both ways and the side with fewer faces wins: that is the
+/// side where the contact disappears instead of leaving a sliver. A union first keeps the side
+/// with fewer pieces, so solids that overlap by less than the offset are not pulled apart.
+fn boolean_with_shift(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Option<Result<Solid>> {
+    for (step, attempts) in SHIFT_STEPS {
+        for [x, y, z] in SHIFT_DIRECTIONS {
+            let offset = Vector3::new(x, y, z).normalize() * (step * tol);
+            let mut best: Option<((usize, usize), Result<Solid>)> = None;
+            for offset in [offset, -offset] {
+                let moved = builder::transformed(b, Matrix4::from_translation(offset));
+                let candidate =
+                    match boolean_with_meshes(a, &moved, op, tol, attempts, true, &mut None) {
+                    Ok(solid) => {
+                        let pieces = match op {
+                            BoolOp::Union => solid.boundaries().len(),
+                            _ => 0,
+                        };
+                        ((pieces, solid.face_iter().count()), Ok(solid))
+                    }
+                    // The solids only touch there: the exact result is empty.
+                    Err(AttemptError::Empty(e)) => ((0, 0), Err(e)),
+                    Err(AttemptError::Failed(_)) => continue,
+                };
+                if best.as_ref().is_none_or(|(rank, _)| candidate.0 < *rank) {
+                    best = Some(candidate);
+                }
+            }
+            if let Some((_, result)) = best {
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the solid meshes the way export and preview will see it: closed, with every face's
+/// mesh near the face's own boundary.
+fn result_is_sound(solid: &Solid, tol: f64) -> bool {
     let (lo, hi) = crate::brep::vertex_bounds(solid);
     // The finer of the boolean's tolerance and the automatic preview tessellation, and a much
     // finer one: gaps along a short or grazing edge often show at one tolerance only.
     let tolerance = tol.min((hi - lo).length() * 2e-3).max(TOLERANCE * 10.0);
-    [tolerance, (tolerance * 0.2).max(TOLERANCE * 10.0)]
-        .into_iter()
-        .all(|tolerance| {
-            crate::brep::tessellate_solid(solid, tolerance)
-                .and_then(|(vertices, faces)| crate::geometry::Mesh::new(vertices, faces))
-                .is_ok_and(|mesh| mesh.stats().is_watertight)
-        })
+    let fine = (tolerance * 0.2).max(TOLERANCE * 10.0);
+    let meshed: Vec<MeshedShell> = solid
+        .boundaries()
+        .iter()
+        .map(|shell| triangulate_shell_robust(shell, tolerance))
+        .collect();
+    meshed.iter().all(|shell| faces_mesh_within_bounds(shell, tolerance))
+        && is_watertight(weld_meshed_shells(solid, &meshed))
+        && is_watertight(crate::brep::tessellate_solid(solid, fine))
+}
+
+fn is_watertight(mesh: Result<(Vec<glam::DVec3>, Vec<[u32; 3]>)>) -> bool {
+    mesh.and_then(|(vertices, faces)| crate::geometry::Mesh::new(vertices, faces))
+        .is_ok_and(|mesh| mesh.stats().is_watertight)
+}
+
+/// Whether every face's mesh stays near the face's own boundary.
+///
+/// A sliver face (two edges a hair apart along a seam) can be meshed as the rest of its surface
+/// instead of the sliver, which closes up but adds a whole surface's worth of volume.
+fn faces_mesh_within_bounds(shell: &MeshedShell, tolerance: f64) -> bool {
+    shell.face_iter().all(|face| {
+        let Some(mesh) = face.surface() else {
+            return true;
+        };
+        let mut bounds = BBox3::empty();
+        for edge in face.edge_iter() {
+            for &p in edge.curve().iter() {
+                bounds.expand_point(p);
+            }
+        }
+        if bounds.is_empty() {
+            return true;
+        }
+        // A face can bulge past its boundary, as a spherical cap does past its rim, but not by
+        // more than the boundary's own size.
+        let mut allowed = bounds;
+        allowed.expand_pad((bounds.max - bounds.min).magnitude() + tolerance * 4.0);
+        let mut mesh_bounds = BBox3::empty();
+        for &p in mesh.positions() {
+            mesh_bounds.expand_point(p);
+        }
+        mesh_bounds.is_empty() || allowed.contains_box(&mesh_bounds)
+    })
 }
 
 fn boolean_attempt(
