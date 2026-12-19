@@ -984,7 +984,7 @@ impl Brep {
             )));
         }
 
-        let (mut vertices, faces) = tessellate_solid(&self.solid, tolerance)?;
+        let (mut vertices, faces) = tessellate_solid_closed(&self.solid, tolerance)?;
         if self.origin != DVec3::ZERO {
             for v in &mut vertices {
                 *v += self.origin;
@@ -1012,6 +1012,36 @@ pub(crate) fn tessellate_solid(
         .map(|shell| triangulate_shell_robust(shell, tolerance))
         .collect();
     weld_meshed_shells(solid, &meshed)
+}
+
+/// Finer tolerances tried, as fractions of the asked one, when a solid's mesh has gaps.
+const CLOSING_TOLERANCES: [f64; 3] = [0.7, 0.5, 0.35];
+
+/// [`tessellate_solid`], meshed again at finer tolerances when the mesh does not close.
+///
+/// Truck sometimes meshes a curved face with overlapping triangles at one tolerance and not at
+/// another, most often next to a vertex where a crossing curve turns, such as on a sphere's
+/// equator. The solid itself is closed, so a finer mesh, still within the asked tolerance, is
+/// taken when it closes. When none closes, the first mesh is kept as before.
+pub(crate) fn tessellate_solid_closed(
+    solid: &Solid,
+    tolerance: f64,
+) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
+    let closes = |(vertices, faces): &(Vec<DVec3>, Vec<[u32; 3]>)| {
+        Mesh::new(vertices.clone(), faces.clone()).is_ok_and(|mesh| mesh.stats().is_watertight)
+    };
+    let first = tessellate_solid(solid, tolerance)?;
+    if closes(&first) {
+        return Ok(first);
+    }
+    for fraction in CLOSING_TOLERANCES {
+        if let Ok(finer) = tessellate_solid(solid, tolerance * fraction)
+            && closes(&finer)
+        {
+            return Ok(finer);
+        }
+    }
+    Ok(first)
 }
 
 /// Welds the face meshes of `solid`'s shells, meshed by [`triangulate_shell_robust`], into one
@@ -2804,6 +2834,93 @@ mod tests {
         let want = 4.0 / 3.0 * pi * r.powi(3) - 0.27005;
         let v = volume("sphere seam sliver", ball.difference(&rod, 0.01));
         assert!((v - want).abs() < 0.01 * want, "sphere seam sliver difference {v}, want {want}");
+    }
+
+    #[test]
+    fn crossing_curves_that_turn_on_a_sphere_equator_mesh_closed() {
+        // Each crossing curve turns where it meets the sphere's equator. Two traced points a
+        // few thousandths apart came back in swapped order there, the fitted curve doubled back,
+        // and the faces on either side meshed with overlapping triangles and gaps at 0.002. The
+        // plain tessellation is checked, so the closed mesh comes from the curve, not from a
+        // finer retry.
+        let closed = |what: &str, b: Result<Brep>, want: f64| {
+            let b = b.unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (vertices, faces) = tessellate_solid(b.solid(), 0.002).unwrap();
+            let mesh = Mesh::new(vertices, faces).unwrap();
+            assert!(mesh.stats().is_watertight, "{what} is not watertight");
+            let v = signed_volume(&mesh);
+            assert!((v - want).abs() < 0.01 * want, "{what} volume {v}, want {want}");
+        };
+        let ball = Brep::sphere(DVec3::new(1.0, 0.5, 1.5), 1.5).unwrap();
+        let rod = Brep::cylinder(DVec3::new(1.5, 0.0, 0.5), 1.0, 1.5).unwrap();
+        closed("sphere and cylinder", ball.intersection(&rod, 0.01), 4.0468);
+        let rod = Brep::cylinder(DVec3::new(0.5, 2.0, 1.0), 0.5, 1.0).unwrap();
+        let ball = Brep::sphere(DVec3::new(0.5, 1.5, 2.0), 1.0).unwrap();
+        closed("cylinder and sphere", rod.intersection(&ball, 0.01), 0.6028);
+    }
+
+    #[test]
+    fn meshes_with_gaps_at_one_tolerance_are_meshed_finer() {
+        // The cylinder's bottom lies in the sphere's equator, and truck meshed the sphere face
+        // next to the corner on the equator with overlapping triangles at 0.002 to 0.004.
+        let rod = Brep::cylinder(DVec3::new(1.5, 1.5, 1.0), 0.5, 1.5).unwrap();
+        let ball = Brep::sphere(DVec3::new(0.5, 1.0, 1.0), 1.0).unwrap();
+        let joined = rod.union(&ball, 0.01).unwrap();
+        for tolerance in [0.004, 0.003, 0.002] {
+            let mesh = joined.to_mesh(tolerance).unwrap();
+            assert!(mesh.stats().is_watertight, "not watertight at {tolerance}");
+            let v = signed_volume(&mesh);
+            assert!((v - 5.2484).abs() < 0.01 * 5.2484, "volume {v} at {tolerance}");
+        }
+    }
+
+    #[test]
+    fn booleans_where_faces_nearly_touch_retry_at_a_finer_tolerance() {
+        // A cylinder's side comes within 0.005 of a box face, less than the tolerance, without
+        // touching it: the meshes could not tell whether the two cross, moving the cylinder by
+        // a fraction of the tolerance changed nothing, and both stopped with an error.
+        let segment = |r: f64, h: f64| r * r * ((r - h) / r).acos() - (r - h) * (2.0 * r * h - h * h).sqrt();
+        let volume = |what: &str, b: Result<Brep>| {
+            let mesh = b.unwrap_or_else(|e| panic!("{what}: {e}")).to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight, "{what} is not watertight");
+            signed_volume(&mesh)
+        };
+        let near = |got: f64, want: f64| (got - want).abs() < 0.005 * want;
+
+        // The cylinder pokes 0.0033 into the box's y = 1.0105 face.
+        let (c, s) = (
+            DVec3::new(0.9961979150089119, 0.5070666966660018, 2.0048408661447317),
+            DVec3::new(1.996249843402346, 1.0068879230869316, 2.003543521689664),
+        );
+        let (base, r, h) = (
+            DVec3::new(0.49993220990195464, 1.5042508611029648, 0.9983408141390168),
+            0.4971038172270329,
+            1.002098569890508,
+        );
+        let block = Brep::box_centered(c, s).unwrap();
+        let rod = Brep::cylinder(base, r, h).unwrap();
+        let depth = (c.y + s.y / 2.0) - (base.y - r);
+        let height = (base.z + h) - (c.z - s.z / 2.0);
+        let want = s.x * s.y * s.z - segment(r, depth) * height;
+        let v = volume("box minus cylinder", block.difference(&rod, 0.01));
+        assert!(near(v, want), "box minus cylinder {v}, want {want}");
+
+        // The cylinder pokes 0.0052 out of the box's x = 0.4972 face.
+        let (base, r, h) = (
+            DVec3::new(0.9945928604421725, 0.003074445239590606, 1.4999948473339721),
+            0.5026181677700798,
+            0.5000082232841689,
+        );
+        let (c, s) = (
+            DVec3::new(0.9992228026067833, 0.49982728958992, 1.002063298528598),
+            DVec3::new(1.0039938198968967, 2.9956655605140075, 2.996171674985055),
+        );
+        let rod = Brep::cylinder(base, r, h).unwrap();
+        let block = Brep::box_centered(c, s).unwrap();
+        let depth = (c.x - s.x / 2.0) - (base.x - r);
+        let want = s.x * s.y * s.z + segment(r, depth) * h;
+        let v = volume("cylinder and box", rod.union(&block, 0.01));
+        assert!(near(v, want), "cylinder and box union {v}, want {want}");
     }
 
     #[test]

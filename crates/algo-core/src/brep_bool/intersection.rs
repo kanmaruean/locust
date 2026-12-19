@@ -588,7 +588,31 @@ fn filter_polyline_points(
         }
     }
     raw.push(last);
+    drop_backtracking_points(&mut raw);
     raw
+}
+
+/// Drops points that step back along the curve.
+///
+/// The traced points come from crossing the two meshes and are then pulled onto the exact
+/// surfaces. Where the curve runs nearly along one surface's mesh rows, two points a few
+/// thousandths apart can come back in swapped order, and a curve fitted through them doubles
+/// back on itself: the faces on either side then mesh with overlapping triangles and a gap. A
+/// smooth crossing curve never turns by more than 90 degrees between neighbouring points, so a
+/// point where it does is out of order. Removing it leaves the points in order, and the
+/// refinement that follows fills the span from the exact surfaces.
+fn drop_backtracking_points(points: &mut Vec<Point3>) {
+    let mut i = 1;
+    while i + 1 < points.len() {
+        let back = points[i] - points[i - 1];
+        let ahead = points[i + 1] - points[i];
+        if back.dot(ahead) < 0.0 {
+            points.remove(i);
+            i = i.saturating_sub(1).max(1);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn sample_and_refine_hermite(
@@ -768,6 +792,7 @@ fn refine_hermite_span(
         && ((c_mid - mid_pt).magnitude() > fit_tol || len > 0.25)
         && mid_pt.distance(a.pt) > 1e-5
         && mid_pt.distance(b.pt) > 1e-5
+        && is_between(mid_pt, a.pt, b.pt)
     {
         let uv0 = (p0.x, p0.y);
         let uv1 = (p1.x, p1.y);
@@ -783,6 +808,12 @@ fn refine_hermite_span(
         return;
     }
     out.push(b);
+}
+
+/// Whether `p` lies between `a` and `b` along the chord from `a` to `b`. A point projected
+/// onto the exact curve past either end would make the fitted curve double back.
+fn is_between(p: Point3, a: Point3, b: Point3) -> bool {
+    (p - a).dot(b - a) > 0.0 && (p - b).dot(a - b) > 0.0
 }
 
 fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> Option<BSplineCurve<Point3>> {

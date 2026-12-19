@@ -596,6 +596,9 @@ fn boolean_at_scale(
         Err(AttemptError::Empty(e)) => return Err(e),
         Err(AttemptError::Failed(e)) => e,
     };
+    if let Some(solid) = boolean_at_finer_tolerance(a, b, op, tol) {
+        return Ok(solid);
+    }
     if let Some(result) = boolean_with_shift(a, b, op, tol) {
         return result;
     }
@@ -706,6 +709,27 @@ fn boolean_with_shift(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Option<Resu
         }
     }
     None
+}
+
+/// Fractions of the tolerance tried when no meshing works, before moving the second solid.
+const FINER_TOLERANCES: [f64; 2] = [0.25, 0.1];
+
+/// Solves the boolean again with every tolerance of the pipeline made finer.
+///
+/// When faces of the two solids come within the tolerance of each other without touching (a
+/// box face 0.008 from a cylinder's side at a tolerance of 0.01), the meshes cannot tell whether
+/// they cross, and moving one solid by a fraction of the tolerance does not change that. At a
+/// finer tolerance the gap or the overlap shows clearly and the exact result comes out, with a
+/// narrow face where the solids nearly touch. It runs before the shift: a few finer attempts
+/// cost much less than a dozen shifted ones, above all on large solids such as pipe networks.
+fn boolean_at_finer_tolerance(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Option<Solid> {
+    FINER_TOLERANCES.iter().find_map(|&fraction| {
+        let fine = tol * fraction;
+        if fine < TOLERANCE * 10.0 {
+            return None;
+        }
+        boolean_with_meshes(a, b, op, fine, &MESH_ATTEMPTS[..3], true, &mut None).ok()
+    })
 }
 
 /// Whether the solid meshes the way export and preview will see it: closed, with every face's
