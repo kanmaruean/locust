@@ -307,6 +307,9 @@ pub fn write_glb<W: Write>(mesh: &Mesh, writer: &mut W) -> Result<()> {
     Ok(())
 }
 
+/// The schema named in the header of every STEP file: AP214, as the entities in the files say.
+pub(crate) const STEP_SCHEMA: &str = "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }";
+
 /// Export a triangle `Mesh` as an ISO 10303-21 AP214 `FACETED_BREP` STEP file.
 /// Every mesh vertex is written once as a shared `CARTESIAN_POINT`, and each triangle is
 /// encoded as `POLY_LOOP` -> `FACE_OUTER_BOUND` -> `FACE` inside a `CLOSED_SHELL`.
@@ -329,10 +332,7 @@ pub fn write_mesh_step_faceted<W: Write>(mesh: &Mesh, writer: &mut W) -> Result<
         writer,
         "FILE_NAME('locust_mesh.step','2026-12-12T00:00:00',(''),(''),'locust','locust','');"
     )?;
-    writeln!(
-        writer,
-        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));"
-    )?;
+    writeln!(writer, "FILE_SCHEMA(('{STEP_SCHEMA}'));")?;
     writeln!(writer, "ENDSEC;")?;
     writeln!(writer, "DATA;")?;
 
