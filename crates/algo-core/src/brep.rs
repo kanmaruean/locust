@@ -10,10 +10,11 @@ use truck_modeling::{
     Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Rad, Shell, Solid, Surface,
     Vector3, Wire, builder,
 };
-use truck_stepio::out::{CompleteStepDisplay, StepHeaderDescriptor, StepModels};
+use truck_stepio::out::{StepHeaderDescriptor, StepModels};
 use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell, CompressedSolid};
 
 use crate::error::{CoreError, Result};
+use crate::export::STEP_SCHEMA;
 use crate::geometry::{Mesh, Polyline};
 
 pub(crate) fn to_pt3(v: DVec3) -> Point3 {
@@ -2283,16 +2284,29 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
         .iter()
         .map(|b| canonical_solid(&intersection_leaders_as_curves(&b.solid), b.origin))
         .collect();
-    let header = StepHeaderDescriptor {
-        file_name: "locust_model.step".to_string(),
-        organization_system: "locust".to_string(),
-        ..Default::default()
-    };
-
     let models: StepModels<_, _, _> = compressed.iter().collect();
-    let display = CompleteStepDisplay::new(models, header);
-    writer.write_all(share_repeated_points(&display.to_string()).as_bytes())?;
+    // A measure in a SELECT must name its type; truck-stepio writes the bare number.
+    let data = models.to_string().replacen("_WITH_UNIT(1.0E-6,", "_WITH_UNIT(LENGTH_MEASURE(1.0E-6),", 1);
+    let text = format!("{}DATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n", step_header());
+    writer.write_all(share_repeated_points(&text).as_bytes())?;
     Ok(())
+}
+
+/// The opening lines and header section of a STEP file written now.
+///
+/// truck-stepio's own header is not valid ISO 10303-21: it writes the authors and organizations as
+/// a list in a list, `((''))`, the time without the `T` of ISO 8601, and as the schema the
+/// geometry resource part 42, which is not an application protocol. OpenCascade reports the first
+/// as an error on every file, and other readers warn about the last.
+fn step_header() -> String {
+    // "2026-12-20 00:21:07.432039", from truck's clock.
+    let now = StepHeaderDescriptor::default().time_stamp;
+    let time = now.split('.').next().unwrap_or(&now).replace(' ', "T");
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Shape Data from Truck'), '2;1');\n\
+         FILE_NAME('locust_model.step', '{time}', (''), (''), 'truck', 'locust', '');\n\
+         FILE_SCHEMA(('{STEP_SCHEMA}'));\nENDSEC;\n"
+    )
 }
 
 /// The STEP text with each repeated `CARTESIAN_POINT` or `DIRECTION` written once.
@@ -3363,6 +3377,31 @@ mod tests {
             #10 = AXIS1_PLACEMENT('', #1, #8);\n\
             ENDSEC;\nEND-ISO-10303-21;\n"
         );
+    }
+
+    #[test]
+    fn step_header_is_valid_part_21() {
+        // truck-stepio wrote the authors as a list in a list, `((''))`, which OpenCascade reports as
+        // an error on every file, named the geometry resource part 42 as the schema, and left out
+        // the type of the uncertainty value.
+        let cube = Brep::box_centered(DVec3::ZERO, DVec3::ONE).unwrap();
+        let mut step = Vec::new();
+        write_step(&[&cube], &mut step).unwrap();
+        let text = String::from_utf8(step).unwrap();
+        let (header, data) = text.split_once("\nDATA;\n").unwrap();
+        let lines: Vec<&str> = header.lines().collect();
+        assert_eq!(lines[..2], ["ISO-10303-21;", "HEADER;"]);
+        assert_eq!(lines[4..], ["FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));", "ENDSEC;"]);
+
+        // FILE_NAME('name', 'YYYY-MM-DDThh:mm:ss', (''), (''), ...): no space in the ISO 8601 time.
+        let name = lines[3].strip_prefix("FILE_NAME('locust_model.step', '").unwrap();
+        let (time, rest) = name.split_once('\'').unwrap();
+        let shape: String = time.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+        assert_eq!(shape, "0000-00-00T00:00:00");
+        assert_eq!(rest, ", (''), (''), 'truck', 'locust', '');");
+
+        assert!(data.contains("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-6), #12,"));
+        assert!(data.ends_with("ENDSEC;\nEND-ISO-10303-21;\n"));
     }
 
     /// The STEP text without its FILE_NAME line, which carries the export time.
