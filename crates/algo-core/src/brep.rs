@@ -2938,6 +2938,77 @@ mod tests {
     }
 
     #[test]
+    fn sphere_grazing_a_cylinder_wall_cuts_along_the_exact_curve() {
+        // A sphere almost exactly inside a cylinder of nearly its radius, a few thousandths off
+        // the axis, pokes 0.003 through the wall along a long thin loop where the two surfaces
+        // meet at a grazing angle. The meshes could not trace that loop, also crossed in small
+        // loops where the surfaces stay apart, and every boolean of the pair stopped with
+        // "failed in intersection_curves" (the last failure of the boolean sweep).
+        let pi = std::f64::consts::PI;
+        let volume = |what: &str, b: Result<Brep>, mesh_tol: f64| {
+            let mesh = b
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .to_mesh(mesh_tol)
+                .unwrap();
+            assert!(mesh.stats().is_watertight, "{what} is not watertight");
+            signed_volume(&mesh)
+        };
+        // Area of a disk of radius r0 outside a disk of radius r1 whose center is d away.
+        let outside = |r0: f64, r1: f64, d: f64| {
+            if d >= r0 + r1 {
+                return pi * r0 * r0;
+            }
+            if d <= r1 - r0 {
+                return 0.0;
+            }
+            let a = r0 * r0 * ((d * d + r0 * r0 - r1 * r1) / (2.0 * d * r0)).acos();
+            let b = r1 * r1 * ((d * d + r1 * r1 - r0 * r0) / (2.0 * d * r1)).acos();
+            let c = 0.5 * ((-d + r0 + r1) * (d + r0 - r1) * (d - r0 + r1) * (d + r0 + r1)).sqrt();
+            pi * r0 * r0 - (a + b - c)
+        };
+        // Volume of the sphere outside the (long enough) cylinder, slice by slice.
+        let sticking_out = |r: f64, rc: f64, d: f64| {
+            let n = 20_000;
+            (0..n)
+                .map(|i| {
+                    let z = r * (-1.0 + (i as f64 + 0.5) * 2.0 / n as f64);
+                    outside((r * r - z * z).sqrt(), rc, d) * 2.0 * r / n as f64
+                })
+                .sum::<f64>()
+        };
+
+        let (center, r) = (DVec3::new(0.0065, 0.5005, 1.9979), 1.4994);
+        let ball = Brep::sphere(center, r).unwrap();
+        for (base, rc) in [
+            (DVec3::new(0.0, 0.5, 0.5), 1.503),
+            (DVec3::new(0.0035, 0.5, 0.5), 1.5),
+        ] {
+            let rod = Brep::cylinder(base, rc, 3.0).unwrap();
+            let d = (center - base).truncate().length();
+            let out = sticking_out(r, rc, d);
+            assert!(out > 5e-4, "the sphere should poke out, got {out}");
+            let near = |got: f64, want: f64, rel: f64| (got - want).abs() < rel * want;
+
+            let want = pi * rc * rc * 3.0 + out;
+            let v = volume("union", ball.union(&rod, 0.01), 0.002);
+            assert!(near(v, want, 0.005), "radius {rc}: union {v}, want {want}");
+
+            let want = 4.0 / 3.0 * pi * r * r * r - out;
+            let v = volume("intersection", ball.intersection(&rod, 0.01), 0.002);
+            assert!(
+                near(v, want, 0.005),
+                "radius {rc}: intersection {v}, want {want}"
+            );
+
+            let v = volume("difference", ball.difference(&rod, 0.01), 0.0005);
+            assert!(
+                near(v, out, 0.15),
+                "radius {rc}: sphere minus cylinder {v}, want {out}"
+            );
+        }
+    }
+
+    #[test]
     fn booleans_of_touching_and_coinciding_curved_faces_close() {
         // Faces that touch without crossing (a sphere inside another, a cap on a cylinder's end)
         // or lie on the same cylinder or sphere left no intersection curve to cut along, and these

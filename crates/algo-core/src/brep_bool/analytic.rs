@@ -1326,7 +1326,7 @@ pub(crate) fn analytic_ssi_candidates(
 
 use super::divide::unwrap_period;
 
-fn search_surface_uv_analytic(
+pub(crate) fn search_surface_uv_analytic(
     surface: &Surface,
     pt: Point3,
     hint: Option<(f64, f64)>,

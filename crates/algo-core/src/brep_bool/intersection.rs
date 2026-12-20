@@ -11,6 +11,9 @@ use crate::error::{CoreError, Result};
 
 use super::analytic::{build_analytic_curve_for_polyline, project_polyline_to_analytic};
 use super::polyline::construct_polylines;
+use super::sphere_cylinder::{
+    SphereCylinderCurve, is_grazing_sphere_cylinder, sphere_cylinder_curve,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct IntersectionCurveWithParameters {
@@ -410,16 +413,49 @@ pub(crate) fn intersection_curves(
     };
     let snap_tol = TOLERANCE;
     let polylines = construct_polylines(&interferences, snap_tol);
+    // A sphere grazing a cylinder: the projection onto both surfaces drifts or fails, so the
+    // curve comes from its closed form, and loops the meshes alone make are dropped.
+    let grazing = is_grazing_sphere_cylinder(&surface0, &surface1);
     polylines
         .into_iter()
-        .map(|polyline| {
-            let curve = IntersectionCurveWithParameters::try_new(
-                surface0.clone(),
-                surface1.clone(),
-                polyline.clone(),
-                tol,
-            );
-            (polyline, curve)
+        .filter_map(|polyline| {
+            let exact = || match sphere_cylinder_curve(&surface0, &surface1, &polyline, tol) {
+                Some(SphereCylinderCurve::MeshOnly) => Err(()),
+                Some(SphereCylinderCurve::Curve(points, params0, params1)) => {
+                    Ok(Some(IntersectionCurveWithParameters {
+                        ic: IntersectionCurve::new_unchecked(
+                            Box::new(surface0.clone()),
+                            Box::new(surface1.clone()),
+                            points,
+                            tol,
+                        ),
+                        params0,
+                        params1,
+                    }))
+                }
+                None => Ok(None),
+            };
+            let projected = || {
+                IntersectionCurveWithParameters::try_new(
+                    surface0.clone(),
+                    surface1.clone(),
+                    polyline.clone(),
+                    tol,
+                )
+            };
+            let curve = if grazing {
+                match exact() {
+                    Err(()) => return None,
+                    Ok(Some(curve)) => Some(curve),
+                    Ok(None) => projected(),
+                }
+            } else {
+                match projected() {
+                    Some(curve) => Some(curve),
+                    None => exact().ok()?,
+                }
+            };
+            Some((polyline, curve))
         })
         .collect()
 }
