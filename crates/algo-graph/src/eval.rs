@@ -547,7 +547,8 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
 
 /// Split a topological order into the nodes the declared outputs depend on (kept in order)
 /// and the rest. With no declared outputs every node is needed.
-/// A node inside a loop body only runs as part of its loop, so it also needs that loop's end.
+/// A node inside a loop body only runs as part of its loop, so it also needs that loop's end. So
+/// does a loop_start: its outputs are its last pass's values, which take a run of the loop.
 fn split_needed(doc: &GraphDoc, plan: &LoopPlan, order: Vec<String>) -> (Vec<String>, Vec<String>) {
     if doc.outputs.is_empty() {
         return (order, Vec::new());
@@ -560,6 +561,9 @@ fn split_needed(doc: &GraphDoc, plan: &LoopPlan, order: Vec<String>) -> (Vec<Str
     }
     for (node_id, end_id) in &plan.owner {
         sources.entry(node_id.clone()).or_default().push(end_id.clone());
+    }
+    for (end_id, info) in &plan.loops {
+        sources.entry(info.start.clone()).or_default().push(end_id.clone());
     }
     let mut needed: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<String> = doc
@@ -1194,12 +1198,12 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_loop_start_shows_its_last_pass_when_it_is_the_only_output() {
+    fn a_loop_start_shows_its_last_pass_when_it_is_the_only_output() {
         let reg = default_registry();
         for depth in [2, 3] {
             let mut doc = nested_loops_doc(depth);
             let full = evaluate(&doc, &reg).unwrap();
-            for k in 1..depth {
+            for k in 0..depth {
                 let port = format!("start{k}.data_0");
                 doc.outputs = vec![port.clone()];
                 let alone = evaluate(&doc, &reg).unwrap();
@@ -2691,6 +2695,29 @@ mod tests {
         }"#)
         .unwrap();
         assert_eq!(numbers(&out, "add", "result"), vec![6.0]);
+        assert_eq!(out.skipped_nodes, vec!["unused".to_string()]);
+    }
+
+    #[test]
+    fn declared_loop_start_outputs_still_run_the_loop() {
+        // 0 -> 2 -> 4 -> 6: the third and last pass starts from 4.
+        let out = run(r#"{
+            "nodes": [
+                { "id": "start", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 3 } },
+                { "id": "add", "op": "math_add", "inputs": { "b": 2.0 } },
+                { "id": "end", "op": "loop_end" },
+                { "id": "unused", "op": "series" }
+            ],
+            "wires": [
+                { "from": "start.loop", "to": "end.loop" },
+                { "from": "start.data_0", "to": "add.a" },
+                { "from": "add.result", "to": "end.data_0" }
+            ],
+            "outputs": ["start.data_0", "start.iteration"]
+        }"#)
+        .unwrap();
+        assert_eq!(numbers(&out, "start", "data_0"), vec![4.0]);
+        assert_eq!(values(&out, "start", "iteration"), vec![Value::Int(2)]);
         assert_eq!(out.skipped_nodes, vec!["unused".to_string()]);
     }
 
