@@ -634,6 +634,7 @@ impl EvalCache {
 /// Signatures for the nodes in `order` (topological), see [`EvalCache`].
 fn node_signatures(
     doc: &GraphDoc,
+    plan: &LoopPlan,
     order: &[String],
     incoming: &BTreeMap<(String, String), Endpoint>,
 ) -> BTreeMap<String, u64> {
@@ -669,6 +670,25 @@ fn node_signatures(
             sigs.get(&src.node_id).copied().unwrap_or(0).hash(&mut h);
         }
         sigs.insert(id.clone(), h.finish());
+    }
+    // A loop_start and its body hold their last pass's values, which depend on everything the
+    // loop_end carries back and on when it stops, not only on their own inputs. So they take
+    // their loop_end's signature too, and change whenever the loop reruns. Nothing outside a
+    // loop reads these nodes (the leak rule), so the signatures of later nodes stay as they are.
+    let loop_ends: Vec<(String, u64)> = plan
+        .loops
+        .keys()
+        .filter_map(|end| sigs.get(end).map(|&sig| (end.clone(), sig)))
+        .collect();
+    for (end, end_sig) in loop_ends {
+        let info = &plan.loops[&end];
+        for id in std::iter::once(&info.start).chain(&info.body) {
+            if let Some(sig) = sigs.get_mut(id) {
+                let mut h = DefaultHasher::new();
+                (*sig, end_sig).hash(&mut h);
+                *sig = h.finish();
+            }
+        }
     }
     sigs
 }
@@ -721,7 +741,7 @@ fn evaluate_inner(
 
     let signatures = match cache.as_deref_mut() {
         Some(cache) => {
-            let sigs = node_signatures(doc, &eval_order, &ev.incoming);
+            let sigs = node_signatures(doc, &plan, &eval_order, &ev.incoming);
             cache.ran.clear();
             cache.reused.clear();
             // Results of nodes no longer in the graph are dropped; nodes not needed this time keep
@@ -1053,6 +1073,7 @@ mod tests {
         let mut cache = EvalCache::new();
         let first = evaluate_cached(&doc, &reg, &mut cache).unwrap();
         assert_same(&first, &evaluate(&doc, &reg).unwrap());
+        let base_ring = cache.signature("base_ring").unwrap();
 
         // The loft after the loop runs alone; the loop and its body are reused, body values too.
         set_input(&mut doc, "spiral", "cap", serde_json::json!(false));
@@ -1067,6 +1088,19 @@ mod tests {
         assert!(cache.ran().contains(&"grow_end".to_string()));
         assert!(cache.ran().contains(&"spiral".to_string()));
         assert!(cache.reused().contains(&"base_ring".to_string()));
+
+        // The stop condition reruns the loop without touching the body's own inputs. The
+        // loop_start and every body node still get a new signature: they hold the last pass's
+        // values, and the preview keys its layers and summaries on these signatures.
+        let body = ["grow", "twist", "shrink", "level_height", "stacked_ring", "perimeter"];
+        let before: Vec<u64> = body.iter().map(|id| cache.signature(id).unwrap()).collect();
+        set_input(&mut doc, "small_enough", "b", serde_json::json!(10.0));
+        let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+        assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+        for (id, old) in body.iter().zip(&before) {
+            assert_ne!(cache.signature(id).unwrap(), *old, "{id} kept its signature");
+        }
+        assert_eq!(cache.signature("base_ring"), Some(base_ring));
 
         // A failing node is an error as before, and the next good run still reuses the rest.
         set_input(&mut doc, "spiral", "cap", serde_json::json!("not a bool"));
