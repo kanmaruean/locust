@@ -864,3 +864,44 @@ fn draft_runs_draw_changed_solids_coarser_and_keep_the_rest_in_full() {
         "letting go only tessellates again"
     );
 }
+
+#[test]
+fn a_loop_body_preview_follows_its_loop_when_the_loop_reruns() {
+    // Editing the stop condition reruns the loop (25 passes, not 16) without touching the
+    // previewed body node's own inputs; its layer must still show the new last pass.
+    let text = include_str!("../../../../examples/loop_shrinking_spiral.json");
+    let (_dir, state) = state_with(text, "loopbody");
+    let graph: JsonValue = serde_json::from_str(text).unwrap();
+    let preview = json!(["twist.curve"]);
+    let eval = |state: &PreviewState, graph: &JsonValue| {
+        let r = body_json(&handle(state, post("/api/eval", json!({ "graph": graph, "preview": preview }))));
+        assert_eq!(r["ok"], true, "{r}");
+        r
+    };
+    let first = eval(&state, &graph);
+
+    let mut changed = graph.clone();
+    let stop = changed["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == "small_enough")
+        .unwrap();
+    stop["inputs"]["b"] = json!(10.0);
+    let edited = eval(&state, &changed);
+    let (_fresh_dir, fresh_state) = state_with(text, "loopfresh");
+    let fresh = eval(&fresh_state, &changed);
+
+    let layer = |r: &JsonValue| {
+        r["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["endpoint"] == "twist.curve")
+            .cloned()
+            .unwrap()
+    };
+    assert_ne!(layer(&edited)["bbox"], layer(&first)["bbox"], "the ring shrank further");
+    assert_eq!(layer(&edited)["bbox"], layer(&fresh)["bbox"], "same as a fresh run");
+    assert_eq!(edited["preview_report"], fresh["preview_report"]);
+}
