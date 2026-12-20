@@ -6,6 +6,7 @@ mod loops;
 mod multi;
 mod pipe;
 mod polyline;
+mod sphere_cylinder;
 
 use std::collections::{HashMap, HashSet};
 use truck_meshalgo::prelude::{
