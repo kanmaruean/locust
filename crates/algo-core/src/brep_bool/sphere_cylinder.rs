@@ -30,8 +30,8 @@ pub(crate) enum SphereCylinderCurve {
         PolylineCurve<Point2>,
         PolylineCurve<Point2>,
     ),
-    /// A closed polyline away from every exact crossing: the meshes cross where the surfaces
-    /// do not, and the polyline is no curve of the result.
+    /// A closed polyline that does not wind around the exact crossing: the meshes cross where
+    /// the surfaces do not, and the polyline is no curve of the result.
     MeshOnly,
 }
 
@@ -189,14 +189,6 @@ impl Crossing {
             })
             .fold(f64::INFINITY, f64::min)
     }
-
-    /// Distance from `p` to the curve, sampled finely.
-    fn distance(&self, p: DVec3) -> f64 {
-        let n = 2048;
-        (0..n)
-            .map(|i| self.point(TAU * i as f64 / n as f64).distance(p))
-            .fold(f64::INFINITY, f64::min)
-    }
 }
 
 /// Angle wrapped into `(-π, π]`.
@@ -254,8 +246,9 @@ const SAMPLES_PER_TURN: f64 = 512.0;
 /// Gives `None` when the surfaces are no such pair, the axis passes through the center, or the
 /// polyline does not follow the exact curve; the caller then keeps its own failure. An open
 /// polyline keeps its two ends, moved to the nearest exact points; a closed one becomes the
-/// whole loop it winds around. A closed polyline that stays away from the exact curve, or that
-/// does not wind around it, is [`SphereCylinderCurve::MeshOnly`].
+/// whole loop it winds around. A closed polyline that does not wind around the exact curve is
+/// [`SphereCylinderCurve::MeshOnly`]; its distance does not matter, as at a shallow angle the
+/// mesh loop of a real crossing can lie many tolerances inside the exact one.
 pub(crate) fn sphere_cylinder_curve(
     s0: &Surface,
     s1: &Surface,
@@ -280,14 +273,6 @@ pub(crate) fn sphere_cylinder_curve(
             .count();
         let side = if 2 * above >= pts.len() { 1.0 } else { -1.0 };
         crossing.shape = Shape::Rings { cos_alpha, side };
-    }
-
-    let near_curve = pts
-        .iter()
-        .filter(|&&p| crossing.distance(p) <= max_drift)
-        .count();
-    if is_closed && near_curve == 0 {
-        return Some(SphereCylinderCurve::MeshOnly);
     }
 
     // Follow the polyline's parameter, unwrapped across the turn.

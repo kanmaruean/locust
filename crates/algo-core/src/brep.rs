@@ -3009,6 +3009,28 @@ mod tests {
     }
 
     #[test]
+    fn a_ball_sunk_slightly_into_a_rod_stays_joined_to_it() {
+        // The ball sinks a few times the tolerance into the rod's side. At that shallow angle
+        // the mesh crossing lies well inside the exact loop, but it is that loop: dropping it
+        // left a union of two overlapping solids and an empty intersection.
+        let dir = DVec3::new(33f64.to_radians().cos(), 33f64.to_radians().sin(), 0.0);
+        for (r, rc, depth) in [(10.0, 15.0, 0.03), (10.0, 5.0, 0.02), (30.0, 15.0, 0.1)] {
+            let what = format!("ball {r}, rod {rc}, depth {depth}");
+            let rod = Brep::cylinder(DVec3::ZERO, rc, 3.0 * r).unwrap();
+            let center = dir * (r + rc - depth) + DVec3::Z * (1.5 * r);
+            let ball = Brep::sphere(center, r).unwrap();
+            let union = ball.union(&rod, 0.01).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(union.solid.boundaries().len(), 1, "{what}: union is in pieces");
+            let shared = ball.intersection(&rod, 0.01).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mesh = shared.to_mesh(depth * 0.02).unwrap();
+            // A shallow lens between a sphere and a cylinder: pi d^2 / sqrt(1/r (1/r + 1/rc)).
+            let want = std::f64::consts::PI * depth * depth / (1.0 / r * (1.0 / r + 1.0 / rc)).sqrt();
+            let v = signed_volume(&mesh);
+            assert!((v - want).abs() < 0.1 * want, "{what}: shared {v}, want {want}");
+        }
+    }
+
+    #[test]
     fn booleans_of_touching_and_coinciding_curved_faces_close() {
         // Faces that touch without crossing (a sphere inside another, a cap on a cylinder's end)
         // or lie on the same cylinder or sphere left no intersection curve to cut along, and these
