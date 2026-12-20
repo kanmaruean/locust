@@ -1121,6 +1121,94 @@ mod tests {
         assert!(cache.ran().is_empty());
     }
 
+    /// Two or three loops inside each other (`start0` the outermost), of which only `add` reads the
+    /// outermost loop's data. The inner loop_starts have literal inputs only, and `half` and
+    /// `sum` read no more than those, yet all of them run again on every outermost pass.
+    fn nested_loops_doc(depth: usize) -> GraphDoc {
+        use serde_json::json;
+        let mut nodes = vec![
+            json!({ "id": "start0", "op": "loop_start", "inputs": { "data_0": 1.0, "iterations": 20 } }),
+            json!({ "id": "start1", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 2 } }),
+            json!({ "id": "half", "op": "math_mul", "inputs": { "b": 0.5 } }),
+            json!({ "id": "add", "op": "math_add" }),
+            json!({ "id": "end1", "op": "loop_end" }),
+            json!({ "id": "big", "op": "greater_than", "inputs": { "b": 5.0 } }),
+            json!({ "id": "end0", "op": "loop_end" }),
+            json!({ "id": "after", "op": "math_add", "inputs": { "b": 0.0 } }),
+        ];
+        let mut wires = vec![
+            ("start0.loop", "end0.loop"),
+            ("start1.loop", "end1.loop"),
+            ("half.result", "add.a"),
+            ("start0.data_0", "add.b"),
+            ("add.result", "end1.data_0"),
+            ("end1.data_0", "end0.data_0"),
+            ("end1.data_0", "big.a"),
+            ("big.result", "end0.stop"),
+            ("end0.data_0", "after.a"),
+        ];
+        if depth == 2 {
+            wires.push(("start1.data_0", "half.a"));
+        } else {
+            // The third loop reads the second one's data, and nothing of the outermost's.
+            nodes.push(json!({ "id": "start2", "op": "loop_start", "inputs": { "data_0": 0.0, "iterations": 2 } }));
+            nodes.push(json!({ "id": "sum", "op": "math_add" }));
+            nodes.push(json!({ "id": "end2", "op": "loop_end" }));
+            wires.extend([
+                ("start2.loop", "end2.loop"),
+                ("start2.data_0", "sum.a"),
+                ("start1.data_0", "sum.b"),
+                ("sum.result", "end2.data_0"),
+                ("end2.data_0", "half.a"),
+            ]);
+        }
+        let wires: Vec<_> = wires.into_iter().map(|(from, to)| json!({ "from": from, "to": to })).collect();
+        serde_json::from_value(json!({ "nodes": nodes, "wires": wires, "outputs": ["after.result"] })).unwrap()
+    }
+
+    #[test]
+    fn cached_evaluation_keeps_the_whole_of_a_nested_loop() {
+        let reg = default_registry();
+        for depth in [2, 3] {
+            let mut doc = nested_loops_doc(depth);
+            let mut cache = EvalCache::new();
+            let first = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+            assert_same(&first, &evaluate(&doc, &reg).unwrap());
+
+            // Reusing the outer loop brings back the last pass's values of everything inside it.
+            set_input(&mut doc, "after", "b", serde_json::json!(1.0));
+            let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+            assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+            assert_eq!(cache.ran(), ["after"]);
+
+            // Rerunning the outer loop gives everything inside it a new signature.
+            let inside: Vec<String> = doc.nodes.iter().map(|n| n.id.clone()).filter(|id| id != "after").collect();
+            let before: Vec<u64> = inside.iter().map(|id| cache.signature(id).unwrap()).collect();
+            set_input(&mut doc, "big", "b", serde_json::json!(50.0));
+            let edited = evaluate_cached(&doc, &reg, &mut cache).unwrap();
+            assert_same(&edited, &evaluate(&doc, &reg).unwrap());
+            for (id, old) in inside.iter().zip(before) {
+                assert_ne!(cache.signature(id).unwrap(), old, "depth {depth}: {id} kept its signature");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_loop_start_shows_its_last_pass_when_it_is_the_only_output() {
+        let reg = default_registry();
+        for depth in [2, 3] {
+            let mut doc = nested_loops_doc(depth);
+            let full = evaluate(&doc, &reg).unwrap();
+            for k in 1..depth {
+                let port = format!("start{k}.data_0");
+                doc.outputs = vec![port.clone()];
+                let alone = evaluate(&doc, &reg).unwrap();
+                let expected = &full.values[&(format!("start{k}"), "data_0".to_string())];
+                assert!(alone.outputs[0].1 == *expected, "depth {depth}: {port} is not its last pass's value");
+            }
+        }
+    }
+
     #[test]
     fn node_positions_are_layout_only_and_round_trip() {
         let text = r#"{

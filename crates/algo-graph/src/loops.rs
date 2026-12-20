@@ -6,7 +6,8 @@
 //!
 //! The body of a loop is every node that can be reached from its `loop_start` without passing
 //! through its `loop_end`. Each of those nodes must feed the `loop_end`, so that it is clear which
-//! pass a value belongs to. That rule also forces loops to nest cleanly.
+//! pass a value belongs to. That rule also forces loops to nest cleanly. A loop whose `loop_end` is
+//! in another loop's body runs whole on every pass of that loop, so all of it is in that body too.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -219,6 +220,8 @@ pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
         );
     }
 
+    include_nested_loops(&mut plan.loops);
+
     // Each body node belongs to the innermost loop around it. Loops that share nodes must nest:
     // one loop's end sits in the other's body. The leak rule above already guarantees this; the
     // check below keeps the evaluator safe if that ever changes.
@@ -257,6 +260,35 @@ pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
     }
     plan.owner = owner;
     (plan, issues)
+}
+
+/// Add to each loop's body the whole of every loop that ends in it. The search from the outer
+/// `loop_start` misses the parts of an inner loop that read no outer data: a `loop_start` with
+/// literal inputs only, and the nodes fed from it alone. Repeats until nothing is added, so that
+/// loops nested deeper come along.
+fn include_nested_loops(loops: &mut BTreeMap<String, LoopInfo>) {
+    loop {
+        let mut missing: Vec<(String, BTreeSet<String>)> = Vec::new();
+        for (end, info) in loops.iter() {
+            let nested: BTreeSet<String> = info
+                .body
+                .iter()
+                .filter_map(|id| loops.get(id))
+                .flat_map(|inner| std::iter::once(&inner.start).chain(&inner.body))
+                .filter(|id| !info.body.contains(*id))
+                .cloned()
+                .collect();
+            if !nested.is_empty() {
+                missing.push((end.clone(), nested));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        for (end, nested) in missing {
+            loops.get_mut(&end).expect("key of this map").body.extend(nested);
+        }
+    }
 }
 
 /// Nodes reachable from `from` along `edges`, not counting `from` and not going past `stop`.
