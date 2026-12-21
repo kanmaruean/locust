@@ -973,15 +973,20 @@ impl Brep {
         let (lo, hi) = vertex_bounds(&self.solid);
         let diag = (hi - lo).length();
         let tolerance = if diag.is_finite() && diag > 0.0 { diag * 2e-3 } else { 1e-3 };
-        self.to_mesh(tolerance)
+        self.to_mesh(tolerance.max(Self::MIN_TESSELLATION_TOL))
     }
+
+    /// Finest chord tolerance the tessellator accepts (truck's `TOLERANCE`): below it truck's
+    /// mesher panics instead of returning an error.
+    pub const MIN_TESSELLATION_TOL: f64 = 1e-6;
 
     /// Tessellate this exact NURBS B-Rep into a triangle `Mesh` for preview rendering or OBJ/STL/GLB export.
     pub fn to_mesh(&self, tolerance: f64) -> Result<Mesh> {
         check_finite_f64(tolerance, "brep tessellation tolerance")?;
-        if tolerance <= 0.0 {
+        if tolerance < Self::MIN_TESSELLATION_TOL {
             return Err(CoreError::InvalidParameter(format!(
-                "tessellation tolerance must be > 0, got {tolerance}"
+                "tessellation tolerance must be at least {}, got {tolerance}",
+                Self::MIN_TESSELLATION_TOL
             )));
         }
 
@@ -1036,7 +1041,11 @@ pub(crate) fn tessellate_solid_closed(
         return Ok(first);
     }
     for fraction in CLOSING_TOLERANCES {
-        if let Ok(finer) = tessellate_solid(solid, tolerance * fraction)
+        let finer_tolerance = tolerance * fraction;
+        if finer_tolerance < Brep::MIN_TESSELLATION_TOL {
+            break;
+        }
+        if let Ok(finer) = tessellate_solid(solid, finer_tolerance)
             && closes(&finer)
         {
             return Ok(finer);
@@ -1273,6 +1282,9 @@ fn snap_robust_face_boundaries(
 }
 
 pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
+    // Internal callers mesh at fractions of a fine tolerance (boolean retries, closing retries);
+    // truck panics below its floor, so they get the floor instead.
+    let tol = tol.max(Brep::MIN_TESSELLATION_TOL);
     let meshed = shell.triangulation(tol);
     if meshed.face_iter().any(|f| f.surface().is_none()) {
         for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
@@ -2417,6 +2429,18 @@ mod tests {
         assert!(text.starts_with("ISO-10303-21;"));
         assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"));
         assert!(text.contains("END-ISO-10303-21;"));
+    }
+
+    #[test]
+    fn to_mesh_rejects_tolerances_below_the_tessellator_floor_instead_of_panicking() {
+        let ball = Brep::sphere(DVec3::ZERO, 1.0).unwrap();
+        let err = ball.to_mesh(9e-7).unwrap_err().to_string();
+        assert!(err.contains("at least 0.000001"), "{err}");
+        assert!(ball.to_mesh(0.0).is_err());
+
+        // A solid smaller than 0.0005 across asks for less than the floor; it meshes at the floor.
+        let tiny = Brep::box_centered(DVec3::ZERO, DVec3::splat(2e-4)).unwrap();
+        assert!(!tiny.to_mesh_auto().unwrap().faces().is_empty());
     }
 
     #[test]
