@@ -158,6 +158,8 @@ pub fn default_registry() -> NodeRegistry {
 
     // Structural analysis (Karamba-style)
     reg.register(TrussAnalysisNode);
+    reg.register(crate::frame::FrameAnalysisNode);
+    reg.register(crate::frame::FrameSectionNode);
 
     // Physics & form-finding (Kangaroo-style)
     reg.register(FormFindNode);
@@ -2576,7 +2578,7 @@ impl NodeOp for BrepToMeshNode {
 // ============================================================================
 
 /// Expand a branch slice that holds either one value for everything or one value per item.
-fn one_or_each<T: Clone>(values: Vec<T>, count: usize, label: &str) -> Result<Vec<T>, CoreError> {
+pub(crate) fn one_or_each<T: Clone>(values: Vec<T>, count: usize, label: &str) -> Result<Vec<T>, CoreError> {
     match values.len() {
         1 => Ok(vec![values[0].clone(); count]),
         n if n == count => Ok(values),

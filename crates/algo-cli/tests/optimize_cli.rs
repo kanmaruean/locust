@@ -69,6 +69,18 @@ fn optimize_writes_the_best_graph_and_applies_overrides() {
 }
 
 #[test]
+fn optimize_sizes_the_portal_frame() {
+    let graph = example("portal_frame_sizing.json");
+    let out = locust(&["optimize", graph.to_str().unwrap(), "--max-evaluations", "300", "--json"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report = &stdout_json(&out)["report"];
+    assert_eq!(report["best"]["feasible"], true);
+    let best = report["best"]["objective"].as_f64().unwrap();
+    let initial = report["initial"]["objective"].as_f64().unwrap();
+    assert!(best < initial, "best {best} vs initial {initial}");
+}
+
+#[test]
 fn optimize_exits_with_failure_when_no_design_is_feasible() {
     let graph = example("truss_tower_sizing.json");
     let doc: Value = serde_json::from_str(&fs::read_to_string(&graph).unwrap()).unwrap();
