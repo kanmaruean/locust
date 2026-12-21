@@ -8,7 +8,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 
 1. **Discover operators** (once per session):
    - CLI: `locust catalog --json`
-   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`, `script`)
+   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`, `script`, `random`)
 2. **Validate statically** before expensive ops (`multipipe`, `brep_*`):
    - CLI: `locust validate graph.json --json` (or pipe via stdin: `locust validate - --json`)
    - MCP: `validate_graph`
@@ -76,7 +76,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Access modes** (shown in `catalog --json`):
   - `item`: runs per matched item across branches (e.g. `distance`, `rotate_curve`, `box`).
   - `list`: consumes an entire branch at once (e.g. `loft`, `remap`, `merge_mesh`, `multipipe`, `brep_pipe`, `brep_union_all`, `dispatch`).
-  - `tree`: transforms branch topology (`flatten`, `graft`).
+  - `tree`: transforms branch topology (`flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`).
 
 ### Common Pitfalls & Best Practices
 - **`grid_2d` is grouped by column** (`{0;ix}`). Insert a `flatten` node before `remap` or `merge_mesh` if you want global remapping or a single merged mesh.
@@ -88,7 +88,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **B-Rep size range**: a `brep_*` solid may reach at most 1e6 model units from its own center, and every length given to a `brep_*` operation (radius, height, extrude vector, the distance from a revolve profile to its axis) must stay within 1e6 (the CAD kernel works to a fixed 1e-6 tolerance, so a bigger solid loses precision and can stall). Where the solid sits does not matter: solids far from the origin, such as site or survey coordinates, are built around their own center and come out where you placed them, up to 1e15 from the origin. Model in metres rather than millimetres for a single solid over a kilometre across. Mesh `csg_*` booleans have no size limit: meshes far from the origin are cut in their own local coordinates.
 - **Curve parameters are normalized by length**: `t` on `divide_curve`, `point_on_curve` and `curve_closest_point` runs from 0 (start) to 1 (end) along the curve's length, not a raw spline parameter. `divide_curve` gives `count + 1` points on an open curve but `count` on a closed one (no repeated start).
 - **True/false logic**: `greater_than`, `less_than` and `equals` output `bool`, which wires into `logic_and` / `logic_or` / `logic_not`, `if_else.condition` or `dispatch.pattern`. A `number` cannot be wired into a `bool` port. Use `equals` (with its `tolerance`) instead of exact float comparison. `math_div` and `math_mod` reject a zero divisor.
-- **Filtering a list by a test**: wire the list into `dispatch.values` and a comparison of the same list into `dispatch.pattern`; `a` holds the items that passed, `b` the rest.
+- **Filtering a list by a test**: wire the list into `dispatch.values` and a comparison of the same list into `dispatch.pattern`; `a` holds the items that passed, `b` the rest. `cull_pattern` keeps only the passing items.
 - **Trusses (many separate struts)**: wire a list of start points and a list of end points into `line` (one strut per pair), then into `multipipe`. `multipipe.radius` takes one value for every curve, or one per curve in the same order (e.g. legs thicker than braces); any other count is an error.
 
 ## 4. Choosing Mesh vs. B-Rep & Export Formats
@@ -113,9 +113,11 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (106 Operators)
+## 5. Operator Quick Reference (128 Operators)
 
-- **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
+- **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
+- **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
+- **Random** (seeded): `random_numbers`, `random_points`, `random_vectors`, `jitter_points`, `populate_mesh` (and `populate_solid` under Lattice)
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
 - **Loop**: `loop_start`, `loop_end`
 - **Logic**: `greater_than`, `less_than`, `equals`, `logic_and`, `logic_or`, `logic_not`, `if_else`, `dispatch`
@@ -135,6 +137,17 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Energy**: `energy_balance`
 
 Run `locust catalog --json` for exact port names, types, access modes, and defaults.
+
+### Lists, Trees and Random Values
+
+These replace most small `script_list` nodes. Every list operator works branch by branch: each branch of its list input is one list, and each parameter (an index, a count, a seed) takes one value per branch from the matching branch.
+
+- **Counting and order**: `list_length` (one count per branch, 0 for an empty branch), `reverse_list`, `sort_list` (numbers, whole numbers, true/false or text; or any items by `keys`, one number per item, e.g. `distance` to sort points by how far they are from a point; `indices` says where each sorted item came from, and equal keys keep their order).
+- **Picking items**: `sublist` (`start`, negative from the end; `count`, negative = to the end), `split_list` (`a` before `index`, `b` from it), `cull_index` (remove positions; negative from the end; `wrap` for indices past the end), `cull_pattern` (keep where a repeating true/false pattern is true; the default keeps every other item), `cull_nth` (drop every n-th item).
+- **Rearranging**: `shift_list` (item i becomes item i + `offset`; with `wrap` it is a rotation, which pairs each point with the next round a closed outline: wire the points and the shifted points into `line` for the edges), `repeat_list` (repeat to a `length`), `partition_list` (pieces of `size` items in child branches `{path;i}`, sizes repeat, e.g. rows of a flat grid), `cross_reference` (every item of `a` with every item of `b`: n x m pairs for any item node, e.g. `line` between every pair), `unique_list` (drop repeats, numbers and points within `tolerance`; `map` gives each original item's position in the result so other lists can follow).
+- **Trees**: `flip_tree` swaps rows and columns (`grid_2d` columns become rows); `simplify_tree` drops path indices every branch shares (`{0;0;3}` → `{3}`); `trim_tree` removes the last `depth` path indices and joins the branches that then share a path (undoes a `graft`).
+- **Whole numbers**: index, count and seed inputs are `int` ports; a decimal with no fraction (`3.0`) that reaches them through an `any` wire, such as `list_item`'s output, is accepted, `3.5` is an error.
+- **Random values are seeded**: `random_numbers` (`min` to `max`; `integers` for whole numbers, both ends included), `random_points` (in the box between two corners), `random_vectors` (even over all directions or, with `flat`, the XY plane; lengths between `min_length` and `max_length`), `jitter_points` (move each point up to `distance`, in a ball or with `flat` a disc; `moves` gives the vectors), `populate_mesh` (points over a mesh's surface, even by area, with face normals), `shuffle_list` and `populate_solid`. The same `seed` gives the same values on every run and every computer (the generator uses no platform maths functions), so designs stay reproducible and `locust optimize` can treat a seed as an integer gene. Every operator draws its own sequence, so the same seed on two operators gives unrelated values. Branches that run with the same seed and count get the same values; give them different seeds (e.g. from `series`) for different ones.
 
 ### Structural Analysis (`truss_analysis`)
 
@@ -315,6 +328,8 @@ See `examples/` for complete working graphs:
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy
+- `examples/random_column_grove.json` — Columns of seeded random heights on a jittered grid, the 40 nearest a clearing kept with `sort_list` (by distance) and `sublist`
+- `examples/twisted_ring_truss.json` — Ring truss between two polygons; `shift_list` pairs each point with the next round the ring for the ring edges and twisting diagonals
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision

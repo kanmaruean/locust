@@ -2,12 +2,13 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 106-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 128-operator reference, and MCP workflow.
 
 ## Highlights
 
 - **Bug resistance by construction**: Double-precision (`f64`) geometry, validated mesh indices, finite-coordinate checks, outward-normal verification, deterministic evaluation, and static type/port/cycle validation before evaluation.
 - **DataTrees**: Every wire carries a deterministic `DataTree<Value>` (`{0}`, `{0;1}`, …) with longest-list matching, `flatten`, `graft`, and `Item` / `List` / `Tree` port access modes.
+- **Lists, trees and random values**: count, reverse, sort (by value or by keys such as distances), shift, slice, split, cull (by index, pattern or every n-th), repeat, partition, cross-reference, de-duplicate (with a tolerance) and shuffle lists; flip, simplify and trim trees; and seeded random numbers, points in a box, vectors, jittered points and points on a mesh. The same seed gives the same result on every run and computer.
 - **Math, logic and curve basics**: arithmetic (`math_sub`, `math_div`, `math_mod`, `math_pow`, …), comparisons and true/false logic (`greater_than`, `equals`, `logic_and`, `if_else`, `dispatch`), and curve queries (`divide_curve`, `point_on_curve`, `curve_closest_point`, `curve_length`).
 - **Pure-Rust Geometry & CAD (Zero C++ FFI)**:
   - Primitives, lofting, extrusions, transforms
@@ -39,6 +40,8 @@ If you know Grasshopper and its plugins, this table shows which Locust features 
 | --- | --- |
 | `DataTree` wires with `Item` / `List` / `Tree` access | Grasshopper data trees and access modes |
 | Math, logic and curve basics | Grasshopper's built-in math, logic and curve components |
+| List and tree tools (`sort_list`, `shift_list`, `cull_pattern`, `partition_list`, `cross_reference`, `flip_tree`, ...) | Grasshopper's built-in list and tree components |
+| Seeded random tools (`random_numbers`, `random_points`, `jitter_points`, `populate_mesh`, `shuffle_list`) | Grasshopper's built-in random and populate components |
 | `loop_start` / `loop_end` | Anemone loops |
 | `truss_analysis` (pin-jointed trusses) | Karamba3D |
 | `form_find` | Kangaroo |
@@ -67,7 +70,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 106 operators as JSON
+# Discover all 128 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -137,7 +140,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 106 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 128 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -154,6 +157,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `inflated_pillow.json` — Closed mesh inflated to a target volume (`mesh_volume_factor`)
   - `cloth_drape.json` — Cloth draped over a ball (`obstacles`)
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
+  - `random_column_grove.json` — Seeded random column heights on a jittered grid, the nearest 40 to a clearing kept by sorting on distance
+  - `twisted_ring_truss.json` — Ring truss whose ring edges and diagonals come from `shift_list`
   - `truss_tower_sizing.json` — The braced tower sized for minimum weight with `locust optimize` (tube diameter and wall as genes)
   - `truss_tower_tradeoff.json` — The same tower with mass and top displacement as two objectives: the Pareto front of safe designs
   - `climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor, shaded by four blocks, with a sun path (`solar_radiation`, `sun_hours`, `sun_path`)
