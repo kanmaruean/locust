@@ -1,10 +1,14 @@
-//! Text files passed into a graph's inputs from the command line (`--text NODE.PORT=FILE`), e.g. an
-//! EPW weather file for `weather_data`. (MCP tools take no files: put the text in the input.) The
-//! text is set as that input's literal value for this run only, replacing a wire into the input
-//! if there is one; graphs written back out (by `optimize`) get the input's original value and
-//! wire again, so they do not carry the whole file.
+//! Files passed into a graph's inputs from the command line: `--text NODE.PORT=FILE` for text such
+//! as an EPW weather file for `weather_data`, `--file NODE.PORT=FILE` for any file, such as a mesh
+//! or STEP part for `import_mesh` / `import_step` (a binary file goes in as a base64 `data:` URL),
+//! and the MCP tools' `files` argument, which works like `--file`. The text is set as that input's
+//! literal value for this run only, replacing a wire into the input if there is one; graphs written
+//! back out (by `optimize`) get the input's original value and wire again, so they do not carry the
+//! whole file.
 
 use std::fs;
+
+use base64::Engine;
 use std::path::{Path, PathBuf};
 
 use algo_graph::{Endpoint, GraphDoc, WireDoc};
@@ -65,6 +69,7 @@ pub fn parse_spec(raw: &str) -> Result<(String, PathBuf), String> {
 
 /// Read each file and set it as the literal value of its `node.port` input, taking out any wire
 /// into that input for the run.
+#[cfg(test)]
 pub fn inject(doc: &mut GraphDoc, specs: &[(String, PathBuf)]) -> Result<Injected, String> {
     let loaded = load_texts(specs)?;
     inject_loaded(doc, &loaded)
@@ -77,6 +82,43 @@ pub fn load_texts(specs: &[(String, PathBuf)]) -> Result<Vec<(String, String)>, 
         .iter()
         .map(|(endpoint, path)| Ok((endpoint.clone(), read_text(path)?)))
         .collect()
+}
+
+/// Read the files of `--text` (as text) and `--file` (as file text) specs, in that order.
+pub fn load_specs(text: &[String], file: &[String]) -> Result<Vec<(String, String)>, String> {
+    let parse = |raws: &[String]| raws.iter().map(|raw| parse_spec(raw)).collect::<Result<Vec<_>, _>>();
+    let mut loaded = load_texts(&parse(text)?)?;
+    loaded.extend(load_files(&parse(file)?)?);
+    Ok(loaded)
+}
+
+/// Read each `NODE.PORT=FILE` file as an import node's file text: a UTF-8 file as its text, any
+/// other file (a binary STL) as a `data:application/octet-stream;base64,` URL.
+pub fn load_files(specs: &[(String, PathBuf)]) -> Result<Vec<(String, String)>, String> {
+    specs
+        .iter()
+        .map(|(endpoint, path)| Ok((endpoint.clone(), read_file_text(path)?)))
+        .collect()
+}
+
+pub fn read_file_text(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err(format!("'{}' is larger than {} MB", path.display(), MAX_TEXT_BYTES / (1024 * 1024)));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    Ok(file_text_of(bytes))
+}
+
+/// A file's bytes as an import node's file text.
+pub fn file_text_of(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(e.into_bytes())
+        ),
+    }
 }
 
 /// Set already-read texts as the literal values of their `node.port` inputs, taking out any wire

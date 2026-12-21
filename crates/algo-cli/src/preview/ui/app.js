@@ -202,7 +202,8 @@ const S = {
   doc: null,            // the graph as plain JSON
   floats: new Set(),    // JSON pointers of whole numbers written as floats
   catalog: new Map(),   // op -> meta
-  textInputs: new Map(),// "node.port" -> bytes, loaded from files with --text
+  textInputs: new Map(),// "node.port" -> bytes, loaded from files with --text / --file or opened here
+  fileNames: new Map(), // "node.port" -> name of a file opened in this window
   stamp: null,          // file stamp the page loaded or last saved
   ignoredStamp: null,   // a newer stamp the user chose not to load
   savedText: '',
@@ -496,9 +497,14 @@ function fieldRow(node, idx, port, ctx) {
   line.append(name);
   row.append(line);
   const note = (text) => line.append(el('span', { class: 'gnote', text }));
+  const filePort = isFilePort(node, port);
   if (fromFile) {
-    note(`file, ${Math.max(1, Math.round(S.textInputs.get(ep) / 1024))} KB`);
-    tip.push('Loaded from a file given with --text.');
+    note(`${S.fileNames.get(ep) || 'file'}, ${Math.max(1, Math.round(S.textInputs.get(ep) / 1024))} KB`);
+    tip.push(S.fileNames.has(ep) ? 'Opened in this window; saving keeps the file out of the graph.' : 'Loaded from a file given with --text or --file.');
+    if (filePort) line.append(openFileButton(ep, 'Change'));
+  } else if (filePort && !from) {
+    line.append(openFileButton(ep, 'Open file'));
+    tip.push('Open an OBJ, STL or STEP file from this computer; saving keeps the file out of the graph.');
   } else if (from) {
     if (!ctx.dot) note(`← ${from}`); // on the canvas the wire shows it
     tip.push(`Comes from ${from}.`);
@@ -528,6 +534,44 @@ function fieldRow(node, idx, port, ctx) {
   if (!from && !fromFile) tip.push('Right-click for more.');
   name.title = tip.filter(Boolean).join('\n');
   return row;
+}
+
+// The `file` input of an import node, which takes a file's contents.
+function isFilePort(node, port) {
+  return port.name === 'file' && port.value_type === 'text' && /^import_/.test(node.op);
+}
+
+// A button that opens a file from this computer into an import node's input: the window keeps it
+// and loads it into every run (like --file), so it never goes into the saved graph.
+function openFileButton(ep, label) {
+  return el('button', {
+    type: 'button',
+    class: 'gset',
+    'data-ctl': `${ep}#file`,
+    title: 'Open an OBJ, STL or STEP file',
+    text: label,
+    onclick: () => {
+      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21' });
+      picker.addEventListener('change', () => {
+        const file = picker.files && picker.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onerror = () => toast(`Could not read ${file.name}.`);
+        reader.onload = async () => {
+          const res = await api('POST', '/api/file', { endpoint: ep, data_url: reader.result });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok || !body.ok) { toast(body.error || `Could not open ${file.name}.`); return; }
+          S.textInputs.set(ep, body.bytes);
+          S.fileNames.set(ep, file.name);
+          renderGraph(true);
+          scheduleEval(true);
+          toast(`Opened ${file.name}.`);
+        };
+        reader.readAsDataURL(file);
+      });
+      picker.click();
+    },
+  });
 }
 
 // A value in the graph whose key is not an input of the node's operator: shown as JSON to fix.

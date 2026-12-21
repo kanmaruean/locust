@@ -967,6 +967,44 @@ impl Brep {
         if diag.is_finite() { diag } else { 0.0 }
     }
 
+    /// For a solid read from a file: `Ok(true)` when its faces point inward (so it must be turned
+    /// over), `Ok(false)` when outward, and the reason when it doesn't mesh into a closed shape.
+    pub(crate) fn check_imported(&self) -> std::result::Result<bool, String> {
+        let mesh = self.to_mesh_auto().map_err(|e| format!("it could not be meshed: {e}"))?;
+        if mesh.faces().is_empty() {
+            return Err("it meshed into no triangles".into());
+        }
+        let stats = mesh.stats();
+        if !stats.is_watertight {
+            return Err(format!(
+                "its mesh is not closed ({} open and {} non-manifold edges)",
+                stats.open_boundary_edges, stats.non_manifold_edges
+            ));
+        }
+        // Measured around the mesh's own center, so a solid far from the origin keeps its sign.
+        let verts = mesh.vertices();
+        let center = verts.iter().fold(DVec3::ZERO, |a, &v| a + v) / verts.len() as f64;
+        let vol6: f64 = mesh
+            .faces()
+            .iter()
+            .map(|&[a, b, c]| {
+                let (a, b, c) = (verts[a as usize] - center, verts[b as usize] - center, verts[c as usize] - center);
+                a.dot(b.cross(c))
+            })
+            .sum();
+        if !vol6.is_finite() || vol6 == 0.0 {
+            return Err("it encloses no volume".into());
+        }
+        Ok(vol6 < 0.0)
+    }
+
+    /// The same solid with every face turned over.
+    pub(crate) fn inverted(&self) -> Self {
+        let mut solid = self.solid.clone();
+        solid.not();
+        Self { solid, origin: self.origin }
+    }
+
     /// [`Brep::to_mesh`] with a chord tolerance of 0.2% of the diagonal of the solid's vertex
     /// bounding box, for using the solid as a shape (inside tests, lattice trimming).
     pub fn to_mesh_auto(&self) -> Result<Mesh> {

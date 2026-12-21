@@ -135,6 +135,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(ScriptNode);
     reg.register(ScriptListNode);
 
+    // File import (OBJ, STL, STEP)
+    reg.register(crate::import::ImportMeshNode);
+    reg.register(crate::import::ImportStepNode);
+
     // Climate & energy (Ladybug / Honeybee-style)
     reg.register(WeatherClearSkyNode);
     reg.register(WeatherDataNode);

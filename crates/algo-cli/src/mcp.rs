@@ -169,6 +169,11 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "files": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                    },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
                     }
@@ -182,6 +187,11 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "files": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                    },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
                     },
@@ -219,6 +229,11 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "files": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                    },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
                     },
@@ -292,6 +307,11 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "files": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                    },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string; may carry the setup in an `optimize` block."
                     },
@@ -378,6 +398,28 @@ fn tool_text(payload: Value) -> Value {
     })
 }
 
+/// The `graph` argument with the files of the `files` argument ({"NODE.PORT": "/path"}) loaded
+/// into their inputs, as `--file` does, and what to put back before a graph is written out.
+fn parse_graph_with_files(args: &Value) -> Result<(GraphDoc, crate::text_inputs::Injected), Value> {
+    let mut doc = parse_graph_arg(args)?;
+    let Some(files) = args.get("files") else {
+        return Ok((doc, crate::text_inputs::Injected::default()));
+    };
+    let Some(map) = files.as_object() else {
+        return Err(json!({ "error": "'files' must be an object mapping NODE.PORT to a file path, e.g. {\"part.file\": \"/home/me/bracket.step\"}" }));
+    };
+    let mut specs = Vec::new();
+    for (endpoint, path) in map {
+        let Some(path) = path.as_str() else {
+            return Err(json!({ "error": format!("files['{endpoint}'] must be a file path string") }));
+        };
+        specs.push((endpoint.clone(), std::path::PathBuf::from(path)));
+    }
+    let loaded = crate::text_inputs::load_files(&specs).map_err(|e| json!({ "error": e }))?;
+    let injected = crate::text_inputs::inject_loaded(&mut doc, &loaded).map_err(|e| json!({ "error": e }))?;
+    Ok((doc, injected))
+}
+
 fn parse_graph_arg(args: &Value) -> Result<GraphDoc, Value> {
     let Some(raw) = args.get("graph") else {
         return Err(json!({ "error": "missing required argument 'graph'" }));
@@ -404,7 +446,7 @@ fn call_catalog(args: &Value, registry: &NodeRegistry) -> Value {
 }
 
 fn call_validate(args: &Value, registry: &NodeRegistry) -> Value {
-    let doc = match parse_graph_arg(args) {
+    let (doc, _injected) = match parse_graph_with_files(args) {
         Ok(d) => d,
         Err(e) => return tool_error(e),
     };
@@ -422,7 +464,7 @@ fn call_validate(args: &Value, registry: &NodeRegistry) -> Value {
 }
 
 fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Value {
-    let doc = match parse_graph_arg(args) {
+    let (doc, _injected) = match parse_graph_with_files(args) {
         Ok(d) => d,
         Err(e) => return tool_error(e),
     };
@@ -472,7 +514,7 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
 }
 
 fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Value {
-    let doc = match parse_graph_arg(args) {
+    let (doc, _injected) = match parse_graph_with_files(args) {
         Ok(d) => d,
         Err(e) => return tool_error(e),
     };
@@ -644,7 +686,7 @@ fn call_preview_show(args: &Value, preview: &PreviewMode) -> Value {
 }
 
 fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
-    let doc = match parse_graph_arg(args) {
+    let (doc, injected) = match parse_graph_with_files(args) {
         Ok(d) => d,
         Err(e) => return tool_error(e),
     };
@@ -676,7 +718,7 @@ fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
     }
 
     if spec.objectives.len() > 1 {
-        return call_optimize_pareto(args, &doc, spec, registry);
+        return call_optimize_pareto(args, &doc, spec, registry, &injected);
     }
     if args.get("out_dir").is_some() || args.get("include_front_graphs").and_then(Value::as_bool) == Some(true) {
         return tool_error(json!({
@@ -694,7 +736,8 @@ fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
         }
         Err(other) => return tool_error(json!({ "error": other.to_string() })),
     };
-    let mut best_graph = outcome.best_graph;
+    // Graphs go back out without the loaded files, as they came in.
+    let mut best_graph = injected.restored(&outcome.best_graph);
     if best_graph.optimize.is_none() {
         best_graph.optimize = Some(spec);
     }
@@ -716,7 +759,13 @@ fn call_optimize(args: &Value, registry: &NodeRegistry) -> Value {
     }))
 }
 
-fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, registry: &NodeRegistry) -> Value {
+fn call_optimize_pareto(
+    args: &Value,
+    doc: &GraphDoc,
+    spec: OptimizeSpec,
+    registry: &NodeRegistry,
+    injected: &crate::text_inputs::Injected,
+) -> Value {
     let outcome = match optimize_pareto(doc, &spec, registry) {
         Ok(o) => o,
         Err(GraphError::Validation(report)) => {
@@ -730,7 +779,8 @@ fn call_optimize_pareto(args: &Value, doc: &GraphDoc, spec: OptimizeSpec, regist
     let graphs: Vec<GraphDoc> = outcome
         .front_graphs
         .into_iter()
-        .map(|mut g| {
+        .map(|g| {
+            let mut g = injected.restored(&g);
             if g.optimize.is_none() {
                 g.optimize = Some(spec.clone());
             }
