@@ -1,0 +1,45 @@
+{
+  "version": "0.1",
+  "name": "mould_cavity",
+  "description": "A mould block for a rounded part: the part (a box with every edge filleted, ball corners included) is grown by a 0.5 mm clearance with brep_offset, which keeps it exact (each fillet becomes a fillet of radius 4.5, each ball corner a bigger ball), and cut out of a steel block. brep_measure gives the cavity's volume.",
+  "nodes": [
+    {
+      "id": "part_block",
+      "op": "brep_box",
+      "inputs": { "center": [0.0, 0.0, 0.0], "size_x": 40.0, "size_y": 30.0, "size_z": 20.0 }
+    },
+    {
+      "id": "part",
+      "op": "brep_fillet",
+      "inputs": { "edges": "all", "radius": 4.0 }
+    },
+    {
+      "id": "clearance",
+      "op": "brep_offset",
+      "inputs": { "distance": 0.5 }
+    },
+    {
+      "id": "steel",
+      "op": "brep_box",
+      "inputs": { "center": [0.0, 0.0, 0.0], "size_x": 60.0, "size_y": 50.0, "size_z": 30.0 }
+    },
+    {
+      "id": "mould",
+      "op": "brep_difference",
+      "inputs": { "tolerance": 0.01 }
+    },
+    {
+      "id": "cavity",
+      "op": "brep_measure",
+      "inputs": {}
+    }
+  ],
+  "wires": [
+    { "from": "part_block.brep", "to": "part.brep" },
+    { "from": "part.brep", "to": "clearance.brep" },
+    { "from": "steel.brep", "to": "mould.a" },
+    { "from": "clearance.brep", "to": "mould.b" },
+    { "from": "clearance.brep", "to": "cavity.brep" }
+  ],
+  "outputs": ["mould.brep", "cavity.volume"]
+}

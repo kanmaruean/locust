@@ -6,6 +6,7 @@ pub mod csg;
 pub mod energy;
 pub mod error;
 pub mod export;
+pub mod finish;
 pub mod fea;
 pub mod geometry;
 pub mod import;
