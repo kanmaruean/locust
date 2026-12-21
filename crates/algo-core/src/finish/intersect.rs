@@ -6,8 +6,8 @@ use glam::DVec3;
 
 use crate::geometry::Mesh;
 
-/// A point on each of two triangles that cross each other (triangles that share a corner are
-/// not compared), or `None` if no two do.
+/// A point on each of two triangles that cross each other or lie over each other in one plane
+/// (triangles that share a corner are not compared), or `None` if no two do.
 pub(crate) fn first_crossing(mesh: &Mesh) -> Option<(DVec3, DVec3)> {
     let v = mesh.vertices();
     let f = mesh.faces();
@@ -30,11 +30,29 @@ pub(crate) fn first_crossing(mesh: &Mesh) -> Option<(DVec3, DVec3)> {
         let q = ((p - lo) / cell).floor();
         [q.x as i64, q.y as i64, q.z as i64]
     };
+    let hit = |i: usize, j: usize| -> Option<(DVec3, DVec3)> {
+        let (ti, tj) = (f[i], f[j]);
+        if ti.iter().any(|a| tj.contains(a)) {
+            return None;
+        }
+        let a = ti.map(|k| v[k as usize]);
+        let b = tj.map(|k| v[k as usize]);
+        let (alo, ahi) = (a[0].min(a[1]).min(a[2]), a[0].max(a[1]).max(a[2]));
+        let (blo, bhi) = (b[0].min(b[1]).min(b[2]), b[0].max(b[1]).max(b[2]));
+        if (alo - bhi).max_element() > eps || (blo - ahi).max_element() > eps {
+            return None;
+        }
+        (tris_cross(&a, &b, eps) || tris_overlap(&a, &b, eps))
+            .then(|| ((a[0] + a[1] + a[2]) / 3.0, (b[0] + b[1] + b[2]) / 3.0))
+    };
+    // Triangles that would fill too many cells are compared with every other one instead.
+    let mut large: Vec<usize> = Vec::new();
     let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
     for (i, t) in f.iter().enumerate() {
         let (a, b, c) = (v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
         let (l, h) = (key(a.min(b).min(c) - DVec3::splat(eps)), key(a.max(b).max(c) + DVec3::splat(eps)));
         if (h[0] - l[0] + 1) * (h[1] - l[1] + 1) * (h[2] - l[2] + 1) > 4096 {
+            large.push(i);
             continue;
         }
         for x in l[0]..=h[0] {
@@ -51,19 +69,40 @@ pub(crate) fn first_crossing(mesh: &Mesh) -> Option<(DVec3, DVec3)> {
         let list = &grid[k];
         for (ii, &i) in list.iter().enumerate() {
             for &j in &list[ii + 1..] {
-                let (ti, tj) = (f[i], f[j]);
-                if ti.iter().any(|a| tj.contains(a)) {
-                    continue;
-                }
-                let a = [v[ti[0] as usize], v[ti[1] as usize], v[ti[2] as usize]];
-                let b = [v[tj[0] as usize], v[tj[1] as usize], v[tj[2] as usize]];
-                if tris_cross(&a, &b, eps) {
-                    return Some(((a[0] + a[1] + a[2]) / 3.0, (b[0] + b[1] + b[2]) / 3.0));
+                if let Some(found) = hit(i, j) {
+                    return Some(found);
                 }
             }
         }
     }
-    None
+    large
+        .iter()
+        .flat_map(|&i| (0..f.len()).map(move |j| (i, j)))
+        .find_map(|(i, j)| hit(i, j))
+}
+
+/// Whether two triangles lie in one plane and share some area there (touching along a side or at
+/// a corner does not count). Walls that have slid over each other do this without crossing.
+fn tris_overlap(a: &[DVec3; 3], b: &[DVec3; 3], eps: f64) -> bool {
+    let (na, nb) = (
+        (a[1] - a[0]).cross(a[2] - a[0]).normalize_or_zero(),
+        (b[1] - b[0]).cross(b[2] - b[0]).normalize_or_zero(),
+    );
+    if na == DVec3::ZERO
+        || nb == DVec3::ZERO
+        || b.iter().any(|&p| na.dot(p - a[0]).abs() > eps)
+        || a.iter().any(|&p| nb.dot(p - b[0]).abs() > eps)
+    {
+        return false;
+    }
+    // Apart if some side of either triangle has the other wholly beyond it.
+    let apart = |t: &[DVec3; 3], n: DVec3, o: &[DVec3; 3]| {
+        (0..3).any(|i| {
+            let inward = n.cross(t[(i + 1) % 3] - t[i]).normalize_or_zero();
+            o.iter().all(|&p| inward.dot(p - t[i]) < 10.0 * eps)
+        })
+    };
+    !apart(a, na, b) && !apart(b, nb, a)
 }
 
 /// Whether two triangles cross (properly: touching at a point or along a line does not count).

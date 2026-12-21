@@ -274,3 +274,69 @@ fn imported_bracket_offsets_and_shells_by_hand() {
     close(vol(&fillet(b, &all, 0.5).unwrap()), 25_729.737_8, 2e-7);
     close(vol(&chamfer(b, &all, 0.5).unwrap()), 25_695.697_8, 2e-7);
 }
+
+#[test]
+fn rounded_solids_offset_the_same_however_they_are_turned() {
+    // At a ball corner every face shares one normal, so nothing but rounding holds the vertex
+    // sideways; it must not drift there.
+    let b = bx();
+    let edges = sel(&b, "all");
+    for k in [3, 5, 8, 13] {
+        let axis = DVec3::new(1.0, 0.2 * k as f64, 0.3);
+        let turned = b.rotate_axis(DVec3::ZERO, axis, 13.0 * k as f64 + 5.0).unwrap();
+        let f = fillet(&turned, &edges, 2.0).unwrap();
+        close(vol(&offset(&f, -1.0).unwrap()), 492.737_444, 3e-7);
+        let grown = offset(&f, 0.5).unwrap();
+        // The 11 box rounded at 2.5: the box less its edges' and corners' slack.
+        let (s, r) = (11.0f64, 2.5f64);
+        let c = s - 2.0 * r;
+        let exact = c.powi(3) + 6.0 * c * c * r + 3.0 * PI * r * r * c + 4.0 / 3.0 * PI * r.powi(3);
+        close(vol(&grown), exact, 3e-7);
+    }
+}
+
+#[test]
+fn a_web_thinner_than_the_offset_is_refused() {
+    // Pockets from above and below with a web of 1 between them. With equal outlines the pocket
+    // walls slide over each other in one plane without crossing.
+    let block = Brep::box_centered(DVec3::new(0., 0., 10.5), DVec3::new(100., 100., 21.)).unwrap();
+    let square = |z: f64, w: f64| Brep::box_centered(DVec3::new(0., 0., z), DVec3::new(w, w, 20.)).unwrap();
+    for below in [40., 20.] {
+        let part = block.difference(&square(21., 40.), 1e-3).unwrap();
+        let part = part.difference(&square(0., below), 1e-3).unwrap();
+        assert!(offset(&part, -0.4).is_ok());
+        assert!(shell(&part, 0.4, &[]).is_ok());
+        // Exactly half the web leaves it with no thickness: not a closed solid either.
+        assert!(offset(&part, -0.5).is_err());
+        for r in [offset(&part, -0.6), shell(&part, 0.6, &[])] {
+            let e = err_of(r);
+            assert!(e.contains("pass through itself"), "{e}");
+        }
+    }
+}
+
+#[test]
+fn self_crossing_check_sees_large_and_coplanar_triangles() {
+    use crate::geometry::Mesh;
+    let check = |tris: &[[DVec3; 3]]| {
+        let v: Vec<DVec3> = tris.iter().flatten().copied().collect();
+        let f = (0..tris.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        intersect::first_crossing(&Mesh::new(v, f).unwrap()).is_some()
+    };
+    let p = DVec3::new;
+    // One triangle across the whole model among many tiny ones, and a small one through it.
+    let mut tris = vec![[p(0., 0., 0.), p(100., 0., 0.), p(0., 100., 0.)]];
+    for i in 0..500 {
+        let x = 0.2 * i as f64;
+        tris.push([p(x, 0., 5.), p(x + 0.1, 0., 5.), p(x, 0.1, 5.)]);
+    }
+    assert!(!check(&tris));
+    tris.push([p(20., 20., -0.1), p(20.1, 20., 0.1), p(20., 20.1, 0.1)]);
+    assert!(check(&tris));
+    // In one plane: overlapping, one inside the other, touching along a side, and apart.
+    let t = [p(0., 0., 0.), p(4., 0., 0.), p(0., 4., 0.)];
+    assert!(check(&[t, t.map(|q| q + p(1., 0.5, 0.))]));
+    assert!(check(&[t, t.map(|q| q * 0.1 + p(1., 1., 0.))]));
+    assert!(!check(&[t, [p(4., 0., 0.), p(4., 4., 0.), p(0., 4., 0.)]]));
+    assert!(!check(&[t, t.map(|q| q + p(5., 0., 0.))]));
+}

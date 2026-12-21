@@ -259,6 +259,31 @@ pub(crate) fn face_geoms(model: &Model, solid: &Solid, what: &str) -> Result<Vec
         .collect()
 }
 
+/// The shortest step `s` with `gradient . s = distance` for each of `planes` (distance, unit
+/// gradient). Faces that meet tangentially share a gradient up to rounding, and dividing by that
+/// rounding would slide the point along them; so a gradient (nearly) in the span of those already
+/// used is left out. The caller checks that the point reached lies on every face.
+fn shortest_step(planes: &[(f64, DVec3)]) -> DVec3 {
+    let mut step = DVec3::ZERO;
+    let mut basis: Vec<DVec3> = Vec::with_capacity(3);
+    while basis.len() < 3 {
+        // The gradient furthest out of the span so far (the first of equals).
+        let mut best: Option<(f64, DVec3, f64, DVec3)> = None;
+        for &(r, g) in planes {
+            let out = basis.iter().fold(g, |o, &q| o - q * q.dot(o));
+            let l = out.length();
+            if best.is_none_or(|(bl, ..)| l > bl * (1.0 + 1e-9)) {
+                best = Some((l, out, r, g));
+            }
+        }
+        let Some((l, out, r, g)) = best.filter(|b| b.0 > 1e-3) else { break };
+        let q = out / l;
+        step += q * ((r - g.dot(step)) / g.dot(q));
+        basis.push(q);
+    }
+    step
+}
+
 /// Every face of `model` (of `solid`) moved out by `dist[face]` (inward where negative).
 pub(crate) fn offset_model(model: &Model, geoms: &[Geom], dist: &[f64], what: &str) -> Result<Model> {
     let lo = model.verts.iter().fold(DVec3::splat(f64::INFINITY), |a, &p| a.min(p));
@@ -295,26 +320,11 @@ pub(crate) fn offset_model(model: &Model, geoms: &[Geom], dist: &[f64], what: &s
     for (&v, faces) in &vfaces {
         let mut x = model.verts[v];
         for _ in 0..100 {
-            // Damped Gauss-Newton toward the point on every moved face (several faces meet
-            // tangentially, so the system is often rank-deficient: take the smallest step).
-            let mut jtj = glam::DMat3::ZERO;
-            let mut jtr = DVec3::ZERO;
-            let mut worst: f64 = 0.0;
-            for &f in faces {
-                let (r, g) = moved[f].eval(x);
-                worst = worst.max(r.abs());
-                jtj += glam::DMat3::from_cols(g * g.x, g * g.y, g * g.z);
-                jtr += g * r;
-            }
-            if worst < tol * 1e-4 {
+            let planes: Vec<(f64, DVec3)> = faces.iter().map(|&f| moved[f].eval(x)).collect();
+            if planes.iter().all(|(r, _)| r.abs() < tol * 1e-4) {
                 break;
             }
-            // Levenberg-Marquardt damping: enough to keep directions no face pins down (along a
-            // tangent edge) from soaking up rounding noise, too little to slow the rest.
-            let damp = 1e-6 * (jtj.x_axis.x + jtj.y_axis.y + jtj.z_axis.z);
-            let m = jtj + glam::DMat3::from_diagonal(DVec3::splat(damp));
-            let step = m.inverse() * jtr;
-            x -= step;
+            x -= shortest_step(&planes);
         }
         let worst = faces.iter().map(|&f| moved[f].eval(x).0.abs()).fold(0.0, f64::max);
         if !x.is_finite() || worst > 1e-7 * scale {
