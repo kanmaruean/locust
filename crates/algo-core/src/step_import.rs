@@ -1059,7 +1059,7 @@ fn whole_sphere(surface: &StepSurface, map: &Matrix4) -> Option<Brep> {
 /// strays far outside the box around the shell's edges (the mesher lost its way on it) is left
 /// out, and so is a face that meshes into nothing; the second number counts them.
 fn tessellate_step_shell(cs: &StepShell, factor: f64) -> Result<(Mesh, usize)> {
-    let shell = extract_unchecked(cs);
+    let faces = standalone_faces(cs);
     let edge_points: Vec<DVec3> = cs
         .edges
         .iter()
@@ -1087,8 +1087,8 @@ fn tessellate_step_shell(cs: &StepShell, factor: f64) -> Result<(Mesh, usize)> {
     );
     let mut parts = Vec::new();
     let mut dropped = 0;
-    for face in shell.face_iter() {
-        let one: truck_topology::Shell<_, _, _> = vec![face.clone()].into();
+    for face in faces {
+        let one: truck_topology::Shell<_, _, _> = vec![face].into();
         let poly = one.robust_triangulation(tol).to_polygon();
         let inside = poly.positions().iter().all(|p| {
             let p = DVec3::new(p.x, p.y, p.z);
@@ -1109,37 +1109,40 @@ fn tessellate_step_shell(cs: &StepShell, factor: f64) -> Result<(Mesh, usize)> {
     Ok((crate::import::weld_exact(&merged), dropped))
 }
 
-/// The shell as truck topology without truck's checks, which refuse a face whose loop runs
-/// along a seam twice: CAD files are full of them, and truck's mesher copes with them.
-fn extract_unchecked<C: Clone, S: Clone>(
+/// The shell's faces as truck topology, each standing alone, with a fresh vertex at every
+/// corner of every loop. CAD files are full of loops that run along a seam twice, which truck
+/// refuses as faces (and its mesher checks again in debug builds); with corners of their own
+/// the loops are simple, and the meshes of neighbouring faces are joined again by position.
+/// Closed edges must already be split ([`split_closed_edges`]).
+fn standalone_faces<C: Clone + Invertible, S: Clone>(
     cs: &CompressedShell<Point3, C, S>,
-) -> truck_topology::Shell<Point3, C, S> {
+) -> Vec<truck_topology::Face<Point3, C, S>> {
     use truck_topology::{Edge, Face, Vertex, Wire};
-    let vertices: Vec<Vertex<Point3>> = cs.vertices.iter().map(|&p| Vertex::new(p)).collect();
-    let edges: Vec<Edge<Point3, C>> = cs
-        .edges
-        .iter()
-        .map(|e| {
-            Edge::new_unchecked(
-                &vertices[e.vertices.0],
-                &vertices[e.vertices.1],
-                e.curve.clone(),
-            )
-        })
-        .collect();
     cs.faces
         .iter()
         .map(|f| {
             let wires: Vec<Wire<Point3, C>> = f
                 .boundaries
                 .iter()
+                .filter(|lp| !lp.is_empty())
                 .map(|lp| {
-                    lp.iter()
+                    let corners: Vec<Vertex<Point3>> = lp
+                        .iter()
                         .map(|e| {
+                            let (a, b) = cs.edges[e.index].vertices;
+                            Vertex::new(cs.vertices[if e.orientation { a } else { b }])
+                        })
+                        .collect();
+                    let n = corners.len();
+                    lp.iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            let (from, to) = (&corners[i], &corners[(i + 1) % n]);
+                            let curve = cs.edges[e.index].curve.clone();
                             if e.orientation {
-                                edges[e.index].clone()
+                                Edge::new_unchecked(from, to, curve)
                             } else {
-                                edges[e.index].inverse()
+                                Edge::new_unchecked(to, from, curve).inverse()
                             }
                         })
                         .collect()
