@@ -8,10 +8,12 @@ pub mod error;
 pub mod export;
 pub mod fea;
 pub mod geometry;
+pub mod import;
 pub mod lattice;
 pub mod multipipe;
 pub mod physics;
 pub mod render;
+pub mod step_import;
 pub mod tree;
 pub mod value;
 

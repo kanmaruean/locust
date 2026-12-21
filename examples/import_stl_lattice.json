@@ -1,0 +1,39 @@
+{
+  "version": "0.1",
+  "name": "import_stl_lattice",
+  "description": "Lighten a part you already have for 3D printing: `import_mesh` reads an angle bracket from an STL file (any closed mesh works), `unit_cell_lattice` fills it with an octet-truss lattice of 8 mm cells cut at its surface, and `lattice_mesh` thickens the struts to 0.8 mm radius inside a closed 1.2 mm skin. Export `solid.mesh` to STL. Run with the file: locust eval examples/import_stl_lattice.json --file part.file=examples/files/angle_bracket.stl -o bracket_lattice.stl",
+  "nodes": [
+    {
+      "id": "part",
+      "op": "import_mesh"
+    },
+    {
+      "id": "lattice",
+      "op": "unit_cell_lattice",
+      "inputs": {
+        "cell": "octet",
+        "cell_x": 8,
+        "cell_y": 8,
+        "cell_z": 8,
+        "origin": [0, 0, 0]
+      }
+    },
+    {
+      "id": "solid",
+      "op": "lattice_mesh",
+      "inputs": {
+        "radius": 0.8,
+        "skin": 1.2,
+        "blend": 0.6,
+        "voxel_size": 0.5,
+        "smooth_iters": 2
+      }
+    }
+  ],
+  "wires": [
+    { "from": "part.mesh", "to": "lattice.shape" },
+    { "from": "lattice.struts", "to": "solid.curves" },
+    { "from": "part.mesh", "to": "solid.shape" }
+  ],
+  "outputs": ["lattice.struts", "solid.mesh", "part.report"]
+}

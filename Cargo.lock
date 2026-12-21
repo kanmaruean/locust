@@ -61,8 +61,10 @@ dependencies = [
 name = "algo-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "glam",
  "png",
+ "ruststep",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -78,6 +80,7 @@ name = "algo-graph"
 version = "0.1.0"
 dependencies = [
  "algo-core",
+ "base64 0.22.1",
  "glam",
  "rhai",
  "serde",

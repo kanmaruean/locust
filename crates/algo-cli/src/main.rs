@@ -45,6 +45,10 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
+        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
+        #[arg(long = "file", value_name = "NODE.PORT=FILE")]
+        file: Vec<String>,
         /// Output structured JSON validation report.
         #[arg(long)]
         json: bool,
@@ -57,6 +61,10 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
+        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
+        #[arg(long = "file", value_name = "NODE.PORT=FILE")]
+        file: Vec<String>,
         /// Output geometry path (.obj, .stl, .glb, or .step/.stp).
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -79,6 +87,10 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
+        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
+        #[arg(long = "file", value_name = "NODE.PORT=FILE")]
+        file: Vec<String>,
         /// Output PNG file path.
         #[arg(short, long)]
         out: PathBuf,
@@ -111,6 +123,10 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
+        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
+        #[arg(long = "file", value_name = "NODE.PORT=FILE")]
+        file: Vec<String>,
         /// Optimization setup JSON (overrides the graph's `optimize` block).
         #[arg(long)]
         spec: Option<PathBuf>,
@@ -160,6 +176,10 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw. Saving keeps the file out of the graph.
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
+        /// Load any file (OBJ, STL, STEP) into a node input for every run, as NODE.PORT=FILE
+        /// (repeatable): --file part.file=bracket.step. Saving keeps the file out of the graph.
+        #[arg(long = "file", value_name = "NODE.PORT=FILE")]
+        file: Vec<String>,
         /// Port to listen on (default: 7878, or the next free one).
         #[arg(long)]
         port: Option<u16>,
@@ -273,14 +293,11 @@ fn read_graph_doc(path: &Path) -> Result<GraphDoc, String> {
     serde_json::from_str(&raw).map_err(|e| format!("failed to parse graph JSON: {e}"))
 }
 
-/// Read a graph and load any `--text NODE.PORT=FILE` files into its inputs.
-fn load_graph(path: &Path, text: &[String]) -> Result<(GraphDoc, text_inputs::Injected), String> {
+/// Read a graph and load any `--text` / `--file NODE.PORT=FILE` files into its inputs.
+fn load_graph(path: &Path, text: &[String], file: &[String]) -> Result<(GraphDoc, text_inputs::Injected), String> {
     let mut doc = read_graph_doc(path)?;
-    let specs = text
-        .iter()
-        .map(|raw| text_inputs::parse_spec(raw))
-        .collect::<Result<Vec<_>, _>>()?;
-    let injected = text_inputs::inject(&mut doc, &specs)?;
+    let loaded = text_inputs::load_specs(text, file)?;
+    let injected = text_inputs::inject_loaded(&mut doc, &loaded)?;
     Ok((doc, injected))
 }
 
@@ -356,8 +373,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
 
-        Commands::Validate { graph, text, json } => {
-            let (doc, _injected) = match load_graph(&graph, &text) {
+        Commands::Validate { graph, text, file, json } => {
+            let (doc, _injected) = match load_graph(&graph, &text, &file) {
                 Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
@@ -400,12 +417,13 @@ fn main() -> ExitCode {
         Commands::Eval {
             graph,
             text,
+            file,
             out,
             format,
             step,
             json,
         } => {
-            let (doc, _injected) = match load_graph(&graph, &text) {
+            let (doc, _injected) = match load_graph(&graph, &text, &file) {
                 Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
@@ -524,6 +542,7 @@ fn main() -> ExitCode {
         Commands::Render {
             graph,
             text,
+            file,
             out,
             width,
             height,
@@ -531,7 +550,7 @@ fn main() -> ExitCode {
             no_wireframe,
             json,
         } => {
-            let (doc, _injected) = match load_graph(&graph, &text) {
+            let (doc, _injected) = match load_graph(&graph, &text, &file) {
                 Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
@@ -612,6 +631,7 @@ fn main() -> ExitCode {
         Commands::Optimize {
             graph,
             text,
+            file,
             spec,
             out,
             front_dir,
@@ -621,7 +641,7 @@ fn main() -> ExitCode {
             max_evaluations,
             json,
         } => {
-            let (doc, injected) = match load_graph(&graph, &text) {
+            let (doc, injected) = match load_graph(&graph, &text, &file) {
                 Ok(v) => v,
                 Err(err) => {
                     emit_error_msg(&err, json);
@@ -725,6 +745,7 @@ fn main() -> ExitCode {
         Commands::Preview {
             graph,
             text,
+            file,
             port,
             no_open,
             no_terminal,
@@ -732,6 +753,7 @@ fn main() -> ExitCode {
             let options = preview::PreviewOptions {
                 graph,
                 text,
+                file,
                 port,
                 open_browser: !no_open,
                 terminal: !no_terminal,

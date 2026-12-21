@@ -99,6 +99,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Space frames / MultiPipe strut networks | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Lattice-filled parts (unit cells, Voronoi foam, gyroid infill) | `unit_cell_lattice`, `populate_solid` + `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`; `brep_pipe` for exact struts | `.stl`, `.glb`, `.obj`; `.step` via `brep_pipe` (exact) or `faceted_brep` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
+| Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids) or `import_mesh` (OBJ/STL), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 
@@ -112,7 +113,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (97 Operators)
+## 5. Operator Quick Reference (99 Operators)
 
 - **List & Tree**: `series`, `range`, `flatten`, `graft`, `list_item`, `merge_lists`
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
@@ -128,6 +129,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
+- **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
 
@@ -169,11 +171,18 @@ Fill a closed shape with a lattice and get printable or CAD-ready geometry. The 
 - **Outputs**: relaxed `curves` and `meshes` (same order and faces), `edges` (each joined pair of particles once, as a line, ready for `truss_analysis`), `edge_lengths`, `points`, `planarity`, `volumes`, and `converged` / `iterations` / `max_move`. The run stops once no particle has moved more than `converge_tolerance` for 10 iterations in a row. Check `converged`; raise `max_iterations` or lower `momentum` if it is false. All branches of one `form_find` share a work budget of about 500 million iterations x (goals + particles), checked before each branch runs, so very fine meshes need a lower `max_iterations` or a coarser grid.
 - Every connected part of the network must be anchored along each axis its loads act on, or it is an error (the loads would carry that part away); the message names a point of the part. Points that no segment or edge uses take no load. Anchors and load points must sit on a particle.
 
+### File Import (`import_step`, `import_mesh`)
+
+- **Getting the file in**: import nodes take a file's contents in their `file` input (text, or a `data:...;base64,` URL for binary files such as most STL). Give it with `--file NODE.file=PATH` on `locust eval`, `validate`, `render`, `optimize` or `preview` (any file; binary goes in as base64), with `files: {"NODE.file": "/abs/path/part.step"}` on the MCP tools `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph`, or with the Open file button on the node in `locust preview`. The file is set for that run only: saved and optimized graphs keep the input as it was, not the file. Without a file the node stops with an error that says how to give one. `preview_show_graph` sends no files, so a graph shown that way needs its file opened in the window.
+- **`import_step`**: STEP (AP203, AP214, AP242) to exact B-Rep `breps`, one per solid and per placed copy in an assembly, converted to millimetres from the file's unit (`unit` says which; `scale` multiplies after that). Planes, cylinders, cones, spheres, tori, B-spline/NURBS surfaces, linear extrusions and revolutions come in exact; circles and ellipses become exact rational curves, other curves are fitted within 1e-6. Imported solids work with every `brep_*` node, lattices (`shape`), `brep_to_mesh`, and STEP export. What can't be rebuilt exactly comes out in `meshes`, tessellated from the file's own surfaces: a whole torus (closed both ways round), one closed spline face going all the way round, open surface bodies, faceted shells (`FACETED_BREP`, as Locust's mesh STEP export writes), and solids bigger than B-Reps support (1e6 mm across). `report` lists each fallback and why; read it, and say so to the user, when `meshes` is not empty. A STEP file also carries colours, names and PMI that are not read.
+- **`import_mesh`**: OBJ or STL (`format`: `auto`, `obj`, `stl`) to `meshes` (one per OBJ `o`/`g` part or STL solid, with `names`) and `mesh` (all merged). OBJ polygons are triangulated (concave ones too); texture coordinates, normals, materials, lines and curves are ignored. STL corners at the same position are joined, so a closed STL comes in watertight; `report` says whether each part is closed (lattices and `form_find` obstacles need closed meshes). These formats store no units: coordinates are taken as mm, so set `scale` (1000 for metres, 25.4 for inches).
+- **Large and far-off files**: files up to 64 MB. Parts far from the origin keep their position (solids are kept in a local frame, as built ones are).
+
 ### Climate & Energy Analysis
 
 All pure Rust and deterministic; no EnergyPlus or Radiance is needed.
 
-- **Weather**: weather travels between nodes as EPW text on a `text` wire. `weather_data` reads an EnergyPlus `.epw` file and outputs the site (`latitude_deg`, `longitude_deg`, `time_zone_h`, `elevation_m`, `name`) and 8760 hourly lists (non-leap year from 1 January 00:00-01:00; leap-year files drop 29 February; missing values are filled and counted in `missing_values`). Load the file with `--text NODE.PORT=FILE` on `locust validate`, `eval`, `render` or `optimize`, e.g. `locust eval site.json --text site.weather=bangkok.epw`; a wire into that input is set aside for the run, so a graph can keep a `weather_clear_sky` fallback wired in. Graphs that `optimize` writes keep the input's original value and wire, not the whole file. Declare `outputs` so a set-aside source node does not still run. Over MCP, put the file's text in the input as a string. `weather_clear_sky` makes a synthetic year (cloudless Ineichen-Perez sky, temperatures from twelve `monthly_mean_c` with a `daily_range_c` swing) for quick studies; it overstates sunlight, so use a real EPW file for decisions.
+- **Weather**: weather travels between nodes as EPW text on a `text` wire. `weather_data` reads an EnergyPlus `.epw` file and outputs the site (`latitude_deg`, `longitude_deg`, `time_zone_h`, `elevation_m`, `name`) and 8760 hourly lists (non-leap year from 1 January 00:00-01:00; leap-year files drop 29 February; missing values are filled and counted in `missing_values`). Load the file with `--text NODE.PORT=FILE` on `locust validate`, `eval`, `render` or `optimize`, e.g. `locust eval site.json --text site.weather=bangkok.epw`; a wire into that input is set aside for the run, so a graph can keep a `weather_clear_sky` fallback wired in. Graphs that `optimize` writes keep the input's original value and wire, not the whole file. Declare `outputs` so a set-aside source node does not still run. Over MCP, pass `files: {"site.weather": "/path/site.epw"}`, or put the file's text in the input as a string. `weather_clear_sky` makes a synthetic year (cloudless Ineichen-Perez sky, temperatures from twelve `monthly_mean_c` with a `daily_range_c` swing) for quick studies; it overstates sunlight, so use a real EPW file for decisions.
 - **Orientation**: +Y is north and +X east; `north_deg` turns north counter-clockwise. Azimuths are clockwise from north. Times are local standard time (no daylight saving).
 - **Sun**: `sun_position` (item-wise over `month`, `day`, `hour`) gives `altitude_deg`, `azimuth_deg`, a unit `to_sun` vector and `is_up`. `sun_path` gives curves for a dome diagram: `day_arcs` on the 21st of each month, `hour_curves` (analemmas), `compass` and `north` (pipe them with `multipipe` to render).
 - **Analysis periods**: `start_month/day/hour` to `end_month/day/hour`, hours 0-23 with hour 9 meaning 9:00-10:00. An end month before the start wraps past New Year (Dec-Feb); an end hour below the start hour wraps past midnight.
@@ -267,6 +276,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
 - `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj", "step": "auto" | "exact" }`
+- `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
 
 ## 7. Starter Examples
@@ -288,6 +298,8 @@ See `examples/` for complete working graphs:
 - `examples/truss_tower_tradeoff.json` — The same tower with two objectives, mass and top displacement: `locust optimize` returns the weight-against-stiffness Pareto front of safe designs
 - `examples/climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor shaded by four blocks, with a sun path (`weather_clear_sky` → `weather_data` → `solar_radiation`, `sun_hours`, `sun_path`)
 - `examples/climate_office_energy.json` — Heating and cooling loads of a three-storey office block shaded by a neighbour (`energy_balance`)
+- `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
+- `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy

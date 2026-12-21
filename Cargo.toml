@@ -23,6 +23,8 @@ truck-geometry = "0.5"
 truck-modeling = "0.6"
 truck-meshalgo = "0.4"
 truck-stepio = "0.3"
+# STEP file parser, for reading files (truck-stepio reads the shells from its parse).
+ruststep = "0.4"
 truck-topology = "0.6"
 # Pure-Rust embedded scripting for the `script` nodes. No default features: no random hash
 # seeds, no clock, no file-module imports, so scripts stay deterministic and sandboxed.

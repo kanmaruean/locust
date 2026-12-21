@@ -342,7 +342,7 @@ fn text_files_are_injected_but_never_saved() {
 }
 "#;
     let (_dir, mut state) = state_with(graph, "text");
-    state.texts = vec![("s.code".into(), "a = 6 * 7;".into())];
+    state.texts = Mutex::new(vec![("s.code".into(), "a = 6 * 7;".into())]);
     let g: JsonValue = serde_json::from_str(graph).unwrap();
     let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": g }))));
     assert_eq!(r["ok"], true, "{r}");

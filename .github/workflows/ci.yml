@@ -33,3 +33,5 @@ jobs:
           for f in examples/*.json; do
             ./target/release/locust validate "$f"
           done
+          ./target/release/locust eval examples/import_step_bracket.json --file part.file=examples/files/angle_bracket.step -o /tmp/bracket.step
+          ./target/release/locust eval examples/import_stl_lattice.json --file part.file=examples/files/angle_bracket.stl -o /tmp/bracket_lattice.stl

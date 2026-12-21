@@ -74,8 +74,9 @@ const MAX_INPUT_BYTES: usize = 1024 * 1024;
 /// Everything the request handlers share.
 pub struct PreviewState {
     pub graph_path: PathBuf,
-    /// `(endpoint, text)` files loaded with `--text`, injected into every evaluation.
-    pub texts: Vec<(String, String)>,
+    /// `(endpoint, text)` files loaded with `--text` or `--file`, or opened in the window,
+    /// injected into every evaluation.
+    pub texts: Mutex<Vec<(String, String)>>,
     pub registry: NodeRegistry,
     pub port: u16,
     /// The access token every API call must carry (see [`TOKEN_HEADER`]).
@@ -98,7 +99,7 @@ impl PreviewState {
     pub fn new(graph_path: PathBuf, texts: Vec<(String, String)>, registry: NodeRegistry, port: u16) -> Self {
         Self {
             graph_path,
-            texts,
+            texts: Mutex::new(texts),
             registry,
             port,
             token: new_token(),
@@ -150,6 +151,7 @@ fn same_token(given: &str, token: &str) -> bool {
 pub struct PreviewOptions {
     pub graph: PathBuf,
     pub text: Vec<String>,
+    pub file: Vec<String>,
     pub port: Option<u16>,
     pub open_browser: bool,
     /// Offer terminals in the window.
@@ -165,12 +167,7 @@ pub fn run(options: PreviewOptions, registry: NodeRegistry) -> Result<(), String
     let raw = fs::read_to_string(&options.graph)
         .map_err(|e| format!("failed to read '{}': {e}", options.graph.display()))?;
     serde_json::from_str::<GraphDoc>(&raw).map_err(|e| format!("failed to parse graph JSON: {e}"))?;
-    let specs = options
-        .text
-        .iter()
-        .map(|raw| text_inputs::parse_spec(raw))
-        .collect::<Result<Vec<_>, _>>()?;
-    let texts = text_inputs::load_texts(&specs)?;
+    let texts = text_inputs::load_specs(&options.text, &options.file)?;
 
     let listener = bind(options.port)?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -330,8 +327,8 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         ("GET", "/api/term/read") => api_term_read(state, &req),
         (
             "POST",
-            path @ ("/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/term/new"
-            | "/api/term/input" | "/api/term/resize" | "/api/term/close"),
+            path @ ("/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/file"
+            | "/api/term/new" | "/api/term/input" | "/api/term/resize" | "/api/term/close"),
         ) => {
             if let Err(resp) = check_post(state, &req) {
                 return resp;
@@ -342,6 +339,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
                 "/api/export" => api_export(state, &req),
                 "/api/push" => api_push(state, &req),
                 "/api/working" => api_working_set(state, &req),
+                "/api/file" => api_file(state, &req),
                 "/api/term/new" => api_term_new(state, &req),
                 "/api/term/input" => api_term_input(state, &req),
                 "/api/term/resize" => api_term_resize(state, &req),
@@ -356,7 +354,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         ) => Response::error(405, "method not allowed"),
         (
             _,
-            "/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/term/new"
+            "/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/file" | "/api/term/new"
             | "/api/term/input" | "/api/term/resize" | "/api/term/close",
         ) => Response::error(405, "method not allowed"),
         _ => Response::error(404, "not found"),
@@ -437,7 +435,7 @@ fn api_state(state: &PreviewState) -> Response {
             "text": text,
             "stamp": file_stamp(&state.graph_path),
             "catalog": state.registry.catalog(),
-            "text_inputs": state.texts.iter().map(|(ep, t)| json!({ "endpoint": ep, "bytes": t.len() })).collect::<Vec<_>>(),
+            "text_inputs": state.texts.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(ep, t)| json!({ "endpoint": ep, "bytes": t.len() })).collect::<Vec<_>>(),
             "terminal": state.terminals.is_some(),
         }),
     )
@@ -507,6 +505,39 @@ struct WorkingRequest {
     text: String,
     #[serde(default)]
     unsaved: bool,
+}
+
+#[derive(Deserialize)]
+struct FileRequest {
+    /// The input to load the file into, as `node.port`.
+    endpoint: String,
+    /// The file's contents as a `data:...;base64,` URL (as the browser reads a picked file).
+    data_url: String,
+}
+
+/// A file picked in the window (the Open file button of an import node): kept here and loaded
+/// into its input for every run, like `--file`, so saving keeps it out of the graph.
+fn api_file(state: &PreviewState, req: &Request) -> Response {
+    let body: FileRequest = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    if algo_graph::Endpoint::parse(&body.endpoint).is_none() {
+        return Response::error(400, &format!("'{}' is not a node.port endpoint", body.endpoint));
+    }
+    if !body.data_url.starts_with("data:") {
+        return Response::error(400, "send the file as a data: URL");
+    }
+    let bytes = match algo_core::import::file_bytes(&body.data_url) {
+        Ok(b) => b.into_owned(),
+        Err(e) => return Response::error(400, &e.to_string()),
+    };
+    let text = text_inputs::file_text_of(bytes);
+    let len = text.len();
+    let mut texts = state.texts.lock().unwrap_or_else(PoisonError::into_inner);
+    texts.retain(|(ep, _)| *ep != body.endpoint);
+    texts.push((body.endpoint, text));
+    Response::json(200, &json!({ "ok": true, "bytes": len }))
 }
 
 /// The page reports the graph it shows after each change.
@@ -732,7 +763,8 @@ struct EvalRequest {
 fn parse_graph(state: &PreviewState, graph: JsonValue) -> Result<GraphDoc, Response> {
     let mut doc: GraphDoc = serde_json::from_value(graph)
         .map_err(|e| Response::json(200, &json!({ "ok": false, "error": format!("the graph is not valid: {e}") })))?;
-    text_inputs::inject_loaded(&mut doc, &state.texts)
+    let texts = state.texts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    text_inputs::inject_loaded(&mut doc, &texts)
         .map_err(|e| Response::json(200, &json!({ "ok": false, "error": e })))?;
     Ok(doc)
 }
