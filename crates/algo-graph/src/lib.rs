@@ -1,6 +1,7 @@
 pub mod climate;
 pub mod error;
 pub mod eval;
+pub mod finish;
 pub mod import;
 pub mod lattice;
 pub mod loops;

@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 99-operator reference, file import (STEP, STL, OBJ), loops, structural analysis, lattices, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 106-operator reference, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), loops, structural analysis, lattices, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -34,3 +34,6 @@
 - [examples/lattice_column_analysis.json](examples/lattice_column_analysis.json): Octet lattice column checked with `truss_analysis`.
 - [examples/import_step_bracket.json](examples/import_step_bracket.json): Angle bracket read from a STEP file as an exact solid (`import_step`) with a hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`.
 - [examples/import_stl_lattice.json](examples/import_stl_lattice.json): The same bracket read from an STL file (`import_mesh`) and filled with an octet lattice; run with `--file part.file=examples/files/angle_bracket.stl`.
+- [examples/rounded_tray.json](examples/rounded_tray.json): A box hollowed into a 3 mm walled tray (`brep_shell`), corners rounded inside and out (`brep_fillet`), then measured (`brep_measure`).
+- [examples/chamfered_bracket.json](examples/chamfered_bracket.json): Extruded angle bracket with a filleted inside corner and chamfered outer edges (`brep_fillet`, `brep_chamfer`, `brep_edges`).
+- [examples/mould_cavity.json](examples/mould_cavity.json): A rounded part grown by a clearance (`brep_offset`) and cut out of a mould block.

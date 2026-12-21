@@ -1,0 +1,39 @@
+{
+  "version": "0.1",
+  "name": "rounded_tray",
+  "description": "An injection-moulded style tray: a box hollowed into 3 mm walls with the top left open (brep_shell), its outer corners rounded at 10 mm and its inner corners at 7 mm so the wall keeps its thickness (brep_fillet on convex and concave edges), then measured (brep_measure) for volume and centre of mass. Exact NURBS surfaces throughout, ready for STEP export.",
+  "nodes": [
+    {
+      "id": "block",
+      "op": "brep_box",
+      "inputs": { "center": [0.0, 0.0, 20.0], "size_x": 120.0, "size_y": 80.0, "size_z": 40.0 }
+    },
+    {
+      "id": "hollow",
+      "op": "brep_shell",
+      "inputs": { "thickness": 3.0, "open": "normal:+z" }
+    },
+    {
+      "id": "outer_corners",
+      "op": "brep_fillet",
+      "inputs": { "edges": "parallel:z & convex", "radius": 10.0 }
+    },
+    {
+      "id": "inner_corners",
+      "op": "brep_fillet",
+      "inputs": { "edges": "parallel:z & concave", "radius": 7.0 }
+    },
+    {
+      "id": "mass",
+      "op": "brep_measure",
+      "inputs": {}
+    }
+  ],
+  "wires": [
+    { "from": "block.brep", "to": "hollow.brep" },
+    { "from": "hollow.brep", "to": "outer_corners.brep" },
+    { "from": "outer_corners.brep", "to": "inner_corners.brep" },
+    { "from": "inner_corners.brep", "to": "mass.brep" }
+  ],
+  "outputs": ["inner_corners.brep", "mass.volume", "mass.area", "mass.centroid"]
+}

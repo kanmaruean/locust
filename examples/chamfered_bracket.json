@@ -1,0 +1,48 @@
+{
+  "version": "0.1",
+  "name": "chamfered_bracket",
+  "description": "An angle bracket: an L profile extruded into a solid, its inside corner filleted at 6 mm to take the stress (a concave edge gains material), its outer edges along the bracket chamfered at 1.5 mm, then measured. brep_edges lists the edges the chamfer selector picks, for checking in the preview.",
+  "nodes": [
+    {
+      "id": "profile",
+      "op": "polyline",
+      "inputs": {
+        "points": [[0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [60.0, 0.0, 8.0], [8.0, 0.0, 8.0], [8.0, 0.0, 50.0], [0.0, 0.0, 50.0]],
+        "closed": true
+      }
+    },
+    {
+      "id": "bar",
+      "op": "brep_extrude",
+      "inputs": { "vector": [0.0, 40.0, 0.0] }
+    },
+    {
+      "id": "inside_corner",
+      "op": "brep_fillet",
+      "inputs": { "edges": "concave", "radius": 6.0 }
+    },
+    {
+      "id": "chamfer_edges",
+      "op": "brep_edges",
+      "inputs": { "edges": "parallel:y & convex" }
+    },
+    {
+      "id": "outer_edges",
+      "op": "brep_chamfer",
+      "inputs": { "edges": "parallel:y & convex", "distance": 1.5 }
+    },
+    {
+      "id": "mass",
+      "op": "brep_measure",
+      "inputs": {}
+    }
+  ],
+  "wires": [
+    { "from": "profile.curve", "to": "bar.curve" },
+    { "from": "bar.brep", "to": "inside_corner.brep" },
+    { "from": "inside_corner.brep", "to": "chamfer_edges.brep" },
+    { "from": "inside_corner.brep", "to": "outer_edges.brep" },
+    { "from": "outer_edges.brep", "to": "mass.brep" }
+  ],
+  "outputs": ["outer_edges.brep", "chamfer_edges.curves", "chamfer_edges.index", "mass.volume", "mass.centroid"]
+}

@@ -124,6 +124,13 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(BrepDifferenceNode);
     reg.register(BrepIntersectionNode);
     reg.register(BrepToMeshNode);
+    reg.register(crate::finish::BrepEdgesNode);
+    reg.register(crate::finish::BrepFacesNode);
+    reg.register(crate::finish::BrepFilletNode);
+    reg.register(crate::finish::BrepChamferNode);
+    reg.register(crate::finish::BrepOffsetNode);
+    reg.register(crate::finish::BrepShellNode);
+    reg.register(crate::finish::BrepMeasureNode);
 
     // Structural analysis (Karamba-style)
     reg.register(TrussAnalysisNode);
