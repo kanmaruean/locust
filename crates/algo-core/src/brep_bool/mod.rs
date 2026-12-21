@@ -1,4 +1,5 @@
 mod analytic;
+mod collision;
 mod coplanar;
 mod divide;
 mod intersection;
@@ -877,7 +878,10 @@ fn result_is_sound(solid: &Solid, tol: f64) -> bool {
         .iter()
         .all(|shell| faces_mesh_within_bounds(shell, tolerance))
         && is_watertight(weld_meshed_shells(solid, &meshed))
-        && is_watertight(crate::brep::tessellate_solid(solid, fine))
+        // At fine tolerances both meshings stop at the same floor, and the second would only
+        // repeat the first: on a solid a unit across at 1e-5 that costs some ten seconds.
+        && (fine > tolerance * (1.0 - 1e-9)
+            || is_watertight(crate::brep::tessellate_solid(solid, fine)))
 }
 
 fn is_watertight(mesh: Result<(Vec<glam::DVec3>, Vec<[u32; 3]>)>) -> bool {
@@ -1077,6 +1081,56 @@ mod tests {
         assert!(!surfaces_cross(rod.solid(), ball(1.2).solid(), tol));
         assert!(!surfaces_cross(rod.solid(), ball(0.0).solid(), tol));
         assert!(!surfaces_cross(rod.solid(), ball(3.0).solid(), tol));
+    }
+
+    #[test]
+    fn sphere_booleans_at_a_tolerance_of_1e_5_cut_along_the_crossing() {
+        // At 1e-5 most of the ball's mesh triangles have an area below 1e-6, which truck's mesh
+        // crossing search skipped as degenerate: the crossing curve came back in broken pieces,
+        // every meshing failed, and the booleans ended in an error after minutes. The union and
+        // difference take the same crossing curve; the intersection is the quickest to check.
+        let (rod_radius, height, ball_radius) = (0.3, 0.3, 0.08);
+        let rod = Brep::cylinder(DVec3::ZERO, rod_radius, height).unwrap();
+        // Sunk 0.03 into the rod's side.
+        let d = rod_radius + ball_radius - 0.03;
+        let ball = Brep::sphere(DVec3::new(d, 0.0, 0.5 * height), ball_radius).unwrap();
+
+        // Area shared by disks of radii r0 and r1 whose centers are d apart.
+        let shared = |r0: f64, r1: f64, d: f64| {
+            if d >= r0 + r1 {
+                return 0.0;
+            }
+            let a0 = ((d * d + r0 * r0 - r1 * r1) / (2.0 * d * r0)).acos();
+            let a1 = ((d * d + r1 * r1 - r0 * r0) / (2.0 * d * r1)).acos();
+            r0 * r0 * (a0 - a0.sin() * a0.cos()) + r1 * r1 * (a1 - a1.sin() * a1.cos())
+        };
+        let n = 20_000;
+        let lens: f64 = (0..n)
+            .map(|i| {
+                let z = ball_radius * (-1.0 + (i as f64 + 0.5) * 2.0 / n as f64);
+                let r = (ball_radius * ball_radius - z * z).sqrt();
+                shared(rod_radius, r, d) * 2.0 * ball_radius / n as f64
+            })
+            .sum();
+        let tol = 1e-5;
+        let mesh = rod.intersection(&ball, tol).unwrap().to_mesh(2e-5).unwrap();
+        assert!(
+            mesh.stats().is_watertight,
+            "the intersection is not watertight"
+        );
+        let v = mesh.vertices();
+        let got: f64 = mesh
+            .faces()
+            .iter()
+            .map(|f| {
+                let [a, b, c] = f.map(|i| v[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        assert!(
+            (got - lens).abs() < 0.005 * lens,
+            "intersection {got}, want {lens}"
+        );
     }
 
     #[test]
