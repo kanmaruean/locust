@@ -160,7 +160,9 @@ pub struct FrameResult {
     pub moment_z_nm: Vec<f64>,
     /// Largest normal stress magnitude per member, `|N| / A + |My| / Wy + |Mz| / Wz`, in Pa.
     pub stress_pa: Vec<f64>,
-    /// Utilisation per member: `max(stress / yield, compression / Euler load)`.
+    /// Utilisation per member: `max(stress / yield, compression / Euler load)`. The Euler length
+    /// runs between member ends, nodes that split the member and supports; a point that only
+    /// carries a load does not shorten it.
     pub utilization: Vec<f64>,
     /// Reaction force and moment at each input support.
     pub reactions_n: Vec<DVec3>,
@@ -607,9 +609,11 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     }
     let end_nodes = index.nodes.len();
 
-    // 2. Support and load points inside a member become nodes too.
+    // 2. Support and load points inside a member become nodes too. Supports go first, so nodes
+    // from `holding_nodes` on only carry a load and don't hold the member against buckling.
+    let mut holding_nodes = end_nodes;
     let extra = input.supports.iter().map(|s| s.point).chain(input.loads.iter().map(|l| l.point));
-    for p in extra {
+    for (i, p) in extra.enumerate() {
         if !p.is_finite() {
             return Err(CoreError::NonFiniteCoordinate { context: "frame support or load point" });
         }
@@ -624,6 +628,9 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         });
         if on_member {
             index.insert(p);
+            if i < input.supports.len() {
+                holding_nodes = index.nodes.len();
+            }
         }
     }
     let nodes = index.nodes.clone();
@@ -632,6 +639,8 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     let mut members: Vec<[usize; 2]> = Vec::new();
     let mut member_source: Vec<usize> = Vec::new();
     let mut member_release: Vec<[bool; 2]> = Vec::new();
+    // Euler length of each piece: the distance between the holding nodes on either side of it.
+    let mut buckling_len: Vec<f64> = Vec::new();
     for (si, &[ia, ib]) in raw.iter().enumerate() {
         let (pa, pb) = (nodes[ia], nodes[ib]);
         let axis = pb - pa;
@@ -649,7 +658,8 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         }
         stops.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut prev = ia;
-        for (_, k) in stops.into_iter().chain(std::iter::once((1.0, ib))) {
+        let mut held_at = 0.0;
+        for (t, k) in stops.into_iter().chain(std::iter::once((1.0, ib))) {
             if k != prev {
                 let rel = input.members[si].release;
                 member_release.push([rel[0] && prev == ia, rel[1] && k == ib]);
@@ -657,6 +667,10 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
                 member_source.push(si);
             }
             prev = k;
+            if k < holding_nodes {
+                buckling_len.resize(members.len(), (t - held_at) * len2.sqrt());
+                held_at = t;
+            }
         }
     }
     {
@@ -991,7 +1005,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         let mut util = stress / s.yield_pa;
         let min_n = stations.iter().map(|st| st.n).fold(0.0, f64::min);
         if min_n < 0.0 {
-            let n_cr = PI * PI * s.e_modulus_pa * s.iy_m4.min(s.iz_m4) / (l * l);
+            let n_cr = PI * PI * s.e_modulus_pa * s.iy_m4.min(s.iz_m4) / buckling_len[mi].powi(2);
             util = util.max(-min_n / n_cr);
         }
         result.axial_n.push(largest(|st| st.n));

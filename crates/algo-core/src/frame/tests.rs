@@ -450,3 +450,38 @@ fn euler_buckling_raises_utilization_of_a_column() {
     assert!(close(r.utilization[0], 50_000.0 / n_cr, 1e-9));
     assert!(close(r.axial_n[0], -50_000.0, 1e-9));
 }
+
+#[test]
+fn a_load_point_does_not_shorten_the_buckling_length() {
+    // A point that only carries a load splits the column but does not hold it sideways, so both
+    // pieces still buckle over the full height; a support halfway up does hold it.
+    let h = 8.0;
+    let (mid, top) = (DVec3::new(0.0, 0.0, h / 2.0), DVec3::new(0.0, 0.0, h));
+    let column = |loads: Vec<FrameLoad>| {
+        let mut inp = frame(vec![member(DVec3::ZERO, top)]);
+        inp.supports.push(fixed(DVec3::ZERO));
+        inp.loads = loads;
+        inp
+    };
+    let push = load(top, DVec3::new(0.0, 0.0, -50_000.0));
+    let n_cr = PI * PI * E * SEC.iz_m4 / (h * h);
+
+    let r = analyze_frame(&column(vec![push, load(mid, DVec3::ZERO)])).unwrap();
+    assert_eq!(r.members.len(), 2);
+    for u in &r.utilization {
+        assert!(close(*u, 50_000.0 / n_cr, 1e-9), "{u}");
+    }
+    // Each piece is checked with its own axial force.
+    let r = analyze_frame(&column(vec![push, load(mid, DVec3::new(0.0, 0.0, -20_000.0))])).unwrap();
+    assert!(close(r.utilization[0], 70_000.0 / n_cr, 1e-9), "{:?}", r.utilization);
+    assert!(close(r.utilization[1], 50_000.0 / n_cr, 1e-9), "{:?}", r.utilization);
+
+    let mut held = column(vec![push, load(mid * 0.5, DVec3::ZERO)]);
+    held.supports.push(FrameSupport { point: mid, fixed: [true, true, false, false, false, false] });
+    let r = analyze_frame(&held).unwrap();
+    assert_eq!(r.members.len(), 3);
+    let stress = 50_000.0 / SEC.area_m2 / SEC.yield_pa;
+    for u in &r.utilization {
+        assert!(close(*u, (50_000.0 / (4.0 * n_cr)).max(stress), 1e-9), "{u}");
+    }
+}
