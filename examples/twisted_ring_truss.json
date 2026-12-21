@@ -1,0 +1,55 @@
+{
+  "version": "0.1",
+  "name": "twisted_ring_truss",
+  "description": "A ring truss between two polygons: `shift_list` pairs each point with the next one round the ring, giving the ring edges and the diagonals that twist between the rings.",
+  "nodes": [
+    {
+      "id": "bottom_ring",
+      "op": "polygon",
+      "inputs": { "center": [0.0, 0.0, 0.0], "radius": 4.0, "sides": 12 }
+    },
+    {
+      "id": "top_ring",
+      "op": "polygon",
+      "inputs": { "center": [0.0, 0.0, 3.0], "radius": 3.0, "sides": 12 }
+    },
+    { "id": "bottom_pts", "op": "divide_curve", "inputs": { "count": 12 } },
+    { "id": "top_pts", "op": "divide_curve", "inputs": { "count": 12 } },
+    { "id": "bottom_next", "op": "shift_list", "inputs": { "offset": 1 } },
+    { "id": "top_next", "op": "shift_list", "inputs": { "offset": 1 } },
+    { "id": "posts", "op": "line" },
+    { "id": "diagonals", "op": "line" },
+    { "id": "bottom_edges", "op": "line" },
+    { "id": "top_edges", "op": "line" },
+    { "id": "rings", "op": "merge_lists" },
+    { "id": "webs", "op": "merge_lists" },
+    { "id": "members", "op": "merge_lists" },
+    {
+      "id": "truss",
+      "op": "multipipe",
+      "inputs": { "radius": 0.1, "blend": 0.1, "voxel_size": 0.04 }
+    }
+  ],
+  "wires": [
+    { "from": "bottom_ring.curve", "to": "bottom_pts.curve" },
+    { "from": "top_ring.curve", "to": "top_pts.curve" },
+    { "from": "bottom_pts.points", "to": "bottom_next.list" },
+    { "from": "top_pts.points", "to": "top_next.list" },
+    { "from": "bottom_pts.points", "to": "posts.start" },
+    { "from": "top_pts.points", "to": "posts.end" },
+    { "from": "bottom_pts.points", "to": "diagonals.start" },
+    { "from": "top_next.list", "to": "diagonals.end" },
+    { "from": "bottom_pts.points", "to": "bottom_edges.start" },
+    { "from": "bottom_next.list", "to": "bottom_edges.end" },
+    { "from": "top_pts.points", "to": "top_edges.start" },
+    { "from": "top_next.list", "to": "top_edges.end" },
+    { "from": "bottom_edges.curve", "to": "rings.a" },
+    { "from": "top_edges.curve", "to": "rings.b" },
+    { "from": "posts.curve", "to": "webs.a" },
+    { "from": "diagonals.curve", "to": "webs.b" },
+    { "from": "rings.list", "to": "members.a" },
+    { "from": "webs.list", "to": "members.b" },
+    { "from": "members.list", "to": "truss.curves" }
+  ],
+  "outputs": ["truss.mesh", "members.list"]
+}

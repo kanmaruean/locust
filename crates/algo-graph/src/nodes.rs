@@ -35,6 +35,30 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(GraftNode);
     reg.register(ListItemNode);
     reg.register(MergeListsNode);
+    reg.register(crate::lists::ListLengthNode);
+    reg.register(crate::lists::ReverseListNode);
+    reg.register(crate::lists::SortListNode);
+    reg.register(crate::lists::ShiftListNode);
+    reg.register(crate::lists::SublistNode);
+    reg.register(crate::lists::SplitListNode);
+    reg.register(crate::lists::CullIndexNode);
+    reg.register(crate::lists::CullPatternNode);
+    reg.register(crate::lists::CullNthNode);
+    reg.register(crate::lists::RepeatListNode);
+    reg.register(crate::lists::PartitionListNode);
+    reg.register(crate::lists::CrossReferenceNode);
+    reg.register(crate::lists::UniqueListNode);
+    reg.register(crate::lists::ShuffleListNode);
+    reg.register(crate::lists::FlipTreeNode);
+    reg.register(crate::lists::SimplifyTreeNode);
+    reg.register(crate::lists::TrimTreeNode);
+
+    // Random (seeded: the same seed gives the same result on every run and platform)
+    reg.register(crate::random::RandomNumbersNode);
+    reg.register(crate::random::RandomPointsNode);
+    reg.register(crate::random::RandomVectorsNode);
+    reg.register(crate::random::JitterPointsNode);
+    reg.register(crate::random::PopulateMeshNode);
 
     // Loops
     reg.register(LoopStartNode);
@@ -165,7 +189,7 @@ pub fn default_registry() -> NodeRegistry {
     reg
 }
 
-const MAX_GENERATED_ITEMS: usize = 1_000_000;
+pub(crate) const MAX_GENERATED_ITEMS: usize = 1_000_000;
 
 fn require_non_negative_usize(val: i64, label: &str) -> Result<usize, CoreError> {
     usize::try_from(val).map_err(|_| {
@@ -173,7 +197,7 @@ fn require_non_negative_usize(val: i64, label: &str) -> Result<usize, CoreError>
     })
 }
 
-fn require_bounded_count(count: usize, label: &str) -> Result<usize, CoreError> {
+pub(crate) fn require_bounded_count(count: usize, label: &str) -> Result<usize, CoreError> {
     if count > MAX_GENERATED_ITEMS {
         return Err(CoreError::InvalidParameter(format!(
             "{label} ({count}) exceeds safety limit ({MAX_GENERATED_ITEMS})"
@@ -184,7 +208,7 @@ fn require_bounded_count(count: usize, label: &str) -> Result<usize, CoreError> 
 
 /// A non-negative count that is also capped at `MAX_GENERATED_ITEMS`, so a huge input
 /// returns an error instead of aborting the process on allocation.
-fn require_count(val: i64, label: &str) -> Result<usize, CoreError> {
+pub(crate) fn require_count(val: i64, label: &str) -> Result<usize, CoreError> {
     require_bounded_count(require_non_negative_usize(val, label)?, label)
 }
 

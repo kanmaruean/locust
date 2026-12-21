@@ -13,6 +13,7 @@ pub mod import;
 pub mod lattice;
 pub mod multipipe;
 pub mod physics;
+pub mod random;
 pub mod render;
 pub mod step_import;
 pub mod tree;
@@ -39,6 +40,7 @@ pub use multipipe::{
     SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, multipipe_radii,
     space_truss_dish,
 };
+pub use random::{Rng, populate_mesh};
 pub use physics::{EdgeGoals, FormCurve, FormFindInput, FormFindResult, FormMesh, MeshGoals, Spring, DEFAULT_WORK_BUDGET, form_find, mesh_boundary_points};
 pub use render::{CameraView, RenderOptions, render_mesh_png};
 pub use tree::{DataPath, DataTree, zip_longest};
