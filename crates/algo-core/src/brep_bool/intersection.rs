@@ -1,5 +1,5 @@
 use truck_geometry::prelude::IntersectionCurve;
-use truck_meshalgo::prelude::{Collision, PolygonMesh};
+use truck_meshalgo::prelude::PolygonMesh;
 use truck_modeling::{
     BSplineCurve, BoundedCurve, Curve, D1, D2, EuclideanSpace, InnerSpace, Invertible, KnotVec,
     Leader, Line, Matrix, Matrix3, MetricSpace, ParameterDivision1D, ParametricCurve,
@@ -403,13 +403,13 @@ pub(crate) fn intersection_curves(
     // A nudged second mesh breaks exact alignments between the two tessellations; the
     // polylines are projected back onto both exact surfaces below.
     let interferences = if nudge == Vector3::new(0.0, 0.0, 0.0) {
-        polygon0.extract_interference(polygon1)
+        super::collision::mesh_interference(polygon0, polygon1)
     } else {
         let mut moved = polygon1.clone();
         for p in moved.positions_mut() {
             *p += nudge;
         }
-        polygon0.extract_interference(&moved)
+        super::collision::mesh_interference(polygon0, &moved)
     };
     let snap_tol = TOLERANCE;
     let polylines = construct_polylines(&interferences, snap_tol);
