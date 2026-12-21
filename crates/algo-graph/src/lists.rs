@@ -4,7 +4,9 @@
 //! Every list operator works branch by branch: each branch of the `list` input is one list, and
 //! its parameters come from the matching branch of each parameter input (longest-branch
 //! matching, as everywhere else). A parameter takes one value per branch; the result keeps the
-//! branch's path. Index and count inputs take whole numbers, so `3.0` from a math node is fine.
+//! branch's path. Index and count inputs are `int` ports, so a `number` output (a math node's, say)
+//! can't be wired into them directly; a `3.0` that arrives through an `any` output, such as
+//! `list_item`'s, is accepted.
 
 use std::collections::{BTreeMap, HashMap};
 
