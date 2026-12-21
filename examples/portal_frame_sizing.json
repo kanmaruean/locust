@@ -1,0 +1,250 @@
+{
+  "version": "0.1",
+  "name": "portal_frame_sizing",
+  "description": "Lightest steel sections for a single-bay portal frame (metres): 12 m span, 5 m columns with pinned bases (free to turn in the frame's plane, held out of it), a rigid beam-to-column joint at each knee. The beam carries 6 kN/m plus self-weight and wind pushes 8 kN sideways at the left knee. `frame_section` turns four genes into section properties: the columns are circular hollow sections (outside diameter and wall, tied for both columns with `targets`) and the beam a 150 mm wide box section (depth and wall). `locust optimize` minimizes `fe.mass_kg` while keeping every member's utilization <= 1 and the largest displacement anywhere <= 48 mm (span / 250), with walls no thinner than 1/40 of the section size (`sections.wall_ratio` <= 40) so they don't buckle locally. Plain `locust eval` shows the starting design (273 x 10 columns, 300 x 8 beam).",
+  "nodes": [
+    {
+      "id": "members",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            12,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            5
+          ]
+        ],
+        "end": [
+          [
+            0,
+            0,
+            5
+          ],
+          [
+            12,
+            0,
+            5
+          ],
+          [
+            12,
+            0,
+            5
+          ]
+        ]
+      }
+    },
+    {
+      "id": "sections",
+      "op": "frame_section",
+      "inputs": {
+        "shape": [
+          "tube",
+          "tube",
+          "box"
+        ],
+        "width_mm": [
+          273,
+          273,
+          150
+        ],
+        "height_mm": [
+          0,
+          0,
+          300
+        ],
+        "thickness_mm": [
+          10,
+          10,
+          8
+        ]
+      }
+    },
+    {
+      "id": "fe",
+      "op": "frame_analysis",
+      "inputs": {
+        "supports": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            12,
+            0,
+            0
+          ]
+        ],
+        "support_rotation_fixity": [
+          1,
+          0,
+          1
+        ],
+        "load_points": [
+          [
+            0,
+            0,
+            5
+          ]
+        ],
+        "loads_kn": [
+          8,
+          0,
+          0
+        ],
+        "line_loads_kn_m": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -6
+          ]
+        ],
+        "self_weight": true
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "members.curve",
+      "to": "fe.elements"
+    },
+    {
+      "from": "sections.area_mm2",
+      "to": "fe.area_mm2"
+    },
+    {
+      "from": "sections.iy_mm4",
+      "to": "fe.iy_mm4"
+    },
+    {
+      "from": "sections.iz_mm4",
+      "to": "fe.iz_mm4"
+    },
+    {
+      "from": "sections.j_mm4",
+      "to": "fe.j_mm4"
+    },
+    {
+      "from": "sections.wy_mm3",
+      "to": "fe.wy_mm3"
+    },
+    {
+      "from": "sections.wz_mm3",
+      "to": "fe.wz_mm3"
+    }
+  ],
+  "outputs": [
+    "fe.mesh",
+    "fe.moment_diagram",
+    "fe.mass_kg",
+    "fe.max_utilization",
+    "fe.max_displacement_mm",
+    "fe.max_moment_knm",
+    "sections.wall_ratio"
+  ],
+  "optimize": {
+    "genes": [
+      {
+        "name": "column_diameter_mm",
+        "targets": [
+          {
+            "input": "sections.width_mm",
+            "pointer": "/0"
+          },
+          {
+            "input": "sections.width_mm",
+            "pointer": "/1"
+          }
+        ],
+        "min": 100,
+        "max": 500,
+        "step": 0.1
+      },
+      {
+        "name": "column_wall_mm",
+        "targets": [
+          {
+            "input": "sections.thickness_mm",
+            "pointer": "/0"
+          },
+          {
+            "input": "sections.thickness_mm",
+            "pointer": "/1"
+          }
+        ],
+        "min": 4,
+        "max": 16,
+        "step": 0.1
+      },
+      {
+        "name": "beam_depth_mm",
+        "targets": [
+          {
+            "input": "sections.height_mm",
+            "pointer": "/2"
+          }
+        ],
+        "min": 150,
+        "max": 600,
+        "step": 1
+      },
+      {
+        "name": "beam_wall_mm",
+        "targets": [
+          {
+            "input": "sections.thickness_mm",
+            "pointer": "/2"
+          }
+        ],
+        "min": 4,
+        "max": 16,
+        "step": 0.1
+      }
+    ],
+    "objective": {
+      "output": "fe.mass_kg",
+      "goal": "minimize"
+    },
+    "constraints": [
+      {
+        "output": "fe.max_utilization",
+        "max": 1.0
+      },
+      {
+        "output": "fe.max_displacement_mm",
+        "max": 48.0
+      },
+      {
+        "output": "sections.wall_ratio",
+        "max": 40.0
+      }
+    ],
+    "solver": {
+      "method": "evolutionary",
+      "population": 30,
+      "generations": 60,
+      "seed": 1,
+      "max_stagnant": 20
+    }
+  }
+}

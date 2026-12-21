@@ -1,0 +1,501 @@
+{
+  "version": "0.1",
+  "name": "steel_frame_building",
+  "description": "Rigid-jointed steel frame of a two-storey building (metres): 2 x 1 bays of 6 m by 5 m, storeys 3.5 m, checked with `frame_analysis`. Six box columns (SHS 150 x 150 x 6 from `frame_section`, fixed bases) run the full 7 m and are split where the beams meet them. Ten IPE 240-like I-beams (240 x 120, web 6.2, flanges 9.8) frame the floors: the 6 m beams along x carry 8 kN/m (floor) and 4 kN/m (roof), the 5 m beams along y 12 and 6 kN/m. Wind pushes on the x = 0 face with 10 kN at each floor node and 5 kN at each roof node, plus self-weight. There is no bracing: the rigid joints alone resist the wind, so the columns bend. Outputs: utilization-coloured `mesh`, the bent `deformed` shape, `moment_diagram`, and the peak values.",
+  "nodes": [
+    {
+      "id": "columns",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            5,
+            0
+          ],
+          [
+            6,
+            0,
+            0
+          ],
+          [
+            6,
+            5,
+            0
+          ],
+          [
+            12,
+            0,
+            0
+          ],
+          [
+            12,
+            5,
+            0
+          ]
+        ],
+        "end": [
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            0,
+            5,
+            7
+          ],
+          [
+            6,
+            0,
+            7
+          ],
+          [
+            6,
+            5,
+            7
+          ],
+          [
+            12,
+            0,
+            7
+          ],
+          [
+            12,
+            5,
+            7
+          ]
+        ]
+      }
+    },
+    {
+      "id": "beams",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            0,
+            5,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            0,
+            5,
+            7
+          ],
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            6,
+            0,
+            3.5
+          ],
+          [
+            12,
+            0,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            6,
+            0,
+            7
+          ],
+          [
+            12,
+            0,
+            7
+          ]
+        ],
+        "end": [
+          [
+            12,
+            0,
+            3.5
+          ],
+          [
+            12,
+            5,
+            3.5
+          ],
+          [
+            12,
+            0,
+            7
+          ],
+          [
+            12,
+            5,
+            7
+          ],
+          [
+            0,
+            5,
+            3.5
+          ],
+          [
+            6,
+            5,
+            3.5
+          ],
+          [
+            12,
+            5,
+            3.5
+          ],
+          [
+            0,
+            5,
+            7
+          ],
+          [
+            6,
+            5,
+            7
+          ],
+          [
+            12,
+            5,
+            7
+          ]
+        ]
+      }
+    },
+    {
+      "id": "members",
+      "op": "merge_lists"
+    },
+    {
+      "id": "sections",
+      "op": "frame_section",
+      "inputs": {
+        "shape": [
+          "box",
+          "box",
+          "box",
+          "box",
+          "box",
+          "box",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam"
+        ],
+        "width_mm": [
+          150,
+          150,
+          150,
+          150,
+          150,
+          150,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120
+        ],
+        "height_mm": [
+          150,
+          150,
+          150,
+          150,
+          150,
+          150,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240
+        ],
+        "thickness_mm": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2
+        ],
+        "flange_mm": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8
+        ]
+      }
+    },
+    {
+      "id": "fe",
+      "op": "frame_analysis",
+      "inputs": {
+        "supports": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            5,
+            0
+          ],
+          [
+            6,
+            0,
+            0
+          ],
+          [
+            6,
+            5,
+            0
+          ],
+          [
+            12,
+            0,
+            0
+          ],
+          [
+            12,
+            5,
+            0
+          ]
+        ],
+        "load_points": [
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            0,
+            5,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            0,
+            5,
+            7
+          ]
+        ],
+        "loads_kn": [
+          [
+            10,
+            0,
+            0
+          ],
+          [
+            10,
+            0,
+            0
+          ],
+          [
+            5,
+            0,
+            0
+          ],
+          [
+            5,
+            0,
+            0
+          ]
+        ],
+        "line_loads_kn_m": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -8
+          ],
+          [
+            0,
+            0,
+            -8
+          ],
+          [
+            0,
+            0,
+            -4
+          ],
+          [
+            0,
+            0,
+            -4
+          ],
+          [
+            0,
+            0,
+            -12
+          ],
+          [
+            0,
+            0,
+            -12
+          ],
+          [
+            0,
+            0,
+            -12
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            -6
+          ]
+        ],
+        "yield_mpa": 355,
+        "self_weight": true
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "columns.curve",
+      "to": "members.a"
+    },
+    {
+      "from": "beams.curve",
+      "to": "members.b"
+    },
+    {
+      "from": "members.list",
+      "to": "fe.elements"
+    },
+    {
+      "from": "sections.area_mm2",
+      "to": "fe.area_mm2"
+    },
+    {
+      "from": "sections.iy_mm4",
+      "to": "fe.iy_mm4"
+    },
+    {
+      "from": "sections.iz_mm4",
+      "to": "fe.iz_mm4"
+    },
+    {
+      "from": "sections.j_mm4",
+      "to": "fe.j_mm4"
+    },
+    {
+      "from": "sections.wy_mm3",
+      "to": "fe.wy_mm3"
+    },
+    {
+      "from": "sections.wz_mm3",
+      "to": "fe.wz_mm3"
+    }
+  ],
+  "outputs": [
+    "fe.mesh",
+    "fe.deformed",
+    "fe.moment_diagram",
+    "fe.max_utilization",
+    "fe.max_displacement_mm",
+    "fe.max_moment_knm",
+    "fe.mass_kg",
+    "fe.reactions_kn"
+  ]
+}

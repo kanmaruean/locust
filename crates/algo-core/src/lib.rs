@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod finish;
 pub mod fea;
+pub mod frame;
 pub mod geometry;
 pub mod import;
 pub mod lattice;
@@ -28,6 +29,7 @@ pub use climate::{
 pub use csg::CsgOp;
 pub use energy::{EnergyResult, ZoneSpec, simulate_zone, thermal_mass_class};
 pub use error::{CoreError, Result};
+pub use frame::{FrameInput, FrameLoad, FrameMember, FrameResult, FrameSection, FrameSupport, Station, analyze_frame, member_axes};
 pub use fea::{
     TrussInput, TrussResult, TrussSection, analyze_truss, member_mesh, utilization_color,
 };
