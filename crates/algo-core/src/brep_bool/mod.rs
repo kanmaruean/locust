@@ -591,16 +591,26 @@ fn boolean_at_scale(
     check_first: bool,
 ) -> Result<Solid> {
     let mut rough = None;
-    let first_error = match boolean_with_meshes(a, b, op, tol, &MESH_ATTEMPTS, check_first, &mut rough)
-    {
+    let crossing = CrossingCheck::new(a, b, tol);
+    let first_error = match boolean_with_meshes(
+        a,
+        b,
+        op,
+        tol,
+        &MESH_ATTEMPTS,
+        check_first,
+        &mut rough,
+        &crossing,
+        false,
+    ) {
         Ok(solid) => return Ok(solid),
         Err(AttemptError::Empty(e)) => return Err(e),
         Err(AttemptError::Failed(e)) => e,
     };
-    if let Some(solid) = boolean_at_finer_tolerance(a, b, op, tol) {
+    if let Some(solid) = boolean_at_finer_tolerance(a, b, op, tol, &crossing) {
         return Ok(solid);
     }
-    if let Some(result) = boolean_with_shift(a, b, op, tol) {
+    if let Some(result) = boolean_with_shift(a, b, op, tol, &crossing) {
         return result;
     }
     // Nothing better: keep the first meshing's result, gaps and all, as before these checks.
@@ -609,6 +619,12 @@ fn boolean_at_scale(
 
 /// Runs the meshing attempts in order and returns the first sound result. The first attempt's
 /// result is checked only with `check_first`; when it fails the check, it is kept in `rough`.
+///
+/// Once a meshing has failed (here, or in an earlier pass when `after_failure` is set), an
+/// attempt that finds no crossing at all, an uncut result or an empty one, is taken only when
+/// the surfaces do not clearly cross: at fine tolerances a finer meshing can miss the crossing
+/// that a coarser one saw but could not close.
+#[allow(clippy::too_many_arguments)]
 fn boolean_with_meshes(
     a: &Solid,
     b: &Solid,
@@ -617,9 +633,12 @@ fn boolean_with_meshes(
     attempts: &[MeshAttempt],
     check_first: bool,
     rough: &mut Option<Solid>,
+    crossing: &CrossingCheck,
+    after_failure: bool,
 ) -> std::result::Result<Solid, AttemptError> {
     let mut first_error = None;
     for (index, &attempt) in attempts.iter().enumerate() {
+        let suspect = after_failure || first_error.is_some();
         match boolean_attempt(a, b, op, tol, attempt) {
             // Mesh alignments can also leave a solid that passes the topology checks but has
             // gaps, or a sliver face that meshes as the rest of its surface.
@@ -628,7 +647,9 @@ fn boolean_with_meshes(
                     *rough = Some(solid);
                 }
             }
+            Ok(solid) if suspect && cuts_nothing(a, b, &solid) && crossing.surfaces_cross() => {}
             Ok(solid) => return Ok(solid),
+            Err(AttemptError::Empty(_)) if suspect && crossing.surfaces_cross() => {}
             Err(AttemptError::Empty(e)) => return Err(AttemptError::Empty(e)),
             Err(AttemptError::Failed(e)) => {
                 first_error.get_or_insert(e);
@@ -641,6 +662,83 @@ fn boolean_with_meshes(
             op.op_name()
         ))
     })))
+}
+
+/// Whether every edge of `result` is an edge of `a` or `b`: no face of either solid was cut.
+fn cuts_nothing(a: &Solid, b: &Solid, result: &Solid) -> bool {
+    let input: HashSet<_> = a.edge_iter().chain(b.edge_iter()).map(|e| e.id()).collect();
+    result.edge_iter().all(|e| input.contains(&e.id()))
+}
+
+/// Whether the surfaces of two solids clearly cross, worked out once and only when asked.
+struct CrossingCheck<'a> {
+    a: &'a Solid,
+    b: &'a Solid,
+    tol: f64,
+    result: std::cell::OnceCell<bool>,
+}
+
+impl<'a> CrossingCheck<'a> {
+    fn new(a: &'a Solid, b: &'a Solid, tol: f64) -> Self {
+        Self {
+            a,
+            b,
+            tol,
+            result: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether an earlier call already found the surfaces crossing; works nothing out itself.
+    fn known_to_cross(&self) -> bool {
+        self.result.get() == Some(&true)
+    }
+
+    fn surfaces_cross(&self) -> bool {
+        *self
+            .result
+            .get_or_init(|| surfaces_cross(self.a, self.b, self.tol))
+    }
+}
+
+/// Whether some point of one solid's surface lies well inside the other solid and another well
+/// outside it, from meshes of both: the surfaces then cross, so the exact result cuts faces.
+///
+/// "Well" is farther than the meshes' own error plus the tolerance, so solids that only touch
+/// (a box face tangent to a cylinder) or one inside the other do not count. When either solid
+/// cannot be meshed closed this says no, which keeps the result the meshing gave.
+fn surfaces_cross(a: &Solid, b: &Solid, tol: f64) -> bool {
+    let meshed = |solid: &Solid| {
+        let (lo, hi) = crate::brep::vertex_bounds(solid);
+        let chord = ((hi - lo).length() * 1e-3).max(crate::brep::Brep::MIN_TESSELLATION_TOL);
+        let (vertices, faces) = crate::brep::tessellate_solid(solid, chord).ok()?;
+        let mesh = crate::geometry::Mesh::new(vertices.clone(), faces).ok()?;
+        let inside = crate::lattice::Solid::from_mesh(&mesh).ok()?;
+        Some((vertices, inside, chord))
+    };
+    let (Some((points_a, shape_a, chord_a)), Some((points_b, shape_b, chord_b))) =
+        (meshed(a), meshed(b))
+    else {
+        return false;
+    };
+    let both_sides = |points: &[glam::DVec3], shape: &crate::lattice::Solid, chord: f64| {
+        let margin = 2.0 * (chord + tol);
+        let (mut inside, mut outside) = (false, false);
+        for &p in points {
+            if inside && outside {
+                break;
+            }
+            if shape.is_on_surface(p, margin) {
+                continue;
+            }
+            if shape.contains(p) {
+                inside = true;
+            } else {
+                outside = true;
+            }
+        }
+        inside && outside
+    };
+    both_sides(&points_b, &shape_a, chord_a) || both_sides(&points_a, &shape_b, chord_b)
 }
 
 /// How far the second solid is moved when no meshing works, as fractions of the tolerance, and
@@ -680,15 +778,27 @@ const SHIFT_DIRECTIONS: [[f64; 3]; 6] = [
 /// the exact one. Each offset is tried both ways and the side with fewer faces wins: that is the
 /// side where the contact disappears instead of leaving a sliver. A union first keeps the side
 /// with fewer pieces, so solids that overlap by less than the offset are not pulled apart.
-fn boolean_with_shift(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Option<Result<Solid>> {
-    for (step, attempts) in SHIFT_STEPS {
+fn boolean_with_shift(
+    a: &Solid,
+    b: &Solid,
+    op: BoolOp,
+    tol: f64,
+    crossing: &CrossingCheck,
+) -> Option<Result<Solid>> {
+    for (index, (step, attempts)) in SHIFT_STEPS.into_iter().enumerate() {
+        // The last, slow step pulls a touching contact apart. Surfaces already seen to cross
+        // well past the tolerance do not just touch, so it cannot help them.
+        if index == SHIFT_STEPS.len() - 1 && crossing.known_to_cross() {
+            break;
+        }
         for [x, y, z] in SHIFT_DIRECTIONS {
             let offset = Vector3::new(x, y, z).normalize() * (step * tol);
             let mut best: Option<((usize, usize), Result<Solid>)> = None;
             for offset in [offset, -offset] {
                 let moved = builder::transformed(b, Matrix4::from_translation(offset));
-                let candidate =
-                    match boolean_with_meshes(a, &moved, op, tol, attempts, true, &mut None) {
+                let candidate = match boolean_with_meshes(
+                    a, &moved, op, tol, attempts, true, &mut None, crossing, true,
+                ) {
                     Ok(solid) => {
                         let pieces = match op {
                             BoolOp::Union => solid.boundaries().len(),
@@ -723,13 +833,30 @@ const FINER_TOLERANCES: [f64; 2] = [0.25, 0.1];
 /// finer tolerance the gap or the overlap shows clearly and the exact result comes out, with a
 /// narrow face where the solids nearly touch. It runs before the shift: a few finer attempts
 /// cost much less than a dozen shifted ones, above all on large solids such as pipe networks.
-fn boolean_at_finer_tolerance(a: &Solid, b: &Solid, op: BoolOp, tol: f64) -> Option<Solid> {
+fn boolean_at_finer_tolerance(
+    a: &Solid,
+    b: &Solid,
+    op: BoolOp,
+    tol: f64,
+    crossing: &CrossingCheck,
+) -> Option<Solid> {
     FINER_TOLERANCES.iter().find_map(|&fraction| {
         let fine = tol * fraction;
         if fine < TOLERANCE * 10.0 {
             return None;
         }
-        boolean_with_meshes(a, b, op, fine, &MESH_ATTEMPTS[..3], true, &mut None).ok()
+        boolean_with_meshes(
+            a,
+            b,
+            op,
+            fine,
+            &MESH_ATTEMPTS[..3],
+            true,
+            &mut None,
+            crossing,
+            true,
+        )
+        .ok()
     })
 }
 
@@ -746,7 +873,9 @@ fn result_is_sound(solid: &Solid, tol: f64) -> bool {
         .iter()
         .map(|shell| triangulate_shell_robust(shell, tolerance))
         .collect();
-    meshed.iter().all(|shell| faces_mesh_within_bounds(shell, tolerance))
+    meshed
+        .iter()
+        .all(|shell| faces_mesh_within_bounds(shell, tolerance))
         && is_watertight(weld_meshed_shells(solid, &meshed))
         && is_watertight(crate::brep::tessellate_solid(solid, fine))
 }
@@ -921,5 +1050,40 @@ fn maybe_promote(solid: Solid, tol: f64) -> Result<Solid> {
         promote_solid_curves(&solid, tol)
     } else {
         Ok(solid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brep::Brep;
+    use glam::DVec3;
+
+    fn rod() -> Brep {
+        Brep::cylinder(DVec3::ZERO, 1.0, 4.0).unwrap()
+    }
+
+    fn ball(x: f64) -> Brep {
+        Brep::sphere(DVec3::new(x, 0.0, 2.0), 0.2).unwrap()
+    }
+
+    #[test]
+    fn surfaces_cross_only_when_one_surface_runs_through_the_other_solid() {
+        let rod = rod();
+        let tol = 1e-5;
+        // Sunk 0.05 into the rod: part of the ball inside, part outside.
+        assert!(surfaces_cross(rod.solid(), ball(1.15).solid(), tol));
+        // Touching the rod's side from outside, wholly inside it, or apart: no crossing.
+        assert!(!surfaces_cross(rod.solid(), ball(1.2).solid(), tol));
+        assert!(!surfaces_cross(rod.solid(), ball(0.0).solid(), tol));
+        assert!(!surfaces_cross(rod.solid(), ball(3.0).solid(), tol));
+    }
+
+    #[test]
+    fn cuts_nothing_tells_an_uncut_result_from_a_cut_one() {
+        let (rod, ball) = (rod(), ball(1.15));
+        assert!(cuts_nothing(rod.solid(), ball.solid(), rod.solid()));
+        let union = rod.union(&ball, 0.01).unwrap();
+        assert!(!cuts_nothing(rod.solid(), ball.solid(), union.solid()));
     }
 }
