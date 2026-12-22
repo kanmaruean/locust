@@ -1,18 +1,23 @@
-//! Meshing cut cylinders, cones and flat rings within the chord tolerance.
+//! Meshing faces swept by a straight line within the chord tolerance: cut cylinders, cones and
+//! flat rings, and the twisted patches of a loft.
 //!
-//! Truck puts points inside a face where its surface bends along both parameters. A line turned
-//! around an axis is straight along one of them, so such a face gets no points inside: its
-//! triangles only join boundary points, chosen by distance in (u, v). A face with its boundary
-//! straight across comes out right, but on a cut one many triangles reach over several steps of
-//! the turn, and their chords cut through the solid by the same amount at any tolerance.
+//! Truck puts points inside a face where its surface bends, and misses both of these.
 //!
-//! [`mesh_revolved_lines`] finds those faces and flips the sides inside their mesh to the
-//! diagonal nearer the surface. That is enough: the boundary is divided to the tolerance all
-//! around the turn, so every point has another near its own ruling to join. No point is added and
-//! the sides along the boundary stay as they are, so the face still meets its neighbours.
-//!
-//! All this is done on the face [`Unrolled`] flat, where a chord runs straight. In (u, v) it
+//! A line turned around an axis is straight along one parameter, so such a face gets no points
+//! inside: its triangles only join boundary points, chosen by distance in (u, v). A face with its
+//! boundary straight across comes out right, but on a cut one many triangles reach over several
+//! steps of the turn, and their chords cut through the solid by the same amount at any tolerance.
+//! Flipping the sides inside the mesh to the diagonal nearer the surface is enough: the boundary
+//! is divided to the tolerance all around the turn, so every point has another near its own ruling
+//! to join. This is done on the face [`Unrolled`] flat, where a chord runs straight. In (u, v) it
 //! bends on a cone, and a triangle that looks sound there can lie folded over in space.
+//!
+//! A patch between four corners is straight along both parameters. Truck divides a patch until it
+//! is near the blend of its corners, which this one is from the start, so a twisted patch becomes
+//! two triangles at any tolerance. Its edges are straight, so the points it lacks are all inside:
+//! sides that stray are split, and flipped, until none does.
+//!
+//! The sides along the boundary stay as they are, so a face still meets its neighbours.
 
 use std::collections::HashMap;
 
@@ -31,9 +36,13 @@ const LEAST_GAIN: f64 = 1e-3;
 /// Boundary points this near a cone's axis are its tip (truck's own tolerance).
 const TIP_RADIUS: f64 = 1e-6;
 
-/// Meshes again the faces of `shell` turned from a straight line whose mesh in `meshed` strays
-/// from the surface by more than `tol` between its points, or folds over itself.
-pub(crate) fn mesh_revolved_lines(shell: &Shell, meshed: &MeshedShell, tol: f64) {
+/// Times the sides of a twisted patch that still stray are split. The halves of a side stray a
+/// quarter as far as it did, so a patch takes far fewer; the limit is for rounding.
+const SPLIT_ROUNDS: usize = 20;
+
+/// Meshes again the faces of `shell` swept by a straight line whose mesh in `meshed` strays from
+/// the surface by more than `tol` between its points, or folds over itself.
+pub(crate) fn mesh_ruled_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
     for (face, meshed_face) in shell.face_iter().zip(meshed.face_iter()) {
         let surface = face.surface();
         let mesh = meshed_face
@@ -98,6 +107,10 @@ impl Unrolled {
         self.radius + self.widening * self.pace * (uv.x - self.u0)
     }
 
+    fn is_tip(&self, uv: Vector2) -> bool {
+        self.widening != 0.0 && self.radius_at(uv).abs() <= TIP_RADIUS
+    }
+
     fn flat(&self, uv: Vector2) -> Vector2 {
         let turn = uv.y - self.middle;
         if self.widening == 0.0 {
@@ -121,10 +134,51 @@ impl Unrolled {
     }
 }
 
+/// Where a face's points lie on a plane, for telling which triangles are sound.
+enum Layout {
+    Unrolled(Unrolled),
+    /// A patch between four corners: its parameters.
+    Patch,
+}
+
+impl Layout {
+    /// `None` for any other surface.
+    fn new(surface: &Surface, middle: f64) -> Option<Self> {
+        match surface {
+            Surface::BSplineSurface(patch) => {
+                let corners = patch.control_points();
+                (corners.len() == 2 && corners[0].len() == 2).then_some(Self::Patch)
+            }
+            _ => Unrolled::new(surface, middle).map(Self::Unrolled),
+        }
+    }
+
+    fn flat(&self, uv: Vector2) -> Vector2 {
+        match self {
+            Self::Unrolled(unrolled) => unrolled.flat(uv),
+            Self::Patch => uv,
+        }
+    }
+
+    fn uv(&self, flat: Vector2) -> Vector2 {
+        match self {
+            Self::Unrolled(unrolled) => unrolled.uv(flat),
+            Self::Patch => flat,
+        }
+    }
+
+    fn is_tip(&self, uv: Vector2) -> bool {
+        match self {
+            Self::Unrolled(unrolled) => unrolled.is_tip(uv),
+            Self::Patch => false,
+        }
+    }
+}
+
 /// One face's triangles, counter-clockwise in (u, v), with the triangle on each directed side.
 struct FaceMesh<'a> {
     surface: &'a Surface,
-    unrolled: Unrolled,
+    layout: Layout,
     positions: Vec<Point3>,
     uvs: Vec<Vector2>,
     normals: Vec<Vector3>,
@@ -139,11 +193,11 @@ struct FaceMesh<'a> {
 }
 
 impl<'a> FaceMesh<'a> {
-    /// `None` for a surface that isn't a turned line, and for a mesh that isn't plain triangles,
+    /// `None` for a surface no straight line sweeps, and for a mesh that isn't plain triangles,
     /// each side used once each way, with a parameter and a normal for every position.
     fn new(surface: &'a Surface, poly: &PolygonMesh) -> Option<Self> {
         let count = poly.positions().len();
-        if !matches!(surface, Surface::RevolutedCurve(_))
+        if !matches!(surface, Surface::RevolutedCurve(_) | Surface::BSplineSurface(_))
             || poly.tri_faces().len() != poly.faces().len()
             || poly.uv_coords().len() != count
             || poly.normals().len() != count
@@ -154,26 +208,25 @@ impl<'a> FaceMesh<'a> {
         let (low, high) = uvs
             .iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), uv| (low.min(uv.y), high.max(uv.y)));
-        let unrolled = Unrolled::new(surface, (low + high) * 0.5)?;
-        if (high - low) * unrolled.widening.abs() > 6.0 {
+        let layout = Layout::new(surface, (low + high) * 0.5)?;
+        if let Layout::Unrolled(unrolled) = &layout
+            && (high - low) * unrolled.widening.abs() > 6.0
+        {
             // Laid flat it would close up on itself.
             return None;
         }
         // A cone's tip is one point in space but a whole side in (u, v), with a point at each end.
-        let at_tip: Vec<bool> = uvs
-            .iter()
-            .map(|&uv| unrolled.widening != 0.0 && unrolled.radius_at(uv).abs() <= TIP_RADIUS)
-            .collect();
+        let at_tip: Vec<bool> = uvs.iter().map(|&uv| layout.is_tip(uv)).collect();
         let tip = at_tip.iter().position(|&at_tip| at_tip);
         let flat: Vec<Vector2> = uvs
             .iter()
             .zip(&at_tip)
-            .map(|(&uv, &at_tip)| if at_tip { Vector2::new(0.0, 0.0) } else { unrolled.flat(uv) })
+            .map(|(&uv, &at_tip)| if at_tip { Vector2::new(0.0, 0.0) } else { layout.flat(uv) })
             .collect();
         let size = flat.iter().map(|p| (p - flat[0]).magnitude2()).fold(0.0, f64::max);
         let mut mesh = Self {
             surface,
-            unrolled,
+            layout,
             positions: poly.positions().clone(),
             normals: poly.normals().clone(),
             flat,
@@ -280,23 +333,62 @@ impl<'a> FaceMesh<'a> {
     /// How far the side from `a` to `b` lies above or below the surface, a part `at` of the way.
     fn gap(&self, (a, b): (usize, usize), at: f64) -> f64 {
         let point = self.positions[a] + (self.positions[b] - self.positions[a]) * at;
-        let uv = self.unrolled.uv(self.flat[a] + (self.flat[b] - self.flat[a]) * at);
+        let uv = self.layout.uv(self.flat[a] + (self.flat[b] - self.flat[a]) * at);
         (point - self.surface.subs(uv.x, uv.y)).dot(self.surface.normal(uv.x, uv.y)).abs()
     }
 
-    /// Whether a side inside the mesh has its middle more than `tol` off the surface.
-    fn strays(&self, tol: f64) -> bool {
+    /// The sides inside the mesh whose middle is more than `tol` off the surface.
+    fn straying(&self, tol: f64) -> impl Iterator<Item = (usize, usize)> {
         self.triangles
             .iter()
             .flat_map(|&corners| sides_of(corners))
-            .any(|(a, b)| a < b && self.sides.contains_key(&(b, a)) && self.gap((a, b), 0.5) > tol)
+            .filter(move |&(a, b)| {
+                a < b && self.sides.contains_key(&(b, a)) && self.gap((a, b), 0.5) > tol
+            })
     }
 
-    /// The mesh with its sides flipped nearer the surface and no folds; `None` when it needs no
-    /// flips, or can't be unfolded by them.
+    /// The mesh with its sides brought nearer the surface and no folds; `None` when nothing needs
+    /// to change, or the folds can't be undone.
     fn brought_near(mut self, tol: f64) -> Option<Self> {
-        let flipped = (self.is_folded() || self.strays(tol)) && self.flip_sides(tol);
-        (flipped && !self.is_folded()).then_some(self)
+        if !self.is_folded() && self.straying(tol).next().is_none() {
+            return None;
+        }
+        let mut changed = self.flip_sides(tol);
+        if matches!(self.layout, Layout::Patch) {
+            for _ in 0..SPLIT_ROUNDS {
+                let straying: Vec<(usize, usize)> = self.straying(tol).collect();
+                if straying.is_empty() {
+                    break;
+                }
+                changed = true;
+                for side in straying {
+                    self.split(side);
+                }
+                self.flip_sides(tol);
+            }
+        }
+        (changed && !self.is_folded()).then_some(self)
+    }
+
+    /// Splits a side inside the mesh, and the two triangles beside it, at the point of the surface
+    /// over its middle.
+    fn split(&mut self, (a, b): (usize, usize)) {
+        let Some([(left, c), (right, d)]) = self.across((a, b)) else {
+            return;
+        };
+        let middle = self.flat.len();
+        let flat = (self.flat[a] + self.flat[b]) * 0.5;
+        let uv = self.layout.uv(flat);
+        self.flat.push(flat);
+        self.uvs.push(uv);
+        self.positions.push(self.surface.subs(uv.x, uv.y));
+        self.normals.push(self.surface.normal(uv.x, uv.y));
+        self.sides.remove(&(a, b));
+        self.sides.remove(&(b, a));
+        self.set(left, [a, middle, c]);
+        self.set(right, [b, middle, d]);
+        self.add_triangle([middle, b, c]);
+        self.add_triangle([middle, a, d]);
     }
 
     /// Flips sides to the other diagonal of the two triangles beside them, first to unfold the
@@ -568,6 +660,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Closed outlines of `sides` corners at each (radius, height, turn).
+    fn sections(sides: usize, at: &[(f64, f64, f64)]) -> Vec<Vec<DVec3>> {
+        let corner = |i: usize, (r, z, turn): (f64, f64, f64)| {
+            let (sin, cos) = (i as f64 / sides as f64 * std::f64::consts::TAU + turn).sin_cos();
+            DVec3::new(r * cos, r * sin, z)
+        };
+        at.iter().map(|&row| (0..sides).map(|i| corner(i, row)).collect()).collect()
+    }
+
+    fn lofted(rows: &[Vec<DVec3>]) -> Brep {
+        let curves: Vec<Polyline> =
+            rows.iter().map(|row| Polyline::new(row.clone(), true).unwrap()).collect();
+        Brep::loft_curves(&curves).unwrap()
+    }
+
+    /// The distance from `p` to the nearest side patch of the loft, or to its flat ends.
+    fn off_lofted(rows: &[Vec<DVec3>], p: DVec3) -> f64 {
+        let ends = [rows[0][0].z, rows[rows.len() - 1][0].z];
+        let mut nearest = ends.iter().map(|z| (p.z - z).abs()).fold(f64::INFINITY, f64::min);
+        for pair in rows.windows(2) {
+            for i in 0..pair[0].len() {
+                let j = (i + 1) % pair[0].len();
+                let (a, b, c, d) = (pair[0][i], pair[0][j], pair[1][i], pair[1][j]);
+                // The sections are level, so the height gives v, and p is nearest a point of the
+                // patch at most as far off as the line across at that height.
+                let v = ((p.z - a.z) / (c.z - a.z)).clamp(0.0, 1.0);
+                let (from, to) = (a.lerp(c, v), b.lerp(d, v));
+                let u = (p - from).dot(to - from) / (to - from).length_squared();
+                nearest = nearest.min(p.distance(from.lerp(to, u.clamp(0.0, 1.0))));
+            }
+        }
+        nearest
+    }
+
+    fn volume(mesh: &Mesh) -> f64 {
+        let corner = |i: u32| mesh.vertices()[i as usize];
+        mesh.faces().iter().map(|f| corner(f[0]).dot(corner(f[1]).cross(corner(f[2]))) / 6.0).sum()
+    }
+
+    #[test]
+    fn twisted_lofts_mesh_within_the_tolerance() {
+        for (sides, at) in [
+            (4, &[(4.0, 0.0, 0.0), (4.0, 5.0, 0.5)][..]),
+            (4, &[(4.0, 0.0, 0.0), (3.0, 6.0, 1.2)]),
+            (24, &[(4.0, 0.0, 0.0), (3.0, 2.5, 0.2), (4.0, 5.0, 0.1)]),
+        ] {
+            let rows = sections(sides, at);
+            let solid = lofted(&rows);
+            let exact = crate::finish::measure(&solid, None).unwrap().volume;
+            for tol in [0.05, 0.01, 0.002] {
+                let mesh = solid.to_mesh(tol).unwrap();
+                // The line across at a point's height can be a little farther than the patch.
+                let off = stray(&mesh, |p| off_lofted(&rows, p));
+                let case = format!("{sides} sides, tolerance {tol}: {off}");
+                assert!(off <= 1.3 * tol, "{case}");
+                assert!(mesh.stats().is_watertight, "{case}");
+                assert!((volume(&mesh) / exact - 1.0).abs() < 0.1 * tol, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_twisted_loft_meshes_within_the_tolerance() {
+        let rows = sections(4, &[(4.0, 0.0, 0.0), (4.0, 5.0, 0.5)]);
+        let tool = side_cut(20.0);
+        let cut = lofted(&rows).difference(&tool.brep(), 0.01).unwrap();
+        let mesh = cut.to_mesh(0.01).unwrap();
+        let off = stray(&mesh, |p| off_lofted(&rows, p).min(tool.off(p).abs()));
+        assert!(off <= 0.013 && mesh.stats().is_watertight, "{off}");
+        let exact = crate::finish::measure(&cut, None).unwrap().volume;
+        assert!((volume(&mesh) / exact - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flat_loft_sides_stay_two_triangles() {
+        let mesh = lofted(&sections(6, &[(4.0, 0.0, 0.0), (2.0, 5.0, 0.0)])).to_mesh(1e-4).unwrap();
+        assert_eq!(mesh.faces().len(), 6 * 2 + 2 * 4);
     }
 
     #[test]

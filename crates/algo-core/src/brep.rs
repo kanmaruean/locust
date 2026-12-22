@@ -1078,14 +1078,15 @@ pub(crate) fn tessellate_solid(
 }
 
 /// Each face of a solid meshed on its own, ready for [`weld_meshed_shells`]: by
-/// [`triangulate_shell_robust`], with cut cylinders and cones brought within the tolerance.
+/// [`triangulate_shell_robust`], with cut cylinders, cones and twisted patches brought within the
+/// tolerance.
 pub(crate) fn mesh_faces(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
     solid
         .boundaries()
         .iter()
         .map(|shell| {
             let meshed = triangulate_shell_robust(shell, tolerance);
-            crate::revolved_face::mesh_revolved_lines(shell, &meshed, tolerance);
+            crate::ruled_face::mesh_ruled_faces(shell, &meshed, tolerance);
             meshed
         })
         .collect()
