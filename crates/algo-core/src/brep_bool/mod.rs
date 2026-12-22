@@ -1134,6 +1134,47 @@ mod tests {
     }
 
     #[test]
+    fn a_ball_crossing_a_rod_s_seam_near_its_end_cuts_at_a_tolerance_of_1e_5() {
+        // The crossing passes the rod's side seam 0.003 from its bottom edge. There the meshes
+        // at 1e-5 cross in runs of pieces shorter than the snapping distance, which used to be
+        // dropped: the crossing came back in fragments, every attempt left an unclosed slit, and
+        // the boolean ended in an error after minutes.
+        let (base, rod_radius, height) = (DVec3::new(-0.0385, 0.1249, -0.9596), 0.5121, 1.4996);
+        let (center, ball_radius) = (DVec3::new(-0.4738, -0.7816, -0.8987), 0.4998);
+        let rod = Brep::cylinder(base, rod_radius, height).unwrap();
+        let ball = Brep::sphere(center, ball_radius).unwrap();
+
+        // The shared volume, slice by slice above the rod's bottom.
+        let d = (center - base).truncate().length();
+        let shared = |r1: f64| {
+            let r0 = rod_radius;
+            let a0 = ((d * d + r0 * r0 - r1 * r1) / (2.0 * d * r0)).acos();
+            let a1 = ((d * d + r1 * r1 - r0 * r0) / (2.0 * d * r1)).acos();
+            r0 * r0 * (a0 - a0.sin() * a0.cos()) + r1 * r1 * (a1 - a1.sin() * a1.cos())
+        };
+        let (z0, z1, n) = (base.z, center.z + ball_radius, 20_000);
+        let want: f64 = (0..n)
+            .map(|i| {
+                let z = z0 + (i as f64 + 0.5) * (z1 - z0) / n as f64;
+                let r2 = ball_radius * ball_radius - (z - center.z).powi(2);
+                if r2 > 0.0 && r2.sqrt() > d - rod_radius {
+                    shared(r2.sqrt()) * (z1 - z0) / n as f64
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+
+        let lens = rod.intersection(&ball, 1e-5).unwrap();
+        let got = crate::finish::measure(&lens, None).unwrap().volume;
+        assert!(
+            (got - want).abs() < 0.02 * want,
+            "intersection {got}, want {want}"
+        );
+        assert!(lens.to_mesh(1e-4).unwrap().stats().is_watertight);
+    }
+
+    #[test]
     fn cuts_nothing_tells_an_uncut_result_from_a_cut_one() {
         let (rod, ball) = (rod(), ball(1.15));
         assert!(cuts_nothing(rod.solid(), ball.solid(), rod.solid()));

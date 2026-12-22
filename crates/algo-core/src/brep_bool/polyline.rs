@@ -57,6 +57,7 @@ pub(crate) fn construct_polylines(
 
     let mut raw_pts = Vec::with_capacity(lines.len() * 2);
     let mut raw_edges = Vec::with_capacity(lines.len());
+    let mut short = Vec::new();
     for &(a, b) in lines {
         if !a.x.is_finite()
             || !a.y.is_finite()
@@ -68,6 +69,7 @@ pub(crate) fn construct_polylines(
             continue;
         }
         if a.distance2(b) <= tol2 {
+            short.push((a, b));
             continue;
         }
         let ia = raw_pts.len();
@@ -75,6 +77,17 @@ pub(crate) fn construct_polylines(
         let ib = raw_pts.len();
         raw_pts.push(b);
         raw_edges.push((ia, ib));
+    }
+    // A piece shorter than the snapping distance joins its two ends instead of being dropped:
+    // where the meshes are very fine, the crossing comes as runs of such pieces, and dropping
+    // them all left a gap many times the snapping distance. Their ends come after the other
+    // points, so every point the longer pieces share stays where it was.
+    let mut contracted = Vec::with_capacity(short.len());
+    for (a, b) in short {
+        let ia = raw_pts.len();
+        raw_pts.push(a);
+        raw_pts.push(b);
+        contracted.push((ia, ia + 1));
     }
 
     if raw_edges.is_empty() {
@@ -101,6 +114,9 @@ pub(crate) fn construct_polylines(
             }
         }
         grid.entry(cell).or_default().push(idx);
+    }
+    for (ia, ib) in contracted {
+        uf.union(ia, ib);
     }
 
     let mut root_to_node: BTreeMap<usize, usize> = BTreeMap::new();
@@ -202,5 +218,28 @@ mod tests {
         assert_eq!(polys[0].len(), 5);
         assert!((polys[0][0] - polys[0][4]).x.abs() < 1e-12);
         assert!((polys[0][0] - polys[0][4]).y.abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_run_of_pieces_shorter_than_the_snapping_distance_keeps_the_curve_whole() {
+        // Fifty pieces of 2e-7 cover 1e-5, ten times the snapping distance: dropped one by
+        // one, they split the curve in two.
+        let x = |t: f64| Point3::new(t, 0.5 * t, 0.0);
+        let mut segs = vec![(x(0.0), x(0.5)), (x(0.5), x(1.0))];
+        let short = 2e-7;
+        for i in 0..50 {
+            segs.push((x(1.0 + i as f64 * short), x(1.0 + (i + 1) as f64 * short)));
+        }
+        let end = 1.0 + 50.0 * short;
+        segs.push((x(end), x(end + 0.5)));
+        segs.push((x(end + 0.5), x(2.0)));
+        let polys = construct_polylines(&segs, 1e-6);
+        assert_eq!(polys.len(), 1, "{polys:?}");
+        let (front, back) = (polys[0][0], polys[0][polys[0].len() - 1]);
+        let ends = [front.x.min(back.x), front.x.max(back.x)];
+        assert!(
+            ends[0].abs() < 1e-12 && (ends[1] - 2.0).abs() < 1e-12,
+            "{ends:?}"
+        );
     }
 }
