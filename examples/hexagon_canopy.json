@@ -1,0 +1,20 @@
+{
+  "version": "0.1",
+  "name": "hexagon_canopy",
+  "description": "A form-found canopy clad in flat hexagonal glass panels. A flat 12 x 9 m mesh is pinned at its corners and pushed up by a load (`form_find`), as in `form_found_vault`. `surface_grid` divides the result between its four corners, and `surface_panels` cuts it into hexagons with 30 mm joints and 20 mm thickness, made exactly flat (`flat`). `warp` lists how far each panel's corners had to move for that. Units are meters.",
+  "nodes": [
+    { "id": "sheet", "op": "mesh_plane", "inputs": { "width": 12, "depth": 9, "u_count": 24, "v_count": 18 } },
+    { "id": "relax", "op": "form_find", "inputs": {
+        "anchors": [[-6, -4.5, 0], [6, -4.5, 0], [6, 4.5, 0], [-6, 4.5, 0]],
+        "load": [0, 0, 1],
+        "mesh_strength": 400 } },
+    { "id": "grid", "op": "surface_grid", "inputs": { "u_count": 36, "v_count": 16 } },
+    { "id": "panels", "op": "surface_panels", "inputs": { "pattern": "hexagon", "gap": 0.03, "thickness": 0.02, "flat": true } }
+  ],
+  "wires": [
+    { "from": "sheet.mesh", "to": "relax.meshes" },
+    { "from": "relax.meshes", "to": "grid.surface" },
+    { "from": "grid.points", "to": "panels.points" }
+  ],
+  "outputs": ["relax.converged", "panels.meshes", "panels.warp"]
+}

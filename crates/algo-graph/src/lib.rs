@@ -11,6 +11,7 @@ pub mod lists;
 pub mod loops;
 pub mod nodes;
 pub mod optimize;
+pub mod panel;
 pub mod random;
 pub mod registry;
 pub mod schema;

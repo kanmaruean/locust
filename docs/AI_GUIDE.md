@@ -105,6 +105,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves`, `drawing_sheet` on `brep_*` solids or meshes | `.dxf`, `.svg`, `.png` via `render` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
+| Panelled facades, roofs and canopies; a part repeated over a surface | `surface_grid`, then `surface_panels` or `place_in_cells` | `.glb`, `.stl`, `.obj`; `.step` with exact solids placed `rigid` or `fit` |
 
 **STEP export behavior**:
 - If the graph outputs `brep` solids → exports exact NURBS ISO 10303-21 (`step_mode: "advanced_nurbs_brep"`).
@@ -116,7 +117,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (136 Operators)
+## 5. Operator Quick Reference (139 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -133,6 +134,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Finishing solids**: `brep_fillet`, `brep_chamfer`, `brep_offset`, `brep_shell`, `brep_measure`, and `brep_edges` / `brep_faces` to list and pick edges and faces
 - **Structure**: `truss_analysis`, `frame_analysis`, `frame_section`
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
+- **Panel**: `surface_grid`, `surface_panels`, `place_in_cells`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
 - **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `section_curves`, `contour_curves` (cuts as curves in space)
@@ -187,6 +189,18 @@ Fill a closed shape with a lattice and get printable or CAD-ready geometry. The 
 - **Solid parts**: `lattice_mesh` thickens struts (one `radius` or one per curve, for graded lattices) into one watertight mesh with smooth joints (`blend`). With `shape` wired it cuts the lattice exactly at the surface, and `skin` > 0 adds a closed outer wall of that thickness joined to the struts. Keep `voxel_size` well under the strut radius; finer is smoother but slower. For an exact STEP solid, wire the struts into `brep_pipe` with `merge: true` and `node_radius > radius` to build one closed NURBS solid per connected component.
 - **Surface lattices**: `tpms_lattice` fills the shape with a triply periodic minimal surface (`gyroid`, `schwarz_p`, `diamond`, `neovius`). `mode: sheet` makes walls of `thickness` (at least 1.5 × `voxel_size`); `mode: network` fills one side of the surface, with `offset` making it thicker or thinner. `skin` and `blend` work as in `lattice_mesh`.
 - **Analysis and optimization**: strut outputs wire straight into `truss_analysis.elements` (and `surface_nodes`, filtered with `script_list` if needed, into `supports`). Stretch-dominated cells (`octet`, `fcc`, `bccz`) suit a pin-jointed check best; `cubic` and `bcc` are bending-dominated and may report mechanisms. Cell size, strut radius and wall thickness are numbers, so `locust optimize` can tune them.
+
+### Surface Panelling (`surface_grid`, `surface_panels`, `place_in_cells`)
+
+Clad a surface: divide it into a grid, then cut the grid into panels or put a part in every cell. See `panelled_facade.json`, `hexagon_canopy.json` and `tower_shading_parts.json`.
+
+- **What can be divided**: an open mesh (`mesh_plane`, `loft` with `cap: false`, `form_find.meshes`); faces of a B-Rep solid picked with `faces` as in `brep_faces` (`normal:+z`, `curved`, a number), with points and normals on the exact surface; or two or more curves in order, for the surface through them (`smooth` bends it through all of them). Faces that share an edge are divided as one surface unless `separate_faces` is set. Closed shapes are refused: pick faces, or leave the caps off.
+- **How it is divided**: a sheet runs between its four corners, found where its edge turns most (name them with `corners` when it has more or fewer); an open tube runs all the way round. Grid lines start evenly spaced along the edges. On standing surfaces v runs up; on flat ones u runs along +x. Set `u_count` / `v_count`, or `max_width` / `max_height` for the largest mean cell size. For a twisting tower, wire the curves themselves instead of a loft: the grid then follows them.
+- **The grid**: `points` and `normals` have one branch per row (`{...;row}`), and a row around a tube ends on its first point again. Keep the branches when you move points on the way (no `flatten`). `cells`, `centers` and `cell_normals` are one flat list per surface, row by row: use `centers` for attractors and other per-cell values.
+- **Holes**: `fill_holes` divides a sheet as if its windows were not there, and `on_surface` is false for cells over one, ready for `cull_pattern` on `cells`, `centers` or quad panels. Without it, a sheet with one hole is divided in rings around the hole. A tube with holes in its side is not supported.
+- **Panels**: `surface_panels.pattern` is `quad`, `triangle`, `diamond`, `hexagon` or `brick`; `turn` runs it along v. Patterns wider than one cell are trimmed at the edges, and around a closed surface need a matching `u_count` (even; a multiple of 6 for `hexagon`). `gap` is the joint width, `thickness` makes solid panels in front of the surface (negative: behind it), `opening` cuts out a share of each panel's area (one value, or one per panel in the order of `centers`).
+- **Flatness**: `warp` is how far each panel's corners are from one plane; compare it with what the material can take (cold-bent glass, sheet metal). `flat: true` flattens each panel by that much, so neighbours no longer meet exactly. `triangle` panels are always flat. To make quads nearly flat without steps, form-find with `mesh_planar_quads` first.
+- **Parts**: draw the part once in the xy plane with z pointing out of the surface. `place_in_cells.mode` `morph` stretches the part's rectangle over each cell and its height along the normals (wire `surface_grid.normals`), so parts drawn to the rectangle's edges join up; long straight edges stay straight, so subdivide a part that should curve inside a cell. `fit` scales a rigid part into the cell and `rigid` only moves and turns it, with the part's origin at the cell's middle; both keep exact solids exact. `part_index` picks a part per cell (-1 leaves it empty) and `scale` varies the height (`morph`) or size per cell.
 
 ### Form-Finding (`form_find`)
 
@@ -409,6 +423,9 @@ See `examples/` for complete working graphs:
 - `examples/random_column_grove.json` — Columns of seeded random heights on a jittered grid, the 40 nearest a clearing kept with `sort_list` (by distance) and `sublist`
 - `examples/twisted_ring_truss.json` — Ring truss between two polygons; `shift_list` pairs each point with the next round the ring for the ring edges and twisting diagonals
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
+- `examples/panelled_facade.json` — Curved facade through three plan curves in brick-bond panels, openings growing toward a point (`surface_grid` + `surface_panels`)
+- `examples/hexagon_canopy.json` — Form-found canopy clad in flat hexagonal panels (`flat`, `warp`)
+- `examples/tower_shading_parts.json` — Twisting tower with one of two shading frames bent into every cell (`place_in_cells` with `part_index`)
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision
 - `examples/lattice_bracket.json` — B-Rep block with a bolt hole filled with an octet lattice and closed with a skin (`unit_cell_lattice` + `lattice_mesh` → `.stl`)

@@ -1,0 +1,56 @@
+{
+  "version": "0.1",
+  "name": "tower_shading_parts",
+  "description": "A tapering, twisting tower with a shading part bent into every cell of its facade. Polygons scaled and turned level by level are the surface (`surface_grid` takes the curves themselves), divided into 24 cells around and 20 up. Two parts are drawn once, 1 x 1 in plan with z pointing outward: a shallow and a deep frame, each a loft from the cell's edge up to a smaller window. `place_in_cells` bends one into each cell, following the surface's normals; `part_index` picks the deep one toward the sun, from each cell's distance to a far point in the south-west. Units are meters.",
+  "nodes": [
+    { "id": "levels", "op": "series", "inputs": { "start": 0, "step": 6, "count": 7 } },
+    { "id": "turns", "op": "series", "inputs": { "start": 0, "step": 8, "count": 7 } },
+    { "id": "sizes", "op": "series", "inputs": { "start": 1, "step": -0.07, "count": 7 } },
+    { "id": "centers", "op": "point", "inputs": { "x": 0, "y": 0 } },
+    { "id": "plans", "op": "polygon", "inputs": { "radius": 9, "sides": 48 } },
+    { "id": "scaled", "op": "scale_curve" },
+    { "id": "turned", "op": "rotate_curve" },
+    { "id": "grid", "op": "surface_grid", "inputs": { "u_count": 24, "v_count": 20, "smooth": true } },
+
+    { "id": "edge", "op": "rectangle", "inputs": { "center": [0.5, 0.5, 0], "width": 1, "depth": 1 } },
+    { "id": "shallow_rim", "op": "rectangle", "inputs": { "center": [0.5, 0.5, 0.15], "width": 0.8, "depth": 0.8 } },
+    { "id": "deep_rim", "op": "rectangle", "inputs": { "center": [0.5, 0.35, 0.8], "width": 0.6, "depth": 0.4 } },
+    { "id": "shallow_curves", "op": "merge_lists" },
+    { "id": "deep_curves", "op": "merge_lists" },
+    { "id": "shallow", "op": "loft", "inputs": { "cap": false } },
+    { "id": "deep", "op": "loft", "inputs": { "cap": false } },
+    { "id": "parts", "op": "merge_lists" },
+
+    { "id": "sun", "op": "distance", "inputs": { "b": [-60, -80, 40] } },
+    { "id": "choice", "op": "remap", "inputs": { "target_min": 1, "target_max": 0 } },
+    { "id": "facade", "op": "place_in_cells", "inputs": { "mode": "morph" } }
+  ],
+  "wires": [
+    { "from": "levels.values", "to": "centers.z" },
+    { "from": "centers.point", "to": "plans.center" },
+    { "from": "plans.curve", "to": "scaled.curve" },
+    { "from": "centers.point", "to": "scaled.origin" },
+    { "from": "sizes.values", "to": "scaled.factor" },
+    { "from": "scaled.curve", "to": "turned.curve" },
+    { "from": "centers.point", "to": "turned.origin" },
+    { "from": "turns.values", "to": "turned.angle_deg" },
+    { "from": "turned.curve", "to": "grid.surface" },
+
+    { "from": "edge.curve", "to": "shallow_curves.a" },
+    { "from": "shallow_rim.curve", "to": "shallow_curves.b" },
+    { "from": "edge.curve", "to": "deep_curves.a" },
+    { "from": "deep_rim.curve", "to": "deep_curves.b" },
+    { "from": "shallow_curves.list", "to": "shallow.curves" },
+    { "from": "deep_curves.list", "to": "deep.curves" },
+    { "from": "shallow.mesh", "to": "parts.a" },
+    { "from": "deep.mesh", "to": "parts.b" },
+
+    { "from": "grid.centers", "to": "sun.a" },
+    { "from": "sun.distance", "to": "choice.values" },
+    { "from": "grid.points", "to": "facade.points" },
+    { "from": "grid.normals", "to": "facade.normals" },
+    { "from": "parts.list", "to": "facade.parts" },
+    { "from": "choice.values", "to": "facade.part_index" }
+  ],
+  "outputs": ["facade.parts"]
+}

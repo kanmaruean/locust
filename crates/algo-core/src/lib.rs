@@ -14,6 +14,7 @@ pub mod geometry;
 pub mod import;
 pub mod lattice;
 pub mod multipipe;
+pub mod panel;
 pub mod physics;
 pub mod random;
 pub mod render;
