@@ -188,6 +188,11 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(LatticeMeshNode);
     reg.register(TpmsLatticeNode);
 
+    // Panels
+    reg.register(crate::panel::SurfaceGridNode);
+    reg.register(crate::panel::SurfacePanelsNode);
+    reg.register(crate::panel::PlaceInCellsNode);
+
     reg
 }
 
