@@ -1129,6 +1129,45 @@ mod tests {
     }
 
     #[test]
+    fn cuts_near_the_axis_of_a_leaning_cylinder_give_its_exact_volume() {
+        // Away from the coordinate axes the ends of the profile are only nearly on the axis.
+        let profile = [(0.0, 0.0), (4.0, 0.0), (4.0, 5.0), (0.0, 5.0)];
+        for (n, lean) in [(1.0, -0.4, 0.3), (0.2, 1.0, -0.5), (-1.0, 0.1, 0.8)]
+            .into_iter()
+            .enumerate()
+        {
+            let lean = DVec3::new(lean.0, lean.1, lean.2).normalize();
+            let (turn, at) = (
+                glam::DQuat::from_axis_angle(lean, 0.7),
+                DVec3::new(3.0, -7.0, 2.0),
+            );
+            let points = profile
+                .map(|(r, z)| at + turn * DVec3::new(r, 0.0, z))
+                .to_vec();
+            let outline = crate::geometry::Polyline::new(points, true).unwrap();
+            let rod = Brep::revolve_curve(&outline, at, turn * DVec3::Z, 360.0).unwrap();
+            for off in [0.017, 0.3] {
+                let tool = Brep::box_centered(
+                    DVec3::new(5.0 + off, 0.3, 2.5),
+                    DVec3::new(10.0, 11.0, 8.0),
+                )
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, DVec3::Z, 17.0)
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, lean, 0.7f64.to_degrees())
+                .unwrap()
+                .translate(at)
+                .unwrap();
+                let case = format!("lean {n}, {off} from the axis");
+                let [_, shared, _] = volumes(&rod, &tool, 0.01, &case);
+                let (r, h) = (4.0f64, 5.0);
+                let exact = h * (r * r * (off / r).acos() - off * (r * r - off * off).sqrt());
+                assert!((shared - exact).abs() < 0.01 * exact, "{case}: {shared}");
+            }
+        }
+    }
+
+    #[test]
     fn tilted_cuts_passing_near_the_tip_of_a_cone_work() {
         for (size, tol) in [(1.0, 0.01), (100.0, 0.5)] {
             let cone = turned(&[(0.0, 0.0), (4.0, 2.5), (0.0, 5.0)], size);
