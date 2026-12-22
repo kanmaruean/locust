@@ -161,8 +161,9 @@ pub struct FrameResult {
     /// Largest normal stress magnitude per member, `|N| / A + |My| / Wy + |Mz| / Wz`, in Pa.
     pub stress_pa: Vec<f64>,
     /// Utilisation per member: `max(stress / yield, compression / Euler load)`. The Euler length
-    /// runs between member ends, nodes that split the member and supports; a point that only
-    /// carries a load does not shorten it.
+    /// is that of the whole straight run between supports, corners, free ends and nodes where
+    /// other members meet it; a point that only carries a load, or an end where one other member
+    /// carries on in a straight line, does not shorten it.
     pub utilization: Vec<f64>,
     /// Reaction force and moment at each input support.
     pub reactions_n: Vec<DVec3>,
@@ -556,6 +557,66 @@ fn rcm_order(n_nodes: usize, members: &[[usize; 2]]) -> Vec<usize> {
     order
 }
 
+/// Largest sine of the angle between two members that still counts as a straight line (about
+/// 0.6 degrees, so coordinates rounded to a millimetre still line up).
+const STRAIGHT_SIN: f64 = 0.01;
+
+/// Euler length of every piece in `members`: the length of the straight run it belongs to.
+///
+/// A member end where one other member carries on in a straight line, with no support, is only a
+/// joint in the drawing (a polyline vertex, or two lines drawn end to end): nothing there stops
+/// the run from bowing sideways, hinged or not, so the spans on both sides buckle as one. Every
+/// other member end holds: a support, a corner, or a third member.
+///
+/// `end_nodes` are the nodes at input member ends, `source_ends` the end nodes of the input
+/// member each piece came from, `span_of` the span each piece is in.
+fn buckling_lengths(
+    end_nodes: &[DVec3],
+    members: &[[usize; 2]],
+    source_ends: &[[usize; 2]],
+    support_nodes: &[usize],
+    span_of: &[usize],
+    mut span_len: Vec<f64>,
+) -> Vec<f64> {
+    fn root(run: &mut [usize], mut i: usize) -> usize {
+        while run[i] != i {
+            run[i] = run[run[i]];
+            i = run[i];
+        }
+        i
+    }
+    let mut at_node: Vec<Vec<usize>> = vec![Vec::new(); end_nodes.len()];
+    for (mi, &[a, b]) in members.iter().enumerate() {
+        for n in [a, b] {
+            if let Some(list) = at_node.get_mut(n) {
+                list.push(mi);
+            }
+        }
+    }
+    let mut run: Vec<usize> = (0..span_len.len()).collect();
+    for (n, list) in at_node.iter().enumerate() {
+        let &[m1, m2] = list.as_slice() else { continue };
+        if support_nodes.contains(&n) {
+            continue;
+        }
+        // Directions of the whole input members: a piece can be so short that a load point within
+        // the tolerance of the axis turns it.
+        let away = |mi: usize| {
+            let [a, b] = source_ends[mi];
+            (end_nodes[if a == n { b } else { a }] - end_nodes[n]).normalize()
+        };
+        let (d1, d2) = (away(m1), away(m2));
+        if d1.dot(d2) < 0.0 && d1.cross(d2).length() <= STRAIGHT_SIN {
+            let (r1, r2) = (root(&mut run, span_of[m1]), root(&mut run, span_of[m2]));
+            if r1 != r2 {
+                run[r2] = r1;
+                span_len[r1] += span_len[r2];
+            }
+        }
+    }
+    span_of.iter().map(|&s| span_len[root(&mut run, s)]).collect()
+}
+
 /// Run a linear-elastic analysis of a 3D frame with rigid joints.
 pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     if input.members.is_empty() {
@@ -639,8 +700,10 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     let mut members: Vec<[usize; 2]> = Vec::new();
     let mut member_source: Vec<usize> = Vec::new();
     let mut member_release: Vec<[bool; 2]> = Vec::new();
-    // Euler length of each piece: the distance between the holding nodes on either side of it.
-    let mut buckling_len: Vec<f64> = Vec::new();
+    // Pieces between two holding nodes of one input member form a span: the span each piece is in,
+    // and the length of each span. Step 5 joins spans that continue in a straight line.
+    let mut span_of: Vec<usize> = Vec::new();
+    let mut span_len: Vec<f64> = Vec::new();
     for (si, &[ia, ib]) in raw.iter().enumerate() {
         let (pa, pb) = (nodes[ia], nodes[ib]);
         let axis = pb - pa;
@@ -668,7 +731,8 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
             }
             prev = k;
             if k < holding_nodes {
-                buckling_len.resize(members.len(), (t - held_at) * len2.sqrt());
+                span_of.resize(members.len(), span_len.len());
+                span_len.push((t - held_at) * len2.sqrt());
                 held_at = t;
             }
         }
@@ -719,7 +783,11 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         return Err(invalid("frame analysis needs at least one support"));
     }
 
-    // 5. Point loads (unscaled, for reactions) and member models.
+    // 5. Euler length of each piece: its span plus the spans that continue it in a straight line.
+    let end_node_pairs: Vec<[usize; 2]> = member_source.iter().map(|&si| raw[si]).collect();
+    let buckling_len = buckling_lengths(&nodes[..end_nodes], &members, &end_node_pairs, &support_nodes, &span_of, span_len);
+
+    // 6. Point loads (unscaled, for reactions) and member models.
     let mut nodal_force = vec![0.0f64; n_dof];
     for (li, l) in input.loads.iter().enumerate() {
         if !l.force_n.is_finite() || !l.moment_nm.is_finite() {
@@ -757,7 +825,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     }
     let force_s: Vec<f64> = (0..n_dof).map(|g| force[g] * scale(g)).collect();
 
-    // 6. Scaled global member matrices and node blocks.
+    // 7. Scaled global member matrices and node blocks.
     let member_kg: Vec<Mat12> = models
         .iter()
         .zip(&members)
@@ -787,7 +855,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         return Err(invalid("frame stiffness is not finite; check the section values"));
     }
 
-    // 7. Restrain node directions that nothing stiffens (unless loaded).
+    // 8. Restrain node directions that nothing stiffens (unless loaded).
     let mut auto_restrained = 0;
     let mut springs: Vec<(usize, [f64; 6])> = Vec::new();
     for node in 0..n_nodes {
@@ -819,7 +887,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         }
     }
 
-    // 8. Number free DOFs in RCM node order and build the profile.
+    // 9. Number free DOFs in RCM node order and build the profile.
     let order = rcm_order(n_nodes, &members);
     let mut slot = vec![usize::MAX; n_dof];
     let mut free: Vec<usize> = Vec::new();
@@ -887,7 +955,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         }
     }
 
-    // 9. Profile Cholesky factorisation and solve.
+    // 10. Profile Cholesky factorisation and solve.
     for i in 0..nf {
         for j in first[i]..=i {
             let k0 = first[i].max(first[j]);
@@ -933,7 +1001,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     let displacements: Vec<DVec3> = (0..n_nodes).map(|n| DVec3::from_slice(&u[6 * n..6 * n + 3])).collect();
     let rotations: Vec<DVec3> = (0..n_nodes).map(|n| DVec3::from_slice(&u[6 * n + 3..6 * n + 6])).collect();
 
-    // 10. End forces, internal forces and deflections along each member, utilisation.
+    // 11. End forces, internal forces and deflections along each member, utilisation.
     let mut node_force = vec![0.0f64; n_dof];
     let mut result = FrameResult {
         nodes: Vec::new(),
@@ -1020,7 +1088,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         result.station_displacements.push(disp);
     }
 
-    // 11. Reactions balance the member end forces and the point loads at each support node.
+    // 12. Reactions balance the member end forces and the point loads at each support node.
     for (&node, support) in support_nodes.iter().zip(&input.supports) {
         let mut r = [0.0; 6];
         for (c, rc) in r.iter_mut().enumerate() {

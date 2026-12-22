@@ -106,7 +106,7 @@ impl NodeOp for FrameAnalysisNode {
                 out_port("moment_y_knm", ValueType::Number, "Bending moment about local y per member in kN·m (largest magnitude, with its sign; positive puts the +z side in tension)"),
                 out_port("moment_z_knm", ValueType::Number, "Bending moment about local z per member in kN·m (largest magnitude, with its sign; positive puts the -y side in tension)"),
                 out_port("stress_mpa", ValueType::Number, "Largest normal stress per member in MPa: |N|/A + |My|/Wy + |Mz|/Wz"),
-                out_port("utilization", ValueType::Number, "Per member: max(stress / yield, compression / Euler load with the member length and the smaller I); above 1 means overloaded. Load points inside a member don't shorten that length; other members' ends and supports on it do. Shear and torsion stresses are not included"),
+                out_port("utilization", ValueType::Number, "Per member: max(stress / yield, compression / Euler load with the smaller I and the length of the straight run the member is part of); above 1 means overloaded. Supports, corners and nodes where other members meet the run end that length; load points, and vertices or line ends where one member just carries on straight, don't. Shear and torsion stresses are not included"),
                 out_port("local_z", ValueType::Vector, "Local z axis of each member (check section orientation)"),
                 out_port("nodes", ValueType::Point, "Node positions in model units"),
                 out_port("displacement_mm", ValueType::Vector, "Displacement per node in mm"),
