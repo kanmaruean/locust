@@ -902,6 +902,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     // this run. Without, every node runs already.
     if !declared.is_empty() {
         doc.outputs.extend(previews.iter().cloned());
+        group_outputs.retain(|ep| !doc.outputs.contains(ep));
         doc.outputs.extend(group_outputs);
     }
 

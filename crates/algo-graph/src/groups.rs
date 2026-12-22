@@ -511,7 +511,10 @@ fn group_meta(name: &str, def: &GroupDef, registry: &NodeRegistry, issues: &mut 
         description: def
             .description
             .clone()
-            .unwrap_or_else(|| format!("A group of {} nodes.", def.nodes.len())),
+            .unwrap_or_else(|| match def.nodes.len() {
+                1 => "A group of 1 node.".into(),
+                n => format!("A group of {n} nodes."),
+            }),
         inputs,
         outputs,
     }

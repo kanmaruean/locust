@@ -70,8 +70,10 @@
         <button id="graph-arrange" type="button" title="Lay every node out again from left to right">Arrange</button>
         <span id="graph-zoom" class="graph-zoom"></span>
       </div>
+      <nav id="graph-crumbs" class="graph-crumbs" aria-label="Open group" hidden></nav>
+      <aside id="graph-group" class="graph-card" hidden></aside>
       <p id="graph-empty" class="graph-empty" hidden>No nodes yet. Double-click the canvas or press A to add one.</p>
-      <div class="graph-help">Drag a port to wire · Drag nodes to move · Type or slide inputs on the nodes · Shift-drag to select · Del removes · Right-click for more</div>
+      <div class="graph-help">Drag a port to wire · Drag nodes to move · Type or slide inputs on the nodes · Shift-drag to select · Ctrl+G groups · Del removes · Right-click for more</div>
       <div id="graph-palette" class="graph-palette" hidden>
         <input id="graph-palette-input" type="search" placeholder="Find a node" autocomplete="off" spellcheck="false">
         <div id="graph-palette-hint" class="pal-hint"></div>
@@ -97,6 +99,7 @@
 </section>
 <footer id="status" class="status"></footer>
 <div id="menu" class="graph-menu" hidden></div>
+<script src="/groups.js"></script>
 <script src="/app.js"></script>
 <script src="/graph.js"></script>
 </body>

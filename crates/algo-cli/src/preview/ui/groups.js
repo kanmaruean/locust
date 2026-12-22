@@ -599,7 +599,7 @@ const Groups = (() => {
 
   return {
     PREFIX, nameOf, split, has, put, lift, lower, fits, meta, closure, uses, unused, validName, cleanName, freeName,
-    make, ungroup, dropGroups, rename, renamePort, removePorts, prune, extract, hasSame, bring, update, separate,
+    make, ungroup, dropGroups, rename, renamePort, removePorts, prune, extract, hasSame, bring, update, separate, eachRef,
   };
 })();
 

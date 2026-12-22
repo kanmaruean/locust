@@ -199,7 +199,14 @@ async function api(method, path, body) {
 
 const S = {
   path: '',
-  doc: null,            // the graph as plain JSON
+  root: null,           // the graph as plain JSON
+  // What the node editor shows: the graph itself, or the inside of a group (see resolveScope).
+  scope: [],            // ids of the group nodes opened, outermost first
+  doc: null,            // the graph, or the definition of the innermost open group
+  group: null,          // that group's name
+  base: '',             // JSON pointer of S.doc in the graph
+  prefix: '',           // path of the open group node, before the ids of nodes inside it
+  saved: [],            // groups saved for any graph: { name, meta, file }
   floats: new Set(),    // JSON pointers of whole numbers written as floats
   catalog: new Map(),   // op -> meta
   textInputs: new Map(),// "node.port" -> bytes, loaded from files with --text / --file or opened here
@@ -229,22 +236,68 @@ const S = {
   sendAll: false,       // ask for every layer's arrays, not only those the viewer lacks
 };
 
+// Take a graph as the one being edited.
+function setRoot(root, floats) {
+  S.root = root;
+  S.floats = floats;
+  resolveScope();
+}
+
+// Point S.doc at the group that S.scope opens. Groups that went away (undo, a reload, an AI's
+// update) are closed.
+function resolveScope() {
+  const open = [];
+  Object.assign(S, { doc: S.root, group: null, base: '' });
+  for (const id of S.scope) {
+    const node = S.doc.nodes.find((n) => n.id === id);
+    const name = node ? Groups.nameOf(node.op) : null;
+    if (name === null || !Groups.has(S.root.groups, name) || !Array.isArray(S.root.groups[name].nodes)) break;
+    Object.assign(S, { doc: S.root.groups[name], group: name, base: `/groups/${escapePointer(name)}` });
+    open.push(id);
+  }
+  S.scope = open;
+  S.prefix = open.map((id) => `${id}/`).join('');
+  metas.clear();
+}
+
+// Ports of an operator or of one of the graph's groups. A group's are worked out from the nodes
+// inside it, and kept until the next edit.
+const metas = new Map();
+function opMeta(op) {
+  if (Groups.nameOf(op) === null) return S.catalog.get(op);
+  if (!metas.has(op)) metas.set(op, Groups.meta(S.root, S.catalog, op));
+  return metas.get(op);
+}
+
+// The outputs of the level on show: the graph's, or those a group passes on.
+function levelOutputs() {
+  const outputs = S.doc.outputs || [];
+  return S.group === null ? outputs : outputs.map((o) => o.from);
+}
+
+// Whether a file given with --text or --file, or opened here, fills an input. Files go to inputs of
+// the graph's own nodes only.
+function isFileInput(ep) {
+  return !S.prefix && S.textInputs.has(ep);
+}
+
 function graphText() {
-  return stringifyTracked(S.doc, (ptr) => S.floats.has(ptr) || isNumberPortPointer(ptr));
+  return stringifyTracked(S.root, (ptr) => S.floats.has(ptr) || isNumberPortPointer(ptr));
 }
 
 // A pointer inside a literal input of a `number`-typed port: whole numbers there are written as
 // floats, like the examples do.
 function isNumberPortPointer(ptr) {
-  const m = /^\/nodes\/(\d+)\/inputs\/([^/]+)/.exec(ptr);
+  const m = /^(?:\/groups\/([^/]+))?\/nodes\/(\d+)\/inputs\/([^/]+)/.exec(ptr);
   if (!m) return false;
-  const node = S.doc.nodes[Number(m[1])];
-  const port = portSpec(node, m[2].replace(/~1/g, '/').replace(/~0/g, '~'));
+  const plain = (k) => k.replace(/~1/g, '/').replace(/~0/g, '~');
+  const level = m[1] === undefined ? S.root : S.root.groups[plain(m[1])];
+  const port = portSpec(level.nodes[Number(m[2])], plain(m[3]));
   return !!port && port.value_type === 'number';
 }
 
 function portSpec(node, name) {
-  const meta = node && S.catalog.get(node.op);
+  const meta = node && opMeta(node.op);
   return meta ? meta.inputs.find((p) => p.name === name) : undefined;
 }
 
@@ -285,12 +338,11 @@ function geneRanges() {
 // ---------------------------------------------------------------------------------------------
 
 function snapshot() {
-  return { doc: JSON.stringify(S.doc), floats: [...S.floats] };
+  return { doc: JSON.stringify(S.root), floats: [...S.floats] };
 }
 
 function restore(snap) {
-  S.doc = JSON.parse(snap.doc);
-  S.floats = new Set(snap.floats);
+  setRoot(JSON.parse(snap.doc), new Set(snap.floats));
 }
 
 // Record an undo step before a change; edits within half a second (a slider drag) are one step.
@@ -302,12 +354,37 @@ function beginEdit(force) {
     S.redo = [];
   }
   S.lastEditAt = now;
+  metas.clear();
+}
+
+// Make a change that involves groups as one edit: `change` gets a copy of the graph to change in
+// place and may give { error } instead. Gives its result, or null after showing the error.
+function editGroups(change, opts = {}) {
+  const attempt = () => {
+    const root = Groups.lift(S.root, S.floats);
+    return { root, result: change(root) || {} };
+  };
+  const { error } = attempt().result;
+  if (error) { toast(error); return null; }
+  if (!opts.sameStep) beginEdit(true);
+  if (typeof graphEditor !== 'undefined') graphEditor.pinPositions();
+  const { root, result } = attempt();
+  const floats = new Set();
+  setRoot(Groups.lower(root, floats), floats);
+  S.ranges = new Map();
+  S.rawJson.clear();
+  S.lastEditAt = -Infinity; // the next edit is a step of its own
+  return result;
 }
 
 // After an edit: rerender rebuilds the node editor (a node or wire changed); edits made with an
 // input's own control leave it, so a slider being dragged stays under the pointer.
 function afterEdit(rerender) {
-  if (rerender) renderGraph(true);
+  metas.clear();
+  if (rerender) {
+    forgetGonePreviews();
+    renderGraph(true);
+  }
   updateDirty();
   updateUndoButtons();
   scheduleEval();
@@ -319,7 +396,7 @@ function afterEdit(rerender) {
 function reportWorking() {
   clearTimeout(S.workingTimer);
   S.workingTimer = setTimeout(() => {
-    if (!S.doc) return;
+    if (!S.root) return;
     api('POST', '/api/working', { text: graphText(), unsaved: isDirty() }).catch(() => {});
   }, 300);
 }
@@ -391,10 +468,33 @@ function updateDirty() {
 const GEOMETRY_TYPES = new Set(['point', 'curve', 'mesh', 'brep', 'any']);
 const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep']);
 
+// A node's outputs that can be drawn, by their path in the graph.
 function geometryOutputs(node) {
-  const meta = S.catalog.get(node.op);
+  const meta = opMeta(node.op);
   if (!meta) return [];
-  return meta.outputs.filter((o) => GEOMETRY_TYPES.has(o.value_type)).map((o) => `${node.id}.${o.name}`);
+  return meta.outputs.filter((o) => GEOMETRY_TYPES.has(o.value_type)).map((o) => `${S.prefix}${node.id}.${o.name}`);
+}
+
+// The nodes a path like `group_node/inner_node` goes through, or null when there is none like it.
+function nodesAt(path, level = S.root) {
+  for (const n of level.nodes || []) {
+    if (n.id === path) return [n];
+    const name = Groups.nameOf(n.op);
+    if (name === null || !path.startsWith(`${n.id}/`) || !Groups.has(S.root.groups, name)) continue;
+    const rest = nodesAt(path.slice(n.id.length + 1), S.root.groups[name]);
+    if (rest) return [n, ...rest];
+  }
+  return null;
+}
+
+// Drop shown outputs of nodes that are no longer there.
+function forgetGonePreviews() {
+  for (const ep of S.preview) {
+    const [path, port] = Groups.split(ep);
+    const nodes = nodesAt(path);
+    const meta = nodes && opMeta(nodes[nodes.length - 1].op);
+    if (!meta || !meta.outputs.some((o) => o.name === port && GEOMETRY_TYPES.has(o.value_type))) S.preview.delete(ep);
+  }
 }
 
 function shortJson(v, max = 24) {
@@ -448,30 +548,70 @@ function focusRestore(host, m) {
 
 function nodeErrors() {
   const map = new Map();
+  const add = (id, text) => map.set(id, [...(map.get(id) || []), text]);
   const r = S.lastResult;
   if (!r || r.ok) return map;
   for (const issue of r.issues || []) {
     if (!issue.node_id) continue;
-    const prev = map.get(issue.node_id) || [];
-    prev.push(issue.port ? `${issue.port}: ${issue.message}` : issue.message);
-    map.set(issue.node_id, prev);
+    for (const id of nodesHere(issue.node_id)) add(id, issue.port ? `${issue.port}: ${issue.message}` : issue.message);
   }
-  if (r.node_id) map.set(r.node_id, [r.message || r.error]);
+  if (r.node_id) for (const id of nodesHere(r.node_id)) map.set(id, [r.message || r.error]);
   return map;
 }
 
-// Bring a node into view: on the canvas when the node editor shows, else in the Inputs card.
+// The nodes on show that a problem's node id is about. Problems inside a group are named
+// `group:NAME/node` when the definition is wrong and `group_node/node` when a run failed there; the
+// group nodes that lead to them are marked too.
+function nodesHere(id) {
+  const name = Groups.nameOf(id);
+  if (name !== null) {
+    const group = name.split('/')[0];
+    if (group === S.group) return name.length > group.length ? [name.slice(group.length + 1)] : [];
+    return S.doc.nodes.filter((n) => {
+      const g = Groups.nameOf(n.op);
+      return g !== null && Groups.closure(S.root.groups || {}, g).has(group);
+    }).map((n) => n.id);
+  }
+  if (!id.startsWith(S.prefix)) return [];
+  const rest = id.slice(S.prefix.length);
+  return S.doc.nodes.filter((n) => n.id === rest || rest.startsWith(`${n.id}/`)).map((n) => n.id);
+}
+
+// The path of group nodes to the first use of a group.
+function pathToGroup(name, level = S.root, trail = []) {
+  for (const n of level.nodes || []) {
+    const g = Groups.nameOf(n.op);
+    if (g === null || !Groups.has(S.root.groups, g) || trail.length > 32) continue;
+    if (g === name) return [...trail, n.id];
+    const found = pathToGroup(name, S.root.groups[g], [...trail, n.id]);
+    if (found) return found;
+  }
+  return null;
+}
+
+// Bring a node into view, by a problem's node id: on the canvas when the node editor shows (opening
+// the group it is in), else in the Inputs card.
 function jumpToNode(id) {
-  if (nodeIndex(id) < 0) return;
-  if (!$('graph').hidden && typeof graphEditor !== 'undefined') graphEditor.reveal(id);
-  else quickInputs.reveal(id);
+  const group = Groups.nameOf(id);
+  let scope;
+  let node = null;
+  if (group !== null) {
+    scope = pathToGroup(group.split('/')[0]);
+    node = group.includes('/') ? group.slice(group.indexOf('/') + 1) : null;
+  } else {
+    const nodes = nodesAt(id);
+    if (nodes) [scope, node] = [nodes.slice(0, -1).map((n) => n.id), nodes[nodes.length - 1].id];
+  }
+  if (!scope) return;
+  if ($('graph').hidden) quickInputs.reveal(scope.length ? scope[0] : node);
+  else graphEditor.openAt(scope, node);
 }
 
 function dropLiteral(nodeIdx, port) {
   const node = S.doc.nodes[nodeIdx];
   if (!node.inputs || !Object.prototype.hasOwnProperty.call(node.inputs, port)) return false;
   delete node.inputs[port];
-  const base = `/nodes/${nodeIdx}/inputs/${escapePointer(port)}`;
+  const base = `${S.base}/nodes/${nodeIdx}/inputs/${escapePointer(port)}`;
   for (const f of [...S.floats]) if (f === base || f.startsWith(`${base}/`)) S.floats.delete(f);
   S.rawJson.delete(base);
   return true;
@@ -482,12 +622,14 @@ function dropLiteral(nodeIdx, port) {
 // ctx: { wires: Map(to -> from), genes: Map(pointer -> range), dot: draw the port marker }
 function fieldRow(node, idx, port, ctx) {
   const ep = `${node.id}.${port.name}`;
-  const ptr = `/nodes/${idx}/inputs/${escapePointer(port.name)}`;
+  const ptr = `${S.base}/nodes/${idx}/inputs/${escapePointer(port.name)}`;
   const inputs = node.inputs || {};
   const has = Object.prototype.hasOwnProperty.call(inputs, port.name);
   const from = ctx.wires.get(ep);
-  const fromFile = S.textInputs.has(ep);
-  const state = from ? 'wired' : has || fromFile ? 'set' : port.required && port.default === undefined ? 'needed' : 'default';
+  const fromFile = isFileInput(ep);
+  // Inside a group: the group's input that this one gets its value from.
+  const outer = ctx.exposed && ctx.exposed.get(ep);
+  const state = from ? 'wired' : has || fromFile || outer ? 'set' : port.required && port.default === undefined ? 'needed' : 'default';
   const isGene = [...ctx.genes.keys()].some((k) => k === ptr || k.startsWith(`${ptr}/`));
   const tip = [`${port.name}: ${port.value_type}${port.access === 'item' ? '' : ` ${port.access}`}`, port.description];
   const row = el('div', { class: `gport in ${state}${isGene ? ' gene' : ''}`, 'data-port': port.name });
@@ -495,6 +637,7 @@ function fieldRow(node, idx, port, ctx) {
   const name = el('span', { class: 'gport-name', text: port.name });
   if (ctx.dot) line.append(el('span', { class: `dot t-${port.value_type}`, 'data-side': 'in', 'data-port': port.name }));
   line.append(name);
+  if (outer) line.append(el('span', { class: 'gport-in-tag', text: outer === port.name ? 'in' : `in: ${outer}`, title: `Comes from the group's input ${outer}.${WIRE_ONLY_TYPES.has(port.value_type) ? '' : ' The value here is used where a node leaves that input alone.'}` }));
   row.append(line);
   const note = (text) => line.append(el('span', { class: 'gnote', text }));
   const filePort = isFilePort(node, port);
@@ -536,9 +679,11 @@ function fieldRow(node, idx, port, ctx) {
   return row;
 }
 
-// The `file` input of an import node, which takes a file's contents.
+// The `file` input of an import node, or a group's input that feeds one, which takes a file's
+// contents.
 function isFilePort(node, port) {
-  return port.name === 'file' && port.value_type === 'text' && /^import_/.test(node.op);
+  if (S.prefix) return false;
+  return !!port.opens_file || port.name === 'file' && port.value_type === 'text' && /^import_/.test(node.op);
 }
 
 // A button that opens a file from this computer into an import node's input: the window keeps it
@@ -591,11 +736,11 @@ function portMenuItems(nodeId, portName) {
   const node = S.doc.nodes[idx];
   const port = portSpec(node, portName);
   const ep = `${nodeId}.${portName}`;
-  const ptr = `/nodes/${idx}/inputs/${escapePointer(portName)}`;
+  const ptr = `${S.base}/nodes/${idx}/inputs/${escapePointer(portName)}`;
   const has = Object.prototype.hasOwnProperty.call(node.inputs || {}, portName);
   const clear = () => { beginEdit(true); dropLiteral(idx, portName); afterEdit(true); };
   if (!port) return has ? [['Remove this value', clear]] : [];
-  if (incomingWires().has(ep) || S.textInputs.has(ep)) return [];
+  if (incomingWires().has(ep) || isFileInput(ep)) return [];
   const items = [];
   if (has) {
     const raw = S.rawJson.has(ptr);
@@ -653,7 +798,7 @@ function valueEditor(idx, port, value, ptr, genes, line, row) {
     box.addEventListener('change', () => {
       text.textContent = box.checked ? 'true' : 'false';
       beginEdit(true);
-      setAtPointer(S.doc, ptr, box.checked);
+      setAtPointer(S.root, ptr, box.checked);
       afterEdit(false);
     });
     line.append(el('label', { class: 'check gbool' }, box, text));
@@ -662,7 +807,7 @@ function valueEditor(idx, port, value, ptr, genes, line, row) {
   if (typeof value === 'string' && ['text', 'any'].includes(t)) {
     const ta = el('textarea', { spellcheck: 'false', 'data-ctl': `${ptr}#text`, rows: Math.min(8, Math.max(2, value.split('\n').length + 1)) });
     ta.value = value;
-    ta.addEventListener('input', () => { beginEdit(false); setAtPointer(S.doc, ptr, ta.value); afterEdit(false); });
+    ta.addEventListener('input', () => { beginEdit(false); setAtPointer(S.root, ptr, ta.value); afterEdit(false); });
     ta.addEventListener('keydown', (e) => {
       if (e.key === 'Tab' && !e.shiftKey) {
         e.preventDefault();
@@ -758,7 +903,7 @@ function slider(ptr, value, isInt, name, gene) {
     box.classList.remove('invalid');
     if (isInt) v = Math.round(v);
     beginEdit(false);
-    setAtPointer(S.doc, ptr, v);
+    setAtPointer(S.root, ptr, v);
     if (fromBox) {
       const nr = sliderRange(ptr, v, isInt, name, gene);
       range.min = nr.min;
@@ -786,7 +931,7 @@ function xyzBoxes(ptr, vec) {
       if (box.value === '' || !Number.isFinite(v)) { box.classList.add('invalid'); return; }
       box.classList.remove('invalid');
       beginEdit(false);
-      setAtPointer(S.doc, `${ptr}/${k}`, v);
+      setAtPointer(S.root, `${ptr}/${k}`, v);
       afterEdit(false);
     });
     return box;
@@ -794,7 +939,7 @@ function xyzBoxes(ptr, vec) {
 }
 
 function jsonEditor(idx, port, value) {
-  const base = `/nodes/${idx}/inputs/${escapePointer(port)}`;
+  const base = `${S.base}/nodes/${idx}/inputs/${escapePointer(port)}`;
   const ta = el('textarea', { spellcheck: 'false', 'data-ctl': `${base}#json` });
   ta.value = JSON.stringify(value, null, value && typeof value === 'object' && JSON.stringify(value).length > 60 ? 2 : 0);
   ta.rows = Math.min(8, Math.max(2, ta.value.split('\n').length));
@@ -851,12 +996,12 @@ const quickInputs = (() => {
     const q = filter.value.trim().toLowerCase();
     const errors = nodeErrors();
     S.doc.nodes.forEach((node, idx) => {
-      const meta = S.catalog.get(node.op);
+      const meta = opMeta(node.op);
       if (!meta) return;
       if (q && !node.id.toLowerCase().includes(q) && !String(node.op).toLowerCase().includes(q)) return;
       const ports = meta.inputs.filter((p) => {
         const ep = `${node.id}.${p.name}`;
-        return !wires.has(ep) && !S.textInputs.has(ep) && !WIRE_ONLY_TYPES.has(p.value_type);
+        return !wires.has(ep) && !isFileInput(ep) && !WIRE_ONLY_TYPES.has(p.value_type);
       });
       if (!ports.length) return;
       const err = errors.get(node.id);
@@ -974,7 +1119,7 @@ async function runEval() {
     const draft = dragging();
     const have = S.sendAll ? [] : viewer.keys();
     S.sendAll = false;
-    const res = await api('POST', '/api/eval', { graph: S.doc, preview: [...S.preview], format: 'binary', have, draft });
+    const res = await api('POST', '/api/eval', { graph: S.root, preview: [...S.preview], format: 'binary', have, draft });
     result = (res.headers.get('Content-Type') || '').startsWith('application/octet-stream')
       ? decodeScene(await res.arrayBuffer())
       : await res.json();
@@ -1140,7 +1285,7 @@ function renderMessages(r) {
   const msg = (cls, text, nodeId) => {
     const line = el('div', { class: `msg ${cls}` });
     if (nodeId) {
-      line.append(el('a', { text: nodeId, onclick: () => jumpToNode(nodeId) }), ': ');
+      line.append(el('a', { text: nodeId.replace(Groups.PREFIX, '').replaceAll('/', ' › '), onclick: () => jumpToNode(nodeId) }), ': ');
     }
     line.append(text);
     host.append(line);
@@ -1678,17 +1823,15 @@ function loadText(text, stamp) {
     S.ignoredStamp = stamp;
     return false;
   }
-  S.doc = parsed.value;
-  if (!Array.isArray(S.doc.nodes)) S.doc.nodes = [];
-  S.floats = parsed.floats;
+  if (!Array.isArray(parsed.value.nodes)) parsed.value.nodes = [];
+  setRoot(parsed.value, parsed.floats);
   S.stamp = stamp;
-  const outputs = new Set(S.doc.nodes.flatMap((n) => geometryOutputs(n)));
-  for (const ep of S.preview) if (!outputs.has(ep)) S.preview.delete(ep);
+  forgetGonePreviews();
   S.savedText = graphText();
   S.ranges = new Map();
   S.rawJson.clear();
-  $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');
-  document.title = `${S.doc.name || S.path} · Locust preview`;
+  $('graph-desc').textContent = [S.root.name, S.root.description].filter(Boolean).join(' — ');
+  document.title = `${S.root.name || S.path} · Locust preview`;
   renderGraph(true);
   updateDirty();
   updateUndoButtons();
@@ -1766,7 +1909,7 @@ async function saveNow(force) {
 async function exportAs(format) {
   $('busy').hidden = false;
   try {
-    const res = await api('POST', `/api/export?format=${format}`, { graph: S.doc, preview: [] });
+    const res = await api('POST', `/api/export?format=${format}`, { graph: S.root, preview: [] });
     if (!res.ok) {
       const body = await res.json().catch(() => ({ error: `export failed (${res.status})` }));
       showBanner(`Export failed: ${body.error}${body.message ? `: ${body.message}` : ''}`, [['OK', () => {}]]);
@@ -1836,6 +1979,13 @@ function toast(text) {
   S.toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
 }
 
+// Give nodes without a position the one that the node with the same id has in `old`.
+function keepLayout(level, old) {
+  if (!level || !Array.isArray(level.nodes) || !Array.isArray(old.nodes)) return;
+  const at = new Map(old.nodes.filter((n) => Array.isArray(n.pos)).map((n) => [n.id, n.pos]));
+  for (const n of level.nodes) if (n && typeof n === 'object' && n.pos === undefined && at.has(n.id)) n.pos = [...at.get(n.id)];
+}
+
 // Show a graph sent from outside as an edit: it can be undone, and reaches the file only on Save.
 function applyPushed(u) {
   let parsed;
@@ -1849,21 +1999,19 @@ function applyPushed(u) {
   if (!doc || typeof doc !== 'object') return;
   // An AI that leaves out the nodes' positions (most do) keeps the layout the user made: a node
   // with the same id stays where it was.
-  if (Array.isArray(doc.nodes) && S.doc && Array.isArray(S.doc.nodes)) {
-    const old = new Map(S.doc.nodes.filter((n) => Array.isArray(n.pos)).map((n) => [n.id, n.pos]));
-    for (const n of doc.nodes) if (n && typeof n === 'object' && n.pos === undefined && old.has(n.id)) n.pos = [...old.get(n.id)];
+  if (!Array.isArray(doc.nodes)) doc.nodes = [];
+  keepLayout(doc, S.root);
+  if (doc.groups && typeof doc.groups === 'object') {
+    for (const name of Object.keys(doc.groups)) if (Groups.has(S.root.groups, name)) keepLayout(doc.groups[name], S.root.groups[name]);
   }
-  if (JSON.stringify(doc) === JSON.stringify(S.doc)) return;
+  if (JSON.stringify(doc) === JSON.stringify(S.root)) return;
   beginEdit(true);
-  S.doc = doc;
-  if (!Array.isArray(S.doc.nodes)) S.doc.nodes = [];
-  S.floats = parsed.floats;
-  const outputs = new Set(S.doc.nodes.flatMap((n) => geometryOutputs(n)));
-  for (const ep of S.preview) if (!outputs.has(ep)) S.preview.delete(ep);
+  setRoot(doc, parsed.floats);
+  forgetGonePreviews();
   S.ranges = new Map();
   S.rawJson.clear();
   S.lastEditAt = -Infinity;
-  $('graph-desc').textContent = [S.doc.name, S.doc.description].filter(Boolean).join(' — ');
+  $('graph-desc').textContent = [S.root.name, S.root.description].filter(Boolean).join(' — ');
   afterEdit(true);
   // A change from outside always runs, even with Live update off, so the view shows it.
   scheduleEval(true);
@@ -1884,6 +2032,48 @@ async function watchUpdates() {
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Groups saved for other graphs
+// ---------------------------------------------------------------------------------------------
+
+async function loadSavedGroups() {
+  try {
+    const body = await (await api('GET', '/api/groups')).json();
+    if (!body.ok) return;
+    S.saved = body.groups.map((g) => {
+      const { value, floats } = parseJsonTracked(g.text);
+      return { name: g.name, meta: g.meta, file: Groups.lift(value, floats) };
+    });
+  } catch {
+    // The server stopped; the next run says so.
+  }
+}
+
+async function saveGroup(name, replace = false) {
+  const floats = new Set();
+  const file = Groups.lower(Groups.extract(Groups.lift(S.root, S.floats), name), floats);
+  let res;
+  let body;
+  try {
+    // The definitions sit at the same pointers as in the graph.
+    res = await api('POST', '/api/groups/save', { text: stringifyTracked(file, (ptr) => floats.has(ptr) || isNumberPortPointer(ptr)), replace });
+    body = await res.json();
+  } catch (e) {
+    showBanner(`${name} was not saved: the preview server did not answer (${e.message}).`, [['OK', () => {}]]);
+    return;
+  }
+  if (res.status === 409) {
+    showBanner(`Another version of ${name} is in your saved groups. Graphs that already use it keep their own copy.`, [
+      ['Replace it', () => saveGroup(name, true), true],
+      ['Cancel', () => {}],
+    ]);
+    return;
+  }
+  if (!body.ok) { showBanner(`${name} was not saved: ${body.error}`, [['OK', () => {}]]); return; }
+  toast(body.same ? `${name} is in your saved groups already.` : `Saved ${name}. Add it to any graph from the node list.`);
+  await loadSavedGroups();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1948,6 +2138,8 @@ function setCenter(mode) {
   localStorage.setItem(CENTER_KEY, mode);
   $('view').hidden = mode === 'graph';
   $('graph').hidden = mode === 'model';
+  // The Inputs card of Model view is about the graph's own nodes.
+  if (mode === 'model' && S.root && S.scope.length) { S.scope = []; resolveScope(); }
   $('split-resize').hidden = mode !== 'split';
   const share = Number(localStorage.getItem(SPLIT_KEY)) || 0.5;
   $('view').style.flex = mode === 'split' ? `${share} 1 0` : '1 1 0';
@@ -2027,6 +2219,7 @@ window.addEventListener('beforeunload', (e) => {
   try {
     const st = await loadState();
     if (loadText(st.text, st.stamp)) scheduleEval(true);
+    loadSavedGroups();
   } catch (e) {
     showBanner(`Could not load the graph: ${e.message}`, [['Retry', () => location.reload(), true]]);
   }

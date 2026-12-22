@@ -955,7 +955,7 @@ mod tests {
 
         let list =
             handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &reg).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
 
         let render_req = json!({
             "jsonrpc": "2.0",
@@ -1211,5 +1211,39 @@ mod tests {
         assert!(PreviewLink::discover_in(&dir).is_none(), "the file goes when the preview stops");
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(graph_dir);
+    }
+
+    #[test]
+    fn groups_are_saved_and_read_back() {
+        let reg = default_registry();
+        let dir = std::env::temp_dir().join(format!("locust_mcp_groups_{}", std::process::id()));
+        let text = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let graph = |by: f64| {
+            json!({
+                "nodes": [{ "id": "n", "op": "group:times", "inputs": { "x": 2.0 } }],
+                "groups": { "times": {
+                    "inputs": [{ "name": "x", "to": ["m.a"] }],
+                    "outputs": [{ "name": "out", "from": "m.result" }],
+                    "nodes": [{ "id": "m", "op": "math_mul", "inputs": { "b": by } }]
+                } }
+            })
+        };
+        let save = |args: Value| call_save_group(&args, &reg, Ok(dir.clone()));
+        assert_eq!(text(&save(json!({ "graph": graph(3.0), "name": "times" })))["result"], "new");
+        let taken = save(json!({ "graph": graph(4.0), "name": "times" }));
+        assert_eq!(taken["isError"], true);
+        assert_eq!(text(&save(json!({ "graph": graph(4.0), "name": "times", "replace": true })))["result"], "replaced");
+        assert_eq!(save(json!({ "graph": graph(4.0), "name": "gone" }))["isError"], true);
+
+        let all = text(&call_list_groups(&json!({}), &reg, Ok(dir.clone())));
+        assert_eq!(all["groups"][0]["name"], "times");
+        assert!(all["groups"][0].get("groups").is_none(), "definitions only on request");
+        // The definition goes straight into another graph.
+        let one = text(&call_list_groups(&json!({ "name": "times" }), &reg, Ok(dir.clone())));
+        let other = json!({ "graph": { "nodes": [{ "id": "k", "op": "group:times", "inputs": { "x": 5.0 } }], "groups": one["groups"] } });
+        let out = text(&call_eval(&other, &reg, &PreviewMode::Off));
+        assert_eq!(out["report"]["outputs"][0]["values"], json!([20.0]), "{out}");
+        fs::remove_file(dir.join("times.json")).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 }

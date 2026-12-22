@@ -297,6 +297,45 @@ textarea.invalid, input.invalid { border-color: var(--error); }
   font-size: 11px;
   pointer-events: none;
 }
+/* Inside a group: the way back, and the group's own name and ports. */
+.graph-crumbs {
+  position: absolute;
+  top: 46px;
+  left: 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 270px);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(36, 40, 45, 0.92);
+}
+.graph-crumbs button { padding: 1px 6px; }
+.graph-crumbs .sep { color: var(--muted); }
+.graph-crumbs .here { font-weight: 600; color: hsl(192 58% 68%); }
+.graph-card {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 232px;
+  max-height: calc(100% - 40px);
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(36, 40, 45, 0.96);
+}
+.graph-card > input, .graph-card textarea { width: 100%; }
+.graph-card > input { font-weight: 600; }
+.graph-card textarea { resize: vertical; min-height: 34px; }
+.graph-card .uses { margin: 4px 0; color: var(--muted); font-size: 11px; }
+.graph-card h3 { margin: 8px 0 3px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.graph-card .empty { margin: 2px 0; font-size: 11px; }
+.graph-card .port { display: flex; align-items: center; gap: 4px; margin-bottom: 3px; }
+.graph-card .port .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--tc, #aab2ba); }
+.graph-card .port input { flex: 1; min-width: 0; }
+.graph-card .port button { padding: 0 6px; }
+.graph-card .save { width: 100%; margin-top: 8px; }
 .graph-empty {
   position: absolute;
   left: 50%;
@@ -325,6 +364,7 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 .cat-loop { --cat: hsl(310 40% 62%); }
 .cat-script { --cat: hsl(128 34% 52%); }
 .cat-random { --cat: hsl(342 44% 62%); }
+.cat-group { --cat: hsl(192 58% 58%); }
 .cat-other, .cat-unknown { --cat: #77808a; }
 
 .gnode {
@@ -363,6 +403,20 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 }
 .gnode-eye { padding: 0 5px; line-height: 16px; font-size: 12px; color: var(--muted); background: transparent; border-color: transparent; }
 .gnode-eye.on { color: var(--preview); }
+.gnode-open { padding: 0 6px; line-height: 16px; font-size: 11px; }
+/* A group shows as a stack of cards. */
+.gnode.group::before, .gnode.group::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: auto 5px -5px;
+  height: 8px;
+  border: 1px solid #3a4149;
+  border-top: 0;
+  border-radius: 0 0 6px 6px;
+  background: #24292e;
+}
+.gnode.group::after { z-index: -2; inset: auto 10px -9px; background: #1f2428; }
 .gnode-rename { width: 100%; padding: 0 3px; font-weight: 600; }
 .gnode-outs { padding: 2px 0 3px; border-bottom: 1px dashed #343a42; }
 .gnode-ins { padding: 2px 0 8px; }
@@ -392,6 +446,19 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 }
 
 /* Port markers: small squares turned 45 degrees, filled once something reaches them. */
+.gport-in-tag {
+  flex: none;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 14px;
+  color: #10181a;
+  background: hsl(192 58% 58%);
+}
 .gport .dot {
   position: absolute;
   top: 6px;
