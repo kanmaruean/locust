@@ -2,8 +2,9 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use algo_core::drawing::{Drawing, render_drawing_png, write_dxf, write_svg};
 use algo_core::export::{write_glb, write_mesh_step_faceted, write_obj, write_stl_binary};
-use algo_core::write_step;
+use algo_core::{RenderOptions, render_mesh_png, write_step};
 use algo_graph::EvalOutput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub enum ExportKind {
     Stl,
     Glb,
     Step,
+    Dxf,
+    Svg,
 }
 
 impl ExportKind {
@@ -29,8 +32,10 @@ impl ExportKind {
             Some("stl") => Ok(Self::Stl),
             Some("glb") => Ok(Self::Glb),
             Some("step" | "stp") => Ok(Self::Step),
+            Some("dxf") => Ok(Self::Dxf),
+            Some("svg") => Ok(Self::Svg),
             other => Err(format!(
-                "unsupported or missing export format {:?}; use obj, stl, glb, or step",
+                "unsupported or missing export format {:?}; use obj, stl, glb, step, dxf, or svg",
                 other
             )),
         }
@@ -102,6 +107,35 @@ pub fn export_eval_output(
     written
 }
 
+/// What a PNG render of a graph shows: its solids and meshes, or its drawing when it outputs
+/// nothing solid.
+pub enum Picture {
+    Model(algo_core::Mesh),
+    Drawing(Drawing),
+}
+
+impl Picture {
+    pub fn of(eval_output: &EvalOutput) -> Result<Self, String> {
+        let any = |f: fn(&algo_core::Value) -> bool| {
+            eval_output.outputs.iter().flat_map(|(_, tree)| tree.iter_items()).any(f)
+        };
+        use algo_core::Value;
+        if any(|v| matches!(v, Value::Drawing(_))) && !any(|v| matches!(v, Value::Mesh(_) | Value::Brep(_))) {
+            return eval_output.collect_drawing().map(Self::Drawing);
+        }
+        eval_output.collect_merged_mesh().map(Self::Model)
+    }
+
+    /// `options.view` and the wireframe only matter for a model.
+    pub fn write_png<W: Write>(&self, options: RenderOptions, writer: &mut W) -> Result<(), String> {
+        match self {
+            Self::Model(mesh) => render_mesh_png(mesh, options, writer),
+            Self::Drawing(d) => render_drawing_png(d, options.width, options.height, writer),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// Export an evaluated graph's geometry into memory (used by the preview window's downloads).
 pub fn export_eval_output_bytes(
     eval_output: &EvalOutput,
@@ -114,16 +148,21 @@ pub fn export_eval_output_bytes(
     Ok((bytes, mode))
 }
 
-/// The geometry one export writes: exact solids for STEP when there are any, otherwise one mesh.
+/// The geometry one export writes: a drawing for DXF and SVG, exact solids for STEP when there
+/// are any, otherwise one mesh.
 /// A STEP export of a graph that outputs both solids and meshes is refused, since the exact
 /// file can hold only the solids and the meshes would be left out without a word.
 enum ExportGeometry<'a> {
     Breps(Vec<&'a algo_core::Brep>),
     Mesh(algo_core::Mesh),
+    Drawing(Drawing),
 }
 
 impl<'a> ExportGeometry<'a> {
     fn collect(eval_output: &'a EvalOutput, kind: ExportKind, step: StepRequirement) -> Result<Self, String> {
+        if matches!(kind, ExportKind::Dxf | ExportKind::Svg) {
+            return eval_output.collect_drawing().map(Self::Drawing);
+        }
         if kind == ExportKind::Step
             && let Ok(breps) = eval_output.collect_breps()
         {
@@ -163,6 +202,9 @@ impl<'a> ExportGeometry<'a> {
                 let faces = breps.iter().map(|b| b.stats().face_count).sum();
                 Ok(Some(StepWritten { mode: "advanced_nurbs_brep", faces }))
             }
+            (Self::Drawing(d), ExportKind::Svg) => write_svg(d, writer).map_err(fail).map(|_| None),
+            (Self::Drawing(d), _) => write_dxf(d, writer).map_err(fail).map(|_| None),
+            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg) => unreachable!("DXF and SVG take drawings"),
             (Self::Mesh(mesh), ExportKind::Step) => {
                 write_mesh_step_faceted(mesh, writer).map_err(fail)?;
                 Ok(Some(StepWritten { mode: "faceted_brep", faces: mesh.faces().len() }))
@@ -260,6 +302,35 @@ mod tests {
         // The requirement is about STEP only: mesh formats ignore it.
         let (_, none) = export_eval_output_bytes(&meshes, ExportKind::Stl, StepRequirement::Exact).unwrap();
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn drawings_export_to_dxf_and_svg_and_render() {
+        let out = eval(r#"{
+          "version": "0.1",
+          "nodes": [
+            { "id": "solid", "op": "brep_cylinder", "inputs": { "radius": 25.0, "height": 40.0 } },
+            { "id": "view", "op": "drawing_view", "inputs": { "view": "top" } }
+          ],
+          "wires": [{ "from": "solid.brep", "to": "view.geometry" }],
+          "outputs": ["view.drawing"]
+        }"#);
+        for ext in ["dxf", "svg"] {
+            let kind = ExportKind::from_str_or_ext(Path::new(&format!("plan.{ext}")), None).unwrap();
+            let (bytes, step) = export_eval_output_bytes(&out, kind, StepRequirement::Auto).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(step, None);
+            assert!(text.contains("VISIBLE") && text.contains(if ext == "dxf" { "CIRCLE" } else { "<circle" }), "{text}");
+        }
+        let picture = Picture::of(&out).unwrap();
+        assert!(matches!(picture, Picture::Drawing(_)));
+        let mut png = Vec::new();
+        picture.write_png(RenderOptions { width: 200, height: 200, ..RenderOptions::default() }, &mut png).unwrap();
+        assert_eq!(&png[..4], b"\x89PNG");
+        // Solids alone have no drawing: the error says how to make one.
+        let solid = eval(&MIXED.replace(r#", "mesh.mesh""#, ""));
+        let err = export_eval_output_bytes(&solid, ExportKind::Dxf, StepRequirement::Auto).unwrap_err();
+        assert!(err.contains("drawing_view"), "{err}");
     }
 
     #[test]
