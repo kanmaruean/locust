@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::brep::Brep;
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
+use crate::plane::Plane;
 
 /// Static port/value type used for graph validation and catalog introspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -16,6 +17,8 @@ pub enum ValueType {
     Bool,
     Point,
     Vector,
+    /// An origin and three square axes, for placing and measuring geometry.
+    Plane,
     Curve,
     Mesh,
     Brep,
@@ -42,6 +45,7 @@ impl fmt::Display for ValueType {
             ValueType::Bool => "bool",
             ValueType::Point => "point",
             ValueType::Vector => "vector",
+            ValueType::Plane => "plane",
             ValueType::Curve => "curve",
             ValueType::Mesh => "mesh",
             ValueType::Brep => "brep",
@@ -60,6 +64,7 @@ pub enum Value {
     Bool(bool),
     Point(DVec3),
     Vector(DVec3),
+    Plane(Plane),
     Curve(Polyline),
     Mesh(Mesh),
     Brep(Brep),
@@ -74,6 +79,7 @@ impl Value {
             Value::Bool(_) => ValueType::Bool,
             Value::Point(_) => ValueType::Point,
             Value::Vector(_) => ValueType::Vector,
+            Value::Plane(_) => ValueType::Plane,
             Value::Curve(_) => ValueType::Curve,
             Value::Mesh(_) => ValueType::Mesh,
             Value::Brep(_) => ValueType::Brep,
@@ -127,6 +133,16 @@ impl Value {
             Value::Vector(v) => Ok(*v),
             other => Err(CoreError::TypeMismatch {
                 expected: "vector".into(),
+                actual: other.value_type().to_string(),
+            }),
+        }
+    }
+
+    pub fn as_plane(&self) -> Result<&Plane> {
+        match self {
+            Value::Plane(p) => Ok(p),
+            other => Err(CoreError::TypeMismatch {
+                expected: "plane".into(),
                 actual: other.value_type().to_string(),
             }),
         }

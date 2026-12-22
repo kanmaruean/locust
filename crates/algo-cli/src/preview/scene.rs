@@ -265,7 +265,12 @@ pub fn build_layer_at(
                     lines.indices.extend([base + i, base + (i + 1) % n]);
                 }
             }
-            Value::Point(p) => {
+            // A plane shows as its origin: how big to draw the rest depends on the model.
+            Value::Point(_) | Value::Plane(_) => {
+                let p = match value {
+                    Value::Plane(plane) => plane.origin(),
+                    other => other.as_point().unwrap_or_default(),
+                };
                 if budget.segments >= MAX_PREVIEW_SEGMENTS || !budget.vertices_fit(1) {
                     cut_lines = true;
                     continue;
@@ -744,5 +749,14 @@ mod tests {
             (t - 500.0 * 3f64.sqrt() * DRAFT_RELATIVE_TOL).abs() < 1e-9,
             "{t}"
         );
+    }
+
+    #[test]
+    fn a_plane_shows_as_its_origin() {
+        let plane = algo_core::Plane::new(DVec3::new(1.0, 2.0, 3.0), DVec3::X, None).unwrap();
+        let mut budget = Budget::default();
+        let layer = build_layer("p.plane", "preview", &DataTree::singleton(Value::Plane(plane)), &mut budget);
+        assert_eq!(layer.points.count(), 1);
+        assert_eq!(layer.bbox, Some([[1.0, 2.0, 3.0]; 2]));
     }
 }

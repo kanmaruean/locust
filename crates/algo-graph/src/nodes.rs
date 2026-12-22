@@ -94,6 +94,25 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(Grid2DNode);
     reg.register(DistanceNode);
     reg.register(PointOffsetNode);
+    reg.register(crate::vectors::CoordinatesNode);
+    reg.register(crate::vectors::VectorAddNode);
+    reg.register(crate::vectors::VectorSubNode);
+    reg.register(crate::vectors::VectorScaleNode);
+    reg.register(crate::vectors::VectorBetweenNode);
+    reg.register(crate::vectors::VectorUnitNode);
+    reg.register(crate::vectors::VectorLengthNode);
+    reg.register(crate::vectors::VectorDotNode);
+    reg.register(crate::vectors::VectorCrossNode);
+    reg.register(crate::vectors::VectorAngleNode);
+    reg.register(crate::vectors::VectorRotateNode);
+
+    // Planes, and moves of any geometry
+    reg.register(crate::planes::PlaneNode);
+    reg.register(crate::planes::Plane3PtNode);
+    reg.register(crate::planes::PlanePartsNode);
+    reg.register(crate::planes::MirrorNode);
+    reg.register(crate::planes::OrientNode);
+    reg.register(crate::planes::PolarArrayNode);
 
     // Curves (Polylines & Splines)
     reg.register(PolygonNode);
@@ -102,6 +121,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(LineNode);
     reg.register(BezierCurveNode);
     reg.register(BSplineCurveNode);
+    reg.register(crate::curves::ArcNode);
+    reg.register(crate::curves::Arc3PtNode);
+    reg.register(crate::curves::ArcTangentNode);
+    reg.register(crate::curves::OffsetCurveNode);
     reg.register(SpaceTrussDishNode);
     reg.register(MoveCurveNode);
     reg.register(RotateCurveNode);

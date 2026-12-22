@@ -388,7 +388,7 @@ function updateDirty() {
 // them on the nodes; in Model view the Inputs card over the 3D view shows the same rows.
 // ---------------------------------------------------------------------------------------------
 
-const GEOMETRY_TYPES = new Set(['point', 'curve', 'mesh', 'brep', 'any']);
+const GEOMETRY_TYPES = new Set(['point', 'plane', 'curve', 'mesh', 'brep', 'any']);
 const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep']);
 
 function geometryOutputs(node) {
@@ -624,6 +624,7 @@ function blankValue(port) {
     case 'int': return 0;
     case 'bool': return false;
     case 'point': case 'vector': return [0, 0, 0];
+    case 'plane': return 'XY';
     case 'text': return '';
     case 'any': return 0;
     default: return undefined;

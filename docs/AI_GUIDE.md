@@ -8,7 +8,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 
 1. **Discover operators** (once per session):
    - CLI: `locust catalog --json`
-   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`, `script`, `random`)
+   - MCP: `catalog` (optional `category`: `list`, `tree`, `math`, `logic`, `point`, `vector`, `plane`, `curve`, `transform`, `mesh`, `boolean`, `brep`, `structure`, `script`, `random`)
 2. **Validate statically** before expensive ops (`multipipe`, `brep_*`):
    - CLI: `locust validate graph.json --json` (or pipe via stdin: `locust validate - --json`)
    - MCP: `validate_graph`
@@ -64,7 +64,8 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
   - `int`: JSON integer
   - `bool`: `true` / `false`
   - `point` / `vector`: `[x, y, z]` (or `[[x, y, z], ...]` for a list)
-  - `text`: JSON string (e.g. a script's `code`). Only text ports take strings: write numbers without quotes everywhere else.
+  - `plane`: `"XY"`, `"XZ"` or `"YZ"`, or `{"origin": [x, y, z], "normal": [x, y, z], "x_axis": [x, y, z]}` with any part left out (a list of them for several planes)
+  - `text`: JSON string (e.g. a script's `code`). Only text and plane ports take strings: write numbers without quotes everywhere else.
   - `curve`, `mesh`, `brep`: cannot be written inline; wire from a node.
 
 ## 3. DataTrees & List Matching
@@ -114,7 +115,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (130 Operators)
+## 5. Operator Quick Reference (151 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -122,9 +123,11 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Math**: `math_add`, `math_sub`, `math_mul`, `math_div`, `math_mod`, `math_pow`, `math_abs`, `math_min`, `math_max`, `math_sin`, `math_cos`, `remap`
 - **Loop**: `loop_start`, `loop_end`
 - **Logic**: `greater_than`, `less_than`, `equals`, `logic_and`, `logic_or`, `logic_not`, `if_else`, `dispatch`
-- **Point & Vector**: `point`, `vector`, `grid_2d`, `distance`, `point_offset`
-- **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `space_truss_dish`, `curve_length`, `divide_curve`, `point_on_curve`, `curve_closest_point`
-- **Transform**: `move_curve`, `rotate_curve`, `scale_curve`, `move_mesh`, `rotate_mesh`, `scale_mesh`, `move_brep`, `rotate_brep`, `scale_brep`
+- **Point & Vector**: `point`, `vector`, `grid_2d`, `distance`, `point_offset`, `coordinates`
+- **Vector maths**: `vector_add`, `vector_sub`, `vector_scale`, `vector_between`, `vector_unit`, `vector_length`, `vector_dot`, `vector_cross`, `vector_angle`, `vector_rotate`
+- **Plane**: `plane`, `plane_3pt`, `plane_parts`
+- **Curve**: `polygon`, `rectangle`, `polyline`, `line`, `bezier_curve`, `bspline_curve`, `arc`, `arc_3pt`, `arc_tangent`, `offset_curve`, `space_truss_dish`, `curve_length`, `divide_curve`, `point_on_curve`, `curve_closest_point`
+- **Transform**: `mirror`, `orient`, `polar_array` (any geometry), `move_curve`, `rotate_curve`, `scale_curve`, `move_mesh`, `rotate_mesh`, `scale_mesh`, `move_brep`, `rotate_brep`, `scale_brep`
 - **Mesh**: `box`, `mesh_plane`, `mesh_boundary_points`, `cylinder`, `sphere`, `extrude`, `loft`, `merge_mesh`, `subdivide_mesh`, `smooth_mesh`, `multipipe`, `color_by_curves`
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
@@ -149,6 +152,17 @@ These replace most small `script_list` nodes. Every list operator works branch b
 - **Trees**: `flip_tree` swaps rows and columns (`grid_2d` columns become rows); `simplify_tree` drops path indices every branch shares (`{0;0;3}` → `{3}`); `trim_tree` removes the last `depth` path indices and joins the branches that then share a path (undoes a `graft`).
 - **Whole numbers**: index, count and seed inputs are `int` ports; a decimal with no fraction (`3.0`) that reaches them through an `any` wire, such as `list_item`'s output, is accepted, `3.5` is an error.
 - **Random values are seeded**: `random_numbers` (`min` to `max`; `integers` for whole numbers, both ends included), `random_points` (in the box between two corners), `random_vectors` (even over all directions or, with `flat`, the XY plane; lengths between `min_length` and `max_length`), `jitter_points` (move each point up to `distance`, in a ball or with `flat` a disc; `moves` gives the vectors), `populate_mesh` (points over a mesh's surface, even by area, with face normals), `shuffle_list` and `populate_solid`. The same `seed` gives the same values on every run and every computer (the generator uses no platform maths functions), so designs stay reproducible and `locust optimize` can treat a seed as an integer gene. Every operator draws its own sequence, so the same seed on two operators gives unrelated values. Branches that run with the same seed and count get the same values; give them different seeds for different ones. For the nodes that generate values, write a list such as `"seed": [1, 2, 3]` (one branch of results per seed). For `jitter_points` and `shuffle_list`, which take one seed per branch, wire `series` through `graft` into `seed`; `series` can't be wired in directly, because it outputs `number` and `seed` is an `int` port. The `graft` route works for the other nodes too, except `populate_solid`, whose `seed` takes `int` values only.
+
+### Planes, Mirror, Orient, Polar Array, Arcs and Offsets
+
+- **Planes** are an origin with three square axes: x and y in the plane, and the normal (x × y). `plane` makes one from an origin and a normal; without an `x_axis`, x runs level and y points up the slope. `plane_3pt` makes one through three points and `plane_parts` takes one apart. The named planes have x and y as you would draw them: `"XY"` is the ground (normal up), `"XZ"` is upright seen from the front (normal -Y, y up), `"YZ"` is upright seen from the right (normal +X, y up).
+- **`mirror`, `orient` and `polar_array` take any geometry** (points, vectors, planes, curves, meshes, B-Rep solids) and give the same kind back. Solids stay exact and keep facing outward, so booleans, finishing and STEP export work on the copies. Their output port is `any`, which wires into every geometry input.
+- **Symmetric parts**: model one half, `mirror` it across the cut face, and join the two with `brep_union` (or keep both with `merge_lists`).
+- **Placing parts**: draw the part once at the origin on `"XY"`, make a list of planes (e.g. `divide_curve` points into `plane.origin`, `vector_between` into `plane.normal`) and wire them into `orient.to`: one copy per plane.
+- **`polar_array`**: over 360 degrees the copies are 360 / count apart. Over a smaller angle the last copy sits exactly at `angle_deg`, so 7 copies over 90 degrees are 15 apart. Several items each get a branch of copies; `flatten` gives one list.
+- **Arcs** are polylines whose points lie on the true circle: `arc` (plane, radius, start and sweep angle; a sweep of 360 is a closed circle), `arc_3pt`, and `arc_tangent` (start, direction, end). The last two also give `center` and `radius`. Extruding an arc gives flat strips, not a true cylinder: use `brep_cylinder`, `brep_revolve` or `brep_fillet` where the STEP file needs one.
+- **`offset_curve`** draws a parallel copy of a flat curve. Closed curves grow with a positive `distance` and shrink with a negative one, whichever way they were drawn. Open curves move to the right of their direction (seen from above) when positive, to the left when negative. `corners` is `sharp` or `round`. The result is trimmed where it would cross itself, so it can be several curves (a dumbbell shrinks into two, a C that closes up grows into an outline and a hole), and an inward distance past the middle is an error, not an empty list. Uses: wall thickness (`offset_curve` into the `holes` of `brep_extrude_holes`), setbacks, frames, tool paths. A simple shape keeps its number of points and its start, so it can be lofted with the original.
+- **Vector maths**: `vector_between` (point to point), `vector_unit` (set the length), `vector_scale` (-1 turns around; a `series` of factors into `move_*` makes a row of copies), `vector_cross` (square to two vectors, e.g. a face normal from two edges), `vector_angle` (0 to 180, or 0 to 360 around a `normal`), `vector_rotate`, `vector_dot`, `vector_add`, `vector_sub`, `vector_length`. `coordinates` splits points and vectors into x, y and z numbers.
 
 ### Structural Analysis (`truss_analysis`)
 
@@ -247,7 +261,7 @@ When no operator does what you need, write a few lines of [Rhai](https://rhai.rs
 - **Ports**: `code` (text), data inputs `x`, `y`, `z` (any type, all optional), data outputs `a`, `b`, `c` (any type), and `out` (text) with every line the script printed.
 - **`script`** runs once per matched `(x, y, z)` item (longest-list matching). **`script_list`** runs once per branch with `x`, `y`, `z` as arrays. An unwired input is `()`; an input that is wired (or given a literal) but holds no items makes every output empty without running the script.
 - **Results**: assign `a`, `b`, `c`. If `a` is never assigned, the value of the last expression goes to `a`, so `"code": "x * 2"` is a whole script; `a = ()` leaves it empty. An array gives several items; in `script`, when any output gives an array and the node runs more than once, every output puts each run in its own child branch `{path;run}`, so `a` and `b` stay paired. `()` gives none; nested arrays and maps are errors.
-- **Geometry in scripts**: `point(x, y, z)`, `vector(x, y, z)` with `.x/.y/.z`; `point ± vector`, `point - point`, `vector * number`, `dot`, `cross`, `length`, `unit`, `angle_deg`, `distance`, `to_vector`, `to_point`; curves from `polyline(points)`, `polyline(points, closed)`, `line(p, q)` with `length`, `points`, `point_at(t)` (t from 0 to 1 along the length), `closest_point(p)`, `is_closed`; meshes have `vertices`, `vertex_count`, `face_count`; B-Reps pass through. Rhai's own `sin`, `cos`, `sqrt`, `PI()`, `to_float()`, arrays (`push`, `len`, `filter`, `map`) and `for i in 0..n` loops all work.
+- **Geometry in scripts**: `point(x, y, z)`, `vector(x, y, z)` with `.x/.y/.z`; `point ± vector`, `point - point`, `vector * number`, `dot`, `cross`, `length`, `unit`, `angle_deg`, `distance`, `to_vector`, `to_point`; `plane(origin, normal)` or `plane(origin, normal, x_axis)` with `.origin`, `.x_axis`, `.y_axis`, `.normal` and `point_at(x, y)`; curves from `polyline(points)`, `polyline(points, closed)`, `line(p, q)` with `length`, `points`, `point_at(t)` (t from 0 to 1 along the length), `closest_point(p)`, `is_closed`; meshes have `vertices`, `vertex_count`, `face_count`; B-Reps pass through. Rhai's own `sin`, `cos`, `sqrt`, `PI()`, `to_float()`, arrays (`push`, `len`, `filter`, `map`) and `for i in 0..n` loops all work.
 - **Integers and floats**: `x / 2` on an int input is integer division; use `x.to_float()` or `2.0` for real division.
 - **Errors and limits**: syntax errors and unknown variables fail before anything runs, with line and position. Each run has an operation budget (`max_operations`, default 1,000,000), and all runs of one node together are capped at 100,000,000 operations and at `time_limit_s` seconds of wall-clock time (default 30, at most 600), so an endless loop or a huge batch fails instead of hanging. Raise `time_limit_s` for heavy scripts; lower it to fail fast. Long text outputs are cut in evaluation summaries (16,000 bytes per output). Scripts cannot read files, use the network or the clock, call `eval` or import modules, and results must be finite.
 - **Output types**: `a`, `b`, `c` are typed `any`, so they wire into any port; a wrong type (e.g. a number into `loft.curves`) fails at evaluation with the port named.
@@ -344,6 +358,8 @@ See `examples/` for complete working graphs:
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy
+- `examples/arched_pavilion.json` — Arch ribs from an `arc` and its `offset_curve`, turned around the centre by `polar_array`, with lamps placed by `orient`
+- `examples/mirrored_bracket.json` — Half a bracket with a bolt circle and a bored boss, joined with its `mirror` image and placed on a slope by `orient` (→ `.step`)
 - `examples/random_column_grove.json` — Columns of seeded random heights on a jittered grid, the 40 nearest a clearing kept with `sort_list` (by distance) and `sublist`
 - `examples/twisted_ring_truss.json` — Ring truss between two polygons; `shift_list` pairs each point with the next round the ring for the ring edges and twisting diagonals
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
