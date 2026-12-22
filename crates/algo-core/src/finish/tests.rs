@@ -71,6 +71,109 @@ fn measure_box_cylinder_and_centroid() {
     assert!(measure(&c, Some(-1.0)).is_err());
 }
 
+/// A profile in radius and height, revolved around Z.
+fn revolved(profile: &[(f64, f64)]) -> Brep {
+    let pts = profile.iter().map(|&(r, z)| DVec3::new(r, 0.0, z)).collect();
+    Brep::revolve_curve(&Polyline::new(pts, true).unwrap(), DVec3::ZERO, DVec3::Z, 360.0).unwrap()
+}
+
+fn block(lo: [f64; 3], hi: [f64; 3]) -> Brep {
+    let (lo, hi) = (DVec3::from(lo), DVec3::from(hi));
+    Brep::box_centered((lo + hi) * 0.5, hi - lo).unwrap()
+}
+
+fn assert_props(b: &Brep, area: f64, volume: f64, centroid: DVec3, rel: f64) {
+    let m = measure(b, None).unwrap();
+    close(m.area, area, rel);
+    close(m.volume, volume, rel);
+    let off = (m.centroid - centroid).length();
+    assert!(off < 10.0 * rel * (1.0 + centroid.length()), "{} vs {centroid} ({off:e})", m.centroid);
+}
+
+/// A straight cut across a revolved ring's flat end runs in one piece from rim to rim and is
+/// bent in the end's radius and angle.
+#[test]
+fn measure_ring_cut_by_a_box() {
+    let ring = revolved(&[(3.0, 0.0), (5.0, 0.0), (5.0, 2.0), (3.0, 2.0)]);
+    let cut = ring.difference(&block([2.0, -1.5, -1.0], [6.0, 1.5, 3.0]), 0.01).unwrap();
+    // By hand: the band |y| < 1.5 takes strip(5) - strip(3) out of each end.
+    let h: f64 = 1.5;
+    let strip = |r: f64| h * (r * r - h * h).sqrt() + r * r * (h / r).asin();
+    let side = |r: f64| (r * r - h * h).sqrt();
+    let end = 16.0 * PI - (strip(5.0) - strip(3.0));
+    let rims = 16.0 * PI - 2.0 * (5.0 * (h / 5.0).asin() + 3.0 * (h / 3.0).asin());
+    let area = 2.0 * end + 2.0 * rims + 4.0 * (side(5.0) - side(3.0));
+    let volume = 2.0 * end;
+    let centroid = DVec3::new(-16.0 * h / end, 0.0, 1.0);
+    assert_props(&cut, area, volume, centroid, 1e-9);
+    // The same solid elsewhere, and stretched along the ends' normal and across it.
+    let (at, axis) = (DVec3::new(100.0, -50.0, 20.0), DVec3::new(1.0, 2.0, 3.0));
+    let moved = cut.translate(at).unwrap().rotate_axis(at, axis, 40.0).unwrap();
+    let turned = glam::DQuat::from_axis_angle(axis.normalize(), 40f64.to_radians()) * centroid;
+    assert_props(&moved, area, volume, at + turned, 1e-8);
+    let by = DVec3::new(1.5, 0.7, 2.0);
+    let stretched = measure(&cut.scale_about(DVec3::ZERO, by).unwrap(), None).unwrap();
+    close(stretched.volume, volume * by.element_product(), 3e-7);
+    assert!((stretched.centroid - centroid * by).length() < 1e-6, "{}", stretched.centroid);
+}
+
+/// Cuts that miss the hole start and end on the same rim: straight in the end's parameters,
+/// they run along that rim.
+#[test]
+fn measure_pieces_of_a_ring_and_a_disc_cut_by_a_plane() {
+    // Of a circle of radius r: the part beyond y = d and that part's first moment in y.
+    let beyond = |r: f64, d: f64| r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let moment = |r: f64, d: f64| 2.0 / 3.0 * (r * r - d * d).powf(1.5);
+    let ring = revolved(&[(3.0, 0.0), (5.0, 0.0), (5.0, 2.0), (3.0, 2.0)]);
+    let disc = revolved(&[(0.0, 0.0), (5.0, 0.0), (5.0, 2.0), (0.0, 2.0)]);
+    for (solid, whole, d) in [(&ring, 16.0 * PI, 3.5), (&ring, 16.0 * PI, 4.5), (&disc, 25.0 * PI, 1.0)] {
+        let half = block([-6.0, d, -1.0], [6.0, 7.0, 3.0]);
+        let chord = 2.0 * (25.0 - d * d).sqrt();
+        let arc = 10.0 * (d / 5.0).acos();
+        let (end, m) = (beyond(5.0, d), moment(5.0, d));
+        let piece = solid.intersection(&half, 0.01).unwrap();
+        assert_props(&piece, 2.0 * (end + arc + chord), 2.0 * end, DVec3::new(0.0, m / end, 1.0), 1e-8);
+        let rest = whole - end;
+        let hole = if whole < 60.0 { 6.0 * PI } else { 0.0 };
+        let area = 2.0 * (rest + 10.0 * PI - arc + hole + chord);
+        let other = solid.difference(&half, 0.01).unwrap();
+        assert_props(&other, area, 2.0 * rest, DVec3::new(0.0, -m / rest, 1.0), 1e-8);
+    }
+}
+
+/// The mesh spans a cone's tip with triangles a third of a turn wide.
+#[test]
+fn measure_cut_cone() {
+    let cone = revolved(&[(0.0, 0.0), (5.0, 0.0), (0.0, 6.0)]);
+    let slant = 61f64.sqrt();
+    assert_props(&cone, PI * 5.0 * (5.0 + slant), 50.0 * PI, DVec3::new(0.0, 0.0, 1.5), 1e-6);
+    let half = block([-6.0, 1.0, -1.0], [6.0, 7.0, 7.0]);
+    let below = cone.difference(&half, 0.01).unwrap();
+    // The discs of the cone short of y = 1, integrated over the height.
+    let m = measure(&below, None).unwrap();
+    close(m.volume, 107.286_657_653, 1e-8);
+    assert!((m.centroid - DVec3::new(0.0, -1.033_816_975, 1.609_485_343)).length() < 1e-6, "{}", m.centroid);
+    let above = measure(&cone.intersection(&half, 0.01).unwrap(), None).unwrap();
+    close(above.volume + m.volume, 50.0 * PI, 1e-8);
+}
+
+/// Tilted cuts leave edges that are only fitted curves, met within the search's own accuracy.
+#[test]
+fn measure_the_two_pieces_of_a_tilted_cut() {
+    let cone = revolved(&[(0.0, 0.0), (5.0, 0.0), (0.0, 4.0)]);
+    let at = DVec3::new(3.5, 4.5, 2.5);
+    let tool = Brep::box_centered(at, DVec3::new(6.5, 4.0, 7.5))
+        .unwrap()
+        .rotate_axis(at, DVec3::new(0.3, -0.4, 1.0), 35.0)
+        .unwrap();
+    let whole = measure(&cone, None).unwrap();
+    let rest = measure(&cone.difference(&tool, 0.01).unwrap(), None).unwrap();
+    let piece = measure(&cone.intersection(&tool, 0.01).unwrap(), None).unwrap();
+    close(whole.volume - rest.volume, piece.volume, 1e-6);
+    let moment = whole.centroid * whole.volume - rest.centroid * rest.volume;
+    assert!((moment / piece.volume - piece.centroid).length() < 3e-5, "{}", piece.centroid);
+}
+
 #[test]
 fn box_blends_match_opencascade() {
     let b = bx();
