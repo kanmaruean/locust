@@ -3,8 +3,8 @@ use std::f64::consts::{PI, TAU};
 use glam::DVec3;
 use truck_modeling::{
     BSplineCurve, BoundedCurve, Curve, KnotVec, Line, MetricSpace, NurbsCurve, ParametricCurve,
-    ParametricSurface, ParametricSurface3D, Point2, Point3, PolylineCurve, SearchNearestParameter,
-    SearchParameter, Surface, TOLERANCE, Tolerance, Vector3, Vector4,
+    ParametricSurface, ParametricSurface3D, Point2, Point3, PolylineCurve, Surface, TOLERANCE,
+    Tolerance, Vector3, Vector4,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -1325,6 +1325,7 @@ pub(crate) fn analytic_ssi_candidates(
 }
 
 use super::divide::unwrap_period;
+use crate::surface_search::{search_nearest_parameter, search_parameter};
 
 pub(crate) fn search_surface_uv_analytic(
     surface: &Surface,
@@ -1332,10 +1333,9 @@ pub(crate) fn search_surface_uv_analytic(
     hint: Option<(f64, f64)>,
     surf_tol: f64,
 ) -> Option<Point2> {
-    let raw = surface
-        .search_parameter(pt, hint, 20)
-        .or_else(|| surface.search_nearest_parameter(pt, hint, 20))
-        .or_else(|| surface.search_nearest_parameter(pt, None, 40))?;
+    let raw = search_parameter(surface, pt, hint, 20)
+        .or_else(|| search_nearest_parameter(surface, pt, hint, 20))
+        .or_else(|| search_nearest_parameter(surface, pt, None, 40))?;
     if !raw.0.is_finite() || !raw.1.is_finite() {
         return None;
     }
@@ -1759,7 +1759,8 @@ mod tests {
     use super::*;
     use crate::brep::Brep;
     use truck_modeling::{
-        BSplineSurface, Cut, Invertible, ParameterDivision1D, Plane, Rad, builder,
+        BSplineSurface, Cut, Invertible, ParameterDivision1D, Plane, Rad, SearchNearestParameter,
+        SearchParameter, builder,
     };
 
     fn check_surface_recognized(surface: &Surface) -> std::result::Result<AnalyticSurface, String> {

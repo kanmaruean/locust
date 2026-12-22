@@ -19,6 +19,7 @@ use crate::export::STEP_SCHEMA;
 use crate::geometry::{Mesh, Polyline};
 use crate::plane::RigidMove;
 use crate::step_revolution::unstretched;
+use crate::surface_search::Searched;
 
 pub(crate) fn to_pt3(v: DVec3) -> Point3 {
     Point3::new(v.x, v.y, v.z)
@@ -1077,19 +1078,17 @@ pub(crate) fn tessellate_solid(
     weld_meshed_shells(solid, &mesh_faces(solid, tolerance))
 }
 
-/// Each face of a solid meshed on its own, ready for [`weld_meshed_shells`]: by
-/// [`triangulate_shell_robust`], with cut cylinders, cones and twisted patches brought within the
-/// tolerance.
+/// Each face of a solid meshed on its own by [`mesh_shell`], ready for [`weld_meshed_shells`].
 pub(crate) fn mesh_faces(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
-    solid
-        .boundaries()
-        .iter()
-        .map(|shell| {
-            let meshed = triangulate_shell_robust(shell, tolerance);
-            crate::ruled_face::mesh_ruled_faces(shell, &meshed, tolerance);
-            meshed
-        })
-        .collect()
+    solid.boundaries().iter().map(|shell| mesh_shell(shell, tolerance)).collect()
+}
+
+/// Each face of a shell meshed on its own by [`triangulate_shell_robust`], with cut cylinders,
+/// cones and twisted patches brought within the tolerance.
+pub(crate) fn mesh_shell(shell: &Shell, tolerance: f64) -> MeshedShell {
+    let meshed = triangulate_shell_robust(shell, tolerance);
+    crate::ruled_face::mesh_ruled_faces(shell, &meshed, tolerance);
+    meshed
 }
 
 /// A solid's mesh with, for each triangle, the face it came from (numbered through the shells in
@@ -1469,7 +1468,10 @@ pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
     if meshed.face_iter().any(|f| f.surface().is_none()) {
         for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
             if dst.surface().is_none() {
-                let single = Shell::from(vec![orig.clone()]).robust_triangulation(tol);
+                // Truck finds no parameters for a corner near the axis of a revolved face.
+                let single = truck_topology::Shell::from(vec![orig.clone()])
+                    .mapped(|p| *p, Curve::clone, |s| Searched(s.clone()))
+                    .robust_triangulation(tol);
                 if let Some(mut poly) = single.face_iter().next().and_then(|f| f.surface()) {
                     snap_robust_face_boundaries(orig, &mut poly, tol);
                     dst.set_surface(Some(poly));

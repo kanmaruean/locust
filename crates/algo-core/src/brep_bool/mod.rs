@@ -15,14 +15,15 @@ use truck_meshalgo::prelude::{
 };
 use truck_modeling::{
     BoundedCurve, Curve, InnerSpace, Matrix4, ParameterDivision1D, ParametricCurve,
-    ParametricSurface, ParametricSurface3D, Point3, PolylineCurve, SearchNearestParameter, Solid,
-    Surface, TOLERANCE, Vector3, builder,
+    ParametricSurface, ParametricSurface3D, Point3, PolylineCurve, Solid, Surface, TOLERANCE,
+    Vector3, builder,
 };
 
 use truck_topology::{EdgeID, Face, Shell};
 
-use crate::brep::{MeshedShell, mesh_faces, triangulate_shell_robust, weld_meshed_shells};
+use crate::brep::{MeshedShell, mesh_faces, mesh_shell, weld_meshed_shells};
 use crate::error::{CoreError, Result};
+use crate::surface_search::search_nearest_parameter;
 
 use coplanar::CoplanarInfo;
 use divide::{
@@ -439,7 +440,7 @@ fn classify_cosurface_subfaces(
 /// The point of the face's surface nearest `pt`, and the face's outward normal there.
 fn outward_normal_at(face: &Face<Point3, Curve, Surface>, pt: Point3) -> Option<(Point3, Vector3)> {
     let surface = face.surface();
-    let (u, v) = surface.search_nearest_parameter(pt, None, 100)?;
+    let (u, v) = search_nearest_parameter(&surface, pt, None, 100)?;
     let normal = surface.normal(u, v);
     let normal = if face.orientation() { normal } else { -normal };
     Some((surface.subs(u, v), normal))
@@ -930,8 +931,8 @@ fn boolean_attempt(
     let shell0: Shell<Point3, Curve, Surface> = a.face_iter().cloned().collect();
     let shell1: Shell<Point3, Curve, Surface> = b.face_iter().cloned().collect();
 
-    let poly_shell0 = triangulate_shell_robust(&shell0, tess_tol * attempt.refine);
-    let poly_shell1 = triangulate_shell_robust(&shell1, tess_tol * attempt.refine);
+    let poly_shell0 = mesh_shell(&shell0, tess_tol * attempt.refine);
+    let poly_shell1 = mesh_shell(&shell1, tess_tol * attempt.refine);
     // A direction along no axis or face, so the nudge cannot create new alignments.
     let nudge = Vector3::new(std::f64::consts::FRAC_1_PI, 0.58, 0.74) * (tess_tol * attempt.nudge);
 
@@ -1062,6 +1063,116 @@ mod tests {
     use super::*;
     use crate::brep::Brep;
     use glam::DVec3;
+
+    /// Volumes of `a` − `b`, `a` ∩ `b` and `a` ∪ `b`, whose meshes must close and add up.
+    fn volumes(a: &Brep, b: &Brep, tol: f64, case: &str) -> [f64; 3] {
+        let volume = |solid: &Brep| {
+            let mesh = solid.to_mesh(tol).unwrap();
+            assert!(mesh.stats().is_watertight, "{case}");
+            let corner = |i: u32| mesh.vertices()[i as usize];
+            mesh.faces()
+                .iter()
+                .map(|f| corner(f[0]).dot(corner(f[1]).cross(corner(f[2]))) / 6.0)
+                .sum::<f64>()
+        };
+        let results = [
+            a.difference(b, tol),
+            a.intersection(b, tol),
+            a.union(b, tol),
+        ]
+        .map(|r| volume(&r.unwrap_or_else(|e| panic!("{case}: {e}"))));
+        let [cut, shared, both] = results;
+        let (whole, tool) = (volume(a), volume(b));
+        assert!(
+            (cut + shared - whole).abs() < 0.01 * whole,
+            "{case}: {results:?} of {whole}"
+        );
+        assert!(
+            (both + shared - whole - tool).abs() < 0.01 * whole,
+            "{case}: {results:?}"
+        );
+        results
+    }
+
+    fn turned(profile: &[(f64, f64)], size: f64) -> Brep {
+        let points = profile
+            .iter()
+            .map(|&(r, z)| DVec3::new(r, 0.0, z) * size)
+            .collect();
+        let outline = crate::geometry::Polyline::new(points, true).unwrap();
+        Brep::revolve_curve(&outline, DVec3::ZERO, DVec3::Z, 360.0).unwrap()
+    }
+
+    #[test]
+    fn cuts_passing_near_the_axis_of_a_cylinder_give_its_exact_volume() {
+        for (size, tol) in [(1.0, 0.01), (100.0, 0.5)] {
+            let rod = turned(&[(0.0, 0.0), (4.0, 0.0), (4.0, 5.0), (0.0, 5.0)], size);
+            for off in [0.001, 0.02] {
+                // A flat side of the box passes the axis at `off`, turned to line up with nothing.
+                let tool = Brep::box_centered(
+                    DVec3::new(5.0 + off, 0.3, 2.5) * size,
+                    DVec3::new(10.0, 11.0, 8.0) * size,
+                )
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, DVec3::Z, 17.0)
+                .unwrap();
+                let case = format!("size {size}, {off} from the axis");
+                let [_, shared, _] = volumes(&rod, &tool, tol, &case);
+                let (r, h) = (4.0f64, 5.0);
+                let exact = h * (r * r * (off / r).acos() - off * (r * r - off * off).sqrt());
+                assert!(
+                    (shared / size.powi(3) - exact).abs() < 0.01 * exact,
+                    "{case}: {shared}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_cuts_passing_near_the_tip_of_a_cone_work() {
+        for (size, tol) in [(1.0, 0.01), (100.0, 0.5)] {
+            let cone = turned(&[(0.0, 0.0), (4.0, 2.5), (0.0, 5.0)], size);
+            for tip in [DVec3::ZERO, DVec3::new(0.0, 0.0, 5.0)] {
+                // One side of the box, leaning, passes the tip at 0.01.
+                let tool = Brep::box_centered(
+                    (tip + DVec3::new(5.01, 0.2, 0.4)) * size,
+                    DVec3::new(10.0, 9.0, 14.0) * size,
+                )
+                .unwrap()
+                .rotate_axis(tip * size, DVec3::new(0.3, 1.0, 0.2), 20.0)
+                .unwrap();
+                volumes(&cone, &tool, tol, &format!("size {size}, tip at {tip}"));
+            }
+        }
+    }
+
+    #[test]
+    fn booleans_of_twisted_lofts_work() {
+        let section = |r: f64, z: f64, turn: f64| {
+            let corner = |i: usize| {
+                let (sin, cos) = (i as f64 * std::f64::consts::FRAC_PI_2 + turn).sin_cos();
+                DVec3::new(r * cos, r * sin, z)
+            };
+            crate::geometry::Polyline::new((0..4).map(corner).collect(), true).unwrap()
+        };
+        for (radius, height, turn) in [(4.0, 5.0, 0.8), (3.0, 6.0, 1.2)] {
+            let loft = Brep::loft_curves(&[section(4.0, 0.0, 0.0), section(radius, height, turn)])
+                .unwrap();
+            for (center, angle) in [((3.0, 1.0, 2.0), 25.0), ((-1.0, 2.5, 3.0), 50.0)] {
+                let center = DVec3::from(center);
+                let tool = Brep::box_centered(center, DVec3::new(5.0, 4.0, 6.0))
+                    .unwrap()
+                    .rotate_axis(center, DVec3::new(0.4, -0.3, 1.0), angle)
+                    .unwrap();
+                volumes(
+                    &loft,
+                    &tool,
+                    0.01,
+                    &format!("turned {turn}, box at {center}"),
+                );
+            }
+        }
+    }
 
     fn rod() -> Brep {
         Brep::cylinder(DVec3::ZERO, 1.0, 4.0).unwrap()

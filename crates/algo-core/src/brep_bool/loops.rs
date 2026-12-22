@@ -11,6 +11,7 @@ use truck_modeling::{
 use truck_topology::{Edge, EdgeID, Face, Shell, Vertex, Wire};
 
 use crate::error::{CoreError, Result};
+use crate::surface_search::search_nearest_parameter;
 
 use super::BBox3;
 use super::analytic::{AnalyticSurface, SurfaceContact, recognize_surface, surface_contact};
@@ -616,7 +617,7 @@ fn nearest_on_edge_lying_on(
     if on.distance(point) > near_tol {
         return None;
     }
-    let (u, v) = surface.search_nearest_parameter(on, None, 100)?;
+    let (u, v) = search_nearest_parameter(surface, on, None, 100)?;
     (surface.subs(u, v).distance(on) <= near_tol).then_some((on, t))
 }
 
@@ -1406,8 +1407,7 @@ fn edge_pieces_on(
     let on_tol = TOLERANCE * 10.0;
     let on_surface = |p: Point3| match analytic {
         Some(s) => s.distance_to_point(p) <= on_tol,
-        None => surface
-            .search_nearest_parameter(p, None, 100)
+        None => search_nearest_parameter(surface, p, None, 100)
             .is_some_and(|(u, v)| surface.subs(u, v).distance(p) <= on_tol),
     };
     let mut pieces = Vec::new();
@@ -1800,12 +1800,12 @@ fn seam_status(
     for frac in [0.25, 0.5, 0.75] {
         let t = t0 + (t1 - t0) * frac;
         let pt = curve.subs(t);
-        let (u, v) = surface.search_nearest_parameter(pt, None, 100)?;
+        let (u, v) = search_nearest_parameter(&surface, pt, None, 100)?;
         if surface.subs(u, v).distance(pt) > on_tol {
             return None;
         }
         if frac == 0.5 {
-            let (ou, ov) = other_surface.search_nearest_parameter(pt, None, 100)?;
+            let (ou, ov) = search_nearest_parameter(&other_surface, pt, None, 100)?;
             normals = Some((
                 surface.normal(u, v),
                 other_surface.normal(ou, ov),

@@ -3,12 +3,12 @@ use std::ops::Deref;
 
 use truck_modeling::{
     BoundedCurve, Curve, InnerSpace, MetricSpace, Origin, ParameterDivision1D, ParametricCurve,
-    ParametricSurface, Point2, Point3, PolylineCurve, SearchNearestParameter, SearchParameter,
-    Surface, TOLERANCE, Tolerance,
+    ParametricSurface, Point2, Point3, PolylineCurve, Surface, TOLERANCE, Tolerance,
 };
 use truck_topology::{Edge, EdgeID, Face, FaceID, Shell, Wire};
 
 use crate::error::{CoreError, Result};
+use crate::surface_search::{search_nearest_parameter, search_parameter};
 
 use super::intersection::{SurfaceSeed, double_projection_with_fallback};
 use super::loops::{BoundaryWire, Loops, LoopsStore, ShapesOpStatus};
@@ -276,13 +276,11 @@ fn search_surface_uv(
     hint: Option<(f64, f64)>,
     near_tol: f64,
 ) -> Option<(f64, f64)> {
-    surface
-        .search_parameter(pt, hint, 100)
-        .or_else(|| surface.search_parameter(pt, None, 100))
+    search_parameter(surface, pt, hint, 100)
+        .or_else(|| search_parameter(surface, pt, None, 100))
         .or_else(|| {
-            let uv = surface
-                .search_nearest_parameter(pt, hint, 50)
-                .or_else(|| surface.search_nearest_parameter(pt, None, 50))?;
+            let uv = search_nearest_parameter(surface, pt, hint, 50)
+                .or_else(|| search_nearest_parameter(surface, pt, None, 50))?;
             (surface.subs(uv.0, uv.1).distance(pt) <= near_tol).then_some(uv)
         })
 }
