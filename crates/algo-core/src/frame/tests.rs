@@ -485,3 +485,90 @@ fn a_load_point_does_not_shorten_the_buckling_length() {
         assert!(close(*u, (50_000.0 / (4.0 * n_cr)).max(stress), 1e-9), "{u}");
     }
 }
+
+/// Utilisation of every piece of a column under 50 kN, as a multiple of `50 kN / Euler load` over
+/// height `h`: 1 where the piece buckles over the full height, 1/4 over half of it.
+fn buckling_ratios(inp: &FrameInput, h: f64) -> Vec<f64> {
+    let n_cr = PI * PI * E * SEC.iz_m4 / (h * h);
+    let r = analyze_frame(inp).unwrap();
+    r.utilization.iter().map(|u| u * n_cr / 50_000.0).collect()
+}
+
+/// Members through `pts` in turn, clamped at the first point, with 50 kN down on the last.
+fn stacked_column(pts: &[DVec3]) -> FrameInput {
+    let mut inp = frame(pts.windows(2).map(|w| member(w[0], w[1])).collect());
+    inp.supports.push(fixed(pts[0]));
+    inp.loads.push(load(pts[pts.len() - 1], DVec3::new(0.0, 0.0, -50_000.0)));
+    inp
+}
+
+#[test]
+fn a_column_drawn_in_pieces_buckles_over_its_full_height() {
+    let h = 12.0;
+    let at = |z: f64| DVec3::new(0.0, 0.0, z);
+    let all = |r: &[f64], v: f64| r.iter().all(|u| close(*u, v, 1e-9));
+
+    // A polyline with vertices, in uneven pieces.
+    let r = buckling_ratios(&stacked_column(&[at(0.0), at(6.0), at(h)]), h);
+    assert!(r.len() == 2 && all(&r, 1.0), "{r:?}");
+    let r = buckling_ratios(&stacked_column(&[at(0.0), at(1.0), at(5.0), at(5.5), at(h)]), h);
+    assert!(r.len() == 4 && all(&r, 1.0), "{r:?}");
+
+    // Two lines end to end, whichever way they are drawn and in either order.
+    for (m1, m2) in [([0.0, 6.0], [h, 6.0]), ([6.0, 0.0], [6.0, h]), ([6.0, h], [0.0, 6.0])] {
+        let mut inp = stacked_column(&[at(0.0), at(h)]);
+        inp.members = [m1, m2].map(|m| member(at(m[0]), at(m[1]))).to_vec();
+        let r = buckling_ratios(&inp, h);
+        assert!(r.len() == 2 && all(&r, 1.0), "{r:?}");
+    }
+
+    // A load point next to the joint, slightly off the axis but within the tolerance.
+    let mut inp = stacked_column(&[at(0.0), at(6.0), at(h)]);
+    inp.tolerance_m = 1e-3;
+    inp.loads.push(load(DVec3::new(9e-4, 0.0, 6.05), DVec3::ZERO));
+    let r = buckling_ratios(&inp, h);
+    assert!(r.len() == 3 && all(&r[..1], 1.0) && r.iter().all(|u| close(*u, 1.0, 0.05)), "{r:?}");
+
+    // A hinge in the joint holds nothing either. (Clamped at the top too, or it could fold.)
+    let mut inp = stacked_column(&[at(0.0), at(6.0), at(h)]);
+    inp.members[0].release[1] = true;
+    inp.supports.push(FrameSupport { point: at(h), fixed: [true, true, false, true, true, true] });
+    let r = buckling_ratios(&inp, h);
+    assert!(r.len() == 2 && all(&r, 1.0), "{r:?}");
+
+    // Each piece is checked with its own section over the full height.
+    let mut inp = stacked_column(&[at(0.0), at(6.0), at(h)]);
+    inp.members[0].section.iz_m4 *= 2.0;
+    let r = buckling_ratios(&inp, h);
+    assert!(close(r[0], 0.5, 1e-9) && close(r[1], 1.0, 1e-9), "{r:?}");
+}
+
+#[test]
+fn supports_braces_and_corners_still_end_the_buckling_length() {
+    let h = 24.0;
+    let (mid, top) = (DVec3::new(0.0, 0.0, h / 2.0), DVec3::new(0.0, 0.0, h));
+    let pieces = [DVec3::ZERO, mid, top];
+    let quarter = |r: &[f64]| r.iter().all(|u| close(*u, 0.25, 1e-9));
+
+    // A support at the joint.
+    let mut inp = stacked_column(&pieces);
+    inp.supports.push(FrameSupport { point: mid, fixed: [true, true, false, false, false, false] });
+    let r = buckling_ratios(&inp, h);
+    assert!(quarter(&r), "{r:?}");
+
+    // A brace that meets the column at the joint, or inside a column drawn in one piece.
+    let far = mid + DVec3::new(3.0, 0.0, 0.0);
+    for pts in [&pieces[..], &[DVec3::ZERO, top]] {
+        let mut inp = stacked_column(pts);
+        inp.members.push(FrameMember { release: [true; 2], ..member(mid, far) });
+        inp.supports.push(fixed(far));
+        let r = buckling_ratios(&inp, h);
+        assert!(r.len() == 3 && quarter(&r[..2]), "{r:?}");
+    }
+
+    // A corner: the post of an L is as long as itself, not as the whole L.
+    let mut inp = stacked_column(&[DVec3::ZERO, mid]);
+    inp.members.push(member(mid, far));
+    let r = buckling_ratios(&inp, h);
+    assert!(close(r[0], 0.25, 1e-9), "{r:?}");
+}
