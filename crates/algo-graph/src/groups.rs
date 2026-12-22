@@ -37,11 +37,14 @@ pub fn group_name(op: &str) -> Option<&str> {
     op.strip_prefix(GROUP_PREFIX)
 }
 
-/// Whether `name` can name a group: letters, digits, `_` and `-`, so it also works as a file name.
+/// Whether `name` can name a group: letters, digits, `_` and `-` (in any script, marks included), so
+/// it also works as a file name.
 pub fn is_valid_group_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= MAX_GROUP_NAME
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || !(c.is_ascii() || c.is_whitespace() || c.is_control())
+        })
 }
 
 /// A group's place in the registry: its ports. The evaluator runs the nodes inside itself.

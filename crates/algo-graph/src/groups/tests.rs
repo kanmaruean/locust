@@ -420,3 +420,13 @@ fn a_group_file_holds_the_groups_inside_it() {
     lost.groups.remove("scale");
     assert!(lost.check(&default_registry()).is_err());
 }
+
+#[test]
+fn group_names_work_as_file_names() {
+    for ok in ["column", "Column_2-b", "เสาเข็ม", "Stütze"] {
+        assert!(is_valid_group_name(ok), "{ok}");
+    }
+    for bad in ["", "a b", "a.b", "a/b", "..", "a\\b", "a:b", "a\u{a0}b", &"x".repeat(65)] {
+        assert!(!is_valid_group_name(bad), "{bad}");
+    }
+}

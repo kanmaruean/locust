@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use algo_core::{CameraView, RenderOptions, render_mesh_png};
+use algo_graph::groups::GroupFile;
 use algo_graph::{
     GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, optimize_pareto,
     validate,
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::export_io::{ExportKind, StepRequirement, StepWritten, export_eval_output};
 use crate::preview::link::PreviewLink;
+use crate::saved_groups::{self, Kept};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -165,7 +167,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "validate_graph",
-            "description": "Statically validate a declarative parametric graph JSON (checks unknown ops with typo hints, port names, wire types, missing required inputs, and cycles).",
+            "description": "Statically validate a declarative parametric graph JSON (checks unknown ops with typo hints, port names, wire types, missing required inputs, cycles, and the graph's node `groups`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -302,6 +304,41 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "list_groups",
+            "description": "List the user's saved node groups: sets of nodes that work as one node, kept for use in any graph. To use one, copy its `groups` entries into the graph's own `groups` and add a node with op `group:NAME`. Without `name`, gives every group's inputs and outputs; with it, also that group's definition.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Optional: one group, with its definition."
+                    }
+                }
+            }
+        },
+        {
+            "name": "save_group",
+            "description": "Save a group defined in a graph's `groups` (with the groups inside it) so the user can use it in other graphs. Only when the user wants to keep it: it writes a file to their folder of saved groups.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph": {
+                        "description": "Declarative GraphDoc that defines the group, as a JSON object or JSON string."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "The group's name in the graph."
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Replace another version saved under this name. Ask the user first."
+                    }
+                },
+                "required": ["graph", "name"]
+            }
+        },
+        {
             "name": "optimize_graph",
             "description": "Optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective`, it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. If no design meets the constraints, `feasible` is false and only `least_violating_graph` is returned. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
             "inputSchema": {
@@ -360,6 +397,8 @@ fn handle_tool_call(req_id: Value, params: &Value, registry: &NodeRegistry, prev
         "eval_graph" => call_eval(&args, registry, preview),
         "render_graph" => call_render(&args, registry, preview),
         "optimize_graph" => call_optimize(&args, registry),
+        "list_groups" => call_list_groups(&args, registry, crate::saved_groups::dir()),
+        "save_group" => call_save_group(&args, registry, crate::saved_groups::dir()),
         "preview_get_graph" => call_preview_get(preview),
         "preview_show_graph" => call_preview_show(&args, preview),
         other => {
@@ -443,6 +482,52 @@ fn call_catalog(args: &Value, registry: &NodeRegistry) -> Value {
         "count": catalog.len(),
         "operators": catalog
     }))
+}
+
+fn call_list_groups(args: &Value, registry: &NodeRegistry, dir: Result<PathBuf, String>) -> Value {
+    let dir = match dir {
+        Ok(d) => d,
+        Err(e) => return tool_error(json!({ "error": e })),
+    };
+    if let Some(name) = args.get("name").and_then(Value::as_str) {
+        return match saved_groups::load(&dir, name, registry) {
+            Ok(s) => tool_text(s.to_json(true)),
+            Err(e) => tool_error(json!({ "error": e })),
+        };
+    }
+    let (saved, notes) = saved_groups::list(&dir, registry);
+    tool_text(json!({
+        "folder": dir.display().to_string(),
+        "groups": saved.iter().map(|s| s.to_json(false)).collect::<Vec<_>>(),
+        "notes": notes,
+    }))
+}
+
+fn call_save_group(args: &Value, registry: &NodeRegistry, dir: Result<PathBuf, String>) -> Value {
+    let doc = match parse_graph_arg(args) {
+        Ok(d) => d,
+        Err(e) => return tool_error(e),
+    };
+    let Some(name) = args.get("name").and_then(Value::as_str) else {
+        return tool_error(json!({ "error": "missing required argument 'name'" }));
+    };
+    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let done = dir.and_then(|dir| {
+        let file = GroupFile::from_groups(&doc.groups, name)?;
+        saved_groups::save(&dir, &file, replace, registry)
+    });
+    match done {
+        Ok((Kept::Taken, path)) => tool_error(json!({
+            "error": format!("another version of '{name}' is saved already; ask the user, then pass `replace`: true, or give this group another name"),
+            "path": path.display().to_string(),
+        })),
+        Ok((kept, path)) => tool_text(json!({
+            "saved": name,
+            "result": match kept { Kept::Replaced => "replaced", Kept::Same => "already saved", _ => "new" },
+            "path": path.display().to_string(),
+        })),
+        Err(e) => tool_error(json!({ "error": e })),
+    }
 }
 
 fn call_validate(args: &Value, registry: &NodeRegistry) -> Value {
