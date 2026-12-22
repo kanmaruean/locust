@@ -1,0 +1,396 @@
+//! Finding the parameters of a point on a surface.
+//!
+//! These stand in for truck's searches, which are poor on revolved surfaces. Its nearest-point
+//! search there steps through both parameters at once, and from a hint that isn't close it can
+//! find nothing, or a place on the far side; without a hint it tries 10,000 points first. Its
+//! exact search divides by the radius of the profile's nearest point among 50, so where the
+//! profile ends on the axis (the middle of a disc, the tip of a cone, the poles of a ball) it
+//! finds nothing near that end: within 4 mm of the axis on a disc 400 mm in radius.
+//!
+//! The angle of a point around the axis needs no search. Turned back by it, the point lies in the
+//! plane of the profile, and only its place along the profile is left to find.
+
+use std::f64::consts::TAU;
+
+use truck_modeling::{
+    BoundedCurve, Curve, D2, InnerSpace, Matrix4, MetricSpace, ParameterDivision2D, ParameterRange,
+    ParametricCurve, ParametricSurface, ParametricSurface3D, Point3, RevolutedCurve, SPHint2D,
+    SearchNearestParameter, SearchParameter, SquareMatrix, Surface, TOLERANCE, Tolerance,
+    Transform, Vector3,
+};
+
+/// The parameters of `point` on `surface`, or `None` when it isn't on it.
+pub(crate) fn search_parameter(
+    surface: &Surface,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+    trials: usize,
+) -> Option<(f64, f64)> {
+    let Surface::RevolutedCurve(turned) = surface else {
+        return surface.search_parameter(point, hint, trials);
+    };
+    // Truck takes the first of the hint for the place along the profile whichever way round the
+    // parameters are.
+    let along_first = hint.map(|(u, v)| if turned.orientation() { (u, v) } else { (v, u) });
+    surface
+        .search_parameter(point, along_first, trials)
+        .or_else(|| {
+            search_nearest_parameter(surface, point, hint, trials)
+                .filter(|&(u, v)| surface.subs(u, v).near(&point))
+        })
+}
+
+/// The parameters of the point of `surface` nearest to `point`. The angle around a revolved
+/// surface is the one nearest the hint's, and on the axis, where any angle does, it is the hint's.
+pub(crate) fn search_nearest_parameter(
+    surface: &Surface,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+    trials: usize,
+) -> Option<(f64, f64)> {
+    let by_truck = |hint| surface.search_nearest_parameter(point, hint, trials);
+    let Surface::RevolutedCurve(turned) = surface else {
+        return by_truck(hint);
+    };
+    let ordered = |(a, b): (f64, f64)| if turned.orientation() { (a, b) } else { (b, a) };
+    let transform = turned.transform();
+    let found = transform
+        .invert()
+        .and_then(|back| {
+            nearest_on_revolved(
+                turned.entity(),
+                back.transform_point(point),
+                hint.map(ordered),
+                trials,
+            )
+        })
+        .map(ordered);
+    let Some(found) = found else {
+        return by_truck(hint);
+    };
+    if keeps_shape(transform) {
+        return Some(found);
+    }
+    // Stretched, the nearest point is another one, but close enough to start from.
+    let off = |(u, v): (f64, f64)| surface.subs(u, v).distance2(point);
+    by_truck(Some(found))
+        .filter(|&better| off(better) < off(found))
+        .or(Some(found))
+}
+
+/// The place along the profile and the angle of the point of `revolved` nearest to `point`;
+/// `None` unless the profile lies in one plane with the axis, on one side of it.
+fn nearest_on_revolved(
+    revolved: &RevolutedCurve<Curve>,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+    trials: usize,
+) -> Option<(f64, f64)> {
+    let (profile, origin, axis) = (revolved.entity_curve(), revolved.origin(), revolved.axis());
+    let from_axis = |p: Point3| (p - origin) - axis * axis.dot(p - origin);
+    let (t0, t1) = profile.range_tuple();
+    let samples = [0.0, 0.25, 0.5, 0.75, 1.0].map(|s| from_axis(profile.subs(t0 + (t1 - t0) * s)));
+    let widest = samples
+        .into_iter()
+        .max_by(|a, b| a.magnitude2().total_cmp(&b.magnitude2()))?;
+    // An end on the axis lies a hair to either side of it, and a file's numbers are rounded.
+    let hair = 1e-6 * widest.magnitude2();
+    if widest.magnitude() <= TOLERANCE
+        || samples
+            .iter()
+            .any(|s| s.cross(widest).magnitude() > hair || s.dot(widest) < -hair)
+    {
+        return None;
+    }
+    let out = widest.normalize();
+    let arm = from_axis(point);
+    let angle = if arm.magnitude() <= 1e-12 * (1.0 + widest.magnitude()) {
+        hint.map_or(0.0, |(_, angle)| angle)
+    } else {
+        let angle = out.cross(arm).dot(axis).atan2(out.dot(arm)).rem_euclid(TAU);
+        hint.map_or(angle, |(_, near)| {
+            angle + ((near - angle) / TAU).round() * TAU
+        })
+    };
+    let turned_back = origin + axis * axis.dot(point - origin) + out * arm.magnitude();
+    let along = hint
+        .and_then(|(t, _)| profile.search_nearest_parameter(turned_back, t, trials))
+        .or_else(|| profile.search_nearest_parameter(turned_back, None, trials))?;
+    (along.is_finite() && angle.is_finite()).then_some((along, angle))
+}
+
+/// Whether a transform only moves, turns, mirrors and scales evenly, so that the nearest point
+/// stays the nearest.
+fn keeps_shape(transform: &Matrix4) -> bool {
+    let [x, y, z] = [Vector3::unit_x(), Vector3::unit_y(), Vector3::unit_z()]
+        .map(|axis| transform.transform_vector(axis));
+    let size = x.magnitude2();
+    [
+        y.magnitude2() - size,
+        z.magnitude2() - size,
+        x.dot(y),
+        y.dot(z),
+        z.dot(x),
+    ]
+    .iter()
+    .all(|off| off.abs() <= 1e-9 * size)
+}
+
+/// A surface that truck's mesher searches by [`search_parameter`] and
+/// [`search_nearest_parameter`] here.
+#[derive(Clone)]
+pub(crate) struct Searched(pub(crate) Surface);
+
+impl ParametricSurface for Searched {
+    type Point = Point3;
+    type Vector = Vector3;
+
+    fn subs(&self, u: f64, v: f64) -> Point3 {
+        self.0.subs(u, v)
+    }
+
+    fn uder(&self, u: f64, v: f64) -> Vector3 {
+        self.0.uder(u, v)
+    }
+
+    fn vder(&self, u: f64, v: f64) -> Vector3 {
+        self.0.vder(u, v)
+    }
+
+    fn uuder(&self, u: f64, v: f64) -> Vector3 {
+        self.0.uuder(u, v)
+    }
+
+    fn uvder(&self, u: f64, v: f64) -> Vector3 {
+        self.0.uvder(u, v)
+    }
+
+    fn vvder(&self, u: f64, v: f64) -> Vector3 {
+        self.0.vvder(u, v)
+    }
+
+    fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
+        self.0.parameter_range()
+    }
+
+    fn u_period(&self) -> Option<f64> {
+        self.0.u_period()
+    }
+
+    fn v_period(&self) -> Option<f64> {
+        self.0.v_period()
+    }
+}
+
+impl ParametricSurface3D for Searched {
+    fn normal(&self, u: f64, v: f64) -> Vector3 {
+        self.0.normal(u, v)
+    }
+}
+
+impl ParameterDivision2D for Searched {
+    fn parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        self.0.parameter_division(range, tol)
+    }
+}
+
+/// A hint as a pair; a range of parameters is no closer a start than none.
+fn as_pair(hint: SPHint2D) -> Option<(f64, f64)> {
+    match hint {
+        SPHint2D::Parameter(u, v) => Some((u, v)),
+        SPHint2D::Range(..) | SPHint2D::None => None,
+    }
+}
+
+impl SearchParameter<D2> for Searched {
+    type Point = Point3;
+
+    fn search_parameter<H: Into<SPHint2D>>(
+        &self,
+        point: Point3,
+        hint: H,
+        trials: usize,
+    ) -> Option<(f64, f64)> {
+        search_parameter(&self.0, point, as_pair(hint.into()), trials)
+    }
+}
+
+impl SearchNearestParameter<D2> for Searched {
+    type Point = Point3;
+
+    fn search_nearest_parameter<H: Into<SPHint2D>>(
+        &self,
+        point: Point3,
+        hint: H,
+        trials: usize,
+    ) -> Option<(f64, f64)> {
+        search_nearest_parameter(&self.0, point, as_pair(hint.into()), trials)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brep::Brep;
+    use crate::geometry::Polyline;
+    use glam::DVec3;
+    use truck_modeling::Invertible;
+
+    /// Faces touching the axis: discs, cones and balls, about a leaning axis too, stretched, and
+    /// with (u, v) the other way round.
+    fn faces_with_a_tip(size: f64) -> Vec<Surface> {
+        let turn = |profile: &[(f64, f64)], axis: DVec3| {
+            let across = axis.any_orthonormal_vector();
+            let points = profile
+                .iter()
+                .map(|&(r, z)| (across * r + axis * z) * size)
+                .collect();
+            Brep::revolve_curve(
+                &Polyline::new(points, true).unwrap(),
+                DVec3::ZERO,
+                axis,
+                360.0,
+            )
+            .unwrap()
+        };
+        let leaning = DVec3::new(1.0, 2.0, 3.0).normalize();
+        let cylinder = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let cone = [(0.0, 0.0), (1.0, 0.5), (0.0, 1.5)];
+        let solids = [
+            turn(&cylinder, DVec3::Z),
+            turn(&cone, DVec3::Z),
+            turn(&cone, leaning),
+            turn(&cone, DVec3::Z)
+                .scale_about(DVec3::ZERO, DVec3::new(1.0, 1.0, 2.0))
+                .unwrap(),
+            Brep::sphere(DVec3::new(0.3, 0.2, 0.1) * size, size).unwrap(),
+        ];
+        let mut surfaces: Vec<Surface> = solids
+            .iter()
+            .flat_map(|solid| solid.solid().face_iter().map(|face| face.surface()))
+            .filter(|surface| match surface {
+                Surface::RevolutedCurve(turned) => {
+                    turned.entity().is_front_fixed() || turned.entity().is_back_fixed()
+                }
+                _ => false,
+            })
+            .collect();
+        assert!(surfaces.len() >= 12);
+        let flipped: Vec<Surface> = surfaces
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.invert();
+                s
+            })
+            .collect();
+        surfaces.extend(flipped);
+        surfaces
+    }
+
+    /// Points of the surface at `at` steps of 1/50 along the profile from each end on the axis.
+    fn points_near_the_axis(surface: &Surface, at: f64) -> Vec<Point3> {
+        let Surface::RevolutedCurve(turned) = surface else {
+            unreachable!()
+        };
+        let (t0, t1) = turned.entity().entity_curve().range_tuple();
+        let ends = [
+            (turned.entity().is_front_fixed(), t0 + (t1 - t0) * at / 50.0),
+            (turned.entity().is_back_fixed(), t1 - (t1 - t0) * at / 50.0),
+        ];
+        let point = |t: f64, angle: f64| {
+            if turned.orientation() {
+                surface.subs(t, angle)
+            } else {
+                surface.subs(angle, t)
+            }
+        };
+        ends.iter()
+            .filter(|end| end.0)
+            .flat_map(|&(_, t)| (0..12).map(move |k| (t, 0.1 + k as f64 * 0.5)))
+            .map(|(t, angle)| point(t, angle))
+            .collect()
+    }
+
+    #[test]
+    fn points_near_the_axis_are_found() {
+        for size in [1.0, 5.0, 400.0] {
+            for surface in faces_with_a_tip(size) {
+                for at in [0.002, 0.02, 0.2, 0.45, 0.6, 0.95, 1.05, 5.0] {
+                    for point in points_near_the_axis(&surface, at) {
+                        // From nowhere, from the axis, and from far off along and around.
+                        for hint in [None, Some((0.0, 0.0)), Some((0.5, 0.5)), Some((0.9, 0.2))] {
+                            let (u, v) =
+                                search_nearest_parameter(&surface, point, hint, 30).unwrap();
+                            let off = surface.subs(u, v).distance(point);
+                            assert!(
+                                off <= 1e-6 * size.max(1.0),
+                                "size {size}, {at} steps: {off}"
+                            );
+                            assert!(search_parameter(&surface, point, hint, 30).is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_axis_itself_keeps_the_angle_of_the_hint() {
+        for surface in faces_with_a_tip(1.0) {
+            let Surface::RevolutedCurve(turned) = &surface else {
+                unreachable!()
+            };
+            let hint = Some((0.7, 0.7));
+            for point in points_near_the_axis(&surface, 0.0) {
+                let (u, v) = search_parameter(&surface, point, hint, 30).unwrap();
+                let angle = if turned.orientation() { v } else { u };
+                assert_eq!(angle, 0.7);
+                assert!(surface.subs(u, v).distance(point) <= 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_point_is_found_from_off_the_surface() {
+        for surface in faces_with_a_tip(5.0) {
+            let Surface::RevolutedCurve(turned) = &surface else {
+                unreachable!()
+            };
+            let stretched = !keeps_shape(turned.transform());
+            for at in [0.2, 0.6, 5.0, 20.0] {
+                for on in points_near_the_axis(&surface, at) {
+                    let (u, v) = search_nearest_parameter(&surface, on, None, 30).unwrap();
+                    let lift = 0.003;
+                    let point = on + surface.normal(u, v) * lift;
+                    for hint in [None, Some((0.4, 0.4))] {
+                        let (u, v) = search_nearest_parameter(&surface, point, hint, 30).unwrap();
+                        let off = surface.subs(u, v).distance(point);
+                        // Near the tip of a stretched cone there is no better start to go on from.
+                        let slack = if stretched { 0.05 * lift } else { 1e-6 };
+                        assert!((off - lift).abs() <= slack, "{at} steps: {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_angle_goes_on_past_a_full_turn() {
+        let line = Curve::Line(truck_modeling::Line(
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 1.0),
+        ));
+        let cone =
+            RevolutedCurve::by_revolution(line, Point3::new(0.0, 0.0, 0.0), Vector3::unit_z());
+        let cone = Surface::RevolutedCurve(truck_modeling::Processor::new(cone));
+        let point = cone.subs(0.5, 0.1);
+        let (_, angle) =
+            search_nearest_parameter(&cone, point, Some((0.5, TAU - 0.1)), 30).unwrap();
+        assert!((angle - (TAU + 0.1)).abs() < 1e-9, "{angle}");
+    }
+}

@@ -1,13 +1,14 @@
 use truck_geometry::prelude::IntersectionCurve;
 use truck_meshalgo::prelude::PolygonMesh;
 use truck_modeling::{
-    BSplineCurve, BoundedCurve, Curve, D1, D2, EuclideanSpace, InnerSpace, Invertible, KnotVec,
-    Leader, Line, Matrix, Matrix3, MetricSpace, ParameterDivision1D, ParametricCurve,
-    ParametricCurve3D, ParametricSurface3D, Point2, Point3, PolylineCurve, SearchNearestParameter,
+    BSplineCurve, BoundedCurve, Curve, D1, EuclideanSpace, InnerSpace, Invertible, KnotVec, Leader,
+    Line, Matrix, Matrix3, MetricSpace, ParameterDivision1D, ParametricCurve, ParametricCurve3D,
+    ParametricSurface, ParametricSurface3D, Point2, Point3, PolylineCurve, SearchNearestParameter,
     SearchParameter, Solid, SquareMatrix, Surface, TOLERANCE, Tolerance, Vector3,
 };
 
 use crate::error::{CoreError, Result};
+use crate::surface_search::search_nearest_parameter;
 
 use super::analytic::{build_analytic_curve_for_polyline, project_polyline_to_analytic};
 use super::polyline::construct_polylines;
@@ -217,28 +218,25 @@ impl IntersectionCurveWithParameters {
     }
 }
 
-pub(crate) struct SurfaceSeed<'a, S> {
-    pub(crate) surface: &'a S,
+pub(crate) struct SurfaceSeed<'a> {
+    pub(crate) surface: &'a Surface,
     pub(crate) hint: Option<(f64, f64)>,
 }
 
-impl<'a, S> SurfaceSeed<'a, S> {
-    pub(crate) fn new(surface: &'a S, hint: Option<(f64, f64)>) -> Self {
+impl<'a> SurfaceSeed<'a> {
+    pub(crate) fn new(surface: &'a Surface, hint: Option<(f64, f64)>) -> Self {
         Self { surface, hint }
     }
 }
 
-pub(crate) fn double_projection_with_fallback<S>(
-    s0: SurfaceSeed<'_, S>,
-    s1: SurfaceSeed<'_, S>,
+pub(crate) fn double_projection_with_fallback(
+    s0: SurfaceSeed<'_>,
+    s1: SurfaceSeed<'_>,
     point: Point3,
     normal: Vector3,
     trials: usize,
     max_drift: f64,
-) -> Option<(Point3, Point2, Point2)>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+) -> Option<(Point3, Point2, Point2)> {
     if (s0.hint.is_some() || s1.hint.is_some())
         && let Some((q, p0, p1)) = double_projection_inner(
             s0.surface, s0.hint, s1.surface, s1.hint, point, normal, trials,
@@ -261,31 +259,26 @@ where
     double_projection_inner(s0.surface, None, s1.surface, None, point, normal, trials)
 }
 
-fn double_projection_inner<S>(
-    surface0: &S,
+fn double_projection_inner(
+    surface0: &Surface,
     hint0: Option<(f64, f64)>,
-    surface1: &S,
+    surface1: &Surface,
     hint1: Option<(f64, f64)>,
     mut point: Point3,
     normal: Vector3,
     trials: usize,
-) -> Option<(Point3, Point2, Point2)>
-where
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
-{
+) -> Option<(Point3, Point2, Point2)> {
     if !is_finite_pt(point) || !is_finite_vec(normal) || normal.magnitude2() <= 1e-24 {
         return None;
     }
-    let mut uv0 = surface0.search_nearest_parameter(point, hint0, 10)?;
-    let mut uv1 = surface1.search_nearest_parameter(point, hint1, 10)?;
+    let mut uv0 = search_nearest_parameter(surface0, point, hint0, 10)?;
+    let mut uv1 = search_nearest_parameter(surface1, point, hint1, 10)?;
     for iter in 0..trials {
-        uv0 = surface0
-            .search_nearest_parameter(point, Some(uv0), 10)
-            .or_else(|| surface0.search_nearest_parameter(point, None, 20))?;
+        uv0 = search_nearest_parameter(surface0, point, Some(uv0), 10)
+            .or_else(|| search_nearest_parameter(surface0, point, None, 20))?;
         let pt0 = surface0.subs(uv0.0, uv0.1);
-        uv1 = surface1
-            .search_nearest_parameter(point, Some(uv1), 10)
-            .or_else(|| surface1.search_nearest_parameter(point, None, 20))?;
+        uv1 = search_nearest_parameter(surface1, point, Some(uv1), 10)
+            .or_else(|| search_nearest_parameter(surface1, point, None, 20))?;
         let pt1 = surface1.subs(uv1.0, uv1.1);
         if !is_finite_pt(pt0) || !is_finite_pt(pt1) {
             return None;
@@ -326,17 +319,16 @@ where
     None
 }
 
-pub(crate) fn curve_surface_projection<C, S>(
+pub(crate) fn curve_surface_projection<C>(
     curve: &C,
     mut curve_hint: Option<f64>,
-    surface: &S,
+    surface: &Surface,
     mut surface_hint: Option<(f64, f64)>,
     mut point: Point3,
     trials: usize,
 ) -> Option<(Point3, f64, Point2)>
 where
     C: ParametricCurve3D + SearchNearestParameter<D1, Point = Point3>,
-    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
     if !is_finite_pt(point) {
         return None;
@@ -346,9 +338,8 @@ where
             .search_nearest_parameter(point, curve_hint, 10)
             .or_else(|| curve.search_nearest_parameter(point, None, 30))?;
         let pt0 = curve.subs(t);
-        let (u, v) = surface
-            .search_nearest_parameter(point, surface_hint, 10)
-            .or_else(|| surface.search_nearest_parameter(point, None, 30))?;
+        let (u, v) = search_nearest_parameter(surface, point, surface_hint, 10)
+            .or_else(|| search_nearest_parameter(surface, point, None, 30))?;
         let pt1 = surface.subs(u, v);
         if !is_finite_pt(pt0) || !is_finite_pt(pt1) {
             return None;
@@ -674,12 +665,10 @@ fn sample_and_refine_hermite(
             }
         })
         .unwrap_or_else(Vector3::unit_z);
-        let uv0_opt = s0
-            .search_nearest_parameter(pt, hint0, 20)
-            .or_else(|| s0.search_nearest_parameter(pt, None, 30));
-        let uv1_opt = s1
-            .search_nearest_parameter(pt, hint1, 20)
-            .or_else(|| s1.search_nearest_parameter(pt, None, 30));
+        let uv0_opt = search_nearest_parameter(s0, pt, hint0, 20)
+            .or_else(|| search_nearest_parameter(s0, pt, None, 30));
+        let uv1_opt = search_nearest_parameter(s1, pt, hint1, 20)
+            .or_else(|| search_nearest_parameter(s1, pt, None, 30));
         if let Some(uv) = uv0_opt {
             hint0 = Some(uv);
         }

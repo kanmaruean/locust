@@ -24,6 +24,7 @@ pub mod render;
 mod ruled_face;
 pub mod step_import;
 mod step_revolution;
+mod surface_search;
 mod thin_face;
 pub mod tree;
 pub mod value;

@@ -12,15 +12,14 @@
 //! sides of their boundary, on the boundary points their neighbours use, so the solid's mesh
 //! still closes.
 
-use truck_meshalgo::prelude::{
-    Faces, MetricSpace, PolygonMesh, SearchNearestParameter, SearchParameter, StandardAttributes,
-};
+use truck_meshalgo::prelude::{Faces, MetricSpace, PolygonMesh, StandardAttributes};
 use truck_modeling::{
     BoundedCurve, Face, InnerSpace, ParametricCurve, ParametricSurface, ParametricSurface3D,
     Point2, Point3, Shell, Surface, Vector2,
 };
 
 use crate::brep::MeshedShell;
+use crate::surface_search::{search_nearest_parameter, search_parameter};
 
 /// Points per edge of the boundary whose turn decides whether a face is real or a hole.
 const EDGE_SAMPLES: usize = 32;
@@ -120,11 +119,10 @@ fn parameters_along(surface: &Surface, points: &[Point3]) -> Option<Vec<Point2>>
     let mut params: Vec<Point2> = Vec::with_capacity(points.len());
     for &point in points {
         let hint = params.last().map(|p| (p.x, p.y));
-        let (mut u, mut v) = surface
-            .search_parameter(point, hint, 100)
-            .or_else(|| surface.search_parameter(point, None, 100))
-            .or_else(|| surface.search_nearest_parameter(point, hint, 100))
-            .or_else(|| surface.search_nearest_parameter(point, None, 100))?;
+        let (mut u, mut v) = search_parameter(surface, point, hint, 100)
+            .or_else(|| search_parameter(surface, point, None, 100))
+            .or_else(|| search_nearest_parameter(surface, point, hint, 100))
+            .or_else(|| search_nearest_parameter(surface, point, None, 100))?;
         if let Some((u0, v0)) = hint {
             u = unwrap(u, u0, surface.u_period());
             v = unwrap(v, v0, surface.v_period());
