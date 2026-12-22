@@ -461,9 +461,9 @@ pub(crate) fn hatch_lines(loops: &[Path], spacing: f64, tol: f64) -> Vec<(DVec2,
     for (row, mut xs) in hits.into_iter().enumerate() {
         let y = across * ((first + row as i64) as f64 * spacing);
         xs.sort_by(f64::total_cmp);
-        for pair in xs.chunks_exact(2) {
-            if pair[1] - pair[0] > 1e-3 * spacing {
-                out.push((along * pair[0] + y, along * pair[1] + y));
+        for &[from, to] in xs.as_chunks().0 {
+            if to - from > 1e-3 * spacing {
+                out.push((along * from + y, along * to + y));
             }
         }
     }
