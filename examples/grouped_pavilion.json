@@ -1,0 +1,88 @@
+{
+  "version": "0.1",
+  "name": "grouped_pavilion",
+  "description": "A pavilion made from two reusable groups: `slab`, a rectangular plate on each point given, used for the floor and the roof, and `column`, which holds two more slabs as its base plate and cap. Change a group and every use of it follows.",
+  "groups": {
+    "slab": {
+      "description": "A rectangular plate standing on each centre point.",
+      "inputs": [
+        { "name": "center", "to": ["outline.center"], "description": "Middle of the plate's underside" },
+        { "name": "width", "to": ["outline.width"] },
+        { "name": "depth", "to": ["outline.depth"] },
+        { "name": "thickness", "to": ["up.z"], "description": "Height of the plate" }
+      ],
+      "outputs": [{ "name": "mesh", "from": "plate.mesh" }],
+      "nodes": [
+        { "id": "outline", "op": "rectangle", "inputs": { "width": 1.0, "depth": 1.0 } },
+        { "id": "up", "op": "vector", "inputs": { "x": 0.0, "y": 0.0, "z": 0.2 } },
+        { "id": "plate", "op": "extrude" }
+      ],
+      "wires": [
+        { "from": "outline.curve", "to": "plate.curve" },
+        { "from": "up.vector", "to": "plate.vector" }
+      ]
+    },
+    "column": {
+      "description": "A round column with a square base plate and cap on each point. The plates are 0.2 thick and count towards the height.",
+      "inputs": [
+        { "name": "points", "to": ["base.center", "shaft_foot.point", "cap_place.point"], "description": "Where the columns stand" },
+        { "name": "height", "to": ["shaft_length.a", "cap_level.a"], "description": "Height from the points to the top of the caps" },
+        { "name": "radius", "to": ["shaft_outline.radius"], "description": "Radius of the shaft" },
+        { "name": "plate_size", "to": ["base.width", "base.depth", "cap.width", "cap.depth"], "description": "Side of the base plate and the cap" }
+      ],
+      "outputs": [
+        { "name": "shaft", "from": "shaft.mesh" },
+        { "name": "plates", "from": "plates.list", "description": "Base plates and caps" }
+      ],
+      "nodes": [
+        { "id": "base", "op": "group:slab", "inputs": { "width": 0.9, "depth": 0.9 } },
+        { "id": "shaft_foot", "op": "point_offset", "inputs": { "vector": [0.0, 0.0, 0.2] } },
+        { "id": "shaft_outline", "op": "polygon", "inputs": { "radius": 0.25, "sides": 32 } },
+        { "id": "shaft_length", "op": "math_sub", "inputs": { "a": 4.0, "b": 0.4 } },
+        { "id": "shaft_up", "op": "vector", "inputs": { "x": 0.0, "y": 0.0 } },
+        { "id": "shaft", "op": "extrude" },
+        { "id": "cap_level", "op": "math_sub", "inputs": { "a": 4.0, "b": 0.2 } },
+        { "id": "cap_up", "op": "vector", "inputs": { "x": 0.0, "y": 0.0 } },
+        { "id": "cap_place", "op": "point_offset" },
+        { "id": "cap", "op": "group:slab", "inputs": { "width": 0.9, "depth": 0.9 } },
+        { "id": "plates", "op": "merge_lists" }
+      ],
+      "wires": [
+        { "from": "shaft_foot.point", "to": "shaft_outline.center" },
+        { "from": "shaft_outline.curve", "to": "shaft.curve" },
+        { "from": "shaft_length.result", "to": "shaft_up.z" },
+        { "from": "shaft_up.vector", "to": "shaft.vector" },
+        { "from": "cap_level.result", "to": "cap_up.z" },
+        { "from": "cap_up.vector", "to": "cap_place.vector" },
+        { "from": "cap_place.point", "to": "cap.center" },
+        { "from": "base.mesh", "to": "plates.a" },
+        { "from": "cap.mesh", "to": "plates.b" }
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "grid",
+      "op": "grid_2d",
+      "inputs": { "origin": [0.0, 0.0, 0.0], "count_x": 4, "count_y": 3, "spacing_x": 4.0, "spacing_y": 4.0 }
+    },
+    { "id": "feet", "op": "flatten" },
+    { "id": "height", "op": "math_add", "inputs": { "a": 4.0, "b": 0.0 } },
+    { "id": "columns", "op": "group:column", "inputs": { "radius": 0.2 } },
+    {
+      "id": "floor",
+      "op": "group:slab",
+      "inputs": { "center": [6.0, 4.0, -0.3], "width": 14.0, "depth": 10.0, "thickness": 0.3 }
+    },
+    { "id": "roof_place", "op": "point", "inputs": { "x": 6.0, "y": 4.0 } },
+    { "id": "roof", "op": "group:slab", "inputs": { "width": 15.0, "depth": 11.0, "thickness": 0.4 } }
+  ],
+  "wires": [
+    { "from": "grid.points", "to": "feet.data" },
+    { "from": "feet.data", "to": "columns.points" },
+    { "from": "height.result", "to": "columns.height" },
+    { "from": "height.result", "to": "roof_place.z" },
+    { "from": "roof_place.point", "to": "roof.center" }
+  ],
+  "outputs": ["columns.shaft", "columns.plates", "floor.mesh", "roof.mesh"]
+}

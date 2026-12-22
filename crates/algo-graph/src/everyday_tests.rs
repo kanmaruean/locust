@@ -232,3 +232,45 @@ fn scripts_read_and_make_planes() {
     close(items(&out, "s", "b")[0].as_vector().unwrap(), [0.0, 0.0, 1.0]);
     close(items(&out, "s", "c")[0].as_point().unwrap(), [3.0, 3.0, 0.0]);
 }
+
+#[test]
+fn a_group_takes_planes_typed_in_or_wired() {
+    // The group's plane input feeds a plane port and one of any type, so it is a plane itself.
+    let doc = |wired_from: &str| -> GraphDoc {
+        serde_json::from_value(json!({
+            "groups": {"flip": {
+                "inputs": [
+                    {"name": "point", "to": ["m.geometry"]},
+                    {"name": "plane", "to": ["raised.geometry", "m.plane"]}
+                ],
+                "outputs": [{"name": "point", "from": "m.geometry"}, {"name": "plane", "from": "raised.geometry"}],
+                "nodes": [
+                    {"id": "m", "op": "mirror", "inputs": {"geometry": [0, 0, 0]}},
+                    {"id": "raised", "op": "orient", "inputs": {"geometry": 0, "to": {"origin": [0, 0, 5]}}}
+                ]
+            }},
+            "nodes": [
+                {"id": "pt", "op": "point", "inputs": {"x": 1, "y": 2, "z": 3}},
+                {"id": "pl", "op": "plane", "inputs": {"origin": [[0, 0, 0], [0, 4, 0]], "normal": [0, 1, 0]}},
+                {"id": "typed", "op": "group:flip", "inputs": {"plane": "YZ"}},
+                {"id": "wired", "op": "group:flip"},
+                {"id": "parts", "op": "plane_parts"}
+            ],
+            "wires": [
+                {"from": "pt.point", "to": "typed.point"}, {"from": "pt.point", "to": "wired.point"},
+                {"from": wired_from, "to": "wired.plane"}, {"from": "wired.plane", "to": "parts.plane"}
+            ]
+        }))
+        .unwrap()
+    };
+    let out = evaluate(&doc("pl.plane"), &default_registry()).unwrap();
+    let points = |id: &str, port: &str| -> Vec<[f64; 3]> {
+        items(&out, id, port).iter().map(|v| v.as_point().unwrap().to_array()).collect()
+    };
+    assert_eq!(points("typed", "point"), [[-1.0, 2.0, 3.0]]);
+    assert_eq!(points("wired", "point"), [[1.0, -2.0, 3.0], [1.0, 6.0, 3.0]]);
+    assert_eq!(points("parts", "origin"), [[0.0, 0.0, 5.0], [0.0, 4.0, 5.0]]);
+
+    let (report, _) = validate(&doc("pt.point"), &default_registry());
+    assert!(!report.valid && format!("{report:?}").contains("plane"), "{report:?}");
+}

@@ -398,6 +398,8 @@ impl<'a> Problem<'a> {
         if !report.valid {
             return Err(GraphError::Validation(report));
         }
+        // With the graph's own groups, whose inputs can be genes and outputs objectives too.
+        let scoped = crate::groups::scoped_registry(doc, registry);
 
         let mut issues = Vec::new();
         let node_index: BTreeMap<&str, usize> = doc
@@ -502,7 +504,7 @@ impl<'a> Problem<'a> {
                     continue;
                 };
                 let node = &doc.nodes[ni];
-                let meta = registry.get(&node.op).expect("validated").meta();
+                let meta = scoped.get(&node.op).expect("validated").meta();
                 let Some(port) = meta.inputs.iter().find(|p| p.name == ep.port) else {
                     let names: Vec<&str> = meta.inputs.iter().map(|p| p.name.as_str()).collect();
                     issues.push(issue(
@@ -594,7 +596,7 @@ impl<'a> Problem<'a> {
                 }
             });
             let n = gene.count.unwrap_or(1);
-            let current = current_value(&doc, registry, &targets[0]);
+            let current = current_value(&doc, &scoped, &targets[0]);
             let initials: Vec<Option<f64>> = match &gene.initial {
                 None => (0..n)
                     .map(|i| current.as_ref().and_then(|v| number_at(v, gene.count.map(|_| i))))
@@ -685,7 +687,7 @@ impl<'a> Problem<'a> {
                 return;
             };
             let node = &doc.nodes[ni];
-            let meta = registry.get(&node.op).expect("validated").meta();
+            let meta = scoped.get(&node.op).expect("validated").meta();
             let numeric = |t: ValueType| matches!(t, ValueType::Number | ValueType::Int | ValueType::Any);
             let Some(port) = meta.outputs.iter().find(|p| p.name == ep.port) else {
                 let names: Vec<&str> = meta.outputs.iter().map(|p| p.name.as_str()).collect();

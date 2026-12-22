@@ -59,6 +59,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 - A port **cannot** receive two incoming wires (use `merge_lists` or `merge_mesh` to combine).
 - The graph must be a DAG (no cycles). To repeat part of a graph, use a `loop_start` / `loop_end` pair (see **Loops** below) instead of a wire back.
 - A node may carry `"pos": [x, y]`: where it sits in `locust preview`'s graph editor. It is layout only and never changes a result. When you edit a graph that has positions, keep each node's `pos` as it is; give a new node none (the editor places it) or one near the nodes it connects to.
+- A set of nodes used more than once can be a group: define it once under `groups` and use it with `"op": "group:NAME"` (see **Node Groups** below).
 - Inline literal types:
   - `number`: JSON float/int (ints coerce to `number`)
   - `int`: JSON integer
@@ -270,6 +271,46 @@ A loop repeats the nodes between a `loop_start` and its `loop_end` while the gra
 - **Nesting**: put a whole inner pair inside an outer loop's body; the inner loop restarts from its own `loop_start` values on every outer pass. All loops in one evaluation share a limit of 100000 passes.
 - Errors inside a loop name the pass, e.g. `(pass 2 of loop 'grow_end')`.
 
+### Node Groups (`groups`, `group:NAME`)
+
+A group is a set of nodes used as one node, any number of times. Define it once under the graph's `groups`:
+
+```json
+{
+  "groups": {
+    "post": {
+      "description": "A round post on each point.",
+      "inputs": [
+        { "name": "points", "to": ["ring.center"] },
+        { "name": "radius", "to": ["ring.radius"], "description": "Radius of the post" }
+      ],
+      "outputs": [{ "name": "mesh", "from": "solid.mesh" }],
+      "nodes": [
+        { "id": "ring", "op": "polygon", "inputs": { "radius": 0.3, "sides": 24 } },
+        { "id": "solid", "op": "extrude", "inputs": { "vector": [0.0, 0.0, 3.0] } }
+      ],
+      "wires": [{ "from": "ring.curve", "to": "solid.curve" }]
+    }
+  },
+  "nodes": [
+    { "id": "grid", "op": "grid_2d" },
+    { "id": "thin", "op": "group:post" },
+    { "id": "thick", "op": "group:post", "inputs": { "points": [20.0, 0.0, 0.0], "radius": 0.8 } }
+  ],
+  "wires": [{ "from": "grid.points", "to": "thin.points" }],
+  "outputs": ["thin.mesh", "thick.mesh"]
+}
+```
+
+- **Inputs**: `to` lists the inner inputs that one group input feeds (`["a.width", "b.width"]` for several). Its type comes from them. A literal on an inner input is the default: it is used by every node that leaves that input alone. An inner input cannot be both fed by a group input and wired.
+- **Outputs**: `from` names one inner output. A group needs at least one output.
+- **Same results as loose nodes**: a group node gets whole trees and runs its nodes once on them, so grouping changes no value. It does not run once per item.
+- **Names**: letters, digits, `_` and `-` for groups. Node ids inside a group are its own, so they may repeat ids outside.
+- **Nesting**: a group's nodes may use other groups of the same graph (all are defined at the top level under `groups`), but not itself. A `loop_start` / `loop_end` pair must be inside one group whole; a group node may sit in a loop's body.
+- **Optimization**: a gene can write a group node's input (`"thick.radius"`) and an objective can read its output, but neither can reach a node inside; add a group input or output for that.
+- **Errors**: problems in a definition name the node as `group:post/ring`; a run that fails inside a group node names it as `thick/ring`.
+- **Saved groups**: `list_groups` gives the groups the user saved for any graph. Copy the `groups` it returns into yours. Use `save_group` only when the user wants to keep one.
+
 ### Scripting (`script`, `script_list`)
 
 When no operator does what you need, write a few lines of [Rhai](https://rhai.rs) (a small Rust-like language) in a `script` node:
@@ -336,7 +377,7 @@ Replace `objective` with `objectives`, a list of two to four outputs that pull a
 
 ## 6. MCP Tool Reference (`locust mcp`)
 
-Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
+Runs newline-delimited JSON-RPC 2.0 over stdio:
 
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
@@ -344,6 +385,8 @@ Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
 - `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg", "step": "auto" | "exact" }`
 - `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
+- `list_groups`: `{ "name": "column" }` (optional): the user's saved node groups with their inputs and outputs; with `name`, also the definition to copy into a graph's `groups`
+- `save_group`: `{ "graph": { ... }, "name": "column", "replace": false }`: save a group of that graph for use in others
 
 ## 7. Starter Examples
 
@@ -373,6 +416,7 @@ See `examples/` for complete working graphs:
 - `examples/drawing_house.json` — A small house: floor plan cut 1200 above the floor with grid lines over it, section and front elevation, walls and slabs on layers of their own
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
+- `examples/grouped_pavilion.json` — Pavilion from two reusable groups: a slab, and a column that holds two slabs (`groups`, `group:NAME`)
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy
