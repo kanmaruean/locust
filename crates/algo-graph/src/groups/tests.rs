@@ -430,3 +430,58 @@ fn group_names_work_as_file_names() {
         assert!(!is_valid_group_name(bad), "{bad}");
     }
 }
+
+/// Values of every node inside groups that ran, by path.
+fn insides(cache: &EvalCache, d: &GraphDoc) -> Vec<Vec<Value>> {
+    let mut out = Vec::new();
+    for top in &d.nodes {
+        let Some(g) = group_name(&top.op).and_then(|g| d.groups.get(g)) else { continue };
+        for node in &g.nodes {
+            for port in ["result", "data_0", "mesh", "curve", "point"] {
+                if let Some((tree, _)) = cache.output_inside(&format!("{}/{}", top.id, node.id), port) {
+                    out.push(tree.iter_items().cloned().collect());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn cached_runs_match_fresh_ones_through_random_edits() {
+    use algo_core::random::Rng;
+    let pavilion: GraphDoc = serde_json::from_str(include_str!("../../../../examples/grouped_pavilion.json")).unwrap();
+    for (seed, start) in [loop_doc(), pavilion].into_iter().enumerate() {
+        let mut rng = Rng::seeded(seed as i64, "group edits");
+        let mut d = start;
+        let mut cache = EvalCache::new();
+        for _ in 0..60 {
+            // Change, set or clear a number anywhere: on a node of the graph or inside a group.
+            let names: Vec<String> = d.groups.keys().cloned().collect();
+            let level = rng.below(names.len() as u64 + 1) as usize;
+            let nodes = match names.get(level) {
+                Some(name) => &mut d.groups.get_mut(name).unwrap().nodes,
+                None => &mut d.nodes,
+            };
+            let at = rng.below(nodes.len() as u64) as usize;
+            let numbers: Vec<String> =
+                nodes[at].inputs.iter().filter(|(_, v)| v.is_f64()).map(|(k, _)| k.clone()).collect();
+            if numbers.is_empty() {
+                continue;
+            }
+            let port = &numbers[rng.below(numbers.len() as u64) as usize];
+            nodes[at].inputs.insert(port.clone(), json!(1.0 + rng.below(4) as f64));
+            let mut fresh = EvalCache::new();
+            let a = evaluate_cached(&d, &default_registry(), &mut cache);
+            let b = evaluate_cached(&d, &default_registry(), &mut fresh);
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    assert!(a.values == b.values);
+                    assert!(insides(&cache, &d) == insides(&fresh, &d), "a value inside a group is stale");
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                (a, b) => panic!("cached {:?}, fresh {:?}", a.err(), b.err()),
+            }
+        }
+    }
+}
