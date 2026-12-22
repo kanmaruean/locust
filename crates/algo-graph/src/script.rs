@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use algo_core::{Brep, CoreError, DataPath, DataTree, Drawing, Mesh, Polyline, Value, ValueType, zip_longest};
+use algo_core::{Brep, CoreError, DataPath, DataTree, Drawing, Mesh, Plane, Polyline, Value, ValueType, zip_longest};
 use glam::DVec3;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Position, Scope};
 use serde_json::json;
@@ -507,6 +507,9 @@ struct ScriptPoint(DVec3);
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScriptVector(DVec3);
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScriptPlane(Plane);
+
 #[derive(Debug, Clone)]
 struct ScriptCurve(Rc<Polyline>);
 
@@ -527,6 +530,7 @@ fn value_to_dynamic(value: &Value) -> Dynamic {
         Value::Bool(b) => Dynamic::from_bool(*b),
         Value::Point(p) => Dynamic::from(ScriptPoint(*p)),
         Value::Vector(v) => Dynamic::from(ScriptVector(*v)),
+        Value::Plane(p) => Dynamic::from(ScriptPlane(*p)),
         Value::Curve(c) => Dynamic::from(ScriptCurve(Rc::new(c.clone()))),
         Value::Mesh(m) => Dynamic::from(ScriptMesh(Rc::new(m.clone()))),
         Value::Brep(b) => Dynamic::from(ScriptBrep(Rc::new(b.clone()))),
@@ -620,6 +624,9 @@ fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Resul
     if value.is::<ScriptVector>() {
         return Ok(Value::Vector(finite(value.cast::<ScriptVector>().0, "vector")?));
     }
+    if value.is::<ScriptPlane>() {
+        return Ok(Value::Plane(value.cast::<ScriptPlane>().0));
+    }
     if value.is::<ScriptCurve>() {
         let curve = unshare(value.cast::<ScriptCurve>().0, |c| c.points().len(), copied)?;
         return Ok(Value::Curve(curve));
@@ -648,7 +655,7 @@ fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Resul
         )?));
     }
     Err(format!(
-        "cannot output a value of type '{}'; use numbers, ints, bools, strings, points, vectors, curves, meshes, breps or a flat array of them",
+        "cannot output a value of type '{}'; use numbers, ints, bools, strings, points, vectors, planes, curves, meshes, breps or a flat array of them",
         engine.map_type_name(value.type_name())
     ))
 }
@@ -808,6 +815,28 @@ fn register_geometry(engine: &mut Engine) {
         })
         .register_fn("to_point", |v: ScriptVector| ScriptPoint(v.0));
     register_xyz_accessors!(engine, ScriptVector);
+
+    // Planes
+    let show = |p: &mut ScriptPlane| {
+        format!("plane({}, {})", fmt_xyz("point", p.0.origin()), fmt_xyz("vector", p.0.normal()))
+    };
+    engine
+        .register_type_with_name::<ScriptPlane>("Plane")
+        .register_fn("plane", |origin: ScriptPoint, normal: ScriptVector| -> RhaiResult<ScriptPlane> {
+            Plane::new(origin.0, normal.0, None).map(ScriptPlane).map_err(core_err)
+        })
+        .register_fn("plane", |origin: ScriptPoint, normal: ScriptVector, x_axis: ScriptVector| -> RhaiResult<ScriptPlane> {
+            Plane::new(origin.0, normal.0, Some(x_axis.0)).map(ScriptPlane).map_err(core_err)
+        })
+        .register_fn("to_string", show)
+        .register_fn("to_debug", show)
+        .register_get("origin", |p: &mut ScriptPlane| ScriptPoint(p.0.origin()))
+        .register_get("x_axis", |p: &mut ScriptPlane| ScriptVector(p.0.x_axis()))
+        .register_get("y_axis", |p: &mut ScriptPlane| ScriptVector(p.0.y_axis()))
+        .register_get("normal", |p: &mut ScriptPlane| ScriptVector(p.0.normal()))
+        .register_fn("point_at", |p: &mut ScriptPlane, x: Dynamic, y: Dynamic| -> RhaiResult<ScriptPoint> {
+            Ok(ScriptPoint(checked(p.0.at(number(&x, "x")?, number(&y, "y")?), "point on plane")?))
+        });
 
     // Curves
     engine

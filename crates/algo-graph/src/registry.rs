@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use algo_core::{CoreError, DataTree, Value, ValueType, zip_longest};
+use algo_core::{CoreError, DataTree, Plane, Value, ValueType, zip_longest};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -144,6 +144,7 @@ pub fn json_to_single_value(json: &JsonValue, expected: ValueType) -> std::resul
             .ok_or_else(|| format!("expected text (a JSON string), got {json}")),
         ValueType::Point => Ok(Value::Point(parse_vec3(json, "point")?)),
         ValueType::Vector => Ok(Value::Vector(parse_vec3(json, "vector")?)),
+        ValueType::Plane => parse_plane(json).map(Value::Plane),
         ValueType::Any => {
             if let Some(b) = json.as_bool() {
                 Ok(Value::Bool(b))
@@ -165,6 +166,26 @@ pub fn json_to_single_value(json: &JsonValue, expected: ValueType) -> std::resul
             "cannot construct a literal {expected} inline; wire it from another node"
         )),
     }
+}
+
+/// `"XY"`, `"XZ"`, `"YZ"`, or `{"origin": [..], "normal": [..], "x_axis": [..]}` with any of the
+/// three left out.
+fn parse_plane(json: &JsonValue) -> std::result::Result<Plane, String> {
+    if let Some(name) = json.as_str() {
+        return Plane::named(name).map_err(|e| e.to_string());
+    }
+    let Some(parts) = json.as_object() else {
+        return Err(format!(
+            "expected a plane as \"XY\", \"XZ\", \"YZ\" or {{\"origin\": [x, y, z], \"normal\": [x, y, z], \"x_axis\": [x, y, z]}}, got {json}"
+        ));
+    };
+    if let Some(key) = parts.keys().find(|k| !["origin", "normal", "x_axis"].contains(&k.as_str())) {
+        return Err(format!("a plane has no {key:?}; use \"origin\", \"normal\" and \"x_axis\""));
+    }
+    let part = |key: &str| parts.get(key).map(|v| parse_vec3(v, &format!("plane {key}"))).transpose();
+    let origin = part("origin")?.unwrap_or(DVec3::ZERO);
+    let normal = part("normal")?.unwrap_or(DVec3::Z);
+    Plane::new(origin, normal, part("x_axis")?).map_err(|e| e.to_string())
 }
 
 fn parse_vec3(json: &JsonValue, label: &str) -> std::result::Result<DVec3, String> {

@@ -1,8 +1,10 @@
+pub mod arc;
 pub mod brep;
 mod brep_bool;
 pub mod climate;
 mod collision;
 pub mod csg;
+pub mod curve_offset;
 pub mod drawing;
 pub mod energy;
 pub mod error;
@@ -15,6 +17,7 @@ pub mod import;
 pub mod lattice;
 pub mod multipipe;
 pub mod panel;
+pub mod plane;
 pub mod physics;
 pub mod random;
 pub mod render;
@@ -23,6 +26,7 @@ mod thin_face;
 pub mod tree;
 pub mod value;
 
+pub use arc::Arc;
 pub use brep::{Brep, BrepStats, write_step};
 pub use climate::{
     AnalysisPeriod, ClearSkySpec, CumulativeSky, Location, Occluder, SkyDome, SunPosition, TestFace, Weather,
@@ -30,6 +34,7 @@ pub use climate::{
     test_faces,
 };
 pub use csg::CsgOp;
+pub use curve_offset::{Corners, offset_curve};
 pub use drawing::Drawing;
 pub use energy::{EnergyResult, ZoneSpec, simulate_zone, thermal_mass_class};
 pub use error::{CoreError, Result};
@@ -47,6 +52,7 @@ pub use multipipe::{
     space_truss_dish,
 };
 pub use random::{Rng, populate_mesh};
+pub use plane::{Plane, RigidMove};
 pub use physics::{EdgeGoals, FormCurve, FormFindInput, FormFindResult, FormMesh, MeshGoals, Spring, DEFAULT_WORK_BUDGET, form_find, mesh_boundary_points};
 pub use render::{CameraView, RenderOptions, render_mesh_png};
 pub use tree::{DataPath, DataTree, zip_longest};

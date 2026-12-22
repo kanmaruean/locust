@@ -6,9 +6,9 @@ use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape};
 use truck_modeling::{
-    BSplineCurve, BSplineSurface, BoundedCurve, Curve, Face, InnerSpace, Invertible, KnotVec,
-    Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Rad, Shell, Solid, Surface,
-    Vector3, Wire, builder,
+    BSplineCurve, BSplineSurface, BoundedCurve, Curve, EuclideanSpace, Face, InnerSpace, Invertible, KnotVec,
+    Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Processor, Rad, RevolutedCurve, Shell, Solid,
+    SquareMatrix, Surface, Transformed, Vector3, Wire, builder,
 };
 use truck_stepio::out::{StepHeaderDescriptor, StepModels};
 use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell, CompressedSolid};
@@ -16,6 +16,7 @@ use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFa
 use crate::error::{CoreError, Result};
 use crate::export::STEP_SCHEMA;
 use crate::geometry::{Mesh, Polyline};
+use crate::plane::RigidMove;
 
 pub(crate) fn to_pt3(v: DVec3) -> Point3 {
     Point3::new(v.x, v.y, v.z)
@@ -881,6 +882,27 @@ impl Brep {
             back * rot * to_origin,
             "brep rotate",
         )
+    }
+
+    /// This solid turned, shifted or mirrored. A mirrored solid's faces are turned over, so it
+    /// still encloses its inside.
+    pub fn moved(&self, by: &RigidMove) -> Result<Self> {
+        check_coord(by.from, "brep move origin")?;
+        check_coord(by.to, "brep move target")?;
+        let [x, y, z] = by.linear.to_cols_array_2d().map(DVec3::from_array);
+        let linear = Matrix4::from_cols(
+            to_vec3(x).extend(0.0),
+            to_vec3(y).extend(0.0),
+            to_vec3(z).extend(0.0),
+            Vector3::new(0.0, 0.0, 0.0).extend(1.0),
+        );
+        let world = Matrix4::from_translation(to_vec3(by.to)) * linear * Matrix4::from_translation(-to_vec3(by.from));
+        let moved = self.mapped(|v| by.direction(v), linear, by.from, by.to - by.from, world, "brep move")?;
+        if !by.is_reflection() {
+            return Ok(moved);
+        }
+        let solid = moved.solid.mapped(|p| *p, Curve::clone, unreflected);
+        Ok(Self { solid, origin: moved.origin }.inverted())
     }
 
     pub fn scale_about(&self, origin: DVec3, factor: DVec3) -> Result<Self> {
@@ -2274,6 +2296,37 @@ fn polyline_as_bspline(poly: &PolylineCurve<Point3>) -> BSplineCurve<Point3> {
 }
 
 type StepShell = CompressedShell<Point3, Curve, Surface>;
+
+/// The same surface, point for point and parameter for parameter, with no reflection in its
+/// transform. A mirrored surface of revolution is the revolution of a mirrored profile, turned the
+/// other way; STEP's entity has no place for a reflection, so left in the transform it would come
+/// out facing the wrong way.
+fn unreflected(surface: &Surface) -> Surface {
+    let Surface::RevolutedCurve(turned) = surface else {
+        return surface.clone();
+    };
+    if turned.transform().determinant() >= 0.0 {
+        return surface.clone();
+    }
+    // Reflecting twice across the plane through the revolution's origin square to its axis: once
+    // in the transform, once in the profile, which leaves origin and axis as they are.
+    let rev = turned.entity();
+    let (o, a) = (rev.origin().to_vec(), rev.axis());
+    let flip = Matrix4::from_translation(o)
+        * Matrix4::from_cols(
+            (Vector3::unit_x() - a * (2.0 * a.x)).extend(0.0),
+            (Vector3::unit_y() - a * (2.0 * a.y)).extend(0.0),
+            (Vector3::unit_z() - a * (2.0 * a.z)).extend(0.0),
+            Vector3::new(0.0, 0.0, 0.0).extend(1.0),
+        )
+        * Matrix4::from_translation(-o);
+    let profile = rev.entity_curve().transformed(flip);
+    let mut out = Processor::new(RevolutedCurve::by_revolution(profile, rev.origin(), a)).transformed(*turned.transform() * flip);
+    if !turned.orientation() {
+        out.invert();
+    }
+    Surface::RevolutedCurve(out)
+}
 
 /// The same shell with every face on a surface of revolution written the way it faces.
 ///

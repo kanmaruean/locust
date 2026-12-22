@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 139-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 160-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -22,6 +22,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **2D Drawings**: plans, elevations, isometrics and hatched sections of solids and meshes, with hidden lines removed exactly (`drawing_view`, `drawing_section`), grid and centre lines (`drawing_curves`), and sheets with titles and a plot scale (`drawing_sheet`). They export to **DXF** (AutoCAD 2000 format, millimetres at real size) and **SVG** on clean layers (`CUT`, `HATCH`, `VISIBLE`, `HIDDEN`, with a prefix per part), with circles and arcs of B-Rep solids as true circles and arcs, ready to dimension in CAD. `section_curves` and `contour_curves` give the same cuts as curves in space.
 - **File Import**: bring in parts you already have. `import_step` reads STEP files (AP203/AP214/AP242) as exact B-Rep solids: planes, cylinders, cones, spheres, tori, B-spline and NURBS surfaces, extrusions and revolutions come in exact, units are converted to millimetres and assembly parts are placed where the file puts them, so an imported part can be cut, joined, latticed and exported to STEP again. `import_mesh` reads OBJ (objects and groups, polygons triangulated) and binary or ASCII STL. Pass a file with `--file NODE.file=part.step`, the MCP tools' `files` argument, or the Open file button in `locust preview`.
 - **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
+- **Everyday Geometry**: `mirror`, `orient` (from plane to plane) and `polar_array` for points, curves, meshes and exact solids alike; planes as their own wire type (`plane`, `plane_3pt`, or typed as `"XY"`); circular arcs by angle, three points or start direction (`arc`, `arc_3pt`, `arc_tangent`); `offset_curve` with sharp or round corners, trimmed where it would cross itself; and vector maths (`vector_between`, `vector_unit`, `vector_cross`, `vector_angle`, ...).
 - **Reusable Groups**: save a set of nodes as one node and use it as often as you like. Select nodes in `locust preview` and press Ctrl+G; open a group to edit the nodes inside, and every use of it follows. Groups can hold loops and other groups, their inputs work as sliders and optimizer genes, and saved ones can be added to any graph. The definitions travel in the graph file, so a graph never depends on anything outside it.
 - **Structural Analysis**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh. `frame_analysis` does the same for frames with rigid joints: every member is a 3D beam (six degrees of freedom per node) carrying axial force, shear, torsion and bending about both axes, with fixed or pinned supports, hinges at member ends, point forces and moments, line loads along members and self-weight; it outputs moments, shears and torsion per member, displacements and rotations, reactions and their moments, the bent shape, moment diagrams and the utilization-coloured mesh. `frame_section` gives the area, bending and torsion properties of tubes, round bars, rectangles, box sections and I-beams to wire into it.
 - **Form-Finding**: `form_find` relaxes curves and meshes with springs, cables, bending, joint angles, flat panels, pressure, target volumes, collisions, obstacles, anchors and loads into funicular shells, hanging nets, bending-active forms, flat-panel glass vaults, air cushions and draped cloth; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
@@ -43,6 +44,7 @@ If you know Grasshopper and its plugins, this table shows which Locust features 
 | --- | --- |
 | `DataTree` wires with `Item` / `List` / `Tree` access | Grasshopper data trees and access modes |
 | Math, logic and curve basics | Grasshopper's built-in math, logic and curve components |
+| `mirror`, `orient`, `polar_array`, `arc`, `offset_curve`, planes and vector maths | Grasshopper's built-in transform, curve, plane and vector components |
 | List and tree tools (`sort_list`, `shift_list`, `cull_pattern`, `partition_list`, `cross_reference`, `flip_tree`, ...) | Grasshopper's built-in list and tree components |
 | Seeded random tools (`random_numbers`, `random_points`, `jitter_points`, `populate_mesh`, `shuffle_list`) | Grasshopper's built-in random and populate components |
 | `loop_start` / `loop_end` | Anemone loops |
@@ -76,7 +78,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 139 operators as JSON
+# Discover all 160 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -162,7 +164,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 139 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 160 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -181,6 +183,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `drawing_bearing_block.json` — Plan, section, side view and isometric of a bearing block on one sheet (→ `.dxf` / `.svg`)
   - `drawing_house.json` — Floor plan with grid lines, section and elevation of a small house, walls and slabs on their own layers (→ `.dxf`)
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
+  - `arched_pavilion.json` — Arch ribs from an arc and its offset, turned around the centre by `polar_array`, with lamps placed by `orient`
+  - `mirrored_bracket.json` — Half a bracket joined with its mirror image and placed on a slope (→ `.step`)
   - `grouped_pavilion.json` — Pavilion from two reusable groups, a slab and a column that holds two slabs
   - `random_column_grove.json` — Seeded random column heights on a jittered grid, the nearest 40 to a clearing kept by sorting on distance
   - `twisted_ring_truss.json` — Ring truss whose ring edges and diagonals come from `shift_list`

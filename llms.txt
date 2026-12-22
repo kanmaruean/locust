@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 139-operator reference, reusable node groups, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 160-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -34,6 +34,8 @@
 - [examples/boolean_bracket.json](examples/boolean_bracket.json): Mesh CSG boolean bracket.
 - [examples/spline_vase.json](examples/spline_vase.json): Periodic cubic B-Spline loft + Loop subdivision.
 - [examples/script_wave_canopy.json](examples/script_wave_canopy.json): Wave canopy whose section curves come from a Rhai `script_list` node.
+- [examples/arched_pavilion.json](examples/arched_pavilion.json): Arch ribs from `arc` and `offset_curve`, repeated with `polar_array`, lamps placed with `orient`.
+- [examples/mirrored_bracket.json](examples/mirrored_bracket.json): Half a bracket joined with its `mirror` image and placed on a slope with `orient`.
 - [examples/random_column_grove.json](examples/random_column_grove.json): Seeded random column heights on a jittered grid, nearest points kept with `sort_list` and `sublist`.
 - [examples/twisted_ring_truss.json](examples/twisted_ring_truss.json): Ring truss whose edges and diagonals pair points with `shift_list`.
 - [examples/lattice_bracket.json](examples/lattice_bracket.json): B-Rep block with a bolt hole filled with an octet lattice and a skin (`unit_cell_lattice` + `lattice_mesh`, exports to `.stl`).

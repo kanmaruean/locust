@@ -364,6 +364,7 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 .cat-loop { --cat: hsl(310 40% 62%); }
 .cat-script { --cat: hsl(128 34% 52%); }
 .cat-random { --cat: hsl(342 44% 62%); }
+.cat-plane { --cat: hsl(238 44% 68%); }
 .cat-drawing { --cat: hsl(30 24% 62%); }
 .cat-group { --cat: hsl(192 58% 58%); }
 .cat-other, .cat-unknown { --cat: #77808a; }
@@ -554,6 +555,7 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 .t-text { --tc: #b593d8; }
 .t-point { --tc: #6aa8e0; }
 .t-vector { --tc: #6f86e0; }
+.t-plane { --tc: #9a8fe6; }
 .t-curve { --tc: #e38b6c; }
 .t-mesh { --tc: #c4c8cc; }
 .t-brep { --tc: #e5c560; }

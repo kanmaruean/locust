@@ -1,4 +1,5 @@
 pub mod climate;
+pub mod curves;
 pub mod drawing;
 pub mod error;
 pub mod eval;
@@ -12,10 +13,12 @@ pub mod loops;
 pub mod nodes;
 pub mod optimize;
 pub mod panel;
+pub mod planes;
 pub mod random;
 pub mod registry;
 pub mod schema;
 pub mod script;
+pub mod vectors;
 
 pub use error::{GraphError, Result, ValidationIssue, ValidationReport};
 pub use eval::{

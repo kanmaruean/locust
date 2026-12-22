@@ -168,6 +168,11 @@ fn inline_value(v: &Value, text_budget: &mut usize) -> Option<serde_json::Value>
         Value::Int(i) => Some(serde_json::json!(i)),
         Value::Bool(b) => Some(serde_json::json!(b)),
         Value::Point(p) | Value::Vector(p) => Some(serde_json::json!([p.x, p.y, p.z])),
+        Value::Plane(p) => Some(serde_json::json!({
+            "origin": p.origin().to_array(),
+            "normal": p.normal().to_array(),
+            "x_axis": p.x_axis().to_array(),
+        })),
         Value::Text(t) => Some(serde_json::json!(clip_text(t, text_budget))),
         _ => None,
     }
