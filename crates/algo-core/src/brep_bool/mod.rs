@@ -264,7 +264,11 @@ fn best_interior_probe_point(comp: &Shell<Point3, Curve, Surface>, tol: f64) -> 
         best
     };
 
-    if let Some((_, pt)) = find_best_tri(&comp.triangulation(probe_tol)) {
+    // A face narrower than the probe tolerance could mesh as the rest of its surface, and the
+    // sample point then lie nowhere near it.
+    let meshed = comp.triangulation(probe_tol);
+    crate::thin_face::mesh_thin_faces(comp, &meshed);
+    if let Some((_, pt)) = find_best_tri(&meshed) {
         return Some(pt);
     }
     if let Some((_, pt)) = find_best_tri(&comp.robust_triangulation(probe_tol)) {
