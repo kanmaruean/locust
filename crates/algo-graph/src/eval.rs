@@ -704,9 +704,12 @@ impl EvalCache {
     }
 }
 
+/// Signatures of what a group's inputs put into the nodes inside it, by `(node_id, port)`.
+type GivenSignatures = BTreeMap<(String, String), u64>;
+
 /// Signatures for the nodes in `order` (topological), see [`EvalCache`]. `given` holds the
 /// signatures of what a group's inputs put into the nodes inside it.
-fn node_signatures(ev: &Evaluator<'_>, given: &BTreeMap<(String, String), u64>) -> BTreeMap<String, u64> {
+fn node_signatures(ev: &Evaluator<'_>, given: &GivenSignatures) -> BTreeMap<String, u64> {
     let (nodes, plan, order) = (ev.node_lookup, ev.plan, ev.order);
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut wired: BTreeMap<&str, Vec<(&str, &Endpoint)>> = BTreeMap::new();
@@ -899,7 +902,7 @@ impl<'a> Evaluator<'a> {
     fn run_level(
         &mut self,
         mut cache: Option<&mut EvalCache>,
-        given: &BTreeMap<(String, String), u64>,
+        given: &GivenSignatures,
         values: &mut BTreeMap<(String, String), DataTree<Value>>,
     ) -> Result<()> {
         let (plan, order) = (self.plan, self.order);
@@ -984,8 +987,8 @@ impl<'a> Evaluator<'a> {
         node_id: &str,
         group: &GroupPlan<'_>,
         signatures: &BTreeMap<String, u64>,
-        given: &BTreeMap<(String, String), u64>,
-    ) -> BTreeMap<(String, String), u64> {
+        given: &GivenSignatures,
+    ) -> GivenSignatures {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let node = self.node_lookup[node_id];
         let mut out = BTreeMap::new();
@@ -1016,7 +1019,7 @@ impl<'a> Evaluator<'a> {
         node_id: &str,
         group: &'a GroupPlan<'a>,
         values: &mut BTreeMap<(String, String), DataTree<Value>>,
-        cache: Option<(&mut EvalCache, BTreeMap<(String, String), u64>)>,
+        cache: Option<(&mut EvalCache, GivenSignatures)>,
     ) -> Result<()> {
         let node = self.node_lookup[node_id];
         let mut trees = self.gather_inputs(node_id, values)?;
