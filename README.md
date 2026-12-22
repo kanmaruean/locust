@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 157-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 160-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -31,6 +31,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **Optimization**: `locust optimize` tunes numeric inputs (genes, like sliders) to minimize or maximize any numeric output under bound constraints, with differential evolution or simulated annealing, deterministic per seed and evaluated on several threads. Pair it with `truss_analysis.mass_kg` or `frame_analysis.mass_kg` to find the lightest sections that stay within utilization and deflection limits.
 - **Multi-objective Optimization**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
 - **Lattices**: fill any closed mesh or B-Rep solid with a strut lattice of unit cells (`unit_cell_lattice`: cubic, bcc, bccz, fcc, octet, diamond, kelvin) or of 3D Voronoi cells (`populate_solid` + `voronoi_lattice`), cut at the surface; thicken it into one watertight printable mesh with smooth joints and an optional outer skin (`lattice_mesh`), or fill the shape with gyroid and other minimal-surface walls (`tpms_lattice`). Strut lattices wire straight into `truss_analysis`, `brep_pipe` for STEP, and `locust optimize`.
+- **Surface Panelling**: divide a surface into a grid of points with normals (`surface_grid`): an open mesh, faces of a B-Rep solid (on the exact surface), or the surface through a set of curves. Then cut it into panels (`surface_panels`: quads, triangles, diamonds, hexagons or brick bond, with joints, thickness, openings that can vary from panel to panel, a flatness check and a flat option for glass and sheet material), or place a part in every cell (`place_in_cells`), bent to follow the surface or kept rigid, with a different part per cell if you like.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
 - **Interactive Preview & Editing (`locust preview`)**: opens the graph in your browser on a local-only page: an orbit/pan/zoom 3D view of the outputs, a node graph editor to add, move, wire, rename, duplicate and delete nodes (with an add-node search, and node positions saved in the graph as `pos`), every input edited right on its node (sliders with optimizer gene ranges, checkboxes, point and list editors, and a JSON editor from the right-click menu), with a small Inputs card over the 3D view when the graph is hidden, live re-evaluation as you edit, any node's geometry shown on demand, undo and redo, export to GLB/STEP/STL/OBJ, and Save to write the reviewed design back to the graph file. Nothing is written until you press Save. The page also has terminals (Ctrl+`) for AI command-line tools such as Claude Code or Codex CLI, and graphs an AI sends through `locust mcp` show up in the window as they arrive, as an unsaved edit you can undo. The page is served on 127.0.0.1 only and needs the access token in the printed address; `--no-terminal` leaves the terminals out.
 - **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), `optimize_graph`, and `preview_get_graph` / `preview_show_graph` for working live in an open `locust preview` window. `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` take `files: {"NODE.PORT": "/path/to/file"}` to load files (STEP, STL, OBJ, EPW) into inputs.
@@ -50,6 +51,7 @@ If you know Grasshopper and its plugins, this table shows which Locust features 
 | Node groups (`group:NAME`) and saved groups | Clusters and user objects |
 | `truss_analysis` (pin-jointed trusses), `frame_analysis` (beams with rigid joints), `frame_section` | Karamba3D |
 | `form_find` | Kangaroo |
+| `surface_grid`, `surface_panels`, `place_in_cells` | Divide Surface, LunchBox panels and Surface Morph |
 | `weather_data`, `sun_path`, `solar_radiation`, `sun_hours`, `energy_balance` | Ladybug and Honeybee |
 | `drawing_view`, `drawing_section`, `section_curves`, `contour_curves` | Make2D, Section and Contour |
 | `script`, `script_list` (Rhai) | GhPython and other script components |
@@ -76,7 +78,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 157 operators as JSON
+# Discover all 160 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -162,7 +164,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 157 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 160 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -194,6 +196,9 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `climate_office_energy.json` — Quick heating and cooling loads of a three-storey Bangkok office block shaded by a neighbour (`energy_balance`)
   - `twisted_tower.json` — Lofted undulating twisted octagonal tower
   - `attractor_grid.json` — Point-attractor DataTree facade
+  - `panelled_facade.json` — Curved facade through three plan curves in brick-bond panels, their openings growing toward a point (`surface_grid` + `surface_panels`)
+  - `hexagon_canopy.json` — Form-found canopy clad in flat hexagonal glass panels with joints (`flat`, `warp`)
+  - `tower_shading_parts.json` — Twisting tower with one of two shading frames bent into every facade cell (`place_in_cells`)
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore
   - `spline_vase.json` — Closed cubic B-Spline lofted vessel with Loop subdivision
   - `lattice_bracket.json` — B-Rep block with a bolt hole, filled with an octet lattice and closed with a skin (→ `.stl`)

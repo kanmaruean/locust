@@ -1,0 +1,30 @@
+{
+  "version": "0.1",
+  "name": "panelled_facade",
+  "description": "A curved facade with an opening in every panel, larger toward one point. Three plan curves at different heights (`bezier_curve`) become a smooth surface that `surface_grid` divides into cells at most 1.5 m wide and 1.2 m high. `surface_panels` lays panels in brick bond with 40 mm joints and 60 mm thickness. The openings follow the distance from an attractor point: a first `surface_panels` gives the panels' centers, and `remap` turns their distances into 5% to 60% of each panel's area. Units are meters.",
+  "nodes": [
+    { "id": "low", "op": "bezier_curve", "inputs": { "points": [[0, 0, 0], [6, -5, 0], [14, 4, 0], [20, 0, 0]], "segments": 60 } },
+    { "id": "mid", "op": "bezier_curve", "inputs": { "points": [[0, 0, 6], [6, -2, 6], [14, 1, 6], [20, 0, 6]], "segments": 60 } },
+    { "id": "high", "op": "bezier_curve", "inputs": { "points": [[0, 0, 12], [6, 4, 12], [14, -5, 12], [20, 0, 12]], "segments": 60 } },
+    { "id": "ab", "op": "merge_lists" },
+    { "id": "abc", "op": "merge_lists" },
+    { "id": "grid", "op": "surface_grid", "inputs": { "max_width": 0.75, "max_height": 1.2, "smooth": true } },
+    { "id": "layout", "op": "surface_panels", "inputs": { "pattern": "brick" } },
+    { "id": "distance", "op": "distance", "inputs": { "b": [14, -3, 8] } },
+    { "id": "opening", "op": "remap", "inputs": { "target_min": 0.6, "target_max": 0.05 } },
+    { "id": "panels", "op": "surface_panels", "inputs": { "pattern": "brick", "gap": 0.04, "thickness": 0.06 } }
+  ],
+  "wires": [
+    { "from": "low.curve", "to": "ab.a" },
+    { "from": "mid.curve", "to": "ab.b" },
+    { "from": "ab.list", "to": "abc.a" },
+    { "from": "high.curve", "to": "abc.b" },
+    { "from": "abc.list", "to": "grid.surface" },
+    { "from": "grid.points", "to": "layout.points" },
+    { "from": "layout.centers", "to": "distance.a" },
+    { "from": "distance.distance", "to": "opening.values" },
+    { "from": "grid.points", "to": "panels.points" },
+    { "from": "opening.values", "to": "panels.opening" }
+  ],
+  "outputs": ["panels.meshes", "panels.areas", "panels.warp"]
+}
