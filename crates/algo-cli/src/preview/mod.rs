@@ -1023,7 +1023,9 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         Some("stl") => ExportKind::Stl,
         Some("obj") => ExportKind::Obj,
         Some("step" | "stp") => ExportKind::Step,
-        other => return Response::error(400, &format!("unknown export format {other:?}; use glb, stl, obj or step")),
+        Some("dxf") => ExportKind::Dxf,
+        Some("svg") => ExportKind::Svg,
+        other => return Response::error(400, &format!("unknown export format {other:?}; use glb, stl, obj, step, dxf or svg")),
     };
     let body: EvalRequest = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
@@ -1048,6 +1050,8 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         ExportKind::Stl => "stl",
         ExportKind::Obj => "obj",
         ExportKind::Step => "step",
+        ExportKind::Dxf => "dxf",
+        ExportKind::Svg => "svg",
     };
     let stem: String = state
         .graph_path
@@ -1060,6 +1064,7 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
     let content_type = match kind {
         ExportKind::Glb => "model/gltf-binary",
         ExportKind::Obj => "text/plain; charset=utf-8",
+        ExportKind::Svg => "image/svg+xml",
         _ => "application/octet-stream",
     };
     let mut resp = Response::new(200, content_type, bytes)

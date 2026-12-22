@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use algo_core::{Brep, CoreError, DataPath, DataTree, Mesh, Polyline, Value, ValueType, zip_longest};
+use algo_core::{Brep, CoreError, DataPath, DataTree, Drawing, Mesh, Polyline, Value, ValueType, zip_longest};
 use glam::DVec3;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Position, Scope};
 use serde_json::json;
@@ -516,6 +516,10 @@ struct ScriptMesh(Rc<Mesh>);
 #[derive(Debug, Clone)]
 struct ScriptBrep(Rc<Brep>);
 
+/// Scripts can pass a drawing on, but not look inside it.
+#[derive(Debug, Clone)]
+struct ScriptDrawing(Rc<Drawing>);
+
 fn value_to_dynamic(value: &Value) -> Dynamic {
     match value {
         Value::Number(n) => Dynamic::from_float(*n),
@@ -526,6 +530,7 @@ fn value_to_dynamic(value: &Value) -> Dynamic {
         Value::Curve(c) => Dynamic::from(ScriptCurve(Rc::new(c.clone()))),
         Value::Mesh(m) => Dynamic::from(ScriptMesh(Rc::new(m.clone()))),
         Value::Brep(b) => Dynamic::from(ScriptBrep(Rc::new(b.clone()))),
+        Value::Drawing(d) => Dynamic::from(ScriptDrawing(Rc::new(d.clone()))),
         Value::Text(t) => Dynamic::from(ImmutableString::from(t.as_str())),
     }
 }
@@ -626,6 +631,10 @@ fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Resul
             copied,
         )?;
         return Ok(Value::Mesh(mesh));
+    }
+    if value.is::<ScriptDrawing>() {
+        let drawing = unshare(value.cast::<ScriptDrawing>().0, |d| d.entities.len(), copied)?;
+        return Ok(Value::Drawing(drawing));
     }
     if value.is::<ScriptBrep>() {
         let size = |b: &Brep| {

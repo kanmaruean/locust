@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use algo_core::{CameraView, RenderOptions, render_mesh_png};
+use algo_core::{CameraView, RenderOptions};
 use algo_graph::optimize::{Goal, Method, OptimizeReport, ParetoReport, SolutionSummary};
 use algo_graph::{
     GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, optimize_pareto,
@@ -16,7 +16,7 @@ use algo_graph::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::export_io::{ExportKind, StepRequirement, StepWritten, export_eval_output};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output};
 
 #[derive(Parser)]
 #[command(
@@ -65,7 +65,7 @@ enum Commands {
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
-        /// Output geometry path (.obj, .stl, .glb, or .step/.stp).
+        /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf or .svg for drawings and curves).
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Explicit export format (defaults to inferring from --out extension).
@@ -208,6 +208,8 @@ enum ExportFormat {
     Stl,
     Glb,
     Step,
+    Dxf,
+    Svg,
 }
 
 impl ExportFormat {
@@ -217,6 +219,8 @@ impl ExportFormat {
             ExportFormat::Stl => "stl",
             ExportFormat::Glb => "glb",
             ExportFormat::Step => "step",
+            ExportFormat::Dxf => "dxf",
+            ExportFormat::Svg => "svg",
         }
     }
 }
@@ -495,6 +499,17 @@ fn main() -> ExitCode {
                             bstats.vertex_count
                         );
                     }
+                    for d in out_sum.drawing_stats.iter().flatten() {
+                        let size = d.corners.map_or([0.0; 2], |[lo, hi]| [hi[0] - lo[0], hi[1] - lo[1]]);
+                        let layers: Vec<String> = d.layers.iter().map(|(n, k)| format!("{n} {k}")).collect();
+                        println!(
+                            "    drawing: {:.1} x {:.1} mm at {}, entities: {}",
+                            size[0],
+                            size[1],
+                            algo_core::drawing::scale_label(d.plot_scale),
+                            layers.join(", ")
+                        );
+                    }
                     if let Some([lo, hi]) = out_sum.number_range {
                         println!("    numbers: min {lo:.4}, max {hi:.4}");
                     }
@@ -531,7 +546,7 @@ fn main() -> ExitCode {
                             );
                         }
                     } else {
-                        println!("Exported mesh to {path}");
+                        println!("Exported to {path}");
                     }
                 }
             }
@@ -566,8 +581,8 @@ fn main() -> ExitCode {
                 }
             };
 
-            let mesh = match eval_output.collect_merged_mesh() {
-                Ok(m) => m,
+            let picture = match Picture::of(&eval_output) {
+                Ok(p) => p,
                 Err(e) => {
                     emit_error_msg(&e, json);
                     return ExitCode::FAILURE;
@@ -588,8 +603,7 @@ fn main() -> ExitCode {
                 }
             };
             let mut writer = BufWriter::new(file);
-            if let Err(e) = render_mesh_png(
-                &mesh,
+            if let Err(e) = picture.write_png(
                 RenderOptions {
                     width,
                     height,

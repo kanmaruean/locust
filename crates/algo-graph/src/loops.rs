@@ -373,6 +373,7 @@ pub fn history_weight(v: &Value) -> usize {
     match v {
         Value::Curve(c) => c.points().len().max(1),
         Value::Mesh(m) => (m.vertices().len() + m.faces().len()).max(1),
+        Value::Drawing(d) => d.entities.len().max(1),
         Value::Brep(b) => {
             let s = b.stats();
             (s.face_count + s.edge_count + s.vertex_count).max(1)

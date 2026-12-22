@@ -153,7 +153,7 @@ const graphEditor = (() => {
   const CATEGORY_HUES = {
     math: 152, logic: 200, list: 182, tree: 168, point: 214, vector: 226, curve: 18, mesh: 260,
     brep: 42, boolean: 330, transform: 286, structure: 4, physics: 100, climate: 58, energy: 74,
-    loop: 310, script: 128, random: 342,
+    loop: 310, script: 128, random: 342, drawing: 30,
   };
   function categoryClass(cat) {
     return `cat-${CATEGORY_HUES[cat] !== undefined ? cat : 'other'}`;

@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 130-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 136-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -19,6 +19,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - **Finishing solids**: round edges (`brep_fillet`) and bevel them (`brep_chamfer`) with exact cylinders, ball corners and mitres; grow or shrink a solid (`brep_offset`) and hollow it into walls with chosen faces left open (`brep_shell`); measure area, volume and centre of mass (`brep_measure`). `brep_edges` and `brep_faces` list and number a solid's edges and faces, and pick them by number, by rule (`at:+z`, `parallel:z`, `concave`, `normal:+z`) or by a nearby point, so the preview shows which ones an operation takes. Fillets and chamfers work on straight edges between flat faces (boxes, extrusions, plates with holes, shells); offsets and shells on solids made of flat, cylindrical and spherical faces, filleted ones included. What these cannot build exactly they refuse with an error naming the edge, face or corner, rather than build it wrong.
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes, which `--step exact` refuses; the same graph writes the same file every time, apart from the `FILE_NAME` timestamp, so STEP files diff cleanly in git), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
+- **2D Drawings**: plans, elevations, isometrics and hatched sections of solids and meshes, with hidden lines removed exactly (`drawing_view`, `drawing_section`), grid and centre lines (`drawing_curves`), and sheets with titles and a plot scale (`drawing_sheet`). They export to **DXF** (AutoCAD 2000 format, millimetres at real size) and **SVG** on clean layers (`CUT`, `HATCH`, `VISIBLE`, `HIDDEN`, with a prefix per part), with circles and arcs of B-Rep solids as true circles and arcs, ready to dimension in CAD. `section_curves` and `contour_curves` give the same cuts as curves in space.
 - **File Import**: bring in parts you already have. `import_step` reads STEP files (AP203/AP214/AP242) as exact B-Rep solids: planes, cylinders, cones, spheres, tori, B-spline and NURBS surfaces, extrusions and revolutions come in exact, units are converted to millimetres and assembly parts are placed where the file puts them, so an imported part can be cut, joined, latticed and exported to STEP again. `import_mesh` reads OBJ (objects and groups, polygons triangulated) and binary or ASCII STL. Pass a file with `--file NODE.file=part.step`, the MCP tools' `files` argument, or the Open file button in `locust preview`.
 - **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Structural Analysis**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh. `frame_analysis` does the same for frames with rigid joints: every member is a 3D beam (six degrees of freedom per node) carrying axial force, shear, torsion and bending about both axes, with fixed or pinned supports, hinges at member ends, point forces and moments, line loads along members and self-weight; it outputs moments, shears and torsion per member, displacements and rotations, reactions and their moments, the bent shape, moment diagrams and the utilization-coloured mesh. `frame_section` gives the area, bending and torsion properties of tubes, round bars, rectangles, box sections and I-beams to wire into it.
@@ -46,6 +47,7 @@ If you know Grasshopper and its plugins, this table shows which Locust features 
 | `truss_analysis` (pin-jointed trusses), `frame_analysis` (beams with rigid joints), `frame_section` | Karamba3D |
 | `form_find` | Kangaroo |
 | `weather_data`, `sun_path`, `solar_radiation`, `sun_hours`, `energy_balance` | Ladybug and Honeybee |
+| `drawing_view`, `drawing_section`, `section_curves`, `contour_curves` | Make2D, Section and Contour |
 | `script`, `script_list` (Rhai) | GhPython and other script components |
 | `locust optimize` (one objective) | Galapagos |
 | `locust optimize` with `objectives` (Pareto front) | Wallacei, Octopus |
@@ -70,13 +72,13 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 130 operators as JSON
+# Discover all 136 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
 locust validate examples/cad_flange.json
 
-# Evaluate, inspect diagnostics, and export to STEP, GLB, STL, or OBJ
+# Evaluate, inspect diagnostics, and export to STEP, GLB, STL, or OBJ (DXF or SVG for drawings)
 locust eval examples/cad_flange.json --out out/cad_flange.step --json
 locust eval examples/space_frame_basket_cad.json --out out/basket_nurbs.step --json
 locust eval examples/voronoi_lattice_ball_brep.json --out out/lattice.step --step exact   # fail rather than write faceted STEP
@@ -99,6 +101,10 @@ locust render examples/climate_courtyard_radiation.json --out out/courtyard.png 
 locust eval examples/climate_office_energy.json
 # With a real weather file (EPW) instead of the clear-sky year (the file replaces the wire into site.weather)
 locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw
+
+# 2D drawings: a house's floor plan, section and elevation on one sheet, for AutoCAD or any other CAD program
+locust eval examples/drawing_house.json --out out/house.dxf
+locust render examples/drawing_bearing_block.json --out out/block_drawing.png --width 2400 --height 900
 
 # Bring in a part from another CAD program: cut a hole in a STEP bracket, or lattice an STL
 locust eval examples/import_step_bracket.json --file part.file=examples/files/angle_bracket.step --out out/bracket.step
@@ -139,8 +145,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 
 ## Workspace Layout
 
-- `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 130 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, OBJ/STL/STEP readers, and headless PNG renderer.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 136 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), Rhai scripting nodes (`script.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -156,6 +162,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `form_found_cushion.json` — Membrane bulged into an air cushion (`mesh_pressure`)
   - `inflated_pillow.json` — Closed mesh inflated to a target volume (`mesh_volume_factor`)
   - `cloth_drape.json` — Cloth draped over a ball (`obstacles`)
+  - `drawing_bearing_block.json` — Plan, section, side view and isometric of a bearing block on one sheet (→ `.dxf` / `.svg`)
+  - `drawing_house.json` — Floor plan with grid lines, section and elevation of a small house, walls and slabs on their own layers (→ `.dxf`)
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
   - `random_column_grove.json` — Seeded random column heights on a jittered grid, the nearest 40 to a clearing kept by sorting on distance
   - `twisted_ring_truss.json` — Ring truss whose ring edges and diagonals come from `shift_list`

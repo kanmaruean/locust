@@ -1,0 +1,569 @@
+//! Writing a drawing as ASCII DXF, AutoCAD 2000 format (AC1015): millimetres at real size, with
+//! layers, line types and line weights, and all the tables and dictionaries AutoCAD expects.
+
+use std::fmt::Display;
+use std::io::Write;
+
+use glam::{DVec2, DVec3};
+
+use super::{Drawing, HATCH_SPACING, Linetype, Path, Shape, layer_name, tidy};
+use crate::error::{CoreError, Result};
+
+/// The line weights DXF knows, in hundredths of a millimetre.
+const LINEWEIGHTS: [u16; 24] =
+    [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211];
+
+fn nearest_lineweight(w: u16) -> u16 {
+    LINEWEIGHTS.into_iter().min_by_key(|k| k.abs_diff(w)).unwrap_or(25)
+}
+
+/// Spacing of ANSI31's lines in the standard metric pattern file, which its scale multiplies.
+const ANSI31_SPACING: f64 = 3.175;
+
+// Handles of the fixed records; entities count up from `FIRST_FREE`.
+const T_VPORT: u32 = 0x8;
+const T_LTYPE: u32 = 0x5;
+const T_LAYER: u32 = 0x2;
+const T_STYLE: u32 = 0x3;
+const T_VIEW: u32 = 0x6;
+const T_UCS: u32 = 0x7;
+const T_APPID: u32 = 0x9;
+const T_DIMSTYLE: u32 = 0xA;
+const T_BLOCK: u32 = 0x1;
+const ROOT: u32 = 0xC;
+const GROUPS: u32 = 0xD;
+const PLOT_STYLES: u32 = 0xE;
+const PLOT_NORMAL: u32 = 0xF;
+const MLINE_STYLES: u32 = 0x17;
+const MLINE_STANDARD: u32 = 0x18;
+const LAYOUTS: u32 = 0x1A;
+const PAPER: u32 = 0x1B;
+const PAPER_BEGIN: u32 = 0x1C;
+const PAPER_END: u32 = 0x1D;
+const PAPER_LAYOUT: u32 = 0x1E;
+const MODEL: u32 = 0x1F;
+const MODEL_BEGIN: u32 = 0x20;
+const MODEL_END: u32 = 0x21;
+const MODEL_LAYOUT: u32 = 0x22;
+const STYLE_STANDARD: u32 = 0x11;
+const FIRST_FREE: u32 = 0x100;
+
+/// Text as DXF 2000 stores it: ASCII, other characters as `\U+XXXX`.
+fn dxf_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c as u32 {
+            0..=31 | 127 => out.push(' '),
+            32..=126 => out.push(c),
+            n if n <= 0xFFFF => out.push_str(&format!("\\U+{n:04X}")),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Group code and value pairs.
+struct Dxf<'a, W: Write> {
+    w: &'a mut W,
+    next: u32,
+}
+
+impl<W: Write> Dxf<'_, W> {
+    fn put(&mut self, code: u16, value: impl Display) -> Result<()> {
+        write!(self.w, "{code:>3}\r\n{value}\r\n")?;
+        Ok(())
+    }
+
+    fn num(&mut self, code: u16, value: f64) -> Result<()> {
+        // Always with a decimal point: some readers take a bare `25` for a whole number.
+        self.put(code, format_args!("{:?}", tidy(value)))
+    }
+
+    fn at(&mut self, code: u16, p: DVec2) -> Result<()> {
+        self.num(code, p.x)?;
+        self.num(code + 10, p.y)
+    }
+
+    fn at3(&mut self, code: u16, p: DVec3) -> Result<()> {
+        self.at(code, p.truncate())?;
+        self.num(code + 20, p.z)
+    }
+
+    fn handle(&mut self, code: u16, h: u32) -> Result<()> {
+        self.put(code, format_args!("{h:X}"))
+    }
+
+    fn free(&mut self) -> u32 {
+        self.next += 1;
+        self.next - 1
+    }
+
+    fn section(&mut self, name: &str) -> Result<()> {
+        self.put(0, "SECTION")?;
+        self.put(2, name)
+    }
+
+    fn table(&mut self, name: &str, handle: u32, count: usize) -> Result<()> {
+        self.put(0, "TABLE")?;
+        self.put(2, name)?;
+        self.handle(5, handle)?;
+        self.handle(330, 0)?;
+        self.put(100, "AcDbSymbolTable")?;
+        self.put(70, count)
+    }
+
+    fn record(&mut self, kind: &str, handle: u32, owner: u32, class: &str, name: &str) -> Result<()> {
+        self.put(0, kind)?;
+        self.handle(if kind == "DIMSTYLE" { 105 } else { 5 }, handle)?;
+        self.handle(330, owner)?;
+        self.put(100, "AcDbSymbolTableRecord")?;
+        self.put(100, class)?;
+        self.put(2, name)
+    }
+
+    /// The start of an entity in model space; returns its handle.
+    fn entity(&mut self, kind: &str, layer: &str, class: &str) -> Result<u32> {
+        let h = self.free();
+        self.part(kind, h, MODEL, layer, &[class])?;
+        Ok(h)
+    }
+
+    fn part(&mut self, kind: &str, handle: u32, owner: u32, layer: &str, classes: &[&str]) -> Result<()> {
+        self.put(0, kind)?;
+        self.handle(5, handle)?;
+        self.handle(330, owner)?;
+        self.put(100, "AcDbEntity")?;
+        self.put(8, layer)?;
+        classes.iter().try_for_each(|c| self.put(100, c))
+    }
+
+    fn dictionary(&mut self, handle: u32, owner: u32, entries: &[(&str, u32)]) -> Result<()> {
+        self.put(0, "DICTIONARY")?;
+        self.handle(5, handle)?;
+        self.handle(330, owner)?;
+        self.put(100, "AcDbDictionary")?;
+        self.put(281, 1)?;
+        for (name, h) in entries {
+            self.put(3, name)?;
+            self.handle(350, *h)?;
+        }
+        Ok(())
+    }
+
+    fn layout(&mut self, name: &str, handle: u32, block: u32, order: u8, extents: (DVec2, DVec2)) -> Result<()> {
+        self.put(0, "LAYOUT")?;
+        self.handle(5, handle)?;
+        self.handle(330, LAYOUTS)?;
+        self.put(100, "AcDbPlotSettings")?;
+        self.put(1, "")?;
+        self.put(4, "A3")?;
+        self.put(6, "")?;
+        for (code, v) in [(40, 7.5), (41, 20.0), (42, 7.5), (43, 20.0), (44, 420.0), (45, 297.0)] {
+            self.num(code, v)?;
+        }
+        for code in [46, 47, 48, 49, 140, 141] {
+            self.num(code, 0.0)?;
+        }
+        self.num(142, 1.0)?;
+        self.num(143, 1.0)?;
+        self.put(70, if order == 0 { 1024 } else { 0 })?;
+        for (code, v) in [(72, 1), (73, 0), (74, 5)] {
+            self.put(code, v)?;
+        }
+        self.put(7, "")?;
+        self.put(75, 16)?;
+        self.num(147, 1.0)?;
+        self.num(148, 0.0)?;
+        self.num(149, 0.0)?;
+        self.put(100, "AcDbLayout")?;
+        self.put(1, name)?;
+        self.put(70, 1)?;
+        self.put(71, order)?;
+        self.at(10, DVec2::ZERO)?;
+        self.at(11, DVec2::new(420.0, 297.0))?;
+        self.at3(12, DVec3::ZERO)?;
+        self.at3(14, extents.0.extend(0.0))?;
+        self.at3(15, extents.1.extend(0.0))?;
+        self.num(146, 0.0)?;
+        self.at3(13, DVec3::ZERO)?;
+        self.at3(16, DVec3::X)?;
+        self.at3(17, DVec3::Y)?;
+        self.put(76, 0)?;
+        self.handle(330, block)
+    }
+
+    fn lwpolyline(&mut self, layer: &str, path: &Path, elevation: f64) -> Result<()> {
+        self.entity("LWPOLYLINE", layer, "AcDbPolyline")?;
+        self.put(90, path.vertices.len())?;
+        self.put(70, path.closed as u8)?;
+        self.num(43, 0.0)?;
+        if elevation != 0.0 {
+            self.num(38, elevation)?;
+        }
+        for &(p, bulge) in &path.vertices {
+            self.at(10, p)?;
+            if bulge != 0.0 {
+                self.bulge(bulge)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A bulge in full precision: rounding it would move the arc's centre.
+    fn bulge(&mut self, bulge: f64) -> Result<()> {
+        self.put(42, format_args!("{bulge:?}"))
+    }
+
+    fn shape(&mut self, layer: &str, shape: &Shape, scale: f64) -> Result<()> {
+        match shape {
+            Shape::Line(a, b) => {
+                self.entity("LINE", layer, "AcDbLine")?;
+                self.at3(10, a.extend(0.0))?;
+                self.at3(11, b.extend(0.0))
+            }
+            Shape::Circle { center, radius } => {
+                self.entity("CIRCLE", layer, "AcDbCircle")?;
+                self.at3(10, center.extend(0.0))?;
+                self.num(40, *radius)
+            }
+            Shape::Arc { center, radius, start, end } => {
+                self.entity("ARC", layer, "AcDbCircle")?;
+                self.at3(10, center.extend(0.0))?;
+                self.num(40, *radius)?;
+                self.put(100, "AcDbArc")?;
+                self.num(50, start.to_degrees().rem_euclid(360.0))?;
+                self.num(51, end.to_degrees().rem_euclid(360.0))
+            }
+            Shape::Ellipse { center, major, ratio, start, end } => {
+                self.entity("ELLIPSE", layer, "AcDbEllipse")?;
+                self.at3(10, center.extend(0.0))?;
+                self.at3(11, major.extend(0.0))?;
+                self.at3(210, DVec3::Z)?;
+                self.num(40, *ratio)?;
+                let turn = std::f64::consts::TAU;
+                let whole = end - start >= turn - 1e-9;
+                let (start, end) = if whole { (0.0, turn) } else { (start.rem_euclid(turn), end.rem_euclid(turn)) };
+                self.put(41, format_args!("{start:?}"))?;
+                self.put(42, format_args!("{end:?}"))
+            }
+            Shape::Path(p) => self.lwpolyline(layer, p, 0.0),
+            Shape::Hatch(loops) => self.hatch(layer, loops, HATCH_SPACING * scale),
+            Shape::Text { at, height, text } => {
+                let h = height * scale;
+                self.entity("TEXT", layer, "AcDbText")?;
+                let width = 0.8 * h * text.chars().count() as f64;
+                self.at3(10, DVec3::new(at.x - 0.5 * width, at.y - h, 0.0))?;
+                self.num(40, h)?;
+                self.put(1, dxf_text(text))?;
+                self.put(72, 1)?;
+                self.at3(11, at.extend(0.0))?;
+                self.put(100, "AcDbText")?;
+                self.put(73, 3)
+            }
+            Shape::Curve(c) => {
+                let pts = c.points();
+                let z = pts[0].z;
+                if pts.iter().all(|p| p.z == z) {
+                    let vertices = pts.iter().map(|p| (p.truncate(), 0.0)).collect();
+                    return self.lwpolyline(layer, &Path { vertices, closed: c.is_closed() }, z);
+                }
+                let owner = self.entity("POLYLINE", layer, "AcDb3dPolyline")?;
+                self.put(66, 1)?;
+                self.at3(10, DVec3::ZERO)?;
+                self.put(70, 8 | c.is_closed() as u8)?;
+                for &p in pts {
+                    let h = self.free();
+                    self.part("VERTEX", h, owner, layer, &["AcDbVertex", "AcDb3dPolylineVertex"])?;
+                    self.at3(10, p)?;
+                    self.put(70, 32)?;
+                }
+                let h = self.free();
+                self.part("SEQEND", h, owner, layer, &[])
+            }
+        }
+    }
+
+    fn hatch(&mut self, layer: &str, loops: &[Path], spacing: f64) -> Result<()> {
+        self.entity("HATCH", layer, "AcDbHatch")?;
+        self.at3(10, DVec3::ZERO)?;
+        self.at3(210, DVec3::Z)?;
+        self.put(2, "ANSI31")?;
+        self.put(70, 0)?;
+        self.put(71, 0)?;
+        self.put(91, loops.len())?;
+        for (i, l) in loops.iter().enumerate() {
+            // A polyline boundary; the first is the region's outside.
+            self.put(92, if i == 0 { 3 } else { 2 })?;
+            let bulged = l.vertices.iter().any(|v| v.1 != 0.0);
+            self.put(72, bulged as u8)?;
+            self.put(73, 1)?;
+            self.put(93, l.vertices.len())?;
+            for &(p, bulge) in &l.vertices {
+                self.at(10, p)?;
+                if bulged {
+                    self.bulge(bulge)?;
+                }
+            }
+            self.put(97, 0)?;
+        }
+        self.put(75, 0)?;
+        self.put(76, 1)?;
+        self.num(52, 0.0)?;
+        self.num(41, spacing / ANSI31_SPACING)?;
+        self.put(77, 0)?;
+        self.put(78, 1)?;
+        self.num(53, 45.0)?;
+        self.num(43, 0.0)?;
+        self.num(44, 0.0)?;
+        let step = spacing * std::f64::consts::FRAC_1_SQRT_2;
+        self.num(45, -step)?;
+        self.num(46, step)?;
+        self.put(79, 0)?;
+        self.put(98, 1)?;
+        self.at(10, DVec2::ZERO)
+    }
+}
+
+/// Write `drawing` as DXF.
+pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
+    drawing.check()?;
+    let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
+    let scale = drawing.resolved_scale();
+
+    // Entities first, into memory, so the header can say which handles are taken.
+    let names: Vec<String> = drawing.layers.iter().map(|l| dxf_text(&layer_name(&l.name))).collect();
+    let mut body = Vec::new();
+    let mut d = Dxf { w: &mut body, next: FIRST_FREE + 2 * drawing.layers.len() as u32 + 16 };
+    for e in &drawing.entities {
+        d.shape(&names[e.layer], &e.shape, scale)?;
+    }
+    let seed = d.next;
+
+    let mut d = Dxf { w: writer, next: FIRST_FREE };
+    d.put(999, "Written by Locust")?;
+    d.section("HEADER")?;
+    d.put(9, "$ACADVER")?;
+    d.put(1, "AC1015")?;
+    d.put(9, "$DWGCODEPAGE")?;
+    d.put(3, "ANSI_1252")?;
+    d.put(9, "$HANDSEED")?;
+    d.handle(5, seed)?;
+    d.put(9, "$EXTMIN")?;
+    d.at3(10, lo.extend(0.0))?;
+    d.put(9, "$EXTMAX")?;
+    d.at3(10, hi.extend(0.0))?;
+    for (name, code, value) in [("$LTSCALE", 40, scale), ("$DIMSCALE", 40, scale), ("$TEXTSIZE", 40, 2.5 * scale)] {
+        d.put(9, name)?;
+        d.num(code, value)?;
+    }
+    // Millimetres, metric patterns, line weights shown, dashes sized in model units everywhere.
+    for (name, code, value) in
+        [("$INSUNITS", 70, 4), ("$MEASUREMENT", 70, 1), ("$LWDISPLAY", 290, 1), ("$PSLTSCALE", 70, 0), ("$LUNITS", 70, 2)]
+    {
+        d.put(9, name)?;
+        d.put(code, value)?;
+    }
+    d.put(0, "ENDSEC")?;
+
+    d.section("CLASSES")?;
+    for (name, class) in [
+        ("ACDBDICTIONARYWDFLT", "AcDbDictionaryWithDefault"),
+        ("ACDBPLACEHOLDER", "AcDbPlaceHolder"),
+        ("LAYOUT", "AcDbLayout"),
+    ] {
+        d.put(0, "CLASS")?;
+        d.put(1, name)?;
+        d.put(2, class)?;
+        d.put(3, "ObjectDBX Classes")?;
+        d.put(90, 0)?;
+        d.put(280, 0)?;
+        d.put(281, 0)?;
+    }
+    d.put(0, "ENDSEC")?;
+
+    d.section("TABLES")?;
+    let h = d.free();
+    d.table("VPORT", T_VPORT, 1)?;
+    d.record("VPORT", h, T_VPORT, "AcDbViewportTableRecord", "*Active")?;
+    let size = hi - lo;
+    let height = 1.1 * size.y.max(size.x / 1.8).max(f64::MIN_POSITIVE);
+    d.put(70, 0)?;
+    for (code, p) in [
+        (10, DVec2::ZERO),
+        (11, DVec2::ONE),
+        (12, 0.5 * (lo + hi)),
+        (13, DVec2::ZERO),
+        (14, DVec2::splat(10.0)),
+        (15, DVec2::splat(10.0)),
+    ] {
+        d.at(code, p)?;
+    }
+    d.at3(16, DVec3::Z)?;
+    d.at3(17, DVec3::ZERO)?;
+    for (code, v) in [(40, height), (41, 1.8), (42, 50.0), (43, 0.0), (44, 0.0), (50, 0.0), (51, 0.0)] {
+        d.num(code, v)?;
+    }
+    for (code, v) in [(71, 0), (72, 1000), (73, 1), (74, 3), (75, 0), (76, 0), (77, 0), (78, 0)] {
+        d.put(code, v)?;
+    }
+    d.put(0, "ENDTAB")?;
+
+    let linetypes: Vec<Linetype> = Linetype::ALL.into_iter().filter(|l| *l != Linetype::Continuous).collect();
+    d.table("LTYPE", T_LTYPE, 3 + linetypes.len())?;
+    for (handle, name) in [(0x14, "ByBlock"), (0x15, "ByLayer"), (0x16, "Continuous")] {
+        d.record("LTYPE", handle, T_LTYPE, "AcDbLinetypeTableRecord", name)?;
+        d.put(70, 0)?;
+        d.put(3, "")?;
+        d.put(72, 65)?;
+        d.put(73, 0)?;
+        d.num(40, 0.0)?;
+    }
+    for l in linetypes {
+        let h = d.free();
+        d.record("LTYPE", h, T_LTYPE, "AcDbLinetypeTableRecord", l.name())?;
+        d.put(70, 0)?;
+        d.put(3, match l {
+            Linetype::Hidden => "Hidden __ __ __ __ __ __",
+            Linetype::Dashed => "Dashed ____ ____ ____ ____",
+            _ => "Center ____ _ ____ _ ____",
+        })?;
+        d.put(72, 65)?;
+        d.put(73, l.pattern().len())?;
+        d.num(40, l.pattern().iter().map(|x| x.abs()).sum())?;
+        for &x in l.pattern() {
+            d.num(49, x)?;
+            d.put(74, 0)?;
+        }
+    }
+    d.put(0, "ENDTAB")?;
+
+    let zero = drawing.layers.iter().any(|l| l.name == "0");
+    d.table("LAYER", T_LAYER, drawing.layers.len() + !zero as usize)?;
+    let default = super::Layer::new("0", 7, Linetype::Continuous, 25);
+    for l in (!zero).then_some(&default).into_iter().chain(&drawing.layers) {
+        let h = if l.name == "0" { 0x10 } else { d.free() };
+        d.record("LAYER", h, T_LAYER, "AcDbLayerTableRecord", &dxf_text(&layer_name(&l.name)))?;
+        d.put(70, 0)?;
+        d.put(62, l.color.max(1))?;
+        d.put(6, l.linetype.name())?;
+        d.put(370, nearest_lineweight(l.lineweight))?;
+        d.handle(390, PLOT_NORMAL)?;
+    }
+    d.put(0, "ENDTAB")?;
+
+    d.table("STYLE", T_STYLE, 1)?;
+    d.record("STYLE", STYLE_STANDARD, T_STYLE, "AcDbTextStyleTableRecord", "Standard")?;
+    d.put(70, 0)?;
+    for (code, v) in [(40, 0.0), (41, 1.0), (50, 0.0)] {
+        d.num(code, v)?;
+    }
+    d.put(71, 0)?;
+    d.num(42, 2.5)?;
+    d.put(3, "arial.ttf")?;
+    d.put(4, "")?;
+    d.put(0, "ENDTAB")?;
+    for (name, h) in [("VIEW", T_VIEW), ("UCS", T_UCS)] {
+        d.table(name, h, 0)?;
+        d.put(0, "ENDTAB")?;
+    }
+    d.table("APPID", T_APPID, 1)?;
+    d.record("APPID", 0x12, T_APPID, "AcDbRegAppTableRecord", "ACAD")?;
+    d.put(70, 0)?;
+    d.put(0, "ENDTAB")?;
+    d.table("DIMSTYLE", T_DIMSTYLE, 1)?;
+    d.put(100, "AcDbDimStyleTable")?;
+    d.record("DIMSTYLE", 0x27, T_DIMSTYLE, "AcDbDimStyleTableRecord", "Standard")?;
+    d.put(70, 0)?;
+    for (code, v) in [(40, scale), (41, 2.5), (42, 0.625), (43, 3.75), (44, 1.25), (140, 2.5), (141, 2.5), (147, 0.625)] {
+        d.num(code, v)?;
+    }
+    for (code, v) in [(73, 0), (74, 0), (77, 1), (78, 8), (271, 0), (278, 46)] {
+        d.put(code, v)?;
+    }
+    d.handle(340, STYLE_STANDARD)?;
+    d.put(0, "ENDTAB")?;
+    d.table("BLOCK_RECORD", T_BLOCK, 2)?;
+    for (h, name, layout) in [(MODEL, "*Model_Space", MODEL_LAYOUT), (PAPER, "*Paper_Space", PAPER_LAYOUT)] {
+        d.record("BLOCK_RECORD", h, T_BLOCK, "AcDbBlockTableRecord", name)?;
+        d.handle(340, layout)?;
+    }
+    d.put(0, "ENDTAB")?;
+    d.put(0, "ENDSEC")?;
+
+    d.section("BLOCKS")?;
+    for (owner, begin, end, name) in
+        [(MODEL, MODEL_BEGIN, MODEL_END, "*Model_Space"), (PAPER, PAPER_BEGIN, PAPER_END, "*Paper_Space")]
+    {
+        for (kind, h, class) in [("BLOCK", begin, "AcDbBlockBegin"), ("ENDBLK", end, "AcDbBlockEnd")] {
+            d.put(0, kind)?;
+            d.handle(5, h)?;
+            d.handle(330, owner)?;
+            d.put(100, "AcDbEntity")?;
+            if owner == PAPER {
+                d.put(67, 1)?;
+            }
+            d.put(8, "0")?;
+            d.put(100, class)?;
+            if kind == "BLOCK" {
+                d.put(2, name)?;
+                d.put(70, 0)?;
+                d.at3(10, DVec3::ZERO)?;
+                d.put(3, name)?;
+                d.put(1, "")?;
+            }
+        }
+    }
+    d.put(0, "ENDSEC")?;
+
+    d.section("ENTITIES")?;
+    d.w.write_all(&body)?;
+    d.put(0, "ENDSEC")?;
+
+    d.section("OBJECTS")?;
+    d.dictionary(
+        ROOT,
+        0,
+        &[
+            ("ACAD_GROUP", GROUPS),
+            ("ACAD_LAYOUT", LAYOUTS),
+            ("ACAD_MLINESTYLE", MLINE_STYLES),
+            ("ACAD_PLOTSTYLENAME", PLOT_STYLES),
+        ],
+    )?;
+    d.dictionary(GROUPS, ROOT, &[])?;
+    d.dictionary(LAYOUTS, ROOT, &[("Model", MODEL_LAYOUT), ("Layout1", PAPER_LAYOUT)])?;
+    d.dictionary(MLINE_STYLES, ROOT, &[("Standard", MLINE_STANDARD)])?;
+    d.put(0, "ACDBDICTIONARYWDFLT")?;
+    d.handle(5, PLOT_STYLES)?;
+    d.handle(330, ROOT)?;
+    d.put(100, "AcDbDictionary")?;
+    d.put(281, 1)?;
+    d.put(3, "Normal")?;
+    d.handle(350, PLOT_NORMAL)?;
+    d.put(100, "AcDbDictionaryWithDefault")?;
+    d.handle(340, PLOT_NORMAL)?;
+    d.put(0, "ACDBPLACEHOLDER")?;
+    d.handle(5, PLOT_NORMAL)?;
+    d.handle(330, PLOT_STYLES)?;
+    d.put(0, "MLINESTYLE")?;
+    d.handle(5, MLINE_STANDARD)?;
+    d.handle(330, MLINE_STYLES)?;
+    d.put(100, "AcDbMlineStyle")?;
+    d.put(2, "STANDARD")?;
+    d.put(70, 0)?;
+    d.put(3, "")?;
+    d.put(62, 256)?;
+    d.num(51, 90.0)?;
+    d.num(52, 90.0)?;
+    d.put(71, 2)?;
+    for v in [0.5, -0.5] {
+        d.num(49, v)?;
+        d.put(62, 256)?;
+        d.put(6, "BYLAYER")?;
+    }
+    d.layout("Model", MODEL_LAYOUT, MODEL, 0, (lo, hi))?;
+    d.layout("Layout1", PAPER_LAYOUT, PAPER, 1, (DVec2::ZERO, DVec2::new(420.0, 297.0)))?;
+    d.put(0, "ENDSEC")?;
+    d.put(0, "EOF")?;
+    Ok(())
+}

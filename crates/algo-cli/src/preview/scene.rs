@@ -265,6 +265,27 @@ pub fn build_layer_at(
                     lines.indices.extend([base + i, base + (i + 1) % n]);
                 }
             }
+            // A drawing lies on the ground plane, as its DXF would.
+            Value::Drawing(d) => {
+                for (pts, closed) in d.display_lines() {
+                    let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+                    if budget.segments + seg_count > MAX_PREVIEW_SEGMENTS || !budget.vertices_fit(pts.len()) {
+                        cut_lines = true;
+                        break;
+                    }
+                    budget.segments += seg_count;
+                    budget.vertices += pts.len();
+                    let base = lines.positions.count() as u32;
+                    for p in &pts {
+                        lines.positions.push([p.x, p.y, 0.0]);
+                        grow(&mut layer.bbox, [p.x, p.y, 0.0]);
+                    }
+                    let n = pts.len() as u32;
+                    for i in 0..seg_count as u32 {
+                        lines.indices.extend([base + i, base + (i + 1) % n]);
+                    }
+                }
+            }
             Value::Point(p) => {
                 if budget.segments >= MAX_PREVIEW_SEGMENTS || !budget.vertices_fit(1) {
                     cut_lines = true;

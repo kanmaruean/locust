@@ -148,6 +148,12 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(BrepDifferenceNode);
     reg.register(BrepIntersectionNode);
     reg.register(BrepToMeshNode);
+    reg.register(crate::drawing::SectionCurvesNode);
+    reg.register(crate::drawing::ContourCurvesNode);
+    reg.register(crate::drawing::DrawingViewNode);
+    reg.register(crate::drawing::DrawingSectionNode);
+    reg.register(crate::drawing::DrawingCurvesNode);
+    reg.register(crate::drawing::DrawingSheetNode);
     reg.register(crate::finish::BrepEdgesNode);
     reg.register(crate::finish::BrepFacesNode);
     reg.register(crate::finish::BrepFilletNode);
