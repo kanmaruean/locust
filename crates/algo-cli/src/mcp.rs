@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use algo_core::{CameraView, RenderOptions, render_mesh_png};
+use algo_core::{CameraView, RenderOptions};
 use algo_graph::groups::GroupFile;
 use algo_graph::{
     GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, optimize_pareto,
@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::export_io::{ExportKind, StepRequirement, StepWritten, export_eval_output};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output};
 use crate::preview::link::PreviewLink;
 use crate::saved_groups::{self, Kept};
 
@@ -185,7 +185,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_graph",
-            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp.",
+            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), or .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,7 +199,7 @@ fn tool_definitions() -> Value {
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional output file path (.obj, .stl, .glb, or .step/.stp)."
+                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, or .svg)."
                     },
                     "show_in_preview": {
                         "type": "boolean",
@@ -212,7 +212,7 @@ fn tool_definitions() -> Value {
                     },
                     "format": {
                         "type": "string",
-                        "enum": ["obj", "stl", "glb", "step"],
+                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
                     },
                     "step": {
@@ -227,7 +227,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "render_graph",
-            "description": "Evaluate a parametric graph and render a headless shaded+wireframe PNG preview (default 2x2 quad view: ISO, FRONT, RIGHT, TOP). Returns both JSON geometry stats and an inline PNG image for visual inspection.",
+            "description": "Evaluate a parametric graph and render a headless shaded+wireframe PNG preview (default 2x2 quad view: ISO, FRONT, RIGHT, TOP). A graph that outputs only drawings renders its drawing. Returns both JSON geometry stats and an inline PNG image for visual inspection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -614,8 +614,8 @@ fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> 
         Err(other) => return tool_error(json!({ "error": other.to_string() })),
     };
 
-    let mesh = match eval_output.collect_merged_mesh() {
-        Ok(m) => m,
+    let picture = match Picture::of(&eval_output) {
+        Ok(p) => p,
         Err(e) => return tool_error(json!({ "error": e })),
     };
 
@@ -644,8 +644,7 @@ fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> 
     };
 
     let mut png_bytes = Vec::new();
-    if let Err(e) = render_mesh_png(
-        &mesh,
+    if let Err(e) = picture.write_png(
         RenderOptions {
             width,
             height,

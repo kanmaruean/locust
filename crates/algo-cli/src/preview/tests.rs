@@ -314,6 +314,26 @@ fn saving_through_a_symlink_keeps_the_link() {
 }
 
 #[test]
+fn shows_and_exports_drawings() {
+    let (_dir, state) = state_with(GRAPH, "drawing");
+    let graph = json!({ "version": "0.1", "nodes": [
+        { "id": "block", "op": "box", "inputs": { "size_x": 40.0, "size_y": 20.0, "size_z": 10.0 } },
+        { "id": "plan", "op": "drawing_view" }
+    ], "wires": [{ "from": "block.mesh", "to": "plan.geometry" }], "outputs": ["plan.drawing"] });
+    let r = handle(&state, post("/api/eval", json!({ "graph": graph, "preview": [] })));
+    assert_eq!(r.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let layer = &body["layers"][0];
+    assert_eq!(layer["lines"]["indices"].as_array().unwrap().len(), 8, "four sides: {layer}");
+    for (format, start) in [("dxf", "999"), ("svg", "<?xml")] {
+        let r = handle(&state, post(&format!("/api/export?format={format}"), json!({ "graph": graph })));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(String::from_utf8_lossy(&r.body).starts_with(start));
+        assert!(r.extra_headers.iter().any(|(k, v)| k == "Content-Disposition" && v.contains(&format!("graph.{format}"))));
+    }
+}
+
+#[test]
 fn exports_geometry() {
     let (_dir, state) = state_with(GRAPH, "export");
     let r = handle(&state, post("/api/export?format=glb", json!({ "graph": graph_json() })));
@@ -326,6 +346,8 @@ fn exports_geometry() {
     assert!(r.extra_headers.iter().any(|(k, v)| k == "X-Locust-Step-Mode" && v == "faceted_brep"));
     let faces = r.extra_headers.iter().find(|(k, _)| k == "X-Locust-Step-Faces").map(|(_, v)| v.parse::<usize>().unwrap());
     assert!(faces.is_some_and(|n| n > 0), "{faces:?}");
+    let r = handle(&state, post("/api/export?format=dxf", json!({ "graph": graph_json() })));
+    assert_eq!(r.status, 422, "a model without a drawing has no DXF");
     assert_eq!(handle(&state, post("/api/export?format=dwg", json!({ "graph": graph_json() }))).status, 400);
     let mut g = graph_json();
     g["outputs"] = json!(["size.result"]);

@@ -465,8 +465,8 @@ function updateDirty() {
 // them on the nodes; in Model view the Inputs card over the 3D view shows the same rows.
 // ---------------------------------------------------------------------------------------------
 
-const GEOMETRY_TYPES = new Set(['point', 'curve', 'mesh', 'brep', 'any']);
-const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep']);
+const GEOMETRY_TYPES = new Set(['point', 'curve', 'mesh', 'brep', 'drawing', 'any']);
+const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep', 'drawing']);
 
 // A node's outputs that can be drawn, by their path in the graph.
 function geometryOutputs(node) {

@@ -263,7 +263,7 @@ pub(crate) fn face_geoms(model: &Model, solid: &Solid, what: &str) -> Result<Vec
 /// gradient). Faces that meet tangentially share a gradient up to rounding, and dividing by that
 /// rounding would slide the point along them; so a gradient (nearly) in the span of those already
 /// used is left out. The caller checks that the point reached lies on every face.
-fn shortest_step(planes: &[(f64, DVec3)]) -> DVec3 {
+pub(crate) fn shortest_step(planes: &[(f64, DVec3)]) -> DVec3 {
     let mut step = DVec3::ZERO;
     let mut basis: Vec<DVec3> = Vec::with_capacity(3);
     while basis.len() < 3 {

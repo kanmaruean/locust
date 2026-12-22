@@ -24,7 +24,7 @@ const NEAR_FACES: &str = "Optional points: the face nearest each point is picked
 
 /// Evaluate `f` once per matched branch of `ports` (an optional port left unwired, or wired to
 /// nothing, is matched as empty); it returns one list per output.
-fn per_branch(
+pub(crate) fn per_branch(
     inputs: &BTreeMap<String, DataTree<Value>>,
     ports: &[&str],
     optional: &[&str],
