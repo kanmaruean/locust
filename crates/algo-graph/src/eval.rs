@@ -5,9 +5,10 @@ use algo_core::{Brep, BrepStats, DataTree, Mesh, MeshStats, Value};
 use serde::Serialize;
 
 use crate::error::{GraphError, Result, ValidationIssue, ValidationReport};
+use crate::groups::{self, GroupPlan, GroupScope};
 use crate::loops::{self, LOOP_END_OP, LoopPlan};
 use crate::registry::{NodeMeta, NodeRegistry, json_to_tree};
-use crate::schema::{Endpoint, GraphDoc, NodeSpecDoc};
+use crate::schema::{Endpoint, GraphDoc, GraphView, NodeSpecDoc};
 
 /// Result of evaluating a validated graph.
 #[derive(Debug, Clone)]
@@ -283,12 +284,51 @@ impl EvalOutput {
 }
 
 /// Statically validate a graph against the node registry and compute a deterministic topological order.
+///
+/// Groups are checked too, used or not: an issue inside one names its node as `group:NAME/node`.
 pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, Vec<String>) {
+    let (report, order, _) = validate_scoped(doc, registry);
+    (report, order)
+}
+
+/// [`validate`], also giving the graph's groups as ready to run.
+fn validate_scoped<'a>(
+    doc: &'a GraphDoc,
+    registry: &'a NodeRegistry,
+) -> (ValidationReport, Vec<String>, GroupScope<'a>) {
+    let mut scope = GroupScope::new(doc, registry);
+    let mut issues = std::mem::take(&mut scope.issues);
+    let mut orders = BTreeMap::new();
+    for (name, def) in &doc.groups {
+        let driven = groups::driven_ports(def);
+        let (found, order) = validate_level(&GraphView::of_group(def), &scope.registry, &driven);
+        issues.extend(found.into_iter().map(|i| groups::issue_in_group(name, i)));
+        orders.insert(name.as_str(), order);
+    }
+    let (found, order) = validate_level(&GraphView::of_doc(doc), &scope.registry, &BTreeSet::new());
+    issues.extend(found);
+    if issues.is_empty() {
+        scope.plan(doc, orders);
+    }
+    let report = ValidationReport {
+        valid: issues.is_empty(),
+        issues,
+    };
+    (report, order, scope)
+}
+
+/// Check one level: the graph, or the inside of a group, where the inputs in `driven` get their
+/// value from the group's own inputs.
+fn validate_level(
+    doc: &GraphView<'_>,
+    registry: &NodeRegistry,
+    driven: &BTreeSet<(String, String)>,
+) -> (Vec<ValidationIssue>, Vec<String>) {
     let mut issues = Vec::new();
     let mut node_map: BTreeMap<&str, (&NodeSpecDoc, Option<NodeMeta>)> = BTreeMap::new();
 
     // 1. Validate unique node IDs and known ops.
-    for node in &doc.nodes {
+    for node in doc.nodes {
         if node.id.is_empty() || node.id.contains('.') {
             issues.push(ValidationIssue {
                 code: "INVALID_NODE_ID",
@@ -314,13 +354,15 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
                 node_map.insert(node.id.as_str(), (node, Some(op.meta())));
             }
             None => {
-                let suggestion = closest_match(&node.op, &registry.op_names());
+                let suggestion = groups::unknown_op_hint(&node.op, registry).or_else(|| {
+                    closest_match(&node.op, &registry.op_names()).map(|s| format!("did you mean '{s}'?"))
+                });
                 issues.push(ValidationIssue {
                     code: "UNKNOWN_OP",
                     node_id: Some(node.id.clone()),
                     port: None,
                     message: format!("unknown operator '{}' on node '{}'", node.op, node.id),
-                    suggestion: suggestion.map(|s| format!("did you mean '{s}'?")),
+                    suggestion,
                 });
                 node_map.insert(node.id.as_str(), (node, None));
             }
@@ -371,7 +413,7 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
         in_degree.insert(id, 0);
     }
 
-    for wire in &doc.wires {
+    for wire in doc.wires {
         let Some(src) = Endpoint::parse(&wire.from) else {
             issues.push(ValidationIssue {
                 code: "INVALID_ENDPOINT",
@@ -509,7 +551,8 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
         for port_spec in &meta.inputs {
             let is_wired = wired_inputs.contains_key(&((*node_id).to_string(), port_spec.name.clone()));
             let has_literal = node.inputs.contains_key(&port_spec.name);
-            if port_spec.required && !is_wired && !has_literal {
+            let is_driven = driven.contains(&((*node_id).to_string(), port_spec.name.clone()));
+            if port_spec.required && !is_wired && !has_literal && !is_driven {
                 issues.push(ValidationIssue {
                     code: "MISSING_REQUIRED_INPUT",
                     node_id: Some((*node_id).to_string()),
@@ -525,7 +568,7 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
     }
 
     // 5. Validate declared graph outputs.
-    for raw_out in &doc.outputs {
+    for raw_out in doc.outputs.iter() {
         let Some(ep) = Endpoint::parse(raw_out) else {
             issues.push(ValidationIssue {
                 code: "INVALID_OUTPUT_ENDPOINT",
@@ -602,23 +645,19 @@ pub fn validate(doc: &GraphDoc, registry: &NodeRegistry) -> (ValidationReport, V
         issues.extend(loop_issues);
     }
 
-    let report = ValidationReport {
-        valid: issues.is_empty(),
-        issues,
-    };
-    (report, order)
+    (issues, order)
 }
 
 /// Split a topological order into the nodes the declared outputs depend on (kept in order)
 /// and the rest. With no declared outputs every node is needed.
 /// A node inside a loop body only runs as part of its loop, so it also needs that loop's end. So
 /// does a loop_start: its outputs are its last pass's values, which take a run of the loop.
-fn split_needed(doc: &GraphDoc, plan: &LoopPlan, order: Vec<String>) -> (Vec<String>, Vec<String>) {
+pub(crate) fn split_needed(doc: &GraphView<'_>, plan: &LoopPlan, order: Vec<String>) -> (Vec<String>, Vec<String>) {
     if doc.outputs.is_empty() {
         return (order, Vec::new());
     }
     let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for wire in &doc.wires {
+    for wire in doc.wires {
         let src = Endpoint::parse(&wire.from).expect("validated");
         let dst = Endpoint::parse(&wire.to).expect("validated");
         sources.entry(dst.node_id).or_default().push(src.node_id);
@@ -652,10 +691,13 @@ fn split_needed(doc: &GraphDoc, plan: &LoopPlan, order: Vec<String>) -> (Vec<Str
 /// nodes wired into it. A node whose signature is the same as last time is not run again; its
 /// outputs are taken from the cache. Operators are deterministic, so this gives the same values a
 /// full run would. A `loop_end` is reused with its whole loop: its signature covers the body,
-/// which feeds it through wires.
+/// which feeds it through wires. A group node's signature also covers what its group holds, and it
+/// keeps a cache of its own for the nodes inside, so an edit there reruns only what it changes.
 #[derive(Debug, Default)]
 pub struct EvalCache {
     nodes: BTreeMap<String, CachedNode>,
+    /// The caches of group nodes, by node id. Groups that run inside a loop have none.
+    pub(crate) inside: BTreeMap<String, EvalCache>,
     signatures: BTreeMap<String, u64>,
     ran: Vec<String>,
     reused: Vec<String>,
@@ -689,6 +731,33 @@ impl EvalCache {
         &self.reused
     }
 
+    /// The values and signature of an output inside a group node, by the path to its node
+    /// (`"group_node/inner_node"`, deeper for groups in groups), if it ran in the last evaluation.
+    pub fn output_inside(&self, path: &str, port: &str) -> Option<(&DataTree<Value>, u64)> {
+        for (id, inner) in &self.inside {
+            let Some(rest) = path.strip_prefix(id.as_str()).and_then(|r| r.strip_prefix('/')) else {
+                continue;
+            };
+            if !self.signatures.contains_key(id) {
+                continue;
+            }
+            if let Some(&sig) = inner.signatures.get(rest) {
+                let found = inner
+                    .nodes
+                    .values()
+                    .flat_map(|n| &n.values)
+                    .find(|((node, p), _)| node == rest && p == port);
+                if let Some((_, tree)) = found {
+                    return Some((tree, sig));
+                }
+            }
+            if let Some(found) = inner.output_inside(rest, port) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// Number of nodes with results kept.
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -699,18 +768,16 @@ impl EvalCache {
     }
 }
 
-/// Signatures for the nodes in `order` (topological), see [`EvalCache`].
-fn node_signatures(
-    doc: &GraphDoc,
-    plan: &LoopPlan,
-    order: &[String],
-    incoming: &BTreeMap<(String, String), Endpoint>,
-) -> BTreeMap<String, u64> {
+/// Signatures of what a group's inputs put into the nodes inside it, by `(node_id, port)`.
+type GivenSignatures = BTreeMap<(String, String), u64>;
+
+/// Signatures for the nodes in `order` (topological), see [`EvalCache`]. `given` holds the
+/// signatures of what a group's inputs put into the nodes inside it.
+fn node_signatures(ev: &Evaluator<'_>, given: &GivenSignatures) -> BTreeMap<String, u64> {
+    let (nodes, plan, order) = (ev.node_lookup, ev.plan, ev.order);
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let nodes: BTreeMap<&str, &NodeSpecDoc> =
-        doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut wired: BTreeMap<&str, Vec<(&str, &Endpoint)>> = BTreeMap::new();
-    for ((dst, port), src) in incoming {
+    for ((dst, port), src) in ev.incoming {
         wired
             .entry(dst.as_str())
             .or_default()
@@ -736,6 +803,14 @@ fn node_signatures(
             port.hash(&mut h);
             src.port.hash(&mut h);
             sigs.get(&src.node_id).copied().unwrap_or(0).hash(&mut h);
+        }
+        if let Some(group) = ev.group_of(node) {
+            group.hash.hash(&mut h);
+        }
+        if !given.is_empty() {
+            for ((_, port), sig) in given.iter().filter(|((n, _), _)| n == id) {
+                (port, sig).hash(&mut h);
+            }
         }
         sigs.insert(id.clone(), h.finish());
     }
@@ -783,90 +858,26 @@ pub fn evaluate_cached(
 fn evaluate_inner(
     doc: &GraphDoc,
     registry: &NodeRegistry,
-    mut cache: Option<&mut EvalCache>,
+    cache: Option<&mut EvalCache>,
 ) -> Result<EvalOutput> {
-    let (report, order) = validate(doc, registry);
+    let (report, order, scope) = validate_scoped(doc, registry);
     if !report.valid {
         return Err(GraphError::Validation(report));
     }
-    let (plan, _) = loops::analyze(doc);
-    let (eval_order, skipped_nodes) = split_needed(doc, &plan, order);
-
-    let mut incoming: BTreeMap<(String, String), Endpoint> = BTreeMap::new();
-    for wire in &doc.wires {
-        let src = Endpoint::parse(&wire.from).expect("validated");
-        let dst = Endpoint::parse(&wire.to).expect("validated");
-        incoming.insert((dst.node_id, dst.port), src);
-    }
+    let view = GraphView::of_doc(doc);
+    let (level, skipped_nodes) = LevelPlan::new(&view, order);
     let mut ev = Evaluator {
-        registry,
-        node_lookup: doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
-        incoming,
-        plan: &plan,
-        order: &eval_order,
+        registry: &scope.registry,
+        groups: &scope.plans,
+        node_lookup: &level.node_lookup,
+        incoming: &level.incoming,
+        plan: &level.loops,
+        order: &level.order,
+        given: BTreeMap::new(),
         passes: 0,
     };
-
-    let signatures = match cache.as_deref_mut() {
-        Some(cache) => {
-            let sigs = node_signatures(doc, &plan, &eval_order, &ev.incoming);
-            cache.ran.clear();
-            cache.reused.clear();
-            // Results of nodes no longer in the graph are dropped; nodes not needed this time keep
-            // theirs for when they are needed again.
-            let ids: BTreeSet<&str> = doc.nodes.iter().map(|n| n.id.as_str()).collect();
-            cache.nodes.retain(|id, _| ids.contains(id.as_str()));
-            cache.signatures = sigs.clone();
-            sigs
-        }
-        None => BTreeMap::new(),
-    };
-
     let mut values: BTreeMap<(String, String), DataTree<Value>> = BTreeMap::new();
-    for node_id in &eval_order {
-        // Nodes inside a loop body run when their loop reaches its `loop_end`.
-        if plan.owner.contains_key(node_id) {
-            continue;
-        }
-        let Some(cache) = cache.as_deref_mut() else {
-            ev.eval_node(node_id, &mut values)?;
-            continue;
-        };
-        let signature = signatures[node_id];
-        if let Some(hit) = cache.nodes.get(node_id)
-            && hit.signature == signature
-        {
-            for (key, tree) in &hit.values {
-                values.insert(key.clone(), tree.clone());
-            }
-            cache.reused.push(node_id.clone());
-            continue;
-        }
-        cache.nodes.remove(node_id);
-        ev.eval_node(node_id, &mut values)?;
-        // A plain node sets only its own outputs; a loop_end also sets its loop_start's and its
-        // body's, as they stand after the last pass.
-        let touched = |id: &str| {
-            id == node_id
-                || plan
-                    .loops
-                    .get(node_id)
-                    .is_some_and(|l| l.start == id || l.body.contains(id))
-        };
-        let added = values
-            .iter()
-            .filter(|(key, _)| touched(&key.0))
-            .map(|(key, tree)| (key.clone(), tree.clone()))
-            .collect();
-        cache.nodes.insert(
-            node_id.clone(),
-            CachedNode {
-                signature,
-                values: added,
-            },
-        );
-        cache.ran.push(node_id.clone());
-    }
+    ev.run_level(cache, &BTreeMap::new(), &mut values)?;
 
     // Resolve declared outputs, or fall back deterministically to all sink-node outputs
     // when `doc.outputs` is omitted so inspection, mesh collection, and STEP export stay consistent.
@@ -890,7 +901,7 @@ fn evaluate_inner(
             // A loop_end's history outputs are opt-in (they repeat its data outputs per pass),
             // so they only appear when a graph declares them.
             let is_history = port_name.starts_with("history_")
-                && ev.node_lookup.get(node_id.as_str()).is_some_and(|n| n.op == LOOP_END_OP);
+                && level.node_lookup.get(node_id.as_str()).is_some_and(|n| n.op == LOOP_END_OP);
             if !has_outgoing.contains(node_id) && !is_history {
                 outputs.push((format!("{node_id}.{port_name}"), tree.clone()));
             }
@@ -900,24 +911,227 @@ fn evaluate_inner(
     Ok(EvalOutput {
         values,
         outputs,
-        eval_order,
+        eval_order: level.order,
         skipped_nodes,
     })
 }
 
-/// Runs nodes for [`evaluate`], including the repeated passes of loops.
-pub(crate) struct Evaluator<'a> {
-    pub registry: &'a NodeRegistry,
+/// One level made ready to run: the graph's own nodes, or those inside a group.
+pub(crate) struct LevelPlan<'a> {
     pub node_lookup: BTreeMap<&'a str, &'a NodeSpecDoc>,
     pub incoming: BTreeMap<(String, String), Endpoint>,
+    pub loops: LoopPlan,
+    /// Topological order of the nodes that run.
+    pub order: Vec<String>,
+}
+
+impl<'a> LevelPlan<'a> {
+    /// Plan a validated level; also gives the nodes left out because no output needs them.
+    pub fn new(view: &GraphView<'a>, order: Vec<String>) -> (Self, Vec<String>) {
+        let (loops, _) = loops::analyze(view);
+        let (order, skipped) = split_needed(view, &loops, order);
+        let mut incoming = BTreeMap::new();
+        for wire in view.wires {
+            let src = Endpoint::parse(&wire.from).expect("validated");
+            let dst = Endpoint::parse(&wire.to).expect("validated");
+            incoming.insert((dst.node_id, dst.port), src);
+        }
+        let plan = Self {
+            node_lookup: view.nodes.iter().map(|n| (n.id.as_str(), n)).collect(),
+            incoming,
+            loops,
+            order,
+        };
+        (plan, skipped)
+    }
+}
+
+/// Runs one level's nodes for [`evaluate`], including the repeated passes of loops.
+pub(crate) struct Evaluator<'a> {
+    pub registry: &'a NodeRegistry,
+    pub groups: &'a BTreeMap<&'a str, GroupPlan<'a>>,
+    pub node_lookup: &'a BTreeMap<&'a str, &'a NodeSpecDoc>,
+    pub incoming: &'a BTreeMap<(String, String), Endpoint>,
     pub plan: &'a LoopPlan,
     /// Topological order of the nodes that run.
     pub order: &'a [String],
-    /// Loop passes run so far, over all loops.
+    /// Inside a group: the values its inputs put into inner ports, by `(node_id, port)`.
+    pub given: BTreeMap<(String, String), DataTree<Value>>,
+    /// Loop passes run so far, over all loops, in groups and out.
     pub passes: u64,
 }
 
-impl Evaluator<'_> {
+impl<'a> Evaluator<'a> {
+    /// Run every node of the level that is needed, taking unchanged ones from `cache`.
+    fn run_level(
+        &mut self,
+        mut cache: Option<&mut EvalCache>,
+        given: &GivenSignatures,
+        values: &mut BTreeMap<(String, String), DataTree<Value>>,
+    ) -> Result<()> {
+        let (plan, order) = (self.plan, self.order);
+        let signatures = match cache.as_deref_mut() {
+            Some(cache) => {
+                let sigs = node_signatures(self, given);
+                cache.ran.clear();
+                cache.reused.clear();
+                // Results of nodes no longer in the graph are dropped; nodes not needed this time
+                // keep theirs for when they are needed again.
+                cache.nodes.retain(|id, _| self.node_lookup.contains_key(id.as_str()));
+                cache.inside.retain(|id, _| {
+                    self.node_lookup.get(id.as_str()).is_some_and(|n| self.group_of(n).is_some())
+                });
+                cache.signatures = sigs.clone();
+                sigs
+            }
+            None => BTreeMap::new(),
+        };
+
+        for node_id in order {
+            // Nodes inside a loop body run when their loop reaches its `loop_end`.
+            if plan.owner.contains_key(node_id) {
+                continue;
+            }
+            let Some(cache) = cache.as_deref_mut() else {
+                self.eval_node(node_id, values)?;
+                continue;
+            };
+            let signature = signatures[node_id];
+            if let Some(hit) = cache.nodes.get(node_id)
+                && hit.signature == signature
+            {
+                for (key, tree) in &hit.values {
+                    values.insert(key.clone(), tree.clone());
+                }
+                cache.reused.push(node_id.clone());
+                continue;
+            }
+            cache.nodes.remove(node_id);
+            if let Some(group) = self.group_of(self.node_lookup[node_id.as_str()]) {
+                let given = self.given_signatures(node_id, group, &signatures, given);
+                let inner = cache.inside.entry(node_id.clone()).or_default();
+                self.eval_group(node_id, group, values, Some((inner, given)))?;
+            } else {
+                self.eval_node(node_id, values)?;
+            }
+            // A plain node sets only its own outputs; a loop_end also sets its loop_start's and its
+            // body's, as they stand after the last pass.
+            let touched = |id: &str| {
+                id == node_id
+                    || plan
+                        .loops
+                        .get(node_id)
+                        .is_some_and(|l| l.start == id || l.body.contains(id))
+            };
+            let added = values
+                .iter()
+                .filter(|(key, _)| touched(&key.0))
+                .map(|(key, tree)| (key.clone(), tree.clone()))
+                .collect();
+            cache.nodes.insert(
+                node_id.clone(),
+                CachedNode {
+                    signature,
+                    values: added,
+                },
+            );
+            cache.ran.push(node_id.clone());
+        }
+        Ok(())
+    }
+
+    fn group_of(&self, node: &NodeSpecDoc) -> Option<&'a GroupPlan<'a>> {
+        self.groups.get(groups::group_name(&node.op)?)
+    }
+
+    /// Signatures of what a group node's inputs put into the nodes inside it. Inputs left alone
+    /// have none: the nodes inside then use their own literals and defaults.
+    fn given_signatures(
+        &self,
+        node_id: &str,
+        group: &GroupPlan<'_>,
+        signatures: &BTreeMap<String, u64>,
+        given: &GivenSignatures,
+    ) -> GivenSignatures {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let node = self.node_lookup[node_id];
+        let mut out = BTreeMap::new();
+        for input in &group.inputs {
+            let key = (node_id.to_string(), input.name.to_string());
+            let mut h = DefaultHasher::new();
+            if let Some(sig) = given.get(&key) {
+                (0u8, sig).hash(&mut h);
+            } else if let Some(src) = self.incoming.get(&key) {
+                (1u8, &src.port, signatures.get(&src.node_id)).hash(&mut h);
+            } else if let Some(literal) = node.inputs.get(input.name) {
+                // The same JSON makes another value for another type (2 as an int or a number).
+                (2u8, input.value_type, literal.to_string()).hash(&mut h);
+            } else {
+                continue;
+            }
+            let sig = h.finish();
+            for ep in &input.to {
+                out.insert((ep.node_id.clone(), ep.port.clone()), sig);
+            }
+        }
+        out
+    }
+
+    /// Run the nodes inside a group node and store the group's outputs as the node's own.
+    fn eval_group(
+        &mut self,
+        node_id: &str,
+        group: &'a GroupPlan<'a>,
+        values: &mut BTreeMap<(String, String), DataTree<Value>>,
+        cache: Option<(&mut EvalCache, GivenSignatures)>,
+    ) -> Result<()> {
+        let node = self.node_lookup[node_id];
+        let mut trees = self.gather_inputs(node_id, values)?;
+        // An input left alone is not passed in, so each inner port keeps its own literal or default.
+        trees.retain(|port, _| self.is_wired(node_id, port) || node.inputs.contains_key(port));
+        let mut given = BTreeMap::new();
+        for input in &group.inputs {
+            let Some(tree) = trees.remove(input.name) else {
+                continue;
+            };
+            for ep in &input.to {
+                given.insert((ep.node_id.clone(), ep.port.clone()), tree.clone());
+            }
+        }
+        let mut inner = Evaluator {
+            registry: self.registry,
+            groups: self.groups,
+            node_lookup: &group.level.node_lookup,
+            incoming: &group.level.incoming,
+            plan: &group.level.loops,
+            order: &group.level.order,
+            given,
+            passes: self.passes,
+        };
+        let mut inner_values = BTreeMap::new();
+        let result = match cache {
+            Some((cache, sigs)) => inner.run_level(Some(cache), &sigs, &mut inner_values),
+            None => inner.run_level(None, &BTreeMap::new(), &mut inner_values),
+        };
+        self.passes = inner.passes;
+        result.map_err(|err| match err {
+            GraphError::Eval { node_id: at, op, message } => GraphError::Eval {
+                node_id: format!("{node_id}/{at}"),
+                op,
+                message,
+            },
+            other => other,
+        })?;
+        for (name, ep) in &group.outputs {
+            let tree = inner_values
+                .get(&(ep.node_id.clone(), ep.port.clone()))
+                .cloned()
+                .unwrap_or_default();
+            values.insert((node_id.to_string(), (*name).to_string()), tree);
+        }
+        Ok(())
+    }
+
     fn eval_error(&self, node_id: &str, message: String) -> GraphError {
         GraphError::Eval {
             node_id: node_id.to_string(),
@@ -938,7 +1152,10 @@ impl Evaluator<'_> {
         let op = self.registry.get(&node.op).expect("validated op");
         let mut node_inputs = BTreeMap::new();
         for port_spec in &op.meta().inputs {
-            let tree = if let Some(src) = self.incoming.get(&(node.id.clone(), port_spec.name.clone())) {
+            let key = (node.id.clone(), port_spec.name.clone());
+            let tree = if let Some(tree) = self.given.get(&key) {
+                tree.clone()
+            } else if let Some(src) = self.incoming.get(&key) {
                 values
                     .get(&(src.node_id.clone(), src.port.clone()))
                     .cloned()
@@ -963,15 +1180,21 @@ impl Evaluator<'_> {
         Ok(node_inputs)
     }
 
+    /// Whether an input gets its value from elsewhere: a wire, or an input of the group around it.
     pub fn is_wired(&self, node_id: &str, port: &str) -> bool {
-        self.incoming.contains_key(&(node_id.to_string(), port.to_string()))
+        let key = (node_id.to_string(), port.to_string());
+        self.incoming.contains_key(&key) || self.given.contains_key(&key)
     }
 
-    /// Evaluate one node and store its outputs. A `loop_end` runs its whole loop.
+    /// Evaluate one node and store its outputs. A `loop_end` runs its whole loop, a group node the
+    /// nodes inside it.
     pub fn eval_node(&mut self, node_id: &str, values: &mut BTreeMap<(String, String), DataTree<Value>>) -> Result<()> {
         let node = self.node_lookup[node_id];
         if node.op == LOOP_END_OP {
             return loops::run_loop(self, node_id, values);
+        }
+        if let Some(group) = self.group_of(node) {
+            return self.eval_group(node_id, group, values, None);
         }
         let node_inputs = self.gather_inputs(node_id, values)?;
         let op = self.registry.get(&node.op).expect("validated op");

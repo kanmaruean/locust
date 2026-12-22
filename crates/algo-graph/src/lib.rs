@@ -4,6 +4,7 @@ pub mod error;
 pub mod eval;
 pub mod finish;
 pub mod frame;
+pub mod groups;
 pub mod import;
 pub mod lattice;
 pub mod lists;
@@ -22,4 +23,4 @@ pub use eval::{
 pub use nodes::default_registry;
 pub use optimize::{OptimizeOutcome, OptimizeReport, OptimizeSpec, ParetoOutcome, ParetoReport, optimize, optimize_pareto};
 pub use registry::{NodeMeta, NodeOp, NodeRegistry, OutputPortSpec, ParamAccess, PortSpec};
-pub use schema::{Endpoint, GraphDoc, NodeSpecDoc, WireDoc};
+pub use schema::{Endpoint, GraphDoc, GroupDef, GroupInput, GroupOutput, NodeSpecDoc, WireDoc};

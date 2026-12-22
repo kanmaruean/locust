@@ -45,11 +45,13 @@ use self::live::{Live, Working};
 use self::scene::{Detail, SceneBuilder, SceneCache, encode_binary};
 use self::terminal::{Spawn, Terminals};
 use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes};
+use crate::saved_groups::{self, Kept};
 use crate::text_inputs;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
 const GRAPH_JS: &str = include_str!("ui/graph.js");
+const GROUPS_JS: &str = include_str!("ui/groups.js");
 const STYLE_CSS: &str = include_str!("ui/style.css");
 const TERMINAL_HTML: &str = include_str!("ui/terminal.html");
 const TERMINAL_JS: &str = include_str!("ui/terminal.js");
@@ -85,6 +87,8 @@ pub struct PreviewState {
     pub terminals: Option<Terminals>,
     /// Graphs sent in from outside (MCP) and the graph the window shows.
     pub live: Live,
+    /// The folder of groups saved for other graphs, if there is one to use.
+    pub groups_dir: Option<PathBuf>,
     /// Held from a save's stamp check to its rename, so overlapping saves run one at a time.
     save_lock: Mutex<()>,
     /// Node results of the last run, so the next run only re-runs nodes whose inputs changed.
@@ -105,6 +109,7 @@ impl PreviewState {
             token: new_token(),
             terminals: Some(Terminals::default()),
             live: Live::default(),
+            groups_dir: saved_groups::default_dir(),
             save_lock: Mutex::new(()),
             eval_cache: Mutex::new(EvalCache::default()),
             scene_cache: Mutex::new(SceneCache::default()),
@@ -308,6 +313,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         ("GET", "/") | ("GET", "/index.html") => html_page(),
         ("GET", "/app.js") => Response::new(200, js, APP_JS),
         ("GET", "/graph.js") => Response::new(200, js, GRAPH_JS),
+        ("GET", "/groups.js") => Response::new(200, js, GROUPS_JS),
         ("GET", "/style.css") => Response::new(200, css, STYLE_CSS),
         ("GET", "/terminal.html") => terminal_page(),
         ("GET", "/terminal.js") => Response::new(200, js, TERMINAL_JS),
@@ -323,12 +329,13 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         ("GET", "/api/stamp") => Response::json(200, &json!({ "ok": true, "stamp": file_stamp(&state.graph_path) })),
         ("GET", "/api/updates") => api_updates(state, &req),
         ("GET", "/api/working") => api_working_get(state),
+        ("GET", "/api/groups") => api_groups(state),
         ("GET", "/api/term/list") => api_term_list(state),
         ("GET", "/api/term/read") => api_term_read(state, &req),
         (
             "POST",
             path @ ("/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/file"
-            | "/api/term/new" | "/api/term/input" | "/api/term/resize" | "/api/term/close"),
+            | "/api/groups/save" | "/api/term/new" | "/api/term/input" | "/api/term/resize" | "/api/term/close"),
         ) => {
             if let Err(resp) = check_post(state, &req) {
                 return resp;
@@ -340,6 +347,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
                 "/api/push" => api_push(state, &req),
                 "/api/working" => api_working_set(state, &req),
                 "/api/file" => api_file(state, &req),
+                "/api/groups/save" => api_groups_save(state, &req),
                 "/api/term/new" => api_term_new(state, &req),
                 "/api/term/input" => api_term_input(state, &req),
                 "/api/term/resize" => api_term_resize(state, &req),
@@ -348,14 +356,14 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         }
         (
             _,
-            "/" | "/index.html" | "/app.js" | "/graph.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
+            "/" | "/index.html" | "/app.js" | "/graph.js" | "/groups.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
             | "/vendor/xterm.css" | "/vendor/addon-fit.js" | "/api/ping" | "/api/state" | "/api/stamp"
-            | "/api/updates" | "/api/term/list" | "/api/term/read",
+            | "/api/updates" | "/api/groups" | "/api/term/list" | "/api/term/read",
         ) => Response::error(405, "method not allowed"),
         (
             _,
-            "/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/file" | "/api/term/new"
-            | "/api/term/input" | "/api/term/resize" | "/api/term/close",
+            "/api/eval" | "/api/save" | "/api/export" | "/api/push" | "/api/working" | "/api/file" | "/api/groups/save"
+            | "/api/term/new" | "/api/term/input" | "/api/term/resize" | "/api/term/close",
         ) => Response::error(405, "method not allowed"),
         _ => Response::error(404, "not found"),
     }
@@ -538,6 +546,56 @@ fn api_file(state: &PreviewState, req: &Request) -> Response {
     texts.retain(|(ep, _)| *ep != body.endpoint);
     texts.push((body.endpoint, text));
     Response::json(200, &json!({ "ok": true, "bytes": len }))
+}
+
+/// The groups saved for other graphs. Each comes with its file as text, which keeps whole numbers
+/// written as `2.0` apart from `2` for the page.
+fn api_groups(state: &PreviewState) -> Response {
+    let Some(dir) = &state.groups_dir else {
+        return Response::json(200, &json!({ "ok": true, "dir": null, "groups": [], "notes": [] }));
+    };
+    let (saved, notes) = saved_groups::list(dir, &state.registry);
+    let groups: Vec<JsonValue> = saved
+        .iter()
+        .map(|s| json!({ "name": s.file.group, "meta": s.meta, "text": serde_json::to_string(&s.file).unwrap_or_default() }))
+        .collect();
+    Response::json(200, &json!({ "ok": true, "dir": dir.display().to_string(), "groups": groups, "notes": notes }))
+}
+
+#[derive(Deserialize)]
+struct SaveGroupRequest {
+    /// The group's file as JSON text.
+    text: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Save a group of the window's graph for other graphs. Another version under the same name is
+/// only replaced when asked (409 otherwise).
+fn api_groups_save(state: &PreviewState, req: &Request) -> Response {
+    let body: SaveGroupRequest = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return Response::error(400, &format!("bad request: {e}")),
+    };
+    let file: algo_graph::groups::GroupFile = match serde_json::from_str(&body.text) {
+        Ok(f) => f,
+        Err(e) => return Response::error(422, &format!("not saved: {e}")),
+    };
+    let Some(dir) = &state.groups_dir else {
+        return Response::error(422, &saved_groups::dir().err().unwrap_or_default());
+    };
+    let _saving = state.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    match saved_groups::save(dir, &file, body.replace, &state.registry) {
+        Ok((Kept::Taken, path)) => Response::json(
+            409,
+            &json!({ "ok": false, "error": format!("another version of '{}' is saved already", file.group), "path": path.display().to_string() }),
+        ),
+        Ok((kept, path)) => Response::json(
+            200,
+            &json!({ "ok": true, "same": kept == Kept::Same, "path": path.display().to_string() }),
+        ),
+        Err(e) => Response::error(422, &e),
+    }
 }
 
 /// The page reports the graph it shows after each change.
@@ -800,29 +858,52 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     // Node outputs the user turned on in the window, on top of the declared outputs.
     let mut notes = Vec::new();
     let mut previews: Vec<String> = Vec::new();
+    // Outputs inside a group node, as `group_node/inner_node.port`: read back after the run.
+    let mut inside: Vec<Endpoint> = Vec::new();
+    let mut group_outputs: BTreeSet<String> = BTreeSet::new();
+    // With the graph's groups, whose outputs can be shown like any node's.
+    let registry = algo_graph::groups::scoped_registry(&doc, &state.registry);
     for raw in body.preview.into_iter().take(MAX_PREVIEW_ENDPOINTS) {
         // The port is checked too: once previewed endpoints join the declared outputs, one the
         // node no longer has (its op changed on disk) would fail the whole graph's validation.
         let known = Endpoint::parse(&raw).is_some_and(|ep| {
             doc.nodes.iter().any(|n| {
                 n.id == ep.node_id
-                    && state
-                        .registry
+                    && registry
                         .get(&n.op)
                         .is_some_and(|op| op.meta().outputs.iter().any(|p| p.name == ep.port))
             })
         });
-        if !known {
+        let in_group = || {
+            Endpoint::parse(&raw).filter(|ep| {
+                doc.nodes.iter().any(|n| {
+                    algo_graph::groups::group_name(&n.op).is_some()
+                        && ep.node_id.strip_prefix(n.id.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                })
+            })
+        };
+        if !known && let Some(ep) = in_group() {
+            // The group node itself has to run for its inside to.
+            let runs = doc.nodes.iter().find(|n| ep.node_id.strip_prefix(n.id.as_str()).is_some_and(|r| r.starts_with('/')));
+            let first = runs.and_then(|n| Some((n, registry.get(&n.op)?.meta().outputs.into_iter().next()?)));
+            group_outputs.extend(first.map(|(n, port)| format!("{}.{}", n.id, port.name)));
+            if !inside.contains(&ep) {
+                inside.push(ep);
+            }
+        } else if !known {
             notes.push(format!("'{raw}' is not a node output in this graph, so it is not shown"));
         } else if !previews.contains(&raw) && !doc.outputs.contains(&raw) {
             previews.push(raw);
         }
     }
+    drop(registry);
     let declared = doc.outputs.clone();
     // With declared outputs only the nodes they need run, so the previewed ones join them for
     // this run. Without, every node runs already.
     if !declared.is_empty() {
         doc.outputs.extend(previews.iter().cloned());
+        group_outputs.retain(|ep| !doc.outputs.contains(ep));
+        doc.outputs.extend(group_outputs);
     }
 
     let started = Instant::now();
@@ -844,7 +925,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     } else {
         out.outputs.iter().filter(|(ep, _)| declared.contains(ep)).cloned().collect()
     };
-    let preview_outputs: Vec<(String, DataTree<Value>)> = previews
+    let mut preview_outputs: Vec<(String, DataTree<Value>)> = previews
         .iter()
         .filter(|ep| !declared_outputs.iter().any(|(d, _)| d == *ep))
         .map(|ep| {
@@ -853,12 +934,30 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
             (ep.clone(), tree)
         })
         .collect();
+    let mut inside_signatures: BTreeMap<String, u64> = BTreeMap::new();
+    for ep in inside {
+        let raw = format!("{}.{}", ep.node_id, ep.port);
+        match eval_cache.output_inside(&ep.node_id, &ep.port) {
+            Some((tree, sig)) => {
+                inside_signatures.insert(raw.clone(), sig);
+                preview_outputs.push((raw, tree.clone()));
+            }
+            None => notes.push(format!(
+                "'{raw}' is not shown: none of its group's outputs needs it, or the group runs inside a loop"
+            )),
+        }
+    }
 
     let built = Instant::now();
     let detail = if body.draft { Detail::Draft } else { Detail::Full };
     let mut scene_cache = std::mem::take(&mut *state.scene_cache.lock().unwrap_or_else(PoisonError::into_inner));
     let mut scene = SceneBuilder::new(&mut scene_cache, detail);
-    let signature = |ep: &str| Endpoint::parse(ep).and_then(|e| eval_cache.signature(&e.node_id));
+    let signature = |ep: &str| {
+        inside_signatures
+            .get(ep)
+            .copied()
+            .or_else(|| Endpoint::parse(ep).and_then(|e| eval_cache.signature(&e.node_id)))
+    };
     for (ep, tree) in &declared_outputs {
         scene.add(ep, "output", tree, signature(ep));
     }
@@ -977,7 +1076,7 @@ fn api_save(state: &PreviewState, req: &Request) -> Response {
 /// Write `bytes` to a temporary file next to `path`, then rename it over `path`, so a failed
 /// write never leaves a half-written graph. A symlinked graph keeps its link: the file it points
 /// to is the one replaced.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         fs::canonicalize(path)?
     } else {

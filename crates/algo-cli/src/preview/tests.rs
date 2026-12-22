@@ -517,6 +517,7 @@ fn the_api_needs_the_token_and_the_pages_do_not() {
         "/",
         "/app.js",
         "/graph.js",
+        "/groups.js",
         "/style.css",
         "/terminal.html",
         "/terminal.js",
@@ -926,4 +927,76 @@ fn a_loop_body_preview_follows_its_loop_when_the_loop_reruns() {
     assert_ne!(layer(&edited)["bbox"], layer(&first)["bbox"], "the ring shrank further");
     assert_eq!(layer(&edited)["bbox"], layer(&fresh)["bbox"], "same as a fresh run");
     assert_eq!(edited["preview_report"], fresh["preview_report"]);
+}
+
+const GROUPED: &str = r#"{
+  "nodes": [
+    { "id": "a", "op": "group:post", "inputs": { "radius": 2.0 } },
+    { "id": "b", "op": "group:post" }
+  ],
+  "outputs": ["a.mesh"],
+  "groups": { "post": {
+    "inputs": [{ "name": "radius", "to": ["ring.radius"] }],
+    "outputs": [{ "name": "mesh", "from": "solid.mesh" }],
+    "nodes": [
+      { "id": "ring", "op": "polygon", "inputs": { "radius": 1.0 } },
+      { "id": "solid", "op": "extrude", "inputs": { "vector": [0.0, 0.0, 1.0] } },
+      { "id": "spare", "op": "polygon" }
+    ],
+    "wires": [{ "from": "ring.curve", "to": "solid.curve" }]
+  } }
+}"#;
+
+#[test]
+fn outputs_inside_groups_can_be_shown() {
+    let (_dir, state) = state_with(GROUPED, "groups");
+    let graph: JsonValue = serde_json::from_str(GROUPED).unwrap();
+    let show = |graph: &JsonValue, eps: &[&str]| body_json(&handle(&state, post("/api/eval", json!({ "graph": graph, "preview": eps }))));
+    let width = |r: &JsonValue, ep: &str| {
+        let layer = r["layers"].as_array().unwrap().iter().find(|l| l["endpoint"] == ep).unwrap_or_else(|| panic!("no layer {ep}: {}", r["notes"]));
+        layer["bbox"][1][0].as_f64().unwrap() - layer["bbox"][0][0].as_f64().unwrap()
+    };
+    // `b` is not needed by the outputs, but showing its inside runs it.
+    let r = show(&graph, &["a/ring.curve", "b/ring.curve", "b.mesh"]);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!((width(&r, "a/ring.curve") - 4.0).abs() < 1e-6);
+    assert!((width(&r, "b/ring.curve") - 2.0).abs() < 1e-6);
+    assert!((width(&r, "b.mesh") - 2.0).abs() < 1e-6);
+    assert_eq!(r["report"]["outputs"].as_array().unwrap().len(), 1);
+
+    // An edit inside the group shows on the next run, for the node that leaves its input alone.
+    let mut edited = graph.clone();
+    edited["groups"]["post"]["nodes"][0]["inputs"]["radius"] = json!(3.0);
+    let r = show(&edited, &["a/ring.curve", "b/ring.curve"]);
+    assert!((width(&r, "a/ring.curve") - 4.0).abs() < 1e-6);
+    assert!((width(&r, "b/ring.curve") - 6.0).abs() < 1e-6);
+
+    // What did not run, or is not there, is a note.
+    let r = show(&graph, &["a/spare.curve", "a/gone.curve", "c/ring.curve"]);
+    assert_eq!((r["ok"].clone(), r["notes"].as_array().unwrap().len()), (json!(true), 3), "{r}");
+}
+
+#[test]
+fn groups_are_saved_and_listed_for_other_graphs() {
+    let (dir, mut state) = state_with(GROUPED, "save_groups");
+    state.groups_dir = Some(dir.0.join("saved"));
+    let list = |state: &PreviewState| body_json(&handle(state, get("/api/groups")));
+    assert_eq!(list(&state)["groups"], json!([]));
+    let file = |radius: f64| {
+        let mut groups = serde_json::from_str::<JsonValue>(GROUPED).unwrap()["groups"].clone();
+        groups["post"]["nodes"][0]["inputs"]["radius"] = json!(radius);
+        json!({ "group": "post", "groups": groups }).to_string()
+    };
+    let save = |body: JsonValue| handle(&state, post("/api/groups/save", body));
+    assert_eq!(save(json!({ "text": file(1.0) })).status, 200);
+    assert_eq!(body_json(&save(json!({ "text": file(1.0) })))["same"], true);
+    assert_eq!(save(json!({ "text": file(2.0) })).status, 409);
+    assert_eq!(save(json!({ "text": file(2.0), "replace": true })).status, 200);
+    assert_eq!(save(json!({ "text": "{}" })).status, 422);
+    let saved = list(&state);
+    assert_eq!(saved["groups"][0]["name"], "post");
+    assert_eq!(saved["groups"][0]["meta"]["inputs"][0]["default"], json!(2.0));
+    assert!(saved["groups"][0]["text"].as_str().unwrap().contains("\"radius\":2.0"));
+    // Like every call, these need the token.
+    assert_eq!(handle(&state, without_token(get("/api/groups"))).status, 401);
 }

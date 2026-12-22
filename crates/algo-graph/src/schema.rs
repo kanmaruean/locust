@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,10 @@ pub struct GraphDoc {
     /// block or an unknown key in it is a parse error for every command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimize: Option<crate::optimize::OptimizeSpec>,
+    /// Node groups by name. A node with `"op": "group:NAME"` runs the group's own nodes, with the
+    /// group's inputs and outputs as its ports. Groups can use other groups of the same graph.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, GroupDef>,
 }
 
 fn default_version() -> String {
@@ -40,6 +45,67 @@ pub struct NodeSpecDoc {
     /// only: evaluation ignores it, and a node without one is placed automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[f64; 2]>,
+}
+
+/// A set of nodes saved under a name, to use as one node any number of times.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupDef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The input ports, in the order they show on the node.
+    #[serde(default)]
+    pub inputs: Vec<GroupInput>,
+    /// The output ports, in the order they show on the node.
+    pub outputs: Vec<GroupOutput>,
+    pub nodes: Vec<NodeSpecDoc>,
+    #[serde(default)]
+    pub wires: Vec<WireDoc>,
+}
+
+/// One input port of a group. Its type comes from the inner inputs it feeds, and a literal on
+/// those is its default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupInput {
+    pub name: String,
+    /// The inner inputs it feeds, as `"node_id.port_name"`.
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One output port of a group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupOutput {
+    pub name: String,
+    /// The inner output it takes, as `"node_id.port_name"`.
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// What the validator and evaluator read of one level: the graph itself, or a group's inside.
+pub(crate) struct GraphView<'a> {
+    pub nodes: &'a [NodeSpecDoc],
+    pub wires: &'a [WireDoc],
+    pub outputs: Cow<'a, [String]>,
+}
+
+impl<'a> GraphView<'a> {
+    pub fn of_doc(doc: &'a GraphDoc) -> Self {
+        Self {
+            nodes: &doc.nodes,
+            wires: &doc.wires,
+            outputs: Cow::Borrowed(&doc.outputs),
+        }
+    }
+
+    pub fn of_group(def: &'a GroupDef) -> Self {
+        Self {
+            nodes: &def.nodes,
+            wires: &def.wires,
+            outputs: Cow::Owned(def.outputs.iter().map(|o| o.from.clone()).collect()),
+        }
+    }
 }
 
 /// A directed connection from one node's output port to another node's input port.

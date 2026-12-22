@@ -1,6 +1,7 @@
 mod export_io;
 mod mcp;
 mod preview;
+mod saved_groups;
 mod text_inputs;
 
 use std::fs::{self, File};
@@ -190,6 +191,15 @@ enum Commands {
         #[arg(long)]
         no_terminal: bool,
     },
+    /// Save node groups for use in other graphs, and copy saved ones into a graph.
+    ///
+    /// A group is a set of nodes used as one node (`"op": "group:NAME"`), defined under `groups` in
+    /// the graph. Saved groups are JSON files in ~/.locust/groups, or in the folder LOCUST_GROUPS_DIR
+    /// names. A graph gets its own copy, so it does not change when a saved group does.
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
     /// Start an MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
     ///
     /// When a `locust preview` window is open (found through LOCUST_PREVIEW_URL and
@@ -199,6 +209,42 @@ enum Commands {
         /// Never connect to a preview window (also LOCUST_PREVIEW=off).
         #[arg(long)]
         no_preview: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupAction {
+    /// List the saved groups with their inputs and outputs.
+    List {
+        /// Output machine-readable JSON, definitions included.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a group of a graph, with the groups inside it.
+    Save {
+        /// The group's name in the graph.
+        name: String,
+        /// The graph JSON file that defines it.
+        #[arg(long)]
+        from: PathBuf,
+        /// Replace another version saved under this name.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Copy a saved group into a graph file, with the groups inside it. The rest of the file stays
+    /// as it is. Use it with a node like {"id": "n", "op": "group:NAME"}.
+    Add {
+        /// The saved group's name.
+        name: String,
+        /// The graph JSON file to add it to.
+        #[arg(long)]
+        to: PathBuf,
+        /// Take the group from this graph instead of the saved ones.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Replace another version the graph has; every node that uses it changes.
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -305,6 +351,80 @@ fn load_graph(path: &Path, text: &[String], file: &[String]) -> Result<(GraphDoc
     Ok((doc, injected))
 }
 
+/// `NAME(radius: number = 2.0, curve*: curve) -> (mesh: mesh)`, with a star on required inputs.
+fn group_signature(name: &str, meta: &algo_graph::NodeMeta) -> String {
+    let ins: Vec<String> = meta
+        .inputs
+        .iter()
+        .map(|p| {
+            let star = if p.required { "*" } else { "" };
+            let default = p.default.as_ref().map(|d| format!(" = {d}")).unwrap_or_default();
+            format!("{}{star}: {}{default}", p.name, p.value_type)
+        })
+        .collect();
+    let outs: Vec<String> = meta.outputs.iter().map(|p| format!("{}: {}", p.name, p.value_type)).collect();
+    format!("{name}({}) -> ({})", ins.join(", "), outs.join(", "))
+}
+
+fn run_group_action(action: GroupAction, registry: &NodeRegistry) -> Result<(), String> {
+    use saved_groups::Kept;
+    match action {
+        GroupAction::List { json } => {
+            let dir = saved_groups::dir()?;
+            let (saved, notes) = saved_groups::list(&dir, registry);
+            if json {
+                let payload = serde_json::json!({
+                    "folder": dir.display().to_string(),
+                    "groups": saved.iter().map(|s| s.to_json(true)).collect::<Vec<_>>(),
+                    "notes": notes,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).expect("plain JSON"));
+                return Ok(());
+            }
+            println!("Saved groups in {} ({}):", dir.display(), saved.len());
+            for s in &saved {
+                println!("  {}", group_signature(&s.file.group, &s.meta));
+                println!("      {}", s.meta.description);
+            }
+            for note in notes {
+                eprintln!("note: {note}");
+            }
+        }
+        GroupAction::Save { name, from, replace } => {
+            let doc = read_graph_doc(&from)?;
+            let file = algo_graph::groups::GroupFile::from_groups(&doc.groups, &name)?;
+            let (kept, path) = saved_groups::save(&saved_groups::dir()?, &file, replace, registry)?;
+            match kept {
+                Kept::New => println!("Saved '{name}' to {}", path.display()),
+                Kept::Replaced => println!("Replaced '{name}' in {}", path.display()),
+                Kept::Same => println!("'{name}' is saved already, the same as in this graph"),
+                Kept::Taken => {
+                    return Err(format!(
+                        "another version of '{name}' is saved in {}; pass --replace to overwrite it",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        GroupAction::Add { name, to, from, replace } => {
+            let file = match from {
+                Some(path) => algo_graph::groups::GroupFile::from_groups(&read_graph_doc(&path)?.groups, &name)?,
+                None => saved_groups::load(&saved_groups::dir()?, &name, registry)?.file,
+            };
+            file.check(registry).map_err(|e| format!("group '{name}' has problems: {e}"))?;
+            let text = fs::read_to_string(&to).map_err(|e| format!("failed to read '{}': {e}", to.display()))?;
+            let (new, changed) = saved_groups::add_to_text(&text, &file, replace)?;
+            if changed.is_empty() {
+                println!("'{}' already has this version of '{name}'", to.display());
+                return Ok(());
+            }
+            preview::write_atomic(&to, new.as_bytes()).map_err(|e| format!("could not write '{}': {e}", to.display()))?;
+            println!("Added {} to {}. Use it with \"op\": \"group:{name}\".", changed.join(", "), to.display());
+        }
+    }
+    Ok(())
+}
+
 fn emit_error_msg(msg: &str, json: bool) {
     if json {
         let payload = serde_json::json!({
@@ -376,6 +496,14 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+
+        Commands::Group { action } => match run_group_action(action, &registry) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                emit_error_msg(&e, false);
+                ExitCode::FAILURE
+            }
+        },
 
         Commands::Validate { graph, text, file, json } => {
             let (doc, _injected) = match load_graph(&graph, &text, &file) {
