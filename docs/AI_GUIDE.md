@@ -23,7 +23,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `optimize_graph`
    - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
-   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`)
+   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, and `.dxf` or `.svg` for drawings)
    - MCP: `eval_graph`
 
 ## 2. Graph JSON Schema
@@ -102,6 +102,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Structural checks and sizing (trusses, portal and building frames, beams) | `truss_analysis` (pin joints), `frame_analysis` + `frame_section` (rigid joints), `locust optimize` | `.glb` (utilization colours), `.png` via `render` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids) or `import_mesh` (OBJ/STL), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
+| 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves`, `drawing_sheet` on `brep_*` solids or meshes | `.dxf`, `.svg`, `.png` via `render` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 
@@ -115,7 +116,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (151 Operators)
+## 5. Operator Quick Reference (157 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -136,6 +137,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
+- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `section_curves`, `contour_curves` (cuts as curves in space)
 - **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
@@ -227,6 +229,20 @@ Fill a closed shape with a lattice and get printable or CAD-ready geometry. The 
 - **`import_step`**: STEP (AP203, AP214, AP242) to exact B-Rep `breps`, one per solid and per placed copy in an assembly, converted to millimetres from the file's unit (`unit` says which; `scale` multiplies after that). Planes, cylinders, cones, spheres, tori, B-spline/NURBS surfaces, linear extrusions and revolutions come in exact; circles and ellipses become exact rational curves, other curves are fitted within 1e-6. Imported solids work with every `brep_*` node, lattices (`shape`), `brep_to_mesh`, and STEP export. What can't be rebuilt exactly comes out in `meshes`, tessellated from the file's own surfaces: a whole torus (closed both ways round), one closed spline face going all the way round, open surface bodies, faceted shells (`FACETED_BREP`, as Locust's mesh STEP export writes), and solids bigger than B-Reps support (1e6 mm across). `report` lists each fallback and why; read it, and say so to the user, when `meshes` is not empty. A STEP file also carries colours, names and PMI that are not read.
 - **`import_mesh`**: OBJ or STL (`format`: `auto`, `obj`, `stl`) to `meshes` (one per OBJ `o`/`g` part or STL solid, with `names`) and `mesh` (all merged). OBJ polygons are triangulated (concave ones too); texture coordinates, normals, materials, lines and curves are ignored. STL corners at the same position are joined, so a closed STL comes in watertight; `report` says whether each part is closed (lattices and `form_find` obstacles need closed meshes). These formats store no units: coordinates are taken as mm, so set `scale` (1000 for metres, 25.4 for inches).
 - **Large and far-off files**: files up to 64 MB. Parts far from the origin keep their position (solids are kept in a local frame, as built ones are).
+
+### 2D Drawings (`drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet`, `section_curves`, `contour_curves`)
+
+Plans, elevations, sections and isometrics as flat line work at real size (1 unit = 1 mm) on CAD layers, exported with `--out sheet.dxf` (AutoCAD 2000 format) or `.svg`. A drawing travels on its own `drawing` wires.
+
+- **`drawing_view`**: `geometry` (solids, meshes and curves in one list) seen from a named `view` or along `direction`. Visible lines go on layer `VISIBLE`, hidden ones dashed on `HIDDEN` (off with `hidden_lines: false`). Overlapping lines are drawn once, so there is nothing to clean up in CAD.
+- **`drawing_section`**: cut by the plane through `origin`, square to `direction`, which is the way you look: `[0, 0, -1]` for a floor plan (origin 1200 above the floor), `[0, 1, 0]` for a section seen from the front, `[1, 0, 0]` from the left. Cut outlines go on `CUT` (closed polylines and circles), hatching on `HATCH`, and what lies behind on `VISIBLE`; `depth` limits how far behind, `beyond: false` leaves only the cut. Each item is cut and hatched on its own. A plane exactly on a flat face takes the material behind it; if a section comes out empty, move the plane a little or turn `direction` round.
+- **`drawing_curves`**: grid lines, centre lines or contours on a layer of their own, with `color`, `linetype` and `lineweight_mm`.
+- **`drawing_sheet`**: drawings in a `row` or `column` with `titles` and the scale under each, or on top of each other (`overlay`, for a grid over a plan). It takes one list: join wires with `merge_lists`. `plot_scale` (50 for 1:50; 0 picks one that fits A3) sizes text, hatching, dashes and line widths, never the geometry.
+- **Layers per part**: `layer_prefix` takes one name per item (the last repeats): `["WALL", "SLAB"]` gives `WALL-CUT`, `SLAB-CUT`, ...
+- **What is exact**: on B-Reps, straight edges, circles and the outlines of cylinders, cones and spheres are true lines, arcs, circles and ellipses, and cut outlines have true arcs. Freeform faces, and slanted cuts through round ones, give polylines whose points lie on the surface. Meshes are drawn as they are: a 32-sided mesh cylinder gives 32 sides, so build round parts from `brep_*` nodes when they go to CAD. On organic meshes (`multipipe`, `lattice_mesh`, `tpms_lattice`) set `crease_angle_deg: 180` and `hidden_lines: false`, or every small facet is drawn.
+- **`section_curves` / `contour_curves`**: the same cuts as closed curves in space, to loft, analyse or lay out as slices; `contour_curves` gives one branch per level.
+- **Curves without a drawing**: a graph that outputs only curves also exports to `.dxf`, as they lie in space, on a layer per node. A graph that outputs drawings and curves is refused: put the curves on a drawing with `drawing_curves`.
+- **Check it**: `locust render` (and `render_graph`) draws a graph whose only geometry is drawings, and `eval` reports each drawing's size, scale and entities per layer. Dimensions, title blocks and `.dwg` files are left to the CAD program.
 
 ### Climate & Energy Analysis
 
@@ -325,7 +341,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
-- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj", "step": "auto" | "exact" }`
+- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg", "step": "auto" | "exact" }`
 - `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
 
@@ -353,6 +369,8 @@ See `examples/` for complete working graphs:
 - `examples/rounded_tray.json` — A box hollowed into a 3 mm walled tray with the top open (`brep_shell`), outer corners filleted at 10 and inner at 7 (`brep_fillet` with `parallel:z & convex` / `concave`), then measured (`brep_measure`)
 - `examples/chamfered_bracket.json` — Extruded angle bracket: inside corner filleted (`concave`), outer edges chamfered (`brep_chamfer`), with `brep_edges` showing the chamfered edges
 - `examples/mould_cavity.json` — A part with every edge filleted, grown by a 0.5 mm clearance (`brep_offset`) and cut out of a mould block
+- `examples/drawing_bearing_block.json` — A bearing block on one sheet: plan, hatched section through the bore, side view with hidden lines and isometric (`drawing_view` + `drawing_section` + `drawing_sheet` → `.dxf` / `.svg`)
+- `examples/drawing_house.json` — A small house: floor plan cut 1200 above the floor with grid lines over it, section and front elevation, walls and slabs on layers of their own
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
 - `examples/twisted_tower.json` — Parametric lofted undulating tower

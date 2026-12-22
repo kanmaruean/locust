@@ -5,6 +5,7 @@ pub mod climate;
 mod collision;
 pub mod csg;
 pub mod curve_offset;
+pub mod drawing;
 pub mod energy;
 pub mod error;
 pub mod export;
@@ -33,6 +34,7 @@ pub use climate::{
 };
 pub use csg::CsgOp;
 pub use curve_offset::{Corners, offset_curve};
+pub use drawing::Drawing;
 pub use energy::{EnergyResult, ZoneSpec, simulate_zone, thermal_mass_class};
 pub use error::{CoreError, Result};
 pub use frame::{FrameInput, FrameLoad, FrameMember, FrameResult, FrameSection, FrameSupport, Station, analyze_frame, member_axes};

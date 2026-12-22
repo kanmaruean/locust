@@ -388,8 +388,8 @@ function updateDirty() {
 // them on the nodes; in Model view the Inputs card over the 3D view shows the same rows.
 // ---------------------------------------------------------------------------------------------
 
-const GEOMETRY_TYPES = new Set(['point', 'plane', 'curve', 'mesh', 'brep', 'any']);
-const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep']);
+const GEOMETRY_TYPES = new Set(['point', 'plane', 'curve', 'mesh', 'brep', 'drawing', 'any']);
+const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep', 'drawing']);
 
 function geometryOutputs(node) {
   const meta = S.catalog.get(node.op);

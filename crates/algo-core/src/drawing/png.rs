@@ -1,0 +1,159 @@
+//! A quick PNG of a drawing, black on white, to look it over without a CAD program.
+
+use std::io::Write;
+
+use glam::DVec2;
+
+use super::{Drawing, HATCH_SPACING, Shape, hatch_lines};
+use crate::error::{CoreError, Result};
+use crate::render::glyph_5x7;
+
+/// Coverage of each pixel, darkest line first.
+struct Canvas {
+    w: usize,
+    h: usize,
+    rgb: Vec<u8>,
+}
+
+impl Canvas {
+    /// A line `width` pixels thick with soft edges, dashed by `pattern` starting `phase` along.
+    fn line(&mut self, a: DVec2, b: DVec2, width: f64, color: [u8; 3], pattern: &[f64], phase: f64) {
+        let length = a.distance(b);
+        let dir = (b - a).normalize_or_zero();
+        let half = 0.5 * width.max(1.0);
+        let strength = width.clamp(0.35, 1.0);
+        let period: f64 = pattern.iter().map(|x| x.abs()).sum();
+        let drawn = |s: f64| {
+            if period <= 0.0 {
+                return true;
+            }
+            let mut at = (s + phase).rem_euclid(period);
+            for x in pattern {
+                if at < x.abs() {
+                    return *x > 0.0;
+                }
+                at -= x.abs();
+            }
+            true
+        };
+        let pad = half + 1.0;
+        let across_x = (b.x - a.x).abs() >= (b.y - a.y).abs();
+        let (lo, hi) = if across_x { (a.x.min(b.x), a.x.max(b.x)) } else { (a.y.min(b.y), a.y.max(b.y)) };
+        let limit = if across_x { self.w } else { self.h };
+        let other = if across_x { self.h } else { self.w };
+        let first = (lo - pad).floor().max(0.0) as usize;
+        let last = ((hi + pad).ceil().max(0.0) as usize).min(limit);
+        // How far off the line's axis a pixel can be and still be touched.
+        let slant = pad * 1.5;
+        for u in first..last {
+            let along = u as f64 + 0.5;
+            let (p, q) = if across_x { (a.x, a.y) } else { (a.y, a.x) };
+            let (r, s) = if across_x { (b.x, b.y) } else { (b.y, b.x) };
+            let mid = if (r - p).abs() < 1e-9 { q } else { q + (s - q) * ((along - p) / (r - p)).clamp(0.0, 1.0) };
+            let from = (mid - slant).floor().max(0.0) as usize;
+            let to = ((mid + slant).ceil().max(0.0) as usize).min(other);
+            for v in from..to {
+                let (x, y) = if across_x { (u, v) } else { (v, u) };
+                let c = DVec2::new(x as f64 + 0.5, y as f64 + 0.5);
+                let t = (c - a).dot(dir).clamp(0.0, length);
+                let cover = (half + 0.5 - c.distance(a + dir * t)).clamp(0.0, 1.0) * strength;
+                if cover > 0.0 && drawn(t) {
+                    self.blend(x, y, color, cover);
+                }
+            }
+        }
+    }
+
+    fn blend(&mut self, x: usize, y: usize, color: [u8; 3], cover: f64) {
+        let i = 3 * (y * self.w + x);
+        for (dst, &src) in self.rgb[i..i + 3].iter_mut().zip(&color) {
+            let mixed = 255.0 + (f64::from(src) - 255.0) * cover;
+            // Lines darken; crossing lines don't add up.
+            *dst = (*dst).min(mixed.round() as u8);
+        }
+    }
+
+    fn text(&mut self, top_center: DVec2, height: f64, text: &str, color: [u8; 3]) {
+        let px = height / 7.0;
+        let width = px * (6.0 * text.chars().count() as f64 - 1.0);
+        for (k, ch) in text.chars().enumerate() {
+            let left = top_center.x - 0.5 * width + 6.0 * px * k as f64;
+            for (row, bits) in glyph_5x7(ch.to_ascii_uppercase()).into_iter().enumerate() {
+                for col in (0..5).filter(|c| bits >> (4 - c) & 1 == 1) {
+                    let lo = DVec2::new(left + px * col as f64, top_center.y + px * row as f64);
+                    let hi = lo + DVec2::splat(px);
+                    let range = |a: f64, b: f64, n: usize| {
+                        (a.round().max(0.0) as usize).min(n)..(b.round().max(0.0) as usize).min(n)
+                    };
+                    for y in range(lo.y, hi.y, self.h) {
+                        for x in range(lo.x, hi.x, self.w) {
+                            self.blend(x, y, color, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw `drawing` into a PNG of the given size in pixels.
+pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, writer: &mut W) -> Result<()> {
+    if !(32..=4096).contains(&width) || !(32..=4096).contains(&height) {
+        return Err(CoreError::InvalidParameter(format!(
+            "render dimensions must be between 32 and 4096, got {width}x{height}"
+        )));
+    }
+    drawing.check()?;
+    let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
+    let (w, h) = (f64::from(width), f64::from(height));
+    let size = (hi - lo).max(DVec2::splat(1e-9 * (hi - lo).length()));
+    let zoom = (0.92 * w / size.x).min(0.92 * h / size.y);
+    let mid = 0.5 * (lo + hi);
+    let at = |p: DVec2| DVec2::new(0.5 * w + (p.x - mid.x) * zoom, 0.5 * h - (p.y - mid.y) * zoom);
+    let scale = drawing.resolved_scale();
+    let tol = 0.1 / zoom;
+    let mut canvas = Canvas { w: width as usize, h: height as usize, rgb: vec![255; width as usize * height as usize * 3] };
+    for e in &drawing.entities {
+        let layer = &drawing.layers[e.layer];
+        let color = match layer.color {
+            1 => [220, 0, 0],
+            2 => [190, 150, 0],
+            3 => [0, 140, 0],
+            4 => [0, 140, 150],
+            5 => [0, 0, 220],
+            6 => [180, 0, 180],
+            7 => [0, 0, 0],
+            _ => [120, 120, 120],
+        };
+        // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
+        let thick = f64::from(layer.lineweight) / 25.0 * w.min(h) / 800.0;
+        let pattern: Vec<f64> = layer.linetype.pattern().iter().map(|x| x * scale * zoom).collect();
+        match &e.shape {
+            Shape::Text { at: p, height, text } => canvas.text(at(*p), height * scale * zoom, text, color),
+            Shape::Hatch(loops) => {
+                let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
+                for (a, b) in hatch_lines(loops, spacing, tol) {
+                    canvas.line(at(a), at(b), thick, color, &[], 0.0);
+                }
+            }
+            shape => {
+                for (mut pts, closed) in shape.outlines(tol) {
+                    if closed {
+                        pts.push(pts[0]);
+                    }
+                    let mut phase = 0.0;
+                    for pair in pts.windows(2) {
+                        let (a, b) = (at(pair[0]), at(pair[1]));
+                        canvas.line(a, b, thick, color, &pattern, phase);
+                        phase += a.distance(b);
+                    }
+                }
+            }
+        }
+    }
+    let fail = |e: png::EncodingError| CoreError::Io(std::io::Error::other(e));
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().map_err(fail)?.write_image_data(&canvas.rgb).map_err(fail)
+}

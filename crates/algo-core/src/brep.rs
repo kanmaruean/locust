@@ -1080,6 +1080,115 @@ pub(crate) fn tessellate_solid(
     weld_meshed_shells(solid, &meshed)
 }
 
+/// A solid's mesh with, for each triangle, the face it came from (numbered through the shells in
+/// order; `None` for a triangle added to close a gap), and each edge as the mesh divides it. In
+/// the solid's own coordinates.
+pub(crate) struct FacedMesh {
+    pub vertices: Vec<DVec3>,
+    pub faces: Vec<[u32; 3]>,
+    pub face_of: Vec<Option<u32>>,
+    /// By edge, numbered as they are first met walking the shells' faces.
+    pub edge_points: Vec<Vec<DVec3>>,
+}
+
+/// [`tessellate_solid_closed`], keeping track of faces and edges.
+pub(crate) fn tessellate_solid_faces(solid: &Solid, tolerance: f64) -> Result<FacedMesh> {
+    type Welded = (Vec<MeshedShell>, Vec<DVec3>, Vec<[u32; 3]>);
+    let mesh_at = |tol: f64| -> Result<Welded> {
+        let meshed: Vec<MeshedShell> =
+            solid.boundaries().iter().map(|shell| triangulate_shell_robust(shell, tol)).collect();
+        let (vertices, faces) = weld_meshed_shells(solid, &meshed)?;
+        Ok((meshed, vertices, faces))
+    };
+    let closes = |vertices: &[DVec3], faces: &[[u32; 3]]| {
+        Mesh::new(vertices.to_vec(), faces.to_vec()).is_ok_and(|mesh| mesh.stats().is_watertight)
+    };
+    let mut best = mesh_at(tolerance)?;
+    if !closes(&best.1, &best.2) {
+        for fraction in CLOSING_TOLERANCES {
+            let finer = tolerance * fraction;
+            if finer < Brep::MIN_TESSELLATION_TOL {
+                break;
+            }
+            if let Ok(m) = mesh_at(finer)
+                && closes(&m.1, &m.2)
+            {
+                best = m;
+                break;
+            }
+        }
+    }
+    let (meshed, vertices, faces) = best;
+
+    // The welded vertex at each face mesh's position: the nearest one, found by cells wider than
+    // the weld distance.
+    const CELL: f64 = 1e-5;
+    let cell = |p: DVec3| (p / CELL).floor().to_array().map(|x| x as i64);
+    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::with_capacity(vertices.len());
+    for (i, &v) in vertices.iter().enumerate() {
+        grid.entry(cell(v)).or_default().push(i as u32);
+    }
+    let welded = |p: &Point3| -> Vec<u32> {
+        let p = DVec3::new(p.x, p.y, p.z);
+        let c = cell(p);
+        let mut near = Vec::new();
+        for code in 0..27 {
+            let k = [c[0] + code % 3 - 1, c[1] + code / 3 % 3 - 1, c[2] + code / 9 - 1];
+            for &v in grid.get(&k).into_iter().flatten() {
+                if vertices[v as usize].distance_squared(p) <= 4e-6 * 4e-6 {
+                    near.push(v);
+                }
+            }
+        }
+        near
+    };
+    let mut on_vertex: Vec<Vec<u32>> = vec![Vec::new(); vertices.len()];
+    let mut face_index = 0u32;
+    let mut edge_ids = HashMap::new();
+    let mut edge_points = Vec::new();
+    for (shell, orig) in meshed.iter().zip(solid.boundaries()) {
+        for (face, orig_face) in shell.face_iter().zip(orig.face_iter()) {
+            for p in face.surface().iter().flat_map(|poly| poly.positions()) {
+                for v in welded(p) {
+                    if on_vertex[v as usize].last() != Some(&face_index) {
+                        on_vertex[v as usize].push(face_index);
+                    }
+                }
+            }
+            face_index += 1;
+            for (wire, orig_wire) in face.boundaries().iter().zip(orig_face.boundaries()) {
+                for (edge, orig_edge) in wire.edge_iter().zip(orig_wire.edge_iter()) {
+                    edge_ids.entry(orig_edge.id()).or_insert_with(|| {
+                        edge_points.push(edge.curve().iter().map(|p| DVec3::new(p.x, p.y, p.z)).collect());
+                    });
+                }
+            }
+        }
+    }
+    // A triangle belongs to the face all its corners lie on. A flat sliver between two faces'
+    // shared corners can fit several: its normal decides.
+    let normals: Vec<Option<DVec3>> = solid
+        .boundaries()
+        .iter()
+        .flat_map(|s| s.face_iter())
+        .map(|f| crate::finish::model::flat_of(&f.oriented_surface()).map(|p| p.normal))
+        .collect();
+    let face_of = faces
+        .iter()
+        .map(|tri| {
+            let [a, b, c] = tri.map(|i| &on_vertex[i as usize]);
+            let mut fits = a.iter().copied().filter(|f| b.contains(f) && c.contains(f));
+            let first = fits.next()?;
+            let Some(second) = fits.next() else { return Some(first) };
+            let [p, q, r] = tri.map(|i| vertices[i as usize]);
+            let n = (q - p).cross(r - p).normalize_or_zero();
+            let score = |f: &u32| normals[*f as usize].map_or(0.5, |m| m.dot(n));
+            [first, second].into_iter().chain(fits).max_by(|x, y| score(x).total_cmp(&score(y)))
+        })
+        .collect();
+    Ok(FacedMesh { vertices, faces, face_of, edge_points })
+}
+
 /// Finer tolerances tried, as fractions of the asked one, when a solid's mesh has gaps.
 const CLOSING_TOLERANCES: [f64; 3] = [0.7, 0.5, 0.35];
 

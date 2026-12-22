@@ -4,6 +4,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::brep::Brep;
+use crate::drawing::Drawing;
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
 use crate::plane::Plane;
@@ -22,6 +23,8 @@ pub enum ValueType {
     Curve,
     Mesh,
     Brep,
+    /// Flat geometry on named layers, for DXF and SVG export.
+    Drawing,
     /// A UTF-8 string, e.g. a script's source code or its printed log.
     Text,
     Any,
@@ -49,6 +52,7 @@ impl fmt::Display for ValueType {
             ValueType::Curve => "curve",
             ValueType::Mesh => "mesh",
             ValueType::Brep => "brep",
+            ValueType::Drawing => "drawing",
             ValueType::Text => "text",
             ValueType::Any => "any",
         };
@@ -68,6 +72,7 @@ pub enum Value {
     Curve(Polyline),
     Mesh(Mesh),
     Brep(Brep),
+    Drawing(Drawing),
     Text(String),
 }
 
@@ -83,6 +88,7 @@ impl Value {
             Value::Curve(_) => ValueType::Curve,
             Value::Mesh(_) => ValueType::Mesh,
             Value::Brep(_) => ValueType::Brep,
+            Value::Drawing(_) => ValueType::Drawing,
             Value::Text(_) => ValueType::Text,
         }
     }
@@ -173,6 +179,16 @@ impl Value {
             Value::Brep(b) => Ok(b),
             other => Err(CoreError::TypeMismatch {
                 expected: "brep".into(),
+                actual: other.value_type().to_string(),
+            }),
+        }
+    }
+
+    pub fn as_drawing(&self) -> Result<&Drawing> {
+        match self {
+            Value::Drawing(d) => Ok(d),
+            other => Err(CoreError::TypeMismatch {
+                expected: "drawing".into(),
                 actual: other.value_type().to_string(),
             }),
         }

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
 use algo_core::{Brep, BrepStats, DataTree, Mesh, MeshStats, Value};
 use serde::Serialize;
 
@@ -44,6 +45,9 @@ pub struct OutputSummary {
     pub combined_mesh_stats: Option<MeshStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brep_stats: Option<BrepStats>,
+    /// Size, scale and layers of the output's drawings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_stats: Option<Vec<DrawingStats>>,
     /// `[min, max]` over the output's numbers, when it has any (e.g. member forces).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_range: Option<[f64; 2]>,
@@ -55,6 +59,31 @@ pub struct OutputSummary {
     pub values: Option<Vec<serde_json::Value>>,
 }
 
+/// What one drawing holds.
+#[derive(Debug, Clone, Serialize)]
+pub struct DrawingStats {
+    /// Lower left and upper right corners.
+    pub corners: Option<[[f64; 2]; 2]>,
+    /// Real millimetres per millimetre on paper (50 for 1:50).
+    pub plot_scale: f64,
+    /// Entities by layer name.
+    pub layers: BTreeMap<String, usize>,
+}
+
+impl DrawingStats {
+    fn of(d: &Drawing) -> Self {
+        let mut layers = BTreeMap::new();
+        for e in &d.entities {
+            *layers.entry(d.layers[e.layer].name.clone()).or_insert(0) += 1;
+        }
+        Self {
+            corners: d.bounds().map(|(lo, hi)| [lo.to_array(), hi.to_array()]),
+            plot_scale: d.resolved_scale(),
+            layers,
+        }
+    }
+}
+
 impl OutputSummary {
     /// Summarize one output's tree. With `geometry` false the mesh and solid statistics are left
     /// out, which skips tessellating solids and checking meshes (a quick summary).
@@ -62,9 +91,11 @@ impl OutputSummary {
         let mut types = BTreeSet::new();
         let mut meshes = Vec::new();
         let mut brep_agg: Option<BrepStats> = None;
+        let mut drawings = Vec::new();
         for v in tree.iter_items() {
             types.insert(v.value_type().to_string());
             match v {
+                Value::Drawing(d) => drawings.push(DrawingStats::of(d)),
                 Value::Mesh(m) if geometry => meshes.push(m.clone()),
                 Value::Brep(b) if geometry => {
                     let s = b.stats();
@@ -116,6 +147,7 @@ impl OutputSummary {
             value_types: types.into_iter().collect(),
             combined_mesh_stats,
             brep_stats: brep_agg,
+            drawing_stats: Some(drawings).filter(|d| !d.is_empty()),
             number_range,
             values: values.filter(|v| !v.is_empty()),
         }
@@ -181,6 +213,38 @@ impl EvalOutput {
             );
         }
         Ok(breps)
+    }
+
+    /// One drawing of everything flat the outputs hold: their drawings (several are set side by
+    /// side), or, when there are none, their curves as they lie in space, a layer per node.
+    pub fn collect_drawing(&self) -> std::result::Result<Drawing, String> {
+        let items = || self.outputs.iter().flat_map(|(end, tree)| tree.iter_items().map(move |v| (end, v)));
+        let drawings: Vec<&Drawing> = items().filter_map(|(_, v)| v.as_drawing().ok()).collect();
+        let curves = items().filter(|(_, v)| matches!(v, Value::Curve(_))).count();
+        if !drawings.is_empty() && curves > 0 {
+            return Err(format!(
+                "the graph outputs {} drawing(s) and {curves} curve(s); a file of drawings can't also hold curves in space. \
+                 Put the curves on a drawing layer with drawing_curves and join them with drawing_sheet, or remove the curve outputs",
+                drawings.len()
+            ));
+        }
+        match drawings[..] {
+            [] => {}
+            [one] => return Ok(one.clone()),
+            _ => return sheet(&drawings, Arrange::Row, 0.0, &[], 0.0).map_err(|e| e.to_string()),
+        }
+        if curves == 0 {
+            return Err("graph evaluation produced no drawing or curves; add a drawing_view or drawing_section node and output its drawing".into());
+        }
+        let mut out = Drawing::default();
+        for (end, v) in items() {
+            if let Value::Curve(c) = v {
+                let node = end.split('.').next().unwrap_or(end);
+                let layer = out.layer(Layer::new(layer_name(node), 7, Linetype::Continuous, 25));
+                out.push(layer, Shape::Curve(c.clone()));
+            }
+        }
+        Ok(out)
     }
 
     /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from resolved outputs
