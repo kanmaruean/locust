@@ -21,6 +21,7 @@ pub mod plane;
 pub mod physics;
 pub mod random;
 pub mod render;
+mod revolved_face;
 pub mod step_import;
 mod step_revolution;
 mod thin_face;

@@ -1074,12 +1074,21 @@ pub(crate) fn tessellate_solid(
     solid: &Solid,
     tolerance: f64,
 ) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
-    let meshed: Vec<MeshedShell> = solid
+    weld_meshed_shells(solid, &mesh_faces(solid, tolerance))
+}
+
+/// Each face of a solid meshed on its own, ready for [`weld_meshed_shells`]: by
+/// [`triangulate_shell_robust`], with cut cylinders and cones brought within the tolerance.
+pub(crate) fn mesh_faces(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
+    solid
         .boundaries()
         .iter()
-        .map(|shell| triangulate_shell_robust(shell, tolerance))
-        .collect();
-    weld_meshed_shells(solid, &meshed)
+        .map(|shell| {
+            let meshed = triangulate_shell_robust(shell, tolerance);
+            crate::revolved_face::mesh_revolved_lines(shell, &meshed, tolerance);
+            meshed
+        })
+        .collect()
 }
 
 /// A solid's mesh with, for each triangle, the face it came from (numbered through the shells in
@@ -1097,8 +1106,7 @@ pub(crate) struct FacedMesh {
 pub(crate) fn tessellate_solid_faces(solid: &Solid, tolerance: f64) -> Result<FacedMesh> {
     type Welded = (Vec<MeshedShell>, Vec<DVec3>, Vec<[u32; 3]>);
     let mesh_at = |tol: f64| -> Result<Welded> {
-        let meshed: Vec<MeshedShell> =
-            solid.boundaries().iter().map(|shell| triangulate_shell_robust(shell, tol)).collect();
+        let meshed = mesh_faces(solid, tol);
         let (vertices, faces) = weld_meshed_shells(solid, &meshed)?;
         Ok((meshed, vertices, faces))
     };
@@ -1225,7 +1233,7 @@ pub(crate) fn tessellate_solid_closed(
     Ok(first)
 }
 
-/// Welds the face meshes of `solid`'s shells, meshed by [`triangulate_shell_robust`], into one
+/// Welds the face meshes of `solid`'s shells, meshed by [`mesh_faces`], into one
 /// mesh of vertices and triangles.
 pub(crate) fn weld_meshed_shells(
     solid: &Solid,

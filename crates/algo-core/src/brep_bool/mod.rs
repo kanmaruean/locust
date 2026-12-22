@@ -21,7 +21,7 @@ use truck_modeling::{
 
 use truck_topology::{EdgeID, Face, Shell};
 
-use crate::brep::{MeshedShell, triangulate_shell_robust, weld_meshed_shells};
+use crate::brep::{MeshedShell, mesh_faces, triangulate_shell_robust, weld_meshed_shells};
 use crate::error::{CoreError, Result};
 
 use coplanar::CoplanarInfo;
@@ -873,11 +873,7 @@ fn result_is_sound(solid: &Solid, tol: f64) -> bool {
     // finer one: gaps along a short or grazing edge often show at one tolerance only.
     let tolerance = tol.min((hi - lo).length() * 2e-3).max(TOLERANCE * 10.0);
     let fine = (tolerance * 0.2).max(TOLERANCE * 10.0);
-    let meshed: Vec<MeshedShell> = solid
-        .boundaries()
-        .iter()
-        .map(|shell| triangulate_shell_robust(shell, tolerance))
-        .collect();
+    let meshed = mesh_faces(solid, tolerance);
     meshed
         .iter()
         .all(|shell| faces_mesh_within_bounds(shell, tolerance))
