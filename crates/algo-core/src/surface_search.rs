@@ -31,13 +31,29 @@ pub(crate) fn search_parameter(
     };
     // Truck takes the first of the hint for the place along the profile whichever way round the
     // parameters are.
-    let along_first = hint.map(|(u, v)| if turned.orientation() { (u, v) } else { (v, u) });
+    let ordered = |(a, b): (f64, f64)| if turned.orientation() { (a, b) } else { (b, a) };
     surface
-        .search_parameter(point, along_first, trials)
+        .search_parameter(point, hint.map(ordered), trials)
+        .filter(|&found| !past_axis(turned.entity(), ordered(found).0))
         .or_else(|| {
             search_nearest_parameter(surface, point, hint, trials)
                 .filter(|&(u, v)| surface.subs(u, v).near(&point))
         })
+}
+
+/// Whether a place along a profile is on the far side of the axis from the profile. From the end
+/// of a line on the axis, truck's exact search can run on past it, to where the line meets the
+/// same circle again half a turn round.
+fn past_axis(revolved: &RevolutedCurve<Curve>, along: f64) -> bool {
+    let from_axis = |p: Point3| {
+        let arm = p - revolved.origin();
+        arm - revolved.axis() * revolved.axis().dot(arm)
+    };
+    let profile = revolved.entity_curve();
+    let (t0, t1) = profile.range_tuple();
+    let middle = from_axis(profile.subs(0.5 * (t0 + t1)));
+    !(t0..=t1).contains(&along)
+        && from_axis(profile.subs(along)).dot(middle) < -1e-6 * middle.magnitude2()
 }
 
 /// The parameters of the point of `surface` nearest to `point`. The angle around a revolved
@@ -351,6 +367,31 @@ mod tests {
                 let angle = if turned.orientation() { v } else { u };
                 assert_eq!(angle, 0.7);
                 assert!(surface.subs(u, v).distance(point) <= 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_from_the_axis_does_not_go_on_past_it() {
+        // Rounding leaves the end of a profile, and the place found for it, to either side.
+        let hairs = [0.0, 2e-16, -2e-16, 1e-15, -1e-15, 1e-13, -1e-13];
+        for off_axis in hairs {
+            let rim = Point3::new(2.0, 0.0, 1.0);
+            let middle = Point3::new(off_axis, 0.0, 1.0);
+            for (from, to, tip) in [(rim, middle, 1.0), (middle, rim, 0.0)] {
+                let line = Curve::Line(truck_modeling::Line(from, to));
+                let origin = Point3::new(0.0, 0.0, 0.0);
+                let disc = RevolutedCurve::by_revolution(line, origin, Vector3::unit_z());
+                let disc = Surface::RevolutedCurve(truck_modeling::Processor::new(disc));
+                let point = disc.subs(1.0 - tip, 2.0);
+                for hair in hairs {
+                    let hint = Some((tip + hair, 0.0));
+                    let (along, angle) = search_parameter(&disc, point, hint, 100).unwrap();
+                    assert!(
+                        (along - (1.0 - tip)).abs() < 1e-6 && (angle - 2.0).abs() < 1e-6,
+                        "end {off_axis:e} off the axis, hint {hair:e} off: {along}, {angle}"
+                    );
+                }
             }
         }
     }

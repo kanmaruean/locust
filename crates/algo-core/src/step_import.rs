@@ -14,15 +14,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use glam::DVec3;
 use ruststep::ast::{EntityInstance, Name, Parameter, Record};
+use truck_geometry::prelude::{TrimmedCurve, UnitHyperbola, UnitParabola};
 use truck_meshalgo::prelude::{MeshedShape, PolygonMesh, RobustMeshableShape};
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, Cut, EuclideanSpace, InnerSpace, Invertible,
     KnotVec, Line, Matrix4, MetricSpace, NurbsCurve, NurbsSurface, ParametricCurve,
-    ParametricSurface3D, Point3, Processor, RevolutedCurve, SearchNearestParameter, Solid, Surface,
-    Transform, Transformed, Vector3, Vector4,
+    ParametricSurface3D, Point3, Processor, RevolutedCurve, SearchNearestParameter, Solid,
+    SquareMatrix, Surface, Transform, Transformed, Vector3, Vector4,
 };
 use truck_stepio::r#in::alias::{
-    Curve3D as StepCurve, ElementarySurface, Surface as StepSurface, SweptCurve,
+    Conic3D, Curve3D as StepCurve, ElementarySurface, Surface as StepSurface, SweptCurve,
 };
 use truck_stepio::r#in::{ShellHolder, Table};
 use truck_topology::compress::{
@@ -846,7 +847,7 @@ fn import_shell(
         let cs = table.to_compressed_shell(s).map_err(|e| {
             CoreError::InvalidParameter(format!("its faces could not be read: {e}"))
         })?;
-        Ok(split_closed_edges(cs))
+        Ok(split_closed_edges(trim_open_conics(cs)))
     };
     let outer = read(shell)?;
     if outer.faces.is_empty() {
@@ -984,6 +985,50 @@ fn import_shell(
     }
     let _ = id;
     Ok(Imported::Solid(breps, approximated))
+}
+
+/// The shell with its hyperbolas and parabolas ending at their edges' vertices. Truck's reader
+/// mixes up a hyperbola's parameters when it trims one, so that the edge can run far past its
+/// end, and it reads a parabola as a hyperbola of the same placement.
+fn trim_open_conics(mut cs: StepShell) -> StepShell {
+    for e in &mut cs.edges {
+        let StepCurve::Conic(Conic3D::Hyperbola(read)) = &e.curve else {
+            continue;
+        };
+        let placed = *read.transform();
+        let Some(back) = placed.invert() else {
+            continue;
+        };
+        let ends = [e.vertices.0, e.vertices.1].map(|v| back.transform_point(cs.vertices[v]));
+        // The unit hyperbola is (cosh t, sinh t) and the unit parabola (t², 2t).
+        let off = |x_at: fn(f64) -> f64| ends.iter().map(|p| (p.x - x_at(p.y)).abs()).sum::<f64>();
+        let conic = if off(|y| y.hypot(1.0)) <= off(|y| y * y / 4.0) {
+            let range = ends.map(|p| p.y.asinh());
+            Conic3D::Hyperbola(placed_arc(UnitHyperbola::new(), range, placed))
+        } else {
+            let range = ends.map(|p| p.y / 2.0);
+            Conic3D::Parabola(placed_arc(UnitParabola::new(), range, placed))
+        };
+        e.curve = StepCurve::Conic(conic);
+    }
+    cs
+}
+
+/// The part of a unit curve from one parameter to another, either way along it, moved into place.
+fn placed_arc<C>(
+    unit: C,
+    [from, to]: [f64; 2],
+    placed: Matrix4,
+) -> Processor<TrimmedCurve<C>, Matrix4>
+where
+    C: ParametricCurve<Point = Point3, Vector = Vector3>,
+{
+    let arc = TrimmedCurve::new(unit, (from.min(to), from.max(to)));
+    let mut arc = Processor::new(arc).transformed(placed);
+    if from > to {
+        arc.invert();
+    }
+    arc
 }
 
 /// The shell with every edge that starts and ends at one vertex (a full circle, a closed
@@ -1210,12 +1255,11 @@ fn rebuild_shell(cs: &StepShell) -> std::result::Result<(KernelShell, usize), St
                 (0..EDGE_SAMPLES)
                     .map(move |k| c.subs(t0 + (t1 - t0) * (k as f64 + 0.5) / EDGE_SAMPLES as f64))
             })
-            .chain(
-                f.boundaries
-                    .iter()
-                    .flatten()
-                    .map(|ei| cs.vertices[cs.edges[ei.index].vertices.0]),
-            )
+            // Both ends: the tip of a cone can be the end of every edge that meets it.
+            .chain(f.boundaries.iter().flatten().flat_map(|ei| {
+                let (from, to) = cs.edges[ei.index].vertices;
+                [cs.vertices[from], cs.vertices[to]]
+            }))
             .collect();
         let mut seen = BTreeSet::new();
         let has_seam = f.boundaries.iter().flatten().any(|e| !seen.insert(e.index));
@@ -2082,21 +2126,47 @@ fn polyline_bspline(pts: &[Point3]) -> BSplineCurve<Point3> {
     BSplineCurve::new(KnotVec::from(knots), pts.to_vec())
 }
 
-/// A curve given by the angle on an affine image of a circle (STEP circles and ellipses), as an
-/// exact rational quadratic NURBS over the same parameters. `None` when the curve is not such a
-/// curve (checked on the result).
+/// A STEP conic as an exact rational quadratic NURBS over the same parameters: an affine image
+/// of a circle by its angle (circles and ellipses), of the hyperbola (cosh t, sinh t), or of the
+/// parabola (t², 2t). `None` when the curve is none of these (checked on the result).
 fn exact_conic<C: ParametricCurve<Point = Point3, Vector = Vector3> + BoundedCurve>(
     c: &C,
 ) -> Option<NurbsCurve<Vector4>> {
     let (t0, t1) = c.range_tuple();
     let span = t1 - t0;
-    if !(span.is_finite() && span > 0.0 && span <= 2.0 * std::f64::consts::PI + 1e-9) {
+    if !(span.is_finite() && span > 0.0) {
         return None;
     }
-    let n = (span / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
+    // How far along the tangent at an arc's start the tangents at its two ends meet, and the
+    // weight of that point, from half the arc's parameter length.
+    let circle = |h: f64| (h.tan(), h.cos());
+    let hyperbola = |h: f64| (h.tanh(), h.cosh());
+    let parabola = |h: f64| (h, 1.0);
+    if span <= 2.0 * std::f64::consts::PI + 1e-9
+        && let Some(found) = conic_arcs(c, circle)
+    {
+        return Some(found);
+    }
+    // A longer hyperbola than this spans e^50 times its size.
+    (span <= 100.0)
+        .then(|| conic_arcs(c, hyperbola))
+        .flatten()
+        .or_else(|| conic_arcs(c, parabola))
+}
+
+/// A conic in arcs of at most a quarter turn's parameter length; `None` unless they lie on it.
+fn conic_arcs<C: ParametricCurve<Point = Point3, Vector = Vector3> + BoundedCurve>(
+    c: &C,
+    corner: impl Fn(f64) -> (f64, f64),
+) -> Option<NurbsCurve<Vector4>> {
+    let (t0, t1) = c.range_tuple();
+    let span = t1 - t0;
+    // One arc of a parabola is exact however long; the cap keeps a huge range from many pieces.
+    let n = (span / std::f64::consts::FRAC_PI_2 - 1e-9)
+        .ceil()
+        .clamp(1.0, 64.0) as usize;
     let step = span / n as f64;
-    let h = step / 2.0;
-    let w = h.cos();
+    let (reach, w) = corner(step / 2.0);
     let mut knots = vec![t0, t0, t0];
     let mut ctrl: Vec<Vector4> = Vec::new();
     let mut scale = 0.0f64;
@@ -2105,7 +2175,7 @@ fn exact_conic<C: ParametricCurve<Point = Point3, Vector = Vector3> + BoundedCur
         let b = if k + 1 == n { t1 } else { a + step };
         let p0 = c.subs(a);
         let p2 = c.subs(b);
-        let p1 = p0 + c.der(a) * h.tan();
+        let p1 = p0 + c.der(a) * reach;
         scale = scale
             .max(p0.to_vec().magnitude())
             .max((p1 - p0).magnitude());
@@ -2121,9 +2191,9 @@ fn exact_conic<C: ParametricCurve<Point = Point3, Vector = Vector3> + BoundedCur
     }
     knots.extend([t1, t1, t1]);
     let nurbs = NurbsCurve::new(BSplineCurve::new(KnotVec::from(knots), ctrl));
-    // A rational quadratic arc meets an affine image of a circle at its ends and, by symmetry,
-    // at its middle knot value too (between those its parameter runs at another speed). A curve
-    // that is not such an image (a hyperbola, a parabola) misses at the middle.
+    // A rational quadratic arc meets a conic of its own kind at its ends and, by symmetry, at its
+    // middle knot value too (between those its parameter runs at another speed). Any other curve
+    // misses at the middle.
     let tol = 1e-9 * (1.0 + scale);
     let ok = (0..n).all(|k| {
         let a = t0 + step * k as f64;
@@ -2341,8 +2411,33 @@ fn extend_line(
             (lo.min(t), hi.max(t))
         });
     let margin = (hi - lo) * 0.05 + 1e-3;
-    let (lo, hi) = (lo - margin, hi + margin);
-    Line(line.0 + d * lo, line.0 + d * hi)
+    let (mut from, mut to) = (line.0 + d * (lo - margin), line.0 + d * (hi + margin));
+    // A cone ends at its tip and a disc at its middle: a line run on across the axis would have
+    // the tip inside it, where the surface folds over and truck can't mesh the face.
+    if let Some(tip) = crossing_of_axis(line, origin, axis) {
+        let at = d.dot(tip - line.0) / d.magnitude2();
+        let near = 1e-6 * (hi - lo) + 1e-9;
+        if (lo - margin..=lo + near).contains(&at) {
+            from = tip;
+        } else if (hi - near..=hi + margin).contains(&at) {
+            to = tip;
+        }
+    }
+    Line(from, to)
+}
+
+/// Where a line meets the axis, if it does.
+fn crossing_of_axis(line: Line<Point3>, origin: Point3, axis: Vector3) -> Option<Point3> {
+    let across = |v: Vector3| v - axis * v.dot(axis);
+    let (start, step) = (across(line.0 - origin), across(line.1 - line.0));
+    if step.magnitude2() <= 1e-18 * (line.1 - line.0).magnitude2() {
+        return None;
+    }
+    let at = -start.dot(step) / step.magnitude2();
+    let meets = line.0 + (line.1 - line.0) * at;
+    let size = start.magnitude().max(step.magnitude());
+    (across(meets - origin).magnitude() <= 1e-7 * size)
+        .then(|| origin + axis * axis.dot(meets - origin))
 }
 
 /// An arc of a circle in the xz-plane around `center`, from angle `a` to `b` (from +x toward +z),
@@ -2507,7 +2602,7 @@ mod tests {
     fn opencascade_files_import_as_exact_solids() {
         // (file, solids, OpenCascade's volume in mm³, box min, box max)
         type Case = (&'static str, usize, f64, [f64; 3], [f64; 3]);
-        let cases: [Case; 8] = [
+        let cases: [Case; 10] = [
             (
                 "plate_holes.step",
                 1,
@@ -2564,6 +2659,20 @@ mod tests {
                 [0.0, 0.0, 0.0],
                 [50.0, 30.0, 25.0],
             ),
+            (
+                "blind_hole.step",
+                1,
+                1388.399,
+                [-6.0, -6.0, 0.0],
+                [6.0, 6.0, 10.0],
+            ),
+            (
+                "cone_sections.step",
+                1,
+                71.836,
+                [-0.549, -2.597, -4.226],
+                [6.182, 4.417, 2.261],
+            ),
         ];
         for (name, solids, occ_volume, lo, hi) in cases {
             let r = read_step(&fixture(name), 1.0).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2595,6 +2704,54 @@ mod tests {
                 (b - DVec3::from(hi)).abs().max_element() < 0.05,
                 "{name}: box max {b}"
             );
+        }
+    }
+
+    #[test]
+    fn turned_solids_that_reach_the_axis_read_back() {
+        let profiles: [&[[f64; 2]]; 3] = [
+            &[[0.0, 0.0], [4.0, 0.0], [4.0, 5.0], [0.0, 5.0]],
+            &[[0.0, 0.0], [5.0, 0.0], [0.0, 6.0]],
+            &[[0.0, 0.0], [4.0, 2.5], [1.5, 4.0], [0.0, 5.0]],
+        ];
+        for (n, profile) in profiles.into_iter().enumerate() {
+            for axis in [
+                DVec3::Z,
+                DVec3::new(1.0, 2.0, 3.0),
+                DVec3::new(-2.0, 0.5, 1.0),
+            ] {
+                for (degrees, at) in [(360.0, 0.0), (180.0, 40.0), (75.0, -300.0)] {
+                    let (axis, at) = (axis.normalize(), DVec3::new(at, -at, 0.5 * at));
+                    let across = axis.any_orthonormal_vector();
+                    let points = profile.iter().map(|&[r, z]| at + across * r + axis * z);
+                    let outline = crate::Polyline::new(points.collect(), true).unwrap();
+                    let solid = Brep::revolve_curve(&outline, at, axis, degrees).unwrap();
+                    let mut file = Vec::new();
+                    write_step(&[&solid], &mut file).unwrap();
+                    let r = read_step(std::str::from_utf8(&file).unwrap(), 1.0).unwrap();
+                    let name = format!("profile {n} about {axis} by {degrees}");
+                    assert_eq!(r.breps.len(), 1, "{name}: {:?}", r.notes);
+                    assert!(fine_mesh(&r.breps[0]).stats().is_watertight, "{name}");
+                    let [v0, v1] = [&solid, &r.breps[0]]
+                        .map(|b| crate::finish::measure(b, None).unwrap().volume);
+                    assert!((v1 / v0 - 1.0).abs() < 1e-8, "{name}: {v0} vs {v1}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyperbolas_and_parabolas_end_at_their_edges() {
+        // A cone cut parallel to its axis, parallel to its side, and across.
+        let r = read_step(&fixture("cone_sections.step"), 1.0).unwrap();
+        assert!(r.notes.is_empty(), "{:?}", r.notes);
+        let volume = crate::finish::measure(&r.breps[0], None).unwrap().volume;
+        assert!((volume / 71.835902346 - 1.0).abs() < 1e-8, "{volume}");
+        for edge in r.breps[0].solid().edge_iter() {
+            let curve = edge.absolute_clone().curve();
+            let (t0, t1) = curve.range_tuple();
+            let (p, q) = (edge.absolute_front().point(), edge.absolute_back().point());
+            assert!(curve.subs(t0).distance(p) < 1e-6 && curve.subs(t1).distance(q) < 1e-6);
         }
     }
 

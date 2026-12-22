@@ -1460,22 +1460,27 @@ fn snap_robust_face_boundaries(
     }
 }
 
+/// Whether a surface comes to a tip on the axis it turns around: a disc, a cone or a ball.
+fn has_tip(surface: &Surface) -> bool {
+    matches!(surface, Surface::RevolutedCurve(turned)
+        if turned.entity().is_front_fixed() || turned.entity().is_back_fixed())
+}
+
 pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
     // Internal callers mesh at fractions of a fine tolerance (boolean retries, closing retries);
     // truck panics below its floor, so they get the floor instead.
     let tol = tol.max(Brep::MIN_TESSELLATION_TOL);
     let meshed = shell.triangulation(tol);
-    if meshed.face_iter().any(|f| f.surface().is_none()) {
-        for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
-            if dst.surface().is_none() {
-                // Truck finds no parameters for a corner near the axis of a revolved face.
-                let single = truck_topology::Shell::from(vec![orig.clone()])
-                    .mapped(|p| *p, Curve::clone, |s| Searched(s.clone()))
-                    .robust_triangulation(tol);
-                if let Some(mut poly) = single.face_iter().next().and_then(|f| f.surface()) {
-                    snap_robust_face_boundaries(orig, &mut poly, tol);
-                    dst.set_surface(Some(poly));
-                }
+    for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
+        // Near a tip truck finds no parameters for a point, or those of a point on the far side of
+        // the axis, and then meshes far more than the face.
+        if dst.surface().is_none() || has_tip(&orig.surface()) {
+            let single = truck_topology::Shell::from(vec![orig.clone()])
+                .mapped(|p| *p, Curve::clone, |s| Searched(s.clone()))
+                .robust_triangulation(tol);
+            if let Some(mut poly) = single.face_iter().next().and_then(|f| f.surface()) {
+                snap_robust_face_boundaries(orig, &mut poly, tol);
+                dst.set_surface(Some(poly));
             }
         }
     }
@@ -1993,10 +1998,16 @@ fn reconcile_manifold_winding(faces: &mut [[u32; 3]]) {
 /// Invert a closed B-Rep solid if its coarse tessellation has negative signed volume,
 /// ensuring outward-facing surface normals regardless of profile winding or sweep sign.
 fn ensure_outward_solid(mut solid: Solid) -> Solid {
-    if volume6(&solid.triangulation(coarse_tolerance(&solid)).to_polygon()) < 0.0 {
+    let tolerance = coarse_tolerance(&solid);
+    if solid.boundaries().iter().map(|shell| shell_volume6(shell, tolerance)).sum::<f64>() < 0.0 {
         solid.not();
     }
     solid
+}
+
+/// [`volume6`] of a shell's mesh.
+fn shell_volume6(shell: &Shell, tolerance: f64) -> f64 {
+    volume6(&triangulate_shell_robust(shell, tolerance).to_polygon())
 }
 
 /// Tolerance for a tessellation that only needs the sign of a volume: 0.1, and coarser for a big
@@ -2480,14 +2491,7 @@ fn canonical_solid(solid: &Solid, origin: DVec3) -> Result<CompressedSolid<Point
         1 => vec![false],
         _ => {
             let tolerance = coarse_tolerance(solid);
-            shells
-                .iter()
-                .map(|shell| {
-                    let meshed = shell.triangulation(tolerance);
-                    crate::thin_face::mesh_thin_faces(shell, &meshed);
-                    volume6(&meshed.to_polygon()) < 0.0
-                })
-                .collect()
+            shells.iter().map(|shell| shell_volume6(shell, tolerance) < 0.0).collect()
         }
     };
     let compressed = if origin == DVec3::ZERO {
@@ -2826,6 +2830,40 @@ mod tests {
         assert!(err.contains("its start point is 0.5 away"), "{err}");
         let err = turn(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [1.0, 2.0]]).unwrap_err().to_string();
         assert!(err.contains("its end point is 1 away"), "{err}");
+    }
+
+    #[test]
+    fn solids_turned_about_a_leaning_axis_mesh_closed_and_face_outward() {
+        // Rounding puts the profile's ends a hair to either side of the axis.
+        let profiles: [&[[f64; 2]]; 2] = [
+            &[[0.0, 0.0], [4.9, 0.0], [2.9, 3.6], [2.7, 7.2], [0.0, 7.2]],
+            &[[0.0, 0.0], [5.0, 0.0], [0.0, 6.0]],
+        ];
+        for profile in profiles {
+            let frustum = |[r, a]: [f64; 2], [s, b]: [f64; 2]| {
+                std::f64::consts::PI / 3.0 * (b - a) * (r * r + r * s + s * s)
+            };
+            let whole: f64 = profile.windows(2).map(|w| frustum(w[0], w[1])).sum();
+            for k in 0..12 {
+                let k = k as f64;
+                let axis = DVec3::new((1.7 * k).cos(), (2.3 * k).sin(), 0.3 + 0.1 * k).normalize();
+                let across = axis.any_orthonormal_vector();
+                let at = DVec3::new(40.0, -40.0, 20.0) * k;
+                let points = profile.iter().map(|&[r, z]| at + across * r + axis * z);
+                let outline = Polyline::new(points.collect(), true).unwrap();
+                for degrees in [360.0, 180.0, -75.0] {
+                    let solid = Brep::revolve_curve(&outline, at, axis, degrees).unwrap();
+                    let exact = whole * f64::abs(degrees) / 360.0;
+                    for tolerance in [0.05, 0.01, 0.002] {
+                        let mesh = solid.to_mesh(tolerance).unwrap();
+                        let case = format!("axis {k} by {degrees} at {tolerance}");
+                        assert!(mesh.stats().is_watertight, "{case}");
+                        let volume = signed_volume(&mesh);
+                        assert!((volume / exact - 1.0).abs() < tolerance, "{case}: {volume}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
