@@ -315,13 +315,13 @@ const graphEditor = (() => {
         box.style.top = `${y}px`;
       }
     }
+    renderCard();
     if (!G.fitted && S.doc.nodes.length) { G.fitted = true; fit(); }
     applyTransform();
     renderWires();
     if (G.drag && G.drag.kind === 'wire') markTargets(true);
     $('graph-empty').hidden = S.doc.nodes.length > 0;
     renderCrumbs();
-    renderCard();
     focusRestore(nodesHost, mark);
   }
 
@@ -477,7 +477,7 @@ const graphEditor = (() => {
       x0 = Math.min(x0, x); y0 = Math.min(y0, y);
       x1 = Math.max(x1, x + NODE_W); y1 = Math.max(y1, y + nodeHeight(n));
     }
-    const w = pane.clientWidth;
+    const w = pane.clientWidth - (card.hidden ? 0 : card.offsetWidth + 8);
     const h = pane.clientHeight;
     const pad = 40;
     G.zoom = Math.max(0.15, Math.min(1.25, Math.min((w - 2 * pad) / (x1 - x0 || 1), (h - 2 * pad - 30) / (y1 - y0 || 1))));
@@ -977,7 +977,8 @@ const graphEditor = (() => {
   // The open group's name, description and ports, to edit.
   function renderCard() {
     card.hidden = S.group === null;
-    if (S.group === null || (card.contains(document.activeElement) && document.activeElement.matches('input, textarea'))) return;
+    // Not while it is typed in, nor between the press and the click on one of its buttons.
+    if (S.group === null || G.cardDown || (card.contains(document.activeElement) && document.activeElement.matches('input, textarea'))) return;
     const group = S.group;
     const n = Groups.uses(S.root, group);
     const m = opMeta(Groups.PREFIX + group);
@@ -1537,6 +1538,12 @@ const graphEditor = (() => {
   pane.addEventListener('pointerleave', () => { G.hover = false; });
   pane.addEventListener('pointermove', (e) => { G.lastPointer = [e.clientX, e.clientY]; });
   new ResizeObserver(() => { if (!G.fitted) requestRender(); }).observe(pane);
+
+  card.addEventListener('pointerdown', () => { G.cardDown = true; });
+  document.addEventListener('pointerup', () => {
+    if (!G.cardDown) return;
+    setTimeout(() => { G.cardDown = false; requestRender(false); }, 0);
+  });
 
   $('graph-add').addEventListener('click', (e) => {
     const r = pane.getBoundingClientRect();
