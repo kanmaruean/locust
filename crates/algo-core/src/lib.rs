@@ -3,6 +3,7 @@ mod brep_bool;
 pub mod climate;
 mod collision;
 pub mod csg;
+pub mod drawing;
 pub mod energy;
 pub mod error;
 pub mod export;
@@ -29,6 +30,7 @@ pub use climate::{
     test_faces,
 };
 pub use csg::CsgOp;
+pub use drawing::Drawing;
 pub use energy::{EnergyResult, ZoneSpec, simulate_zone, thermal_mass_class};
 pub use error::{CoreError, Result};
 pub use frame::{FrameInput, FrameLoad, FrameMember, FrameResult, FrameSection, FrameSupport, Station, analyze_frame, member_axes};

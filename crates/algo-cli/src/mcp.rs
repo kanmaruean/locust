@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use algo_core::{CameraView, RenderOptions, render_mesh_png};
+use algo_core::{CameraView, RenderOptions};
+use algo_graph::groups::GroupFile;
 use algo_graph::{
     GraphDoc, GraphError, NodeRegistry, OptimizeSpec, default_registry, evaluate, optimize, optimize_pareto,
     validate,
@@ -11,8 +12,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::export_io::{ExportKind, StepRequirement, StepWritten, export_eval_output};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output};
 use crate::preview::link::PreviewLink;
+use crate::saved_groups::{self, Kept};
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -165,7 +167,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "validate_graph",
-            "description": "Statically validate a declarative parametric graph JSON (checks unknown ops with typo hints, port names, wire types, missing required inputs, and cycles).",
+            "description": "Statically validate a declarative parametric graph JSON (checks unknown ops with typo hints, port names, wire types, missing required inputs, cycles, and the graph's node `groups`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -183,7 +185,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_graph",
-            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp.",
+            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), or .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -197,7 +199,7 @@ fn tool_definitions() -> Value {
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional output file path (.obj, .stl, .glb, or .step/.stp)."
+                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, or .svg)."
                     },
                     "show_in_preview": {
                         "type": "boolean",
@@ -210,7 +212,7 @@ fn tool_definitions() -> Value {
                     },
                     "format": {
                         "type": "string",
-                        "enum": ["obj", "stl", "glb", "step"],
+                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
                     },
                     "step": {
@@ -225,7 +227,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "render_graph",
-            "description": "Evaluate a parametric graph and render a headless shaded+wireframe PNG preview (default 2x2 quad view: ISO, FRONT, RIGHT, TOP). Returns both JSON geometry stats and an inline PNG image for visual inspection.",
+            "description": "Evaluate a parametric graph and render a headless shaded+wireframe PNG preview (default 2x2 quad view: ISO, FRONT, RIGHT, TOP). A graph that outputs only drawings renders its drawing. Returns both JSON geometry stats and an inline PNG image for visual inspection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -302,6 +304,41 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "list_groups",
+            "description": "List the user's saved node groups: sets of nodes that work as one node, kept for use in any graph. To use one, copy its `groups` entries into the graph's own `groups` and add a node with op `group:NAME`. Without `name`, gives every group's inputs and outputs; with it, also that group's definition.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Optional: one group, with its definition."
+                    }
+                }
+            }
+        },
+        {
+            "name": "save_group",
+            "description": "Save a group defined in a graph's `groups` (with the groups inside it) so the user can use it in other graphs. Only when the user wants to keep it: it writes a file to their folder of saved groups.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph": {
+                        "description": "Declarative GraphDoc that defines the group, as a JSON object or JSON string."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "The group's name in the graph."
+                    },
+                    "replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Replace another version saved under this name. Ask the user first."
+                    }
+                },
+                "required": ["graph", "name"]
+            }
+        },
+        {
             "name": "optimize_graph",
             "description": "Optimization: change numeric literal inputs (genes, like sliders) to minimize or maximize a numeric output, subject to bound constraints on other outputs. Methods: evolutionary (differential evolution, default) or annealing; deterministic per seed. Returns the start and best values (objective, genes, constraints), a per-generation history, and `best_graph` with the best genes written in. With two or more `objectives` instead of `objective`, it returns the Pareto front (`report.front`, sorted by the first objective, `report.balanced` = index of the most balanced design) and `balanced_graph`; set `include_front_graphs` or `out_dir` to get every front design as a graph. If no design meets the constraints, `feasible` is false and only `least_violating_graph` is returned. See the Optimization part of docs/AI_GUIDE.md for the spec format.",
             "inputSchema": {
@@ -360,6 +397,8 @@ fn handle_tool_call(req_id: Value, params: &Value, registry: &NodeRegistry, prev
         "eval_graph" => call_eval(&args, registry, preview),
         "render_graph" => call_render(&args, registry, preview),
         "optimize_graph" => call_optimize(&args, registry),
+        "list_groups" => call_list_groups(&args, registry, crate::saved_groups::dir()),
+        "save_group" => call_save_group(&args, registry, crate::saved_groups::dir()),
         "preview_get_graph" => call_preview_get(preview),
         "preview_show_graph" => call_preview_show(&args, preview),
         other => {
@@ -443,6 +482,52 @@ fn call_catalog(args: &Value, registry: &NodeRegistry) -> Value {
         "count": catalog.len(),
         "operators": catalog
     }))
+}
+
+fn call_list_groups(args: &Value, registry: &NodeRegistry, dir: Result<PathBuf, String>) -> Value {
+    let dir = match dir {
+        Ok(d) => d,
+        Err(e) => return tool_error(json!({ "error": e })),
+    };
+    if let Some(name) = args.get("name").and_then(Value::as_str) {
+        return match saved_groups::load(&dir, name, registry) {
+            Ok(s) => tool_text(s.to_json(true)),
+            Err(e) => tool_error(json!({ "error": e })),
+        };
+    }
+    let (saved, notes) = saved_groups::list(&dir, registry);
+    tool_text(json!({
+        "folder": dir.display().to_string(),
+        "groups": saved.iter().map(|s| s.to_json(false)).collect::<Vec<_>>(),
+        "notes": notes,
+    }))
+}
+
+fn call_save_group(args: &Value, registry: &NodeRegistry, dir: Result<PathBuf, String>) -> Value {
+    let doc = match parse_graph_arg(args) {
+        Ok(d) => d,
+        Err(e) => return tool_error(e),
+    };
+    let Some(name) = args.get("name").and_then(Value::as_str) else {
+        return tool_error(json!({ "error": "missing required argument 'name'" }));
+    };
+    let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let done = dir.and_then(|dir| {
+        let file = GroupFile::from_groups(&doc.groups, name)?;
+        saved_groups::save(&dir, &file, replace, registry)
+    });
+    match done {
+        Ok((Kept::Taken, path)) => tool_error(json!({
+            "error": format!("another version of '{name}' is saved already; ask the user, then pass `replace`: true, or give this group another name"),
+            "path": path.display().to_string(),
+        })),
+        Ok((kept, path)) => tool_text(json!({
+            "saved": name,
+            "result": match kept { Kept::Replaced => "replaced", Kept::Same => "already saved", _ => "new" },
+            "path": path.display().to_string(),
+        })),
+        Err(e) => tool_error(json!({ "error": e })),
+    }
 }
 
 fn call_validate(args: &Value, registry: &NodeRegistry) -> Value {
@@ -529,8 +614,8 @@ fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> 
         Err(other) => return tool_error(json!({ "error": other.to_string() })),
     };
 
-    let mesh = match eval_output.collect_merged_mesh() {
-        Ok(m) => m,
+    let picture = match Picture::of(&eval_output) {
+        Ok(p) => p,
         Err(e) => return tool_error(json!({ "error": e })),
     };
 
@@ -559,8 +644,7 @@ fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> 
     };
 
     let mut png_bytes = Vec::new();
-    if let Err(e) = render_mesh_png(
-        &mesh,
+    if let Err(e) = picture.write_png(
         RenderOptions {
             width,
             height,
@@ -870,7 +954,7 @@ mod tests {
 
         let list =
             handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &reg).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
 
         let render_req = json!({
             "jsonrpc": "2.0",
@@ -1126,5 +1210,39 @@ mod tests {
         assert!(PreviewLink::discover_in(&dir).is_none(), "the file goes when the preview stops");
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(graph_dir);
+    }
+
+    #[test]
+    fn groups_are_saved_and_read_back() {
+        let reg = default_registry();
+        let dir = std::env::temp_dir().join(format!("locust_mcp_groups_{}", std::process::id()));
+        let text = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let graph = |by: f64| {
+            json!({
+                "nodes": [{ "id": "n", "op": "group:times", "inputs": { "x": 2.0 } }],
+                "groups": { "times": {
+                    "inputs": [{ "name": "x", "to": ["m.a"] }],
+                    "outputs": [{ "name": "out", "from": "m.result" }],
+                    "nodes": [{ "id": "m", "op": "math_mul", "inputs": { "b": by } }]
+                } }
+            })
+        };
+        let save = |args: Value| call_save_group(&args, &reg, Ok(dir.clone()));
+        assert_eq!(text(&save(json!({ "graph": graph(3.0), "name": "times" })))["result"], "new");
+        let taken = save(json!({ "graph": graph(4.0), "name": "times" }));
+        assert_eq!(taken["isError"], true);
+        assert_eq!(text(&save(json!({ "graph": graph(4.0), "name": "times", "replace": true })))["result"], "replaced");
+        assert_eq!(save(json!({ "graph": graph(4.0), "name": "gone" }))["isError"], true);
+
+        let all = text(&call_list_groups(&json!({}), &reg, Ok(dir.clone())));
+        assert_eq!(all["groups"][0]["name"], "times");
+        assert!(all["groups"][0].get("groups").is_none(), "definitions only on request");
+        // The definition goes straight into another graph.
+        let one = text(&call_list_groups(&json!({ "name": "times" }), &reg, Ok(dir.clone())));
+        let other = json!({ "graph": { "nodes": [{ "id": "k", "op": "group:times", "inputs": { "x": 5.0 } }], "groups": one["groups"] } });
+        let out = text(&call_eval(&other, &reg, &PreviewMode::Off));
+        assert_eq!(out["report"]["outputs"][0]["values"], json!([20.0]), "{out}");
+        fs::remove_file(dir.join("times.json")).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 }

@@ -5,7 +5,7 @@ mod blend;
 mod intersect;
 mod measure;
 pub(crate) mod model;
-mod offset;
+pub(crate) mod offset;
 mod select;
 
 use std::collections::{BTreeMap, BTreeSet};

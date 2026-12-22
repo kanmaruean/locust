@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 133-operator reference, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 139-operator reference, reusable node groups, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -26,6 +26,7 @@
 - [examples/truss_tower_tradeoff.json](examples/truss_tower_tradeoff.json): Weight against stiffness of the braced tower: two `objectives`, Pareto front from `locust optimize`.
 - [examples/twisted_tower.json](examples/twisted_tower.json): Parametric lofted twisted tower.
 - [examples/loop_shrinking_spiral.json](examples/loop_shrinking_spiral.json): A `loop_start` / `loop_end` loop that twists and shrinks a ring until it is small, then lofts every pass.
+- [examples/grouped_pavilion.json](examples/grouped_pavilion.json): Pavilion from two reusable node groups (`groups`, `group:NAME`), one nested in the other.
 - [examples/attractor_grid.json](examples/attractor_grid.json): Point-attractor DataTree facade.
 - [examples/panelled_facade.json](examples/panelled_facade.json): Curved facade in brick-bond panels with openings that grow toward a point (`surface_grid`, `surface_panels`).
 - [examples/hexagon_canopy.json](examples/hexagon_canopy.json): Form-found canopy clad in flat hexagonal panels (`surface_panels` with `flat`).
@@ -39,6 +40,8 @@
 - [examples/voronoi_lattice_ball.json](examples/voronoi_lattice_ball.json): Open Voronoi foam ball (`populate_solid` + `voronoi_lattice` + `lattice_mesh`).
 - [examples/gyroid_cylinder.json](examples/gyroid_cylinder.json): Cylinder filled with gyroid walls (`tpms_lattice`).
 - [examples/lattice_column_analysis.json](examples/lattice_column_analysis.json): Octet lattice column checked with `truss_analysis`.
+- [examples/drawing_bearing_block.json](examples/drawing_bearing_block.json): Plan, hatched section, side view and isometric of a bearing block on one sheet (`drawing_view`, `drawing_section`, `drawing_sheet`, exports to `.dxf` and `.svg`).
+- [examples/drawing_house.json](examples/drawing_house.json): Floor plan with grid lines, section and front elevation of a small house, with walls and slabs on their own CAD layers.
 - [examples/import_step_bracket.json](examples/import_step_bracket.json): Angle bracket read from a STEP file as an exact solid (`import_step`) with a hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`.
 - [examples/import_stl_lattice.json](examples/import_stl_lattice.json): The same bracket read from an STL file (`import_mesh`) and filled with an octet lattice; run with `--file part.file=examples/files/angle_bracket.stl`.
 - [examples/rounded_tray.json](examples/rounded_tray.json): A box hollowed into a 3 mm walled tray (`brep_shell`), corners rounded inside and out (`brep_fillet`), then measured (`brep_measure`).

@@ -32,6 +32,8 @@ const graphEditor = (() => {
   const palette = $('graph-palette');
   const paletteInput = $('graph-palette-input');
   const paletteList = $('graph-palette-list');
+  const crumbs = $('graph-crumbs');
+  const card = $('graph-group');
 
   const G = {
     pan: { x: 40, y: 40 },
@@ -48,6 +50,8 @@ const graphEditor = (() => {
     flash: null,           // node id to light up briefly (reveal)
     frame: 0,
     force: false,
+    at: '',                // path of the group on show (S.prefix), '' for the graph itself
+    views: new Map(),      // path -> { pan, zoom } of the levels left, to come back to
   };
 
   // --------------------------------------------------------------------------------------------
@@ -55,14 +59,13 @@ const graphEditor = (() => {
   // --------------------------------------------------------------------------------------------
 
   const visible = () => !pane.hidden && pane.clientWidth > 0;
-  const meta = (node) => S.catalog.get(node.op);
+  const meta = (node) => opMeta(node.op);
+  const isGroup = (node) => !!node && Groups.nameOf(node.op) !== null && Groups.has(S.root.groups, Groups.nameOf(node.op));
   const nodeById = (id) => S.doc.nodes.find((n) => n.id === id);
   const wireKey = (w) => `${w.from}>${w.to}`;
-  const splitEp = (ep) => { const i = ep.indexOf('.'); return [ep.slice(0, i), ep.slice(i + 1)]; };
+  const splitEp = Groups.split;
 
-  function compatible(src, dst) {
-    return src === dst || src === 'any' || dst === 'any' || (src === 'int' && dst === 'number');
-  }
+  const compatible = Groups.fits;
 
   // How tall an input's row will be: a line, plus a block for text, lists and JSON.
   function estimateRow(node, p, wired) {
@@ -153,7 +156,7 @@ const graphEditor = (() => {
   const CATEGORY_HUES = {
     math: 152, logic: 200, list: 182, tree: 168, point: 214, vector: 226, curve: 18, mesh: 260,
     brep: 42, boolean: 330, transform: 286, structure: 4, physics: 100, climate: 58, energy: 74,
-    loop: 310, script: 128, random: 342,
+    loop: 310, script: 128, random: 342, drawing: 30, group: 192,
   };
   function categoryClass(cat) {
     return `cat-${CATEGORY_HUES[cat] !== undefined ? cat : 'other'}`;
@@ -290,6 +293,7 @@ const graphEditor = (() => {
 
   function render(force) {
     if (!S.doc || !visible()) return;
+    showLevel();
     // Rebuilding would drop the name box being typed in; its end renders again.
     if (G.renameOf) return;
     if (!force && fieldBusy(nodesHost)) { S.pendingRender = true; return; }
@@ -311,35 +315,56 @@ const graphEditor = (() => {
         box.style.top = `${y}px`;
       }
     }
+    renderCard();
     if (!G.fitted && S.doc.nodes.length) { G.fitted = true; fit(); }
     applyTransform();
     renderWires();
     if (G.drag && G.drag.kind === 'wire') markTargets(true);
     $('graph-empty').hidden = S.doc.nodes.length > 0;
+    renderCrumbs();
     focusRestore(nodesHost, mark);
+  }
+
+  // On moving into or out of a group: put away the selection and go back to where this level was
+  // left, or fit it in view the first time.
+  function showLevel() {
+    if (G.at === S.prefix) return;
+    G.views.set(G.at, { pan: { ...G.pan }, zoom: G.zoom });
+    G.at = S.prefix;
+    G.sel.clear();
+    G.selWires.clear();
+    G.renameOf = null;
+    G.drag = null;
+    closePalette();
+    const view = G.views.get(S.prefix);
+    G.fitted = !!view;
+    if (view) { G.pan = { ...view.pan }; G.zoom = view.zoom; }
   }
 
   function renderNodes_() {
     const errors = nodeErrors();
-    const outputs = new Set(S.doc.outputs || []);
-    const ctx = { wires: incomingWires(), genes: geneRanges(), dot: true };
+    const outputs = new Set(levelOutputs());
+    const ctx = { wires: incomingWires(), genes: geneRanges(), dot: true, exposed: exposedInputs() };
+    const outNote = S.group === null ? 'A graph output.' : 'An output of this group.';
+    const outMenu = S.group === null ? 'the graph outputs' : "this group's outputs";
     nodesHost.replaceChildren();
     S.doc.nodes.forEach((node, idx) => {
       const m = meta(node);
       const [x, y] = posOf(node);
       const err = errors.get(node.id);
       const box = el('div', {
-        class: `gnode ${m ? categoryClass(m.category) : 'cat-unknown'}${G.sel.has(node.id) ? ' sel' : ''}${err ? ' error' : ''}${G.flash === node.id ? ' flash' : ''}`,
+        class: `gnode ${m ? categoryClass(m.category) : 'cat-unknown'}${G.sel.has(node.id) ? ' sel' : ''}${err ? ' error' : ''}${G.flash === node.id ? ' flash' : ''}${isGroup(node) ? ' group' : ''}`,
         'data-id': node.id,
       });
       box.style.left = `${x}px`;
       box.style.top = `${y}px`;
       const shownOuts = geometryOutputs(node);
       const shown = shownOuts.length && shownOuts.some((ep) => S.preview.has(ep));
-      const head = el('div', { class: 'gnode-head', title: err ? err.join('\n') : m ? m.description : `Locust has no operator '${node.op}'` },
+      const head = el('div', { class: 'gnode-head', title: err ? err.join('\n') : m ? m.description : noOperator(node.op) },
         el('div', { class: 'gnode-titles' },
           el('div', { class: 'gnode-id', text: node.id }),
-          el('div', { class: 'gnode-op', text: m ? `${node.op} · ${m.category}` : node.op })),
+          el('div', { class: 'gnode-op', text: isGroup(node) ? `group · ${Groups.nameOf(node.op)}` : m ? `${node.op} · ${m.category}` : node.op })),
+        isGroup(node) ? el('button', { type: 'button', class: 'gnode-open', title: 'Open this group to see and edit the nodes inside (Enter)', text: 'Open', 'data-action': 'open' }) : null,
         shownOuts.length
           ? el('button', {
               type: 'button',
@@ -356,7 +381,7 @@ const graphEditor = (() => {
         for (const p of m.outputs) {
           const ep = `${node.id}.${p.name}`;
           const isOut = outputs.has(ep);
-          outs.append(el('div', { class: `gport out${isOut ? ' declared' : ''}`, title: `${p.name}: ${p.value_type}\n${p.description}${isOut ? '\nA graph output.' : ''}\nRight-click to ${isOut ? 'remove it from' : 'add it to'} the graph outputs.`, 'data-port': p.name },
+          outs.append(el('div', { class: `gport out${isOut ? ' declared' : ''}`, title: `${p.name}: ${p.value_type}\n${p.description}${isOut ? `\n${outNote}` : ''}\nRight-click to ${isOut ? 'remove it from' : 'add it to'} ${outMenu}.`, 'data-port': p.name },
             isOut ? el('span', { class: 'gport-out-tag', text: 'out' }) : null,
             el('span', { class: 'gport-name', text: p.name }),
             el('span', { class: `dot t-${p.value_type}`, 'data-side': 'out', 'data-port': p.name })));
@@ -366,13 +391,18 @@ const graphEditor = (() => {
           if (!m.inputs.some((p) => p.name === key)) ins.append(extraRow(node, idx, key));
         }
       } else {
-        ins.append(el('div', { class: 'gnote-block', text: `Locust has no operator '${node.op}'.` }));
+        ins.append(el('div', { class: 'gnote-block', text: `${noOperator(node.op)}.` }));
         for (const key of Object.keys(node.inputs || {})) ins.append(extraRow(node, idx, key));
       }
       if (outs.children.length) box.append(outs);
       if (ins.children.length) box.append(ins);
       nodesHost.append(box);
     });
+  }
+
+  function noOperator(op) {
+    const name = Groups.nameOf(op);
+    return name === null ? `Locust has no operator '${op}'` : `This graph has no group '${name}'`;
   }
 
   function curve(a, b) {
@@ -447,7 +477,7 @@ const graphEditor = (() => {
       x0 = Math.min(x0, x); y0 = Math.min(y0, y);
       x1 = Math.max(x1, x + NODE_W); y1 = Math.max(y1, y + nodeHeight(n));
     }
-    const w = pane.clientWidth;
+    const w = pane.clientWidth - (card.hidden ? 0 : card.offsetWidth + 8);
     const h = pane.clientHeight;
     const pad = 40;
     G.zoom = Math.max(0.15, Math.min(1.25, Math.min((w - 2 * pad) / (x1 - x0 || 1), (h - 2 * pad - 30) / (y1 - y0 || 1))));
@@ -508,7 +538,8 @@ const graphEditor = (() => {
     const st = portType(from, 'out');
     const dt = portType(to, 'in');
     if (a === b) return 'A node cannot feed itself.';
-    if (S.textInputs.has(to)) return `${to} is loaded from a file given with --text, so it cannot take a wire.`;
+    if (exposedInputs().has(to)) return `${to} gets its value from the group's input ${exposedInputs().get(to)}. Right-click it to take that off first.`;
+    if (isFileInput(to)) return `${to} is loaded from a file given with --text, so it cannot take a wire.`;
     if (!compatible(st, dt)) return `Cannot connect ${from} (${st}) to ${to} (${dt}).`;
     if (makesCycle(a, b)) return `Wiring ${from} to ${to} would make a loop; use a loop_start and loop_end pair to repeat steps.`;
     return null;
@@ -545,12 +576,19 @@ const graphEditor = (() => {
     for (let k = 2; ; k++) if (!ids.has(`${clean}${k}`)) return `${clean}${k}`;
   }
 
-  function addNode(op, at, connectTo) {
-    const m = S.catalog.get(op);
-    if (!m) return;
-    beginEdit(true);
-    pinPositions();
-    const id = uniqueId(op);
+  // saved: the saved group to copy into the graph first, for an `op` that is one.
+  function addNode(op, at, connectTo, saved) {
+    if (saved) {
+      const name = editGroups((root) => ({ name: Groups.bring(root, saved.file) })).name;
+      if (name !== saved.name) toast(`This graph has another group named ${saved.name}, so the saved one came in as ${name}.`);
+      op = Groups.PREFIX + name;
+    } else {
+      if (!opMeta(op)) return;
+      beginEdit(true);
+      pinPositions();
+    }
+    const m = opMeta(op);
+    const id = uniqueId(Groups.nameOf(op) === null ? op : Groups.nameOf(op));
     S.doc.nodes.push({ id, op, inputs: {}, pos: [Math.round(at[0]), Math.round(at[1])] });
     let wired = null;
     if (connectTo) {
@@ -585,19 +623,39 @@ const graphEditor = (() => {
     if (!G.sel.size) { removeWires(new Set(G.selWires)); return; }
     const fed = [...G.sel].filter(hasTextInput);
     if (fed.length) { toast(`${fed.join(', ')} gets a file given with --text, so it stays.`); return; }
+    const gone = new Set(G.sel);
+    if (S.group !== null) {
+      // The group's own inputs and outputs that stood for these nodes go with them, everywhere it
+      // is used.
+      const group = S.group;
+      const ports = () => [...(S.doc.inputs || []), ...(S.doc.outputs || [])].length;
+      const had = ports();
+      const wires = new Set(G.selWires);
+      editGroups((root) => {
+        const g = root.groups[group];
+        const keep = (ep) => !gone.has(splitEp(ep)[0]);
+        g.nodes = g.nodes.filter((n) => !gone.has(n.id));
+        g.wires = (g.wires || []).filter((w) => keep(w.from) && keep(w.to) && !wires.has(wireKey(w)));
+        Groups.prune(root, group, 'inputs', keep);
+        Groups.prune(root, group, 'outputs', keep);
+      });
+      G.sel.clear();
+      G.selWires.clear();
+      afterEdit(true);
+      if (ports() < had) toast(`Inputs or outputs of ${group} that belonged to the deleted nodes are gone too, with their wires (Undo brings them back).`);
+      return;
+    }
     beginEdit(true);
     pinPositions();
-    const gone = new Set(G.sel);
     // Node indexes shift; move float marks along, highest index first.
     const idxs = S.doc.nodes.map((n, i) => (gone.has(n.id) ? i : -1)).filter((i) => i >= 0).sort((a, b) => b - a);
     for (const i of idxs) {
       S.doc.nodes.splice(i, 1);
-      shiftFloats('/nodes', i, -1);
+      shiftFloats(`${S.base}/nodes`, i, -1);
     }
     const touches = (ep) => gone.has(splitEp(ep)[0]);
     S.doc.wires = (S.doc.wires || []).filter((w) => !touches(w.from) && !touches(w.to) && !G.selWires.has(wireKey(w)));
     if (Array.isArray(S.doc.outputs)) S.doc.outputs = S.doc.outputs.filter((ep) => !touches(ep));
-    for (const ep of [...S.preview]) if (touches(ep)) S.preview.delete(ep);
     S.ranges = new Map();
     S.rawJson.clear();
     const inOptimize = [...gone].filter((id) => optimizeMentions(id));
@@ -622,8 +680,8 @@ const graphEditor = (() => {
       copy.pos = [posOf(node)[0] + 40, posOf(node)[1] + 40];
       S.doc.nodes.push(copy);
       const newIdx = S.doc.nodes.length - 1;
-      const prefix = `/nodes/${srcIdx}/`;
-      for (const f of [...S.floats]) if (f.startsWith(prefix)) S.floats.add(`/nodes/${newIdx}/${f.slice(prefix.length)}`);
+      const prefix = `${S.base}/nodes/${srcIdx}/`;
+      for (const f of [...S.floats]) if (f.startsWith(prefix)) S.floats.add(`${S.base}/nodes/${newIdx}/${f.slice(prefix.length)}`);
       fresh.push(id);
     }
     // Wires between the copied nodes are copied too.
@@ -638,7 +696,7 @@ const graphEditor = (() => {
   }
 
   function hasTextInput(id) {
-    return [...S.textInputs.keys()].some((ep) => ep.startsWith(`${id}.`));
+    return !S.prefix && [...S.textInputs.keys()].some((ep) => ep.startsWith(`${id}.`));
   }
 
   function optimizeMentions(id) {
@@ -664,7 +722,10 @@ const graphEditor = (() => {
     node.id = id;
     const swap = (ep) => (ep.startsWith(`${oldId}.`) ? `${id}${ep.slice(oldId.length)}` : ep);
     for (const w of S.doc.wires || []) { w.from = swap(w.from); w.to = swap(w.to); }
-    if (Array.isArray(S.doc.outputs)) S.doc.outputs = S.doc.outputs.map(swap);
+    if (S.group !== null) {
+      for (const i of S.doc.inputs || []) i.to = i.to.map(swap);
+      for (const o of S.doc.outputs || []) o.from = swap(o.from);
+    } else if (Array.isArray(S.doc.outputs)) S.doc.outputs = S.doc.outputs.map(swap);
     // The optimizer names inputs and outputs as node.port too.
     const walk = (v) => {
       if (!v || typeof v !== 'object') return;
@@ -674,15 +735,26 @@ const graphEditor = (() => {
       }
     };
     walk(S.doc.optimize);
-    S.preview = new Set([...S.preview].map(swap));
-    S.hiddenLayers = new Set([...S.hiddenLayers].map(swap));
+    movePaths((path) => (path === oldId ? id : path.startsWith(`${oldId}/`) ? `${id}${path.slice(oldId.length)}` : path));
     if (G.sel.delete(oldId)) G.sel.add(id);
     G.selWires.clear();
     afterEdit(true);
     return true;
   }
 
+  // Change the paths, from this level on, of what the 3D view shows and hides.
+  function movePaths(f) {
+    const move = (ep) => {
+      if (!ep.startsWith(S.prefix)) return ep;
+      const [path, port] = splitEp(ep.slice(S.prefix.length));
+      return `${S.prefix}${f(path)}.${port}`;
+    };
+    S.preview = new Set([...S.preview].map(move));
+    S.hiddenLayers = new Set([...S.hiddenLayers].map(move));
+  }
+
   function toggleOutput(ep) {
+    if (S.group !== null) { toggleGroupOutput(ep); return; }
     beginEdit(true);
     if (!Array.isArray(S.doc.outputs)) S.doc.outputs = [];
     const i = S.doc.outputs.indexOf(ep);
@@ -701,6 +773,264 @@ const graphEditor = (() => {
   }
 
   // --------------------------------------------------------------------------------------------
+  // Groups
+  // --------------------------------------------------------------------------------------------
+
+  // Inner inputs that the open group's own inputs feed: endpoint -> input name.
+  function exposedInputs() {
+    const map = new Map();
+    if (S.group !== null) for (const i of S.doc.inputs || []) for (const ep of i.to || []) map.set(ep, i.name);
+    return map;
+  }
+
+  // Show a level, by the ids of the group nodes that lead to it, and maybe one of its nodes.
+  function openAt(scope, id) {
+    S.scope = [...scope];
+    resolveScope();
+    renderGraph(true);
+    if (id) requestAnimationFrame(() => reveal(id));
+  }
+
+  const openGroup = (id) => openAt([...S.scope, id], null);
+  const leaveGroup = () => openAt(S.scope.slice(0, -1), S.scope[S.scope.length - 1]);
+
+  const single = () => (G.sel.size === 1 ? nodeById([...G.sel][0]) : null);
+
+  function groupSelection() {
+    if (!G.sel.size) { toast('Select the nodes to group first (Shift-drag, or Ctrl+A for all).'); return; }
+    const fed = [...G.sel].filter(hasTextInput);
+    if (fed.length) { toast(`${fed.join(', ')} gets a file by that name, so it stays outside groups. Group the nodes after it.`); return; }
+    const ids = [...G.sel];
+    const key = S.group;
+    const name = Groups.freeName(S.root, 'group');
+    const made = editGroups((root) => Groups.make(root, S.catalog, key, ids, name));
+    if (!made) return;
+    const inside = new Set(ids);
+    movePaths((path) => (inside.has(path.split('/')[0]) ? `${made.id}/${path}` : path));
+    G.sel = new Set([made.id]);
+    G.selWires.clear();
+    afterEdit(true);
+    requestAnimationFrame(() => startRename(made.id, (raw) => nameNewGroup(made.id, name, raw)));
+  }
+
+  // The name typed right after making a group names the group and its node, in the same undo step.
+  function nameNewGroup(id, old, raw) {
+    const name = Groups.cleanName(raw);
+    if (!name || name === old) return false;
+    const key = S.group;
+    const next = uniqueId(name);
+    const done = editGroups((root) => {
+      const r = Groups.rename(root, old, name);
+      if (r.error) return r;
+      const l = key === null ? root : root.groups[key];
+      const swap = (ep) => (splitEp(ep)[0] === id ? `${next}.${splitEp(ep)[1]}` : ep);
+      l.nodes.find((n) => n.id === id).id = next;
+      for (const w of l.wires || []) { w.from = swap(w.from); w.to = swap(w.to); }
+      if (key !== null) {
+        for (const i of l.inputs || []) i.to = i.to.map(swap);
+        for (const o of l.outputs || []) o.from = swap(o.from);
+      } else {
+        if (Array.isArray(l.outputs)) l.outputs = l.outputs.map(swap);
+        Groups.eachRef(root, swap);
+      }
+    }, { sameStep: true });
+    if (!done) return false;
+    movePaths((path) => (path.split('/')[0] === id ? `${next}${path.slice(id.length)}` : path));
+    G.sel = new Set([next]);
+    afterEdit(true);
+    return true;
+  }
+
+  function ungroupNode(id) {
+    if (hasTextInput(id)) { toast(`${id} gets a file by that name, so it stays a group.`); return; }
+    const key = S.group;
+    const inner = new Map();
+    const done = editGroups((root) => {
+      const l = key === null ? root : root.groups[key];
+      const before = root.groups[Groups.nameOf(l.nodes.find((n) => n.id === id).op)].nodes.map((n) => n.id);
+      const r = Groups.ungroup(root, key, id);
+      if (r.ids) r.ids.forEach((to, k) => inner.set(before[k], to));
+      return r;
+    });
+    if (!done) return;
+    const move = (ep) => {
+      if (!ep.startsWith(S.prefix)) return ep;
+      const local = ep.slice(S.prefix.length);
+      if (done.moved.has(local)) return S.prefix + done.moved.get(local);
+      if (!local.startsWith(`${id}/`)) return ep;
+      const [first, ...rest] = local.slice(id.length + 1).split(/(?=[/.])/);
+      return S.prefix + (inner.get(first) || first) + rest.join('');
+    };
+    S.preview = new Set([...S.preview].map(move));
+    S.hiddenLayers = new Set([...S.hiddenLayers].map(move));
+    G.sel = new Set(done.ids);
+    G.selWires.clear();
+    afterEdit(true);
+  }
+
+  function separateNode(id) {
+    const key = S.group;
+    const done = editGroups((root) => ({ name: Groups.separate(root, key, id) }));
+    afterEdit(true);
+    toast(`${id} now has a group of its own, ${done.name}.`);
+  }
+
+  function updateFromSaved(name) {
+    const saved = S.saved.find((s) => s.name === name);
+    if (!saved || !editGroups((root) => { Groups.update(root, saved.file); })) return;
+    afterEdit(true);
+    toast(`${name} is now the saved version, everywhere this graph uses it.`);
+  }
+
+  function removeUnusedGroups() {
+    const names = Groups.unused(S.root);
+    editGroups((root) => { Groups.dropGroups(root, names); });
+    afterEdit(true);
+    toast(`Removed ${names.join(', ')} from this graph.`);
+  }
+
+  // Let the open group pass an inner output on, or stop it.
+  function toggleGroupOutput(ep) {
+    const group = S.group;
+    const found = (S.doc.outputs || []).filter((o) => o.from === ep).map((o) => o.name);
+    if (found.length) removeGroupPorts('outputs', found);
+    else {
+      const name = freePort('outputs', ep);
+      editGroups((root) => { (root.groups[group].outputs = root.groups[group].outputs || []).push({ name, from: ep }); });
+      afterEdit(true);
+      toast(`${group} now has an output ${name}.`);
+    }
+  }
+
+  function freePort(side, ep) {
+    const [id, port] = splitEp(ep);
+    const taken = new Set((S.doc[side] || []).map((p) => p.name));
+    if (!taken.has(port)) return port;
+    let name = `${id}_${port}`;
+    for (let k = 2; taken.has(name); k++) name = `${id}_${port}${k}`;
+    return name;
+  }
+
+  // Let an input of the open group feed an inner input: a new one, or `name`.
+  function exposeInput(ep, name) {
+    const group = S.group;
+    const to = name || freePort('inputs', ep);
+    editGroups((root) => {
+      const g = root.groups[group];
+      const found = (g.inputs = g.inputs || []).find((i) => i.name === to);
+      if (found) found.to.push(ep);
+      else g.inputs.push({ name: to, to: [ep] });
+    });
+    afterEdit(true);
+    toast(name ? `${ep} now comes from the group's input ${to}.` : `${group} now has an input ${to}; the value here is its default.`);
+  }
+
+  function unexposeInput(ep) {
+    const group = S.group;
+    editGroups((root) => { Groups.prune(root, group, 'inputs', (t) => t !== ep); });
+    afterEdit(true);
+  }
+
+  function removeGroupPorts(side, names) {
+    const group = S.group;
+    editGroups((root) => { Groups.removePorts(root, group, side, names); });
+    afterEdit(true);
+  }
+
+  function inputPortItems(ep) {
+    if (S.group === null) return [];
+    const outer = exposedInputs().get(ep);
+    if (outer !== undefined) return [[`Stop feeding it from the group's input ${outer}`, () => unexposeInput(ep)]];
+    if (incomingWires().has(ep)) return [];
+    const type = portType(ep, 'in');
+    const fit = opMeta(Groups.PREFIX + S.group).inputs.filter((i) => compatible(i.value_type, type) || compatible(type, i.value_type));
+    return [
+      ['Make it an input of the group', () => exposeInput(ep)],
+      ...fit.slice(0, 8).map((i) => [`Feed it from the group's input ${i.name}`, () => exposeInput(ep, i.name)]),
+    ];
+  }
+
+  function groupMenuItems(node) {
+    const name = Groups.nameOf(node.op);
+    const saved = S.saved.find((s) => s.name === name);
+    return [
+      ['Open the group', () => openGroup(node.id), 'Enter'],
+      ['Ungroup', () => ungroupNode(node.id), 'Ctrl+Shift+G'],
+      Groups.uses(S.root, name) > 1 ? ['Make this one a separate group', () => separateNode(node.id)] : null,
+      ['Save the group for other graphs', () => saveGroup(name)],
+      saved && !Groups.hasSame(S.root, saved.file) ? [`Change ${name} to the saved version`, () => updateFromSaved(name)] : null,
+    ];
+  }
+
+  // Where the editor is: the graph, then each group opened.
+  function renderCrumbs() {
+    crumbs.hidden = S.group === null;
+    if (S.group === null) return;
+    const step = (text, depth) => el('button', { type: 'button', text, onclick: () => openAt(S.scope.slice(0, depth), S.scope[depth]) });
+    crumbs.replaceChildren(step(S.root.name || 'Graph', 0));
+    S.scope.forEach((id, k) => {
+      const last = k === S.scope.length - 1;
+      crumbs.append(el('span', { class: 'sep', text: '›' }), last ? el('span', { class: 'here', text: id }) : step(id, k + 1));
+    });
+  }
+
+  // The open group's name, description and ports, to edit.
+  function renderCard() {
+    card.hidden = S.group === null;
+    // Not while it is typed in, nor between the press and the click on one of its buttons.
+    if (S.group === null || G.cardDown || (card.contains(document.activeElement) && document.activeElement.matches('input, textarea'))) return;
+    const group = S.group;
+    const n = Groups.uses(S.root, group);
+    const m = opMeta(Groups.PREFIX + group);
+    // A box that hands over its text when it is done with; Escape puts the old text back.
+    const field = (tag, value, title, done) => {
+      const box = el(tag, { ...(tag === 'input' ? { type: 'text' } : { rows: 2 }), spellcheck: 'false', title });
+      box.value = value;
+      box.addEventListener('change', () => { if (box.value.trim() === value || done(box.value.trim()) === false) box.value = value; });
+      box.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Escape') box.value = value;
+        if (e.key === 'Escape' || (e.key === 'Enter' && tag === 'input')) { e.preventDefault(); box.blur(); requestRender(); }
+      });
+      box.addEventListener('blur', () => requestRender());
+      return box;
+    };
+    const change = (f) => {
+      if (!editGroups(f)) return false;
+      afterEdit(true);
+      return true;
+    };
+    const ports = (side) => (S.doc[side] || []).map((p, k) => {
+      const spec = m && m[side][k];
+      const where = side === 'inputs' ? `Feeds ${(p.to || []).join(', ')}` : `Comes from ${p.from}`;
+      return el('div', { class: 'port' },
+        el('span', { class: `dot t-${spec ? spec.value_type : 'any'}` }),
+        field('input', p.name, `${where}\n${spec ? `${spec.value_type}. ${spec.description}` : ''}`, (to) => change((root) => Groups.renamePort(root, group, side, p.name, to))),
+        el('button', {
+          type: 'button', title: 'Move up', text: '↑', disabled: k === 0,
+          onclick: () => change((root) => { const list = root.groups[group][side]; [list[k - 1], list[k]] = [list[k], list[k - 1]]; }),
+        }),
+        el('button', { type: 'button', title: `Take this ${side === 'inputs' ? 'input' : 'output'} off the group, with its wires where the group is used`, text: '×', onclick: () => removeGroupPorts(side, [p.name]) }));
+    });
+    const list = (title, side, hint) => [
+      el('h3', { text: title }),
+      ...((S.doc[side] || []).length ? ports(side) : [el('p', { class: 'empty', text: hint })]),
+    ];
+    card.replaceChildren(
+      field('input', group, 'The group\'s name', (raw) => change((root) => Groups.rename(root, group, Groups.cleanName(raw)))),
+      el('p', { class: 'uses', text: n === 1 ? 'Used by 1 node.' : `Used by ${n} nodes. An edit here changes all of them.` }),
+      field('textarea', S.doc.description || '', 'What the group does, shown with its node', (text) => change((root) => {
+        const g = root.groups[group];
+        if (text) root.groups[group] = { description: text, ...g, ...{ description: text } };
+        else delete g.description;
+      })),
+      ...list('Inputs', 'inputs', 'None yet. Right-click an input on a node to make it one.'),
+      ...list('Outputs', 'outputs', 'None yet. Right-click an output on a node to make it one.'),
+      el('button', { type: 'button', class: 'save', text: 'Save for other graphs', title: 'Keep this group in your saved groups, to add to any graph', onclick: () => saveGroup(group) }));
+    card.children[2].placeholder = 'What does this group do?';
+  }
+
+  // --------------------------------------------------------------------------------------------
   // Pointer handling
   // --------------------------------------------------------------------------------------------
 
@@ -709,7 +1039,8 @@ const graphEditor = (() => {
     return g ? g.getAttribute('data-wire') : null;
   }
 
-  function startRename(id) {
+  // Type a new name in the node's header; `rename` takes it and says whether it was used.
+  function startRename(id, rename = (raw) => renameNode(id, raw)) {
     const box = nodesHost.querySelector(`.gnode[data-id="${CSS.escape(id)}"] .gnode-id`);
     if (!box) return;
     G.renameOf = id;
@@ -722,7 +1053,7 @@ const graphEditor = (() => {
       if (done) return;
       done = true;
       G.renameOf = null;
-      if (!commit || !renameNode(id, input.value)) requestRender();
+      if (!commit || !rename(input.value)) requestRender();
     };
     input.addEventListener('keydown', (e) => {
       e.stopPropagation();
@@ -735,7 +1066,7 @@ const graphEditor = (() => {
 
   pane.addEventListener('pointerdown', (e) => {
     if (G.palette && !palette.contains(e.target)) closePalette();
-    if (palette.contains(e.target) || e.target.closest('.graph-tools')) return;
+    if (palette.contains(e.target) || e.target.closest('.graph-tools, .graph-crumbs, .graph-card')) return;
     if (e.target.classList.contains('gnode-rename')) return;
     // An input's own control (slider, box, checkbox, text) takes the pointer; the node it sits on
     // is selected but not dragged.
@@ -764,6 +1095,7 @@ const graphEditor = (() => {
       G.lastDown = null;
       e.preventDefault();
       if (spot.id && spot.head) startRename(spot.id);
+      else if (spot.id && isGroup(nodeById(spot.id))) openGroup(spot.id);
       else if (!spot.id) openPalette([wx, wy], e, null);
       return;
     }
@@ -794,6 +1126,10 @@ const graphEditor = (() => {
       markTargets(true);
     } else if (e.target.closest('[data-action="eye"]')) {
       toggleShown(nodeById(e.target.closest('.gnode').dataset.id));
+      return;
+    } else if (e.target.closest('[data-action="open"]')) {
+      e.preventDefault();
+      openGroup(e.target.closest('.gnode').dataset.id);
       return;
     } else if (e.target.closest('.gnode')) {
       const id = e.target.closest('.gnode').dataset.id;
@@ -951,7 +1287,7 @@ const graphEditor = (() => {
   }
 
   pane.addEventListener('wheel', (e) => {
-    if (palette.contains(e.target)) return;
+    if (palette.contains(e.target) || card.contains(e.target)) return;
     // A text box that can scroll scrolls.
     if (e.target.tagName === 'TEXTAREA' && e.target.scrollHeight > e.target.clientHeight) return;
     e.preventDefault();
@@ -964,6 +1300,7 @@ const graphEditor = (() => {
     // Text boxes keep the browser's own menu (copy, paste).
     if (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && TYPING_TYPES.has(t.type))) return;
     e.preventDefault();
+    if (card.contains(t)) return;
     closePalette();
     const box = t.closest('.gnode');
     const at = toWorld(e.clientX, e.clientY);
@@ -972,19 +1309,24 @@ const graphEditor = (() => {
       const node = nodeById(id);
       const inPort = t.closest('.gport.in');
       if (inPort) {
-        const items = portMenuItems(id, inPort.dataset.port);
+        const items = [...inputPortItems(`${id}.${inPort.dataset.port}`), ...portMenuItems(id, inPort.dataset.port)];
         if (items.length) { openMenu(e, items); return; }
       }
       const port = t.closest('.gport.out');
       if (port) {
         const ep = `${id}.${port.dataset.port}`;
-        const isOut = (S.doc.outputs || []).includes(ep);
-        openMenu(e, [[isOut ? `Remove ${ep} from the graph outputs` : `Make ${ep} a graph output`, () => toggleOutput(ep)]]);
+        const isOut = levelOutputs().includes(ep);
+        const [take, make] = S.group === null
+          ? [`Remove ${ep} from the graph outputs`, `Make ${ep} a graph output`]
+          : [`Take ${ep} off the group's outputs`, `Make ${ep} an output of the group`];
+        openMenu(e, [[isOut ? take : make, () => toggleOutput(ep)]]);
         return;
       }
       if (!G.sel.has(id)) { G.sel = new Set([id]); G.selWires.clear(); requestRender(); }
       const many = G.sel.size > 1;
       const items = [
+        ...(many || !isGroup(node) ? [] : groupMenuItems(node)),
+        [many ? `Group ${G.sel.size} nodes` : 'Group this node', groupSelection, 'Ctrl+G'],
         ['Rename', () => startRename(id), 'F2'],
         geometryOutputs(node).length ? ['Show or hide in the 3D view', () => toggleShown(node)] : null,
         [many ? `Duplicate ${G.sel.size} nodes` : 'Duplicate', duplicateSelection, 'Ctrl+D'],
@@ -1002,6 +1344,8 @@ const graphEditor = (() => {
       ['Add a node here', () => openPalette(at, e, null), 'A'],
       ['Fit the graph in view', fit, 'F'],
       ['Arrange all nodes', arrange],
+      ...(S.group === null ? [] : [['Leave the group', leaveGroup, 'Esc']]),
+      ...(Groups.unused(S.root).length ? [[`Remove unused groups (${Groups.unused(S.root).join(', ')})`, removeUnusedGroups]] : []),
     ]);
   });
 
@@ -1048,6 +1392,9 @@ const graphEditor = (() => {
     const ev = e && e.clientX !== undefined ? e : { clientX: r.left + at[0] * G.zoom + G.pan.x, clientY: r.top + at[1] * G.zoom + G.pan.y };
     placeFloating(palette, ev);
     paletteInput.focus();
+    // Groups may have been saved from another window or the command line since.
+    const showing = G.palette;
+    loadSavedGroups().then(() => { if (G.palette === showing && !paletteInput.value && !G.palette.active) fillPalette(); });
   }
 
   function closePalette() {
@@ -1070,8 +1417,9 @@ const graphEditor = (() => {
       const hay = `${m.op} ${m.category} ${m.description}`.toLowerCase();
       if (!words.every((w) => hay.includes(w))) return -1;
       let s = 0;
-      if (q && m.op === q) s += 100;
-      if (q && m.op.startsWith(q)) s += 50;
+      const op = Groups.nameOf(m.op) === null ? m.op : Groups.nameOf(m.op).toLowerCase();
+      if (q && op === q) s += 100;
+      if (q && op.startsWith(q)) s += 50;
       if (words.every((w) => m.op.includes(w))) s += 20;
       if (P.connect) {
         const exact = P.connect.side === 'out'
@@ -1081,26 +1429,32 @@ const graphEditor = (() => {
       }
       return s;
     };
-    const items = [...S.catalog.values()]
+    // Operators, this graph's groups, and saved ones it does not have. A group cannot go inside
+    // itself.
+    const root = Groups.lift(S.root, S.floats);
+    const inItself = (groups, name) => S.group !== null && Groups.closure(groups, name).has(S.group);
+    const own = Object.keys(S.root.groups || {}).filter((name) => !inItself(S.root.groups, name)).map((name) => opMeta(Groups.PREFIX + name));
+    const saved = S.saved.filter((g) => !Groups.hasSame(root, g.file) && !inItself(g.file.groups, g.name)).map((g) => ({ ...g.meta, category: 'saved groups', saved: g }));
+    const items = [...own.filter(Boolean), ...saved, ...S.catalog.values()]
       .filter(fits)
       .map((m) => ({ m, s: score(m) }))
       .filter((x) => x.s >= 0)
-      .sort((a, b) => b.s - a.s || a.m.category.localeCompare(b.m.category) || a.m.op.localeCompare(b.m.op));
+      .sort((a, b) => b.s - a.s || (Groups.nameOf(a.m.op) === null) - (Groups.nameOf(b.m.op) === null) || a.m.category.localeCompare(b.m.category) || a.m.op.localeCompare(b.m.op));
     P.items = items.map((x) => x.m);
     P.active = 0;
     paletteList.replaceChildren();
     let lastCat = null;
     P.items.forEach((m, k) => {
       if (!q && m.category !== lastCat) {
-        paletteList.append(el('div', { class: 'pal-cat', text: m.category }));
+        paletteList.append(el('div', { class: 'pal-cat', text: m.category === 'group' ? 'groups in this graph' : m.category }));
         lastCat = m.category;
       }
       paletteList.append(el('div', {
-        class: `pal-item ${categoryClass(m.category)}${k === 0 ? ' active' : ''}`,
+        class: `pal-item ${categoryClass(m.saved ? 'group' : m.category)}${k === 0 ? ' active' : ''}`,
         'data-k': k,
         title: m.description,
         onpointerdown: (ev) => { ev.preventDefault(); choose(k); },
-      }, el('span', { class: 'pal-op', text: m.op }), el('span', { class: 'pal-desc', text: m.description })));
+      }, el('span', { class: 'pal-op', text: Groups.nameOf(m.op) === null ? m.op : Groups.nameOf(m.op) }), el('span', { class: 'pal-desc', text: m.description })));
     });
     if (!P.items.length) paletteList.append(el('p', { class: 'empty', text: 'No node matches.' }));
   }
@@ -1118,11 +1472,11 @@ const graphEditor = (() => {
     const P = G.palette;
     if (!P || !P.items[k]) return;
     const { at, connect: c } = P;
-    const op = P.items[k].op;
+    const { op, saved } = P.items[k];
     closePalette();
     // Put the node so the wire meets it: to the right of an output, to the left of an input.
     const pos = c ? (c.side === 'out' ? [at[0] + 10, at[1] - HEAD_H] : [at[0] - NODE_W - 10, at[1] - HEAD_H]) : [at[0] - 20, at[1] - 14];
-    addNode(op, pos, c && { ...c, replacing: null });
+    addNode(op, pos, c && { ...c, replacing: null }, saved);
     pane.focus({ preventScroll: true });
   }
 
@@ -1149,10 +1503,22 @@ const graphEditor = (() => {
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     if (mod && k === 'd') { e.preventDefault(); duplicateSelection(); return true; }
+    if (mod && k === 'g') {
+      e.preventDefault();
+      if (!e.shiftKey) groupSelection();
+      else if (isGroup(single())) ungroupNode(single().id);
+      else toast('Select one group node to ungroup it.');
+      return true;
+    }
     if (mod && k === 'a') { e.preventDefault(); G.sel = new Set(S.doc.nodes.map((n) => n.id)); requestRender(); return true; }
     if (mod || e.altKey) return false;
     if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelection(); return true; }
-    if (e.key === 'Escape') { closePalette(); closeMenu(); G.sel.clear(); G.selWires.clear(); requestRender(); return true; }
+    if (e.key === 'Escape') {
+      // First the selection, then the group.
+      if (!G.sel.size && !G.selWires.size && !G.palette && S.group !== null) { leaveGroup(); return true; }
+      closePalette(); closeMenu(); G.sel.clear(); G.selWires.clear(); requestRender(); return true;
+    }
+    if (e.key === 'Enter' && isGroup(single())) { e.preventDefault(); openGroup(single().id); return true; }
     if (k === 'f') { fit(); return true; }
     if (k === 'a') {
       e.preventDefault();
@@ -1172,6 +1538,12 @@ const graphEditor = (() => {
   pane.addEventListener('pointerleave', () => { G.hover = false; });
   pane.addEventListener('pointermove', (e) => { G.lastPointer = [e.clientX, e.clientY]; });
   new ResizeObserver(() => { if (!G.fitted) requestRender(); }).observe(pane);
+
+  card.addEventListener('pointerdown', () => { G.cardDown = true; });
+  document.addEventListener('pointerup', () => {
+    if (!G.cardDown) return;
+    setTimeout(() => { G.cardDown = false; requestRender(false); }, 0);
+  });
 
   $('graph-add').addEventListener('click', (e) => {
     const r = pane.getBoundingClientRect();
@@ -1205,6 +1577,8 @@ const graphEditor = (() => {
   return {
     render: requestRender,
     reveal,
+    openAt,
+    pinPositions,
     fit,
     onKey,
     // For tests and the console.

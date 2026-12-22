@@ -23,7 +23,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `optimize_graph`
    - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
-   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`)
+   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, and `.dxf` or `.svg` for drawings)
    - MCP: `eval_graph`
 
 ## 2. Graph JSON Schema
@@ -59,6 +59,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
 - A port **cannot** receive two incoming wires (use `merge_lists` or `merge_mesh` to combine).
 - The graph must be a DAG (no cycles). To repeat part of a graph, use a `loop_start` / `loop_end` pair (see **Loops** below) instead of a wire back.
 - A node may carry `"pos": [x, y]`: where it sits in `locust preview`'s graph editor. It is layout only and never changes a result. When you edit a graph that has positions, keep each node's `pos` as it is; give a new node none (the editor places it) or one near the nodes it connects to.
+- A set of nodes used more than once can be a group: define it once under `groups` and use it with `"op": "group:NAME"` (see **Node Groups** below).
 - Inline literal types:
   - `number`: JSON float/int (ints coerce to `number`)
   - `int`: JSON integer
@@ -101,6 +102,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Structural checks and sizing (trusses, portal and building frames, beams) | `truss_analysis` (pin joints), `frame_analysis` + `frame_section` (rigid joints), `locust optimize` | `.glb` (utilization colours), `.png` via `render` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids) or `import_mesh` (OBJ/STL), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
+| 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves`, `drawing_sheet` on `brep_*` solids or meshes | `.dxf`, `.svg`, `.png` via `render` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Panelled facades, roofs and canopies; a part repeated over a surface | `surface_grid`, then `surface_panels` or `place_in_cells` | `.glb`, `.stl`, `.obj`; `.step` with exact solids placed `rigid` or `fit` |
@@ -115,7 +117,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (133 Operators)
+## 5. Operator Quick Reference (139 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -135,6 +137,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Panel**: `surface_grid`, `surface_panels`, `place_in_cells`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
+- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `section_curves`, `contour_curves` (cuts as curves in space)
 - **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
@@ -228,6 +231,20 @@ Clad a surface: divide it into a grid, then cut the grid into panels or put a pa
 - **`import_mesh`**: OBJ or STL (`format`: `auto`, `obj`, `stl`) to `meshes` (one per OBJ `o`/`g` part or STL solid, with `names`) and `mesh` (all merged). OBJ polygons are triangulated (concave ones too); texture coordinates, normals, materials, lines and curves are ignored. STL corners at the same position are joined, so a closed STL comes in watertight; `report` says whether each part is closed (lattices and `form_find` obstacles need closed meshes). These formats store no units: coordinates are taken as mm, so set `scale` (1000 for metres, 25.4 for inches).
 - **Large and far-off files**: files up to 64 MB. Parts far from the origin keep their position (solids are kept in a local frame, as built ones are).
 
+### 2D Drawings (`drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet`, `section_curves`, `contour_curves`)
+
+Plans, elevations, sections and isometrics as flat line work at real size (1 unit = 1 mm) on CAD layers, exported with `--out sheet.dxf` (AutoCAD 2000 format) or `.svg`. A drawing travels on its own `drawing` wires.
+
+- **`drawing_view`**: `geometry` (solids, meshes and curves in one list) seen from a named `view` or along `direction`. Visible lines go on layer `VISIBLE`, hidden ones dashed on `HIDDEN` (off with `hidden_lines: false`). Overlapping lines are drawn once, so there is nothing to clean up in CAD.
+- **`drawing_section`**: cut by the plane through `origin`, square to `direction`, which is the way you look: `[0, 0, -1]` for a floor plan (origin 1200 above the floor), `[0, 1, 0]` for a section seen from the front, `[1, 0, 0]` from the left. Cut outlines go on `CUT` (closed polylines and circles), hatching on `HATCH`, and what lies behind on `VISIBLE`; `depth` limits how far behind, `beyond: false` leaves only the cut. Each item is cut and hatched on its own. A plane exactly on a flat face takes the material behind it; if a section comes out empty, move the plane a little or turn `direction` round.
+- **`drawing_curves`**: grid lines, centre lines or contours on a layer of their own, with `color`, `linetype` and `lineweight_mm`.
+- **`drawing_sheet`**: drawings in a `row` or `column` with `titles` and the scale under each, or on top of each other (`overlay`, for a grid over a plan). It takes one list: join wires with `merge_lists`. `plot_scale` (50 for 1:50; 0 picks one that fits A3) sizes text, hatching, dashes and line widths, never the geometry.
+- **Layers per part**: `layer_prefix` takes one name per item (the last repeats): `["WALL", "SLAB"]` gives `WALL-CUT`, `SLAB-CUT`, ...
+- **What is exact**: on B-Reps, straight edges, circles and the outlines of cylinders, cones and spheres are true lines, arcs, circles and ellipses, and cut outlines have true arcs. Freeform faces, and slanted cuts through round ones, give polylines whose points lie on the surface. Meshes are drawn as they are: a 32-sided mesh cylinder gives 32 sides, so build round parts from `brep_*` nodes when they go to CAD. On organic meshes (`multipipe`, `lattice_mesh`, `tpms_lattice`) set `crease_angle_deg: 180` and `hidden_lines: false`, or every small facet is drawn.
+- **`section_curves` / `contour_curves`**: the same cuts as closed curves in space, to loft, analyse or lay out as slices; `contour_curves` gives one branch per level.
+- **Curves without a drawing**: a graph that outputs only curves also exports to `.dxf`, as they lie in space, on a layer per node. A graph that outputs drawings and curves is refused: put the curves on a drawing with `drawing_curves`.
+- **Check it**: `locust render` (and `render_graph`) draws a graph whose only geometry is drawings, and `eval` reports each drawing's size, scale and entities per layer. Dimensions, title blocks and `.dwg` files are left to the CAD program.
+
 ### Climate & Energy Analysis
 
 All pure Rust and deterministic; no EnergyPlus or Radiance is needed.
@@ -253,6 +270,46 @@ A loop repeats the nodes between a `loop_start` and its `loop_end` while the gra
 - **Body rule**: every node that uses a `loop_start` output must feed its `loop_end` (`LOOP_BODY_LEAK` otherwise). To use a loop's result, read it from `loop_end`. A `loop_start` or body node listed in `outputs` shows its value from the last pass.
 - **Nesting**: put a whole inner pair inside an outer loop's body; the inner loop restarts from its own `loop_start` values on every outer pass. All loops in one evaluation share a limit of 100000 passes.
 - Errors inside a loop name the pass, e.g. `(pass 2 of loop 'grow_end')`.
+
+### Node Groups (`groups`, `group:NAME`)
+
+A group is a set of nodes used as one node, any number of times. Define it once under the graph's `groups`:
+
+```json
+{
+  "groups": {
+    "post": {
+      "description": "A round post on each point.",
+      "inputs": [
+        { "name": "points", "to": ["ring.center"] },
+        { "name": "radius", "to": ["ring.radius"], "description": "Radius of the post" }
+      ],
+      "outputs": [{ "name": "mesh", "from": "solid.mesh" }],
+      "nodes": [
+        { "id": "ring", "op": "polygon", "inputs": { "radius": 0.3, "sides": 24 } },
+        { "id": "solid", "op": "extrude", "inputs": { "vector": [0.0, 0.0, 3.0] } }
+      ],
+      "wires": [{ "from": "ring.curve", "to": "solid.curve" }]
+    }
+  },
+  "nodes": [
+    { "id": "grid", "op": "grid_2d" },
+    { "id": "thin", "op": "group:post" },
+    { "id": "thick", "op": "group:post", "inputs": { "points": [20.0, 0.0, 0.0], "radius": 0.8 } }
+  ],
+  "wires": [{ "from": "grid.points", "to": "thin.points" }],
+  "outputs": ["thin.mesh", "thick.mesh"]
+}
+```
+
+- **Inputs**: `to` lists the inner inputs that one group input feeds (`["a.width", "b.width"]` for several). Its type comes from them. A literal on an inner input is the default: it is used by every node that leaves that input alone. An inner input cannot be both fed by a group input and wired.
+- **Outputs**: `from` names one inner output. A group needs at least one output.
+- **Same results as loose nodes**: a group node gets whole trees and runs its nodes once on them, so grouping changes no value. It does not run once per item.
+- **Names**: letters, digits, `_` and `-` for groups. Node ids inside a group are its own, so they may repeat ids outside.
+- **Nesting**: a group's nodes may use other groups of the same graph (all are defined at the top level under `groups`), but not itself. A `loop_start` / `loop_end` pair must be inside one group whole; a group node may sit in a loop's body.
+- **Optimization**: a gene can write a group node's input (`"thick.radius"`) and an objective can read its output, but neither can reach a node inside; add a group input or output for that.
+- **Errors**: problems in a definition name the node as `group:post/ring`; a run that fails inside a group node names it as `thick/ring`.
+- **Saved groups**: `list_groups` gives the groups the user saved for any graph. Copy the `groups` it returns into yours. Use `save_group` only when the user wants to keep one.
 
 ### Scripting (`script`, `script_list`)
 
@@ -320,14 +377,16 @@ Replace `objective` with `objectives`, a list of two to four outputs that pull a
 
 ## 6. MCP Tool Reference (`locust mcp`)
 
-Runs newline-delimited JSON-RPC 2.0 over stdio with 5 tools:
+Runs newline-delimited JSON-RPC 2.0 over stdio:
 
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
-- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj", "step": "auto" | "exact" }`
+- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg", "step": "auto" | "exact" }`
 - `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
+- `list_groups`: `{ "name": "column" }` (optional): the user's saved node groups with their inputs and outputs; with `name`, also the definition to copy into a graph's `groups`
+- `save_group`: `{ "graph": { ... }, "name": "column", "replace": false }`: save a group of that graph for use in others
 
 ## 7. Starter Examples
 
@@ -353,8 +412,11 @@ See `examples/` for complete working graphs:
 - `examples/rounded_tray.json` — A box hollowed into a 3 mm walled tray with the top open (`brep_shell`), outer corners filleted at 10 and inner at 7 (`brep_fillet` with `parallel:z & convex` / `concave`), then measured (`brep_measure`)
 - `examples/chamfered_bracket.json` — Extruded angle bracket: inside corner filleted (`concave`), outer edges chamfered (`brep_chamfer`), with `brep_edges` showing the chamfered edges
 - `examples/mould_cavity.json` — A part with every edge filleted, grown by a 0.5 mm clearance (`brep_offset`) and cut out of a mould block
+- `examples/drawing_bearing_block.json` — A bearing block on one sheet: plan, hatched section through the bore, side view with hidden lines and isometric (`drawing_view` + `drawing_section` + `drawing_sheet` → `.dxf` / `.svg`)
+- `examples/drawing_house.json` — A small house: floor plan cut 1200 above the floor with grid lines over it, section and front elevation, walls and slabs on layers of their own
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
+- `examples/grouped_pavilion.json` — Pavilion from two reusable groups: a slab, and a column that holds two slabs (`groups`, `group:NAME`)
 - `examples/twisted_tower.json` — Parametric lofted undulating tower
 - `examples/loop_shrinking_spiral.json` — Loop that twists and shrinks a ring until it is small enough, then lofts the recorded rings (`loop_start` / `loop_end` with `stop` and `record`)
 - `examples/script_wave_canopy.json` — A `script_list` node writes wave-shaped section curves from a formula, then `loft` makes the canopy

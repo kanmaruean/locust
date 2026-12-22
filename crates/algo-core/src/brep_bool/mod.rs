@@ -1,4 +1,4 @@
-mod analytic;
+pub(crate) mod analytic;
 mod collision;
 mod coplanar;
 mod divide;
