@@ -33,6 +33,7 @@ use crate::brep::Brep;
 use crate::error::{CoreError, Result};
 use crate::geometry::Mesh;
 use crate::import::triangulate_polygon;
+use crate::step_revolution::{as_nurbs, widest_gap};
 
 /// Deepest nesting of brackets accepted: the parser recurses on each level, so a hostile file
 /// with millions of `(` would overflow the stack. Real files nest a handful of levels.
@@ -1742,16 +1743,7 @@ fn split_wide_faces(mut ks: KernelShell) -> std::result::Result<KernelShell, Str
             f += 1;
             continue;
         }
-        angles.sort_by(f64::total_cmp);
-        let mut gap = (
-            std::f64::consts::TAU - angles[angles.len() - 1] + angles[0],
-            angles[angles.len() - 1],
-        );
-        for w in angles.windows(2) {
-            if w[1] - w[0] > gap.0 {
-                gap = (w[1] - w[0], w[0]);
-            }
-        }
+        let gap = widest_gap(&mut angles).expect("there are angles");
         let turn = std::f64::consts::TAU - gap.0;
         if turn <= MAX_FACE_TURN {
             f += 1;
@@ -1927,17 +1919,7 @@ fn reframe_revolved_faces(mut ks: KernelShell) -> KernelShell {
         if angles.len() < 2 {
             continue;
         }
-        angles.sort_by(f64::total_cmp);
-        // The widest gap between neighbouring angles, the wrap included.
-        let mut gap = (
-            std::f64::consts::TAU - angles[angles.len() - 1] + angles[0],
-            angles[angles.len() - 1],
-        );
-        for w in angles.windows(2) {
-            if w[1] - w[0] > gap.0 {
-                gap = (w[1] - w[0], w[0]);
-            }
-        }
+        let gap = widest_gap(&mut angles).expect("there are angles");
         let start = gap.1 + gap.0 / 2.0;
         if start
             .rem_euclid(std::f64::consts::TAU)
@@ -2414,18 +2396,6 @@ fn surface_curve(c: &StepCurve) -> std::result::Result<Curve, String> {
     })
 }
 
-fn to_nurbs(c: &Curve) -> NurbsCurve<Vector4> {
-    match c {
-        Curve::Line(l) => NurbsCurve::new(BSplineCurve::new(
-            KnotVec::bezier_knot(1),
-            vec![l.0.to_vec().extend(1.0), l.1.to_vec().extend(1.0)],
-        )),
-        Curve::BSplineCurve(b) => NurbsCurve::from(b.clone()),
-        Curve::NurbsCurve(n) => n.clone(),
-        Curve::IntersectionCurve(_) => unreachable!("surface curves are never intersection curves"),
-    }
-}
-
 /// A surface of linear extrusion as a NURBS surface spanning the face's samples.
 fn extruded(
     curve: &StepCurve,
@@ -2460,7 +2430,7 @@ fn extruded(
         }
         other => surface_curve(other)?,
     };
-    let base = to_nurbs(&base);
+    let base = as_nurbs(&base).expect("surface curves are never intersection curves");
     let bs = base.non_rationalized();
     let rows: Vec<Vec<Vector4>> = bs
         .control_points()

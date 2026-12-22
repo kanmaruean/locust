@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Write;
 
 use glam::{DVec2, DVec3};
@@ -17,6 +18,7 @@ use crate::error::{CoreError, Result};
 use crate::export::STEP_SCHEMA;
 use crate::geometry::{Mesh, Polyline};
 use crate::plane::RigidMove;
+use crate::step_revolution::unstretched;
 
 pub(crate) fn to_pt3(v: DVec3) -> Point3 {
     Point3::new(v.x, v.y, v.z)
@@ -2459,7 +2461,7 @@ fn cmp_point_lists(a: &[Point3], b: &[Point3]) -> Ordering {
 /// booleans list the shells of a result in hash order. So the shells that enclose a positive
 /// volume come first and the voids, whose faces point into the cavity, after them; within each
 /// group shells are sorted by their vertices.
-fn canonical_solid(solid: &Solid, origin: DVec3) -> CompressedSolid<Point3, Curve, Surface> {
+fn canonical_solid(solid: &Solid, origin: DVec3) -> Result<CompressedSolid<Point3, Curve, Surface>> {
     let shells = solid.boundaries();
     // Measured in the local frame: far from the origin the signed volume of a small shell is lost
     // in the rounding of its huge coordinates.
@@ -2484,12 +2486,13 @@ fn canonical_solid(solid: &Solid, origin: DVec3) -> CompressedSolid<Point3, Curv
     };
     let mut boundaries: Vec<(bool, StepShell)> = is_void
         .into_iter()
-        .zip(compressed.boundaries.into_iter().map(|shell| canonical_shell(revolutions_in_step_sense(shell))))
-        .collect();
+        .zip(compressed.boundaries)
+        .map(|(void, shell)| Ok((void, canonical_shell(revolutions_in_step_sense(unstretched(shell)?)))))
+        .collect::<Result<_>>()?;
     boundaries.sort_by(|(void_a, a), (void_b, b)| {
         void_a.cmp(void_b).then_with(|| cmp_point_lists(&a.vertices, &b.vertices))
     });
-    CompressedSolid { boundaries: boundaries.into_iter().map(|(_, shell)| shell).collect() }
+    Ok(CompressedSolid { boundaries: boundaries.into_iter().map(|(_, shell)| shell).collect() })
 }
 
 /// Export one or more exact NURBS `Brep` solids to an ISO 10303-21 STEP file (`.step` / `.stp`).
@@ -2503,10 +2506,15 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
     let compressed: Vec<_> = breps
         .iter()
         .map(|b| canonical_solid(&intersection_leaders_as_curves(&b.solid), b.origin))
-        .collect();
+        .collect::<Result<_>>()?;
     let models: StepModels<_, _, _> = compressed.iter().collect();
+    // Not `to_string`, which panics on geometry that truck-stepio refuses to write.
+    let mut data = String::new();
+    write!(data, "{models}").map_err(|_| {
+        CoreError::InvalidParameter("cannot export STEP: a solid has a surface or curve with no exact STEP form".into())
+    })?;
     // A measure in a SELECT must name its type; truck-stepio writes the bare number.
-    let data = models.to_string().replacen("_WITH_UNIT(1.0E-6,", "_WITH_UNIT(LENGTH_MEASURE(1.0E-6),", 1);
+    let data = data.replacen("_WITH_UNIT(1.0E-6,", "_WITH_UNIT(LENGTH_MEASURE(1.0E-6),", 1);
     let text = format!("{}DATA;\n{data}ENDSEC;\nEND-ISO-10303-21;\n", step_header());
     writer.write_all(share_repeated_points(&text).as_bytes())?;
     Ok(())
@@ -3815,7 +3823,7 @@ mod tests {
         let disc = Brep::cylinder(DVec3::ZERO, 5.0, 2.0).unwrap();
         let hole = Brep::box_centered(DVec3::new(-2.5, 0.0, 1.0), DVec3::new(3.0, 1.0, 4.0)).unwrap();
         let ring = disc.difference(&hole, 0.01).unwrap();
-        let solid = canonical_solid(&intersection_leaders_as_curves(&ring.solid), ring.origin);
+        let solid = canonical_solid(&intersection_leaders_as_curves(&ring.solid), ring.origin).unwrap();
         let shell = &solid.boundaries[0];
         let radius = |e: &CompressedEdgeIndex| {
             let p = shell.vertices[shell.edges[e.index].vertices.0];
@@ -3840,7 +3848,7 @@ mod tests {
         cavity.not();
         let hollow = Solid::new(vec![cavity.boundaries()[0].clone(), outer]);
 
-        let solid = canonical_solid(&hollow, DVec3::ZERO);
+        let solid = canonical_solid(&hollow, DVec3::ZERO).unwrap();
         let on_cylinder = |s: &StepShell| s.vertices.iter().all(|p| (p.x.hypot(p.y) - 5.0).abs() < 1e-9);
         assert!(on_cylinder(&solid.boundaries[0]), "the outer shell comes first");
         assert!(!on_cylinder(&solid.boundaries[1]), "the cavity is the void");
@@ -3865,7 +3873,7 @@ mod tests {
         let far = hollow.translate(offset).unwrap();
         assert_ne!(far.origin(), DVec3::ZERO);
 
-        let solid = canonical_solid(&far.solid, far.origin);
+        let solid = canonical_solid(&far.solid, far.origin).unwrap();
         let on_cylinder = |s: &StepShell| {
             s.vertices.iter().all(|p| ((p.x - offset.x).hypot(p.y - offset.y) - 5.0).abs() < 1e-5)
         };

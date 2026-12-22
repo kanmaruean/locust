@@ -112,6 +112,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - If the graph outputs `brep` solids → exports exact NURBS ISO 10303-21 (`step_mode: "advanced_nurbs_brep"`).
 - If the graph outputs only `mesh` → automatically falls back to ISO 10303-21 AP214 `FACETED_BREP` (`step_mode: "faceted_brep"`). Every triangle becomes one flat face: CAD tools import it as a solid they cannot edit, and many refuse shells with hundreds of thousands of faces (a fine `lattice_mesh` easily has 500k triangles).
 - When the user needs an editable CAD part, require exact STEP: `locust eval ... --step exact` or `eval_graph` with `"step": "exact"` fails instead of writing a faceted file. Then build the part from B-Rep nodes (`brep_pipe` for lattices and trusses).
+- Solids stretched unevenly by `scale_brep` (a ball into an egg, say) stay exact in STEP: round faces are written as rational B-spline surfaces.
 - Every STEP export reports `step_mode` and `step_faces` (the number of faces written).
 - If the graph outputs both `brep` solids and `mesh` values → STEP export stops with an error (an exact STEP file can hold only the solids). Export the solids alone to STEP, or everything to `.glb`/`.stl`/`.obj`.
 - For `render` or `.glb`/`.stl`/`.obj` on B-Rep graphs, solids are automatically tessellated.
