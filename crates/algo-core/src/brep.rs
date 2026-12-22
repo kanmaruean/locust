@@ -1335,6 +1335,7 @@ pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
             }
         }
     }
+    crate::thin_face::mesh_thin_faces(shell, &meshed);
     meshed
 }
 
@@ -2304,7 +2305,14 @@ fn canonical_solid(solid: &Solid, origin: DVec3) -> CompressedSolid<Point3, Curv
         1 => vec![false],
         _ => {
             let tolerance = coarse_tolerance(solid);
-            shells.iter().map(|s| volume6(&s.triangulation(tolerance).to_polygon()) < 0.0).collect()
+            shells
+                .iter()
+                .map(|shell| {
+                    let meshed = shell.triangulation(tolerance);
+                    crate::thin_face::mesh_thin_faces(shell, &meshed);
+                    volume6(&meshed.to_polygon()) < 0.0
+                })
+                .collect()
         }
     };
     let compressed = if origin == DVec3::ZERO {
@@ -2910,6 +2918,59 @@ mod tests {
         let want = 4.0 / 3.0 * pi * r.powi(3) - 0.27005;
         let v = volume("sphere seam sliver", ball.difference(&rod, 0.01));
         assert!((v - want).abs() < 0.01 * want, "sphere seam sliver difference {v}, want {want}");
+    }
+
+    /// Checks all four booleans of two balls against the exact volumes, through the meshes that
+    /// preview and export use.
+    fn assert_ball_booleans(a: (DVec3, f64), b: (DVec3, f64), tolerance: f64) {
+        let pi = std::f64::consts::PI;
+        let ((ca, ra), (cb, rb)) = (a, b);
+        let d = ca.distance(cb);
+        let ball = |r: f64| 4.0 / 3.0 * pi * r.powi(3);
+        let lens = pi * (ra + rb - d).powi(2) * (d * d + 2.0 * d * (ra + rb) - 3.0 * (ra - rb).powi(2)) / (12.0 * d);
+        let (sa, sb) = (Brep::sphere(ca, ra).unwrap(), Brep::sphere(cb, rb).unwrap());
+        for (what, result, want) in [
+            ("union", sa.union(&sb, tolerance), ball(ra) + ball(rb) - lens),
+            ("difference", sa.difference(&sb, tolerance), ball(ra) - lens),
+            ("reversed difference", sb.difference(&sa, tolerance), ball(rb) - lens),
+            ("intersection", sa.intersection(&sb, tolerance), lens),
+        ] {
+            let result = result.unwrap_or_else(|e| panic!("{what} at {tolerance}: {e}"));
+            // Coarse and fine: the wrong meshes came out at some tolerances and not at others.
+            for chord in [0.005, 0.001] {
+                let mesh = result.to_mesh(chord).unwrap();
+                assert!(mesh.stats().is_watertight, "{what} at {tolerance} is not watertight at {chord}");
+                let v = signed_volume(&mesh);
+                let slack = chord * 4.0 * pi * (ra * ra + rb * rb);
+                assert!((v - want).abs() < slack, "{what} at {tolerance}, meshed at {chord}: volume {v}, want {want}");
+            }
+            let v = crate::finish::measure(&result, None).unwrap().volume;
+            assert!((v - want).abs() < 1e-4, "{what} at {tolerance}: exact volume {v}, want {want}");
+        }
+    }
+
+    #[test]
+    fn balls_whose_crossing_just_passes_a_seam_do_not_come_out_inside_out() {
+        // The crossing circle passes the second ball's seam by 0.0004, which leaves a face that
+        // narrow. Its mesh was the rest of the ball's side instead: the difference had a volume
+        // of -0.77 instead of 0.80 and the intersection 1.60 instead of 0.03.
+        assert_ball_booleans(
+            (DVec3::ZERO, 0.5842),
+            (DVec3::new(0.7927, 0.3482, -0.7183), 0.7222),
+            0.003,
+        );
+    }
+
+    #[test]
+    fn balls_whose_crossing_leaves_a_face_where_it_entered_are_still_cut() {
+        // The crossing circle passes a seam twice 0.0004 apart. Its two ends on the seam fell
+        // together and the whole crossing was dropped: the union lost the second ball and the
+        // difference kept it as a hollow.
+        assert_ball_booleans(
+            (DVec3::ZERO, 0.9365072257),
+            (DVec3::new(0.4589117948, 1.57300641, 0.1635908945), 0.7623567954),
+            0.01,
+        );
     }
 
     #[test]

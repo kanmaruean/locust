@@ -1172,6 +1172,16 @@ pub(crate) fn create_loops_stores(
                     let (pv1, gv1) = (r1.pv, r1.gv);
 
                     if pv0 == pv1 || gv0 == gv1 {
+                        // A crumb at a corner can go. A curve that runs out into the faces and
+                        // back to the same boundary point is a real cut: without it the solids
+                        // would look apart, or one inside the other, and the result be wrong
+                        // with no sign of it. Other meshes tell its two ends apart.
+                        let reach = polyline.iter().map(|p| p.distance(raw0)).fold(0.0, f64::max);
+                        if reach > tol * 4.0 {
+                            return Err(CoreError::InvalidParameter(format!(
+                                "brep boolean failed: the ends of an intersection curve between faces ({face_index0}, {face_index1}) fell together"
+                            )));
+                        }
                         continue;
                     }
 
