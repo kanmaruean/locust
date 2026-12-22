@@ -15,7 +15,7 @@ use algo_core::{DataPath, DataTree, Value};
 
 use crate::error::{GraphError, Result, ValidationIssue};
 use crate::eval::Evaluator;
-use crate::schema::{Endpoint, GraphDoc};
+use crate::schema::{Endpoint, GraphView};
 
 pub const LOOP_START_OP: &str = "loop_start";
 pub const LOOP_END_OP: &str = "loop_end";
@@ -77,7 +77,7 @@ fn issue(
 }
 
 /// Find the loops of an acyclic graph and check that they are well formed.
-pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
+pub(crate) fn analyze(doc: &GraphView<'_>) -> (LoopPlan, Vec<ValidationIssue>) {
     let mut issues = Vec::new();
     let op_of: BTreeMap<&str, &str> = doc
         .nodes
@@ -92,7 +92,7 @@ pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
     let mut ends_of_start: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut start_of_end: BTreeMap<String, String> = BTreeMap::new();
 
-    for wire in &doc.wires {
+    for wire in doc.wires {
         let (Some(src), Some(dst)) = (Endpoint::parse(&wire.from), Endpoint::parse(&wire.to))
         else {
             continue;
@@ -137,7 +137,7 @@ pub(crate) fn analyze(doc: &GraphDoc) -> (LoopPlan, Vec<ValidationIssue>) {
         }
     }
 
-    for node in &doc.nodes {
+    for node in doc.nodes {
         if node.op == LOOP_END_OP {
             if node.inputs.contains_key(LOOP_TOKEN_PORT) {
                 issues.push(issue(
