@@ -26,7 +26,7 @@ pub enum ValueType {
     Brep,
     /// Flat geometry on named layers, for DXF and SVG export.
     Drawing,
-    /// Beams, columns and braces with their sections and materials, for IFC export.
+    /// Beams, columns, braces, walls and slabs with their materials, for IFC export.
     Building,
     /// A UTF-8 string, e.g. a script's source code or its printed log.
     Text,

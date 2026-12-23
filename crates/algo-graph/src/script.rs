@@ -649,7 +649,7 @@ fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Resul
         return Ok(Value::Drawing(drawing));
     }
     if value.is::<ScriptBuilding>() {
-        let building = unshare(value.cast::<ScriptBuilding>().0, |b| b.members.len(), copied)?;
+        let building = unshare(value.cast::<ScriptBuilding>().0, |b| b.part_count(), copied)?;
         return Ok(Value::Building(building));
     }
     if value.is::<ScriptBrep>() {

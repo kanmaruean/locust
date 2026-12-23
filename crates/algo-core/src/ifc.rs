@@ -3,13 +3,17 @@
 //!
 //! Every member becomes an `IfcColumn`, `IfcBeam` or `IfcMember` (a brace) with its type, a named
 //! section and material, and an extruded solid of the section's own shape, so programs can list
-//! and schedule members instead of showing loose surfaces. The member's object axes are local z
+//! and schedule members instead of showing loose surfaces. Walls and slabs are `IfcWall` and
+//! `IfcSlab` with a material layer, and their openings `IfcOpeningElement`s that the reading
+//! program cuts out of them (`walls_slabs.rs`). The member's object axes are local z
 //! along the member, local x across the section's width and local y up its depth, as IFC expects of
 //! profiles swept along a member.
 //!
 //! The file is in millimetres with z up. It holds no date and the ids come from what the members
 //! are (project and building name, and each member's `key`), so the same building always gives the
 //! same bytes, and an edited one keeps the ids of the members that are still there.
+
+mod walls_slabs;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -35,7 +39,12 @@ pub fn write_ifc<W: Write>(building: &Building, project: &str, writer: &mut W) -
     let name = if b.name.trim().is_empty() { "Building" } else { b.name.as_str() };
     let levels = b.levels();
     let labels = [project, name].into_iter().chain(levels.iter().map(|l| l.name.as_str()));
-    for text in labels.chain(b.members.iter().flat_map(|m| [m.name.as_deref().unwrap_or(""), m.material.name.as_str()])) {
+    let members = b.members.iter().map(|m| (&m.name, &m.material));
+    let parts = members.chain(b.walls.iter().map(|w| (&w.name, &w.material))).chain(b.slabs.iter().map(|s| (&s.name, &s.material)));
+    let parts = parts.flat_map(|(name, material)| [name.as_deref().unwrap_or(""), material.name.as_str()]);
+    let holes = b.walls.iter().flat_map(|w| w.openings.iter().map(|o| &o.name));
+    let holes = holes.chain(b.slabs.iter().flat_map(|s| s.openings.iter().map(|o| &o.name))).flatten();
+    for text in labels.chain(parts).chain(holes.map(String::as_str)) {
         if text.chars().count() > MAX_LABEL {
             let start: String = text.chars().take(40).collect();
             return Err(CoreError::InvalidParameter(format!("names in an IFC file hold at most {MAX_LABEL} characters: '{start}...'")));
@@ -43,7 +52,7 @@ pub fn write_ifc<W: Write>(building: &Building, project: &str, writer: &mut W) -
     }
 
     let mut f = File::new(project, name);
-    f.building(&b, project, name, &levels);
+    f.building(&b, project, name, &levels)?;
 
     // The schema name and view definition tell a reader what to expect of the file.
     writeln!(writer, "ISO-10303-21;\nHEADER;")?;
@@ -71,7 +80,46 @@ struct File {
     scope: String,
 }
 
-/// The entities all members share.
+/// The materials written so far, each with its number and that of its colour.
+#[derive(Default)]
+struct Materials<'a> {
+    list: Vec<(&'a Material, Id, Id)>,
+}
+
+impl<'a> Materials<'a> {
+    /// A material's place in the list, its number and its colour's, writing it when it is new.
+    fn of(&mut self, f: &mut File, m: &'a Material) -> (usize, Id, Id) {
+        let i = self.list.iter().position(|(have, ..)| *have == m).unwrap_or_else(|| {
+            let (id, style) = f.material(m);
+            self.list.push((m, id, style));
+            self.list.len() - 1
+        });
+        (i, self.list[i].1, self.list[i].2)
+    }
+}
+
+/// Makes keys that come up twice (a building sent through twice) differ, so that both parts get
+/// their own ids.
+#[derive(Default)]
+struct Seen<'a>(BTreeMap<&'a str, usize>);
+
+impl<'a> Seen<'a> {
+    fn key(&mut self, key: &'a str) -> String {
+        let times = self.0.entry(key).or_insert(0);
+        *times += 1;
+        if *times == 1 { key.to_string() } else { format!("{key}\u{1f}{times}") }
+    }
+}
+
+/// A storey in the file and what stands on it.
+struct Level {
+    storey: Id,
+    place: Id,
+    elevation: f64,
+    parts: Vec<Id>,
+}
+
+/// The entities all parts share.
 struct Shared {
     axis_context: Id,
     body_context: Id,
@@ -137,7 +185,7 @@ impl File {
         self.add("IFCUNITASSIGNMENT", format_args!("({})", refs(&[length, area, volume, mass, pressure, degree, density])))
     }
 
-    fn building(&mut self, b: &Building, project_name: &str, building_name: &str, levels: &[Storey]) {
+    fn building(&mut self, b: &Building, project_name: &str, building_name: &str, levels: &[Storey]) -> Result<()> {
         // Project, units and drawing contexts.
         let units = self.units();
         let zero = self.point(DVec3::ZERO);
@@ -164,7 +212,7 @@ impl File {
         let id = self.guid("building", "");
         let building =
             self.add("IFCBUILDING", format_args!("'{id}',$,{},$,$,#{place},$,$,.ELEMENT.,$,$,$", text(building_name)));
-        let storeys: Vec<(Id, Id)> = levels
+        let mut storeys: Vec<Level> = levels
             .iter()
             .enumerate()
             .map(|(i, l)| {
@@ -174,10 +222,10 @@ impl File {
                     "IFCBUILDINGSTOREY",
                     format_args!("'{id}',$,{},$,$,#{at},$,$,.ELEMENT.,{}", text(&l.name), mm(l.elevation)),
                 );
-                (storey, at)
+                Level { storey, place: at, elevation: l.elevation, parts: Vec::new() }
             })
             .collect();
-        let storey_ids: Vec<Id> = storeys.iter().map(|s| s.0).collect();
+        let storey_ids: Vec<Id> = storeys.iter().map(|s| s.storey).collect();
         for (what, whole, parts) in
             [("project parts", project, vec![site]), ("site parts", site, vec![building]), ("building parts", building, storey_ids)]
         {
@@ -186,19 +234,14 @@ impl File {
         }
 
         // Members, grouped by type (kind, section and material) as they are written.
-        let mut materials: Vec<(&Material, Id, Id)> = Vec::new();
+        let mut materials = Materials::default();
         let mut profiles: BTreeMap<String, Id> = BTreeMap::new();
         let mut types: BTreeMap<(MemberKind, String, usize), MemberType> = BTreeMap::new();
-        let mut on_storey: Vec<Vec<Id>> = vec![Vec::new(); levels.len()];
+        let on_storey = b.on_storey(levels);
         let mut counts = BTreeMap::new();
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        for (m, storey) in b.members.iter().zip(b.storey_of(levels)) {
-            let material = materials.iter().position(|(have, ..)| *have == &m.material).unwrap_or_else(|| {
-                let (id, style) = self.material(&m.material);
-                materials.push((&m.material, id, style));
-                materials.len() - 1
-            });
-            let (_, material_id, style) = materials[material];
+        let mut seen = Seen::default();
+        for (m, storey) in b.members.iter().zip(on_storey.members) {
+            let (material, material_id, style) = materials.of(self, &m.material);
             let section = m.shape.to_string();
             let profile = *profiles.entry(section.clone()).or_insert_with(|| self.profile(&m.shape, shared.section_origin));
 
@@ -213,17 +256,14 @@ impl File {
                 Some(name) => (name.clone(), name.clone()),
                 None => (format!("{title} {n}"), format!("{mark}{n}")),
             };
-            // Two members with one key (a building sent through twice) still get their own ids.
-            let times = seen.entry(m.key.as_str()).or_insert(0);
-            *times += 1;
-            let key = if *times == 1 { m.key.clone() } else { format!("{}\u{1f}{times}", m.key) };
+            let key = seen.key(&m.key);
 
-            let (storey_place, foot) = (storeys[storey].1, levels[storey].elevation);
+            let storey = &mut storeys[storey];
             let [along, across, _] = m.axes();
-            let start = self.point(m.ends[0] - DVec3::Z * foot);
+            let start = self.point(m.ends[0] - DVec3::Z * storey.elevation);
             let (along, across) = (self.direction(along), self.direction(across));
             let axes = self.add("IFCAXIS2PLACEMENT3D", format_args!("#{start},#{along},#{across}"));
-            let place = self.add("IFCLOCALPLACEMENT", format_args!("#{storey_place},#{axes}"));
+            let place = self.add("IFCLOCALPLACEMENT", format_args!("#{},#{axes}", storey.place));
             let shape = self.member_shape(&shared, profile, style, m.length());
 
             let id = self.guid("member", &key);
@@ -238,7 +278,7 @@ impl File {
                     text(&tag)
                 ),
             );
-            on_storey[storey].push(element);
+            storey.parts.push(element);
 
             // What a schedule lists: the section's name, the slope, the quantities.
             let (_, set_kind) = class.split_at(1);
@@ -263,14 +303,8 @@ impl File {
                 ("VOLUME", "NetVolume", volume),
                 ("WEIGHT", "GrossWeight", weight),
                 ("WEIGHT", "NetWeight", weight),
-            ]
-            .map(|(kind, name, v)| self.add(&format!("IFCQUANTITY{kind}"), format_args!("'{name}',$,$,{},$", real(rounded(v, 1e9)))));
-            let id = self.guid("quantities", &key);
-            let set = self.add(
-                "IFCELEMENTQUANTITY",
-                format_args!("'{id}',$,'Qto_{set_kind}BaseQuantities',$,$,({})", refs(&quantities)),
-            );
-            self.attach(set, element, "has quantities", &key);
+            ];
+            self.quantities(set_kind.as_str(), &quantities, element, "", &key);
 
             types
                 .entry((m.kind, section, material))
@@ -290,12 +324,30 @@ impl File {
         for (&(kind, ref section, material), t) in &types {
             self.member_type(t, &format!("{kind}\u{1f}{section}\u{1f}{}\u{1f}{material}", t.material));
         }
-        for (i, (members, (storey, _))) in on_storey.iter().zip(&storeys).enumerate() {
-            if !members.is_empty() {
+        self.walls(b, &shared, &mut materials, &mut storeys, &on_storey.walls)?;
+        self.slabs(b, &shared, &mut materials, &mut storeys, &on_storey.slabs)?;
+        for (i, level) in storeys.iter().enumerate() {
+            if !level.parts.is_empty() {
                 let id = self.guid("storey members", &i.to_string());
-                self.add("IFCRELCONTAINEDINSPATIALSTRUCTURE", format_args!("'{id}',$,$,$,({}),#{storey}", refs(members)));
+                self.add("IFCRELCONTAINEDINSPATIALSTRUCTURE", format_args!("'{id}',$,$,$,({}),#{}", refs(&level.parts), level.storey));
             }
         }
+        Ok(())
+    }
+
+    /// The quantities a part's kind has, as `IFCQUANTITY` kind, name and value (lengths in mm).
+    /// `what` tells the ids of parts other than members apart.
+    fn quantities(&mut self, set_kind: &str, list: &[(&str, &str, f64)], element: Id, what: &str, key: &str) {
+        let quantities: Vec<Id> = list
+            .iter()
+            .map(|(kind, name, v)| self.add(&format!("IFCQUANTITY{kind}"), format_args!("'{name}',$,$,{},$", real(rounded(*v, 1e9)))))
+            .collect();
+        let id = self.guid(&format!("{what}quantities"), key);
+        let set = self.add(
+            "IFCELEMENTQUANTITY",
+            format_args!("'{id}',$,'Qto_{set_kind}BaseQuantities',$,$,({})", refs(&quantities)),
+        );
+        self.attach(set, element, &format!("{what}has quantities"), key);
     }
 
     fn attach(&mut self, set: Id, element: Id, what: &str, key: &str) {
@@ -497,16 +549,14 @@ mod tests {
     /// Two columns, a beam and a brace.
     fn portal() -> Building {
         Building {
-            project: String::new(),
-            name: String::new(),
             unit_m: 1.0,
-            storeys: Vec::new(),
             members: vec![
                 member("0", MemberKind::Column, [0.0, 0.0, 0.0], [0.0, 0.0, 3.5], "box 150x150x6"),
                 member("1", MemberKind::Column, [6.0, 0.0, 0.0], [6.0, 0.0, 3.5], "box 150x150x6"),
                 member("2", MemberKind::Beam, [0.0, 0.0, 3.5], [6.0, 0.0, 3.5], "i_beam 120x240x6.2x9.8"),
                 member("3", MemberKind::Brace, [0.0, 0.0, 0.0], [6.0, 0.0, 3.5], "tube 60.3x4"),
             ],
+            ..Default::default()
         }
     }
 
@@ -612,5 +662,84 @@ mod tests {
     fn numbers_always_have_a_point() {
         assert_eq!([real(5.0), real(-0.0), real(210e9), real(6.2)], ["5.", "0.", "210000000000.", "6.2"]);
         assert_eq!([mm(3.5), mm(0.1 + 0.2), unit(-1e-17)], ["3500.", "300.", "0."]);
+    }
+    /// Two walls at a corner, one with a window, on a slab with a hole.
+    fn shell() -> Building {
+        use crate::building::{Slab, SlabFace, SlabKind, SlabOpening, Wall, WallOpening, WallSide};
+        let material = |name: &str, kind| Material { name: name.into(), kind, density_kg_m3: 2000.0, e_modulus_pa: None, yield_pa: None };
+        let wall = |key: &str, a: [f64; 3], b: [f64; 3], openings| Wall {
+            ends: [a.into(), b.into()],
+            height: 3.0,
+            thickness_mm: 200.0,
+            side: WallSide::Center,
+            openings,
+            material: material("Brick", MaterialKind::Brick),
+            load_bearing: false,
+            external: true,
+            name: None,
+            key: key.into(),
+        };
+        let window = WallOpening { at: 2.0, sill: 0.9, width_mm: 1200.0, height_mm: 1300.0, name: Some("W1".into()), key: "0".into() };
+        let ring = |x: f64, y: f64, w: f64| [[x, y, 0.0], [x + w, y, 0.0], [x + w, y + w, 0.0], [x, y + w, 0.0]].map(DVec3::from).to_vec();
+        Building {
+            unit_m: 1.0,
+            walls: vec![
+                wall("0", [0.0; 3], [5.0, 0.0, 0.0], vec![window]),
+                wall("1", [5.0, 0.0, 0.0], [5.0, 5.0, 0.0], Vec::new()),
+            ],
+            slabs: vec![Slab {
+                outline: ring(0.0, 0.0, 5.0),
+                openings: vec![SlabOpening { outline: ring(1.0, 1.0, 1.0), name: None, key: "0".into() }],
+                thickness_mm: 250.0,
+                face: SlabFace::Top,
+                kind: SlabKind::Base,
+                material: material("C30/37", MaterialKind::Concrete),
+                load_bearing: true,
+                external: true,
+                name: None,
+                key: "0".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn walls_and_slabs_are_cut_by_openings() {
+        let f = ifc(&shell());
+        let count = |e: &str| lines(&f, e).len();
+        assert_eq!(["IFCWALL", "IFCSLAB", "IFCOPENINGELEMENT", "IFCRELVOIDSELEMENT"].map(count), [2, 1, 2, 2]);
+        assert_eq!(["IFCWALLTYPE", "IFCSLABTYPE", "IFCMATERIALLAYERSETUSAGE", "IFCBUILDINGSTOREY"].map(count), [1, 1, 2, 1]);
+        assert!(lines(&f, "IFCSLAB")[0].ends_with(",'BS1',.BASESLAB.);"));
+        // Each opening is placed in the part it cuts, and only the parts stand on the storey.
+        for (cut, class, solid) in [(0, "IFCWALL", ",300.);"), (1, "IFCSLAB", ",350.);")] {
+            let cut: Vec<&str> = args(&f, lines(&f, "IFCRELVOIDSELEMENT")[cut].split('=').next().unwrap()).split(',').skip(4).collect();
+            assert!(lines(&f, class)[0].starts_with(&format!("{}=", cut[0])));
+            let place = |id: &str| args(&f, id).split(',').nth(5).unwrap();
+            assert!(args(&f, place(cut[1])).starts_with(&format!("{},", place(cut[0]))));
+            assert!(lines(&f, "IFCEXTRUDEDAREASOLID").iter().any(|l| l.ends_with(solid)));
+            assert!(!lines(&f, "IFCRELCONTAINEDINSPATIALSTRUCTURE")[0].contains(&format!("{},", cut[1])));
+        }
+        // The first wall ends where the second starts: the related wall's end comes first.
+        assert!(lines(&f, "IFCRELCONNECTSPATHELEMENTS")[0].ends_with(",(),(),.ATSTART.,.ATEND.);"));
+        // Net and gross: 5 m mitred at one end only, less the window.
+        for (name, value) in [("GrossSideArea", 15.0), ("NetSideArea", 15.0 - 1.56), ("NetArea", 24.0), ("Perimeter", 20000.0)] {
+            assert!(f.contains(&format!("'{name}',$,$,{},$", real(rounded(value, 1e9)))), "{name}");
+        }
+        assert_eq!(ids(&f).iter().collect::<BTreeSet<_>>().len(), ids(&f).len());
+        for line in f.lines().filter(|l| l.starts_with('#')) {
+            let (id, rest) = line[1..].split_once('=').unwrap();
+            let refs = rest.split('#').skip(1).map(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap()].parse::<usize>().unwrap());
+            assert!(refs.max().unwrap_or(0) < id.parse().unwrap(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_moved_window_keeps_its_id() {
+        let of = |f: &str| lines(f, "IFCOPENINGELEMENT").iter().map(|l| l.split('\'').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+        let mut b = shell();
+        let before = of(&ifc(&b));
+        b.walls[0].openings[0].at = 3.0;
+        b.walls[0].openings[0].width_mm = 800.0;
+        assert_eq!(of(&ifc(&b)), before);
     }
 }

@@ -2106,7 +2106,7 @@ fn volume6(poly: &PolygonMesh) -> f64 {
 
 /// Unit normal of a closed polygon by Newell's method (the polygon winds counter-clockwise about
 /// it), or `None` if the polygon encloses no area.
-fn newell_normal(pts: &[DVec3]) -> Option<DVec3> {
+pub(crate) fn newell_normal(pts: &[DVec3]) -> Option<DVec3> {
     let n: DVec3 = (0..pts.len())
         .map(|i| {
             let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);

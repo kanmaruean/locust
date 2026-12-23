@@ -1,5 +1,6 @@
 //! `building_frame`: centre lines, sections and materials as beams, columns and braces for BIM
-//! programs. The model is `algo_core::building`, the file `algo_core::ifc`.
+//! programs. The model is `algo_core::building`, the file `algo_core::ifc`. Walls, slabs and
+//! joining the parts are in `walls_slabs.rs`.
 
 use std::collections::BTreeMap;
 
@@ -15,12 +16,76 @@ use crate::registry::{NodeMeta, NodeOp, ParamAccess, optional_port, out_port, po
 
 type Outputs = BTreeMap<String, DataTree<Value>>;
 
-fn bad(msg: impl Into<String>) -> CoreError {
+pub(crate) fn bad(msg: impl Into<String>) -> CoreError {
     CoreError::InvalidParameter(msg.into())
 }
 
-fn texts(slice: &[Value]) -> Result<Vec<String>, CoreError> {
+pub(crate) fn texts(slice: &[Value]) -> Result<Vec<String>, CoreError> {
     slice.iter().map(|v| v.as_text().map(|t| t.trim().to_string())).collect()
+}
+
+/// The levels given to a node, bottom up, the unnamed ones numbered.
+pub(crate) fn storeys(levels: &[Value], names: &[Value]) -> Result<Vec<Storey>, CoreError> {
+    let (levels, names) = (numbers(levels)?, texts(names)?);
+    if !names.is_empty() && names.len() != levels.len() {
+        return Err(bad(format!(
+            "storey_names has {} names for {} storey_levels; give one per level",
+            names.len(),
+            levels.len()
+        )));
+    }
+    let mut storeys: Vec<Storey> = levels
+        .iter()
+        .enumerate()
+        .map(|(i, &elevation)| Storey { name: names.get(i).cloned().unwrap_or_default(), elevation })
+        .collect();
+    storeys.sort_by(|a, b| a.elevation.total_cmp(&b.elevation));
+    for (i, s) in storeys.iter_mut().enumerate().filter(|(_, s)| s.name.is_empty()) {
+        s.name = format!("Level {i}");
+    }
+    Ok(storeys)
+}
+
+/// A material by its name (empty for its family's), family and density (0 for the usual one).
+pub(crate) fn material(name: &str, kind: &str, density: f64) -> Result<Material, CoreError> {
+    let kind = MaterialKind::from_name(kind).ok_or_else(|| {
+        bad(format!("material_kind must be steel, aluminium, wood, concrete, brick or other, got '{kind}'"))
+    })?;
+    let density_kg_m3 = match density {
+        0.0 => kind
+            .usual_density()
+            .ok_or_else(|| bad("material_kind 'other' has no usual density; set density_kg_m3"))?,
+        given => given,
+    };
+    let mut name = name.to_string();
+    if name.is_empty() {
+        name = kind.as_str().to_string();
+        name[..1].make_ascii_uppercase();
+    }
+    Ok(Material { name, kind, density_kg_m3, e_modulus_pa: None, yield_pa: None })
+}
+
+/// Names wired to an optional port: none, or one per item.
+pub(crate) fn names_for(slice: &[Value], n: usize, port: &str, items: &str) -> Result<Vec<Option<String>>, CoreError> {
+    let names = texts(slice)?;
+    if !names.is_empty() && names.len() != n {
+        return Err(bad(format!("{port} has {} values for {n} {items}s; give one per {items}", names.len())));
+    }
+    Ok((0..n).map(|i| names.get(i).filter(|n| !n.is_empty()).cloned()).collect())
+}
+
+pub(crate) fn unit_of(slice: &[Value]) -> Result<f64, CoreError> {
+    let unit_m = single_item(slice, "model_unit_m")?.as_number()?;
+    if unit_m.is_finite() && unit_m > 0.0 { Ok(unit_m) } else { Err(bad(format!("model_unit_m must be > 0, got {unit_m}"))) }
+}
+
+/// Numbers of 0 or more, one for all or one each.
+pub(crate) fn sizes(slice: &[Value], n: usize, port: &str) -> Result<Vec<f64>, CoreError> {
+    let values = one_or_each(numbers(slice)?, n, port)?;
+    match values.iter().find(|v| !(v.is_finite() && **v >= 0.0)) {
+        Some(v) => Err(bad(format!("{port} must be 0 or more, got {v}"))),
+        None => Ok(values),
+    }
 }
 
 pub(crate) struct BuildingFrameNode;
@@ -40,7 +105,7 @@ impl NodeOp for BuildingFrameNode {
         NodeMeta {
             op: "building_frame".into(),
             category: "structure".into(),
-            description: "Turn centre lines into the beams, columns and braces of a building, with their sections and materials, for BIM programs: output `building` and export with `--out frame.ifc` (IFC4). Wire in the same curves as `frame_analysis` or `truss_analysis` and `section` from `frame_section`. Each straight run of a curve is one member (points along a straight line don't split it). Steep members (75 degrees or more) become columns, flat ones (20 degrees or less) beams, the rest braces, unless `kind` says otherwise. Sections sit centred on the line, turned by `up_vector` as in `frame_analysis`: depth toward it. Members run from point to point of the lines, so beams reach the column's centre line; nothing is cut at the joints. Several building outputs in one graph go into one file. Each branch is one building part.".into(),
+            description: "Turn centre lines into the beams, columns and braces of a building, with their sections and materials, for BIM programs: output `building` and export with `--out frame.ifc` (IFC4). Wire in the same curves as `frame_analysis` or `truss_analysis` and `section` from `frame_section`. Each straight run of a curve is one member (points along a straight line don't split it). Steep members (75 degrees or more) become columns, flat ones (20 degrees or less) beams, the rest braces, unless `kind` says otherwise. Sections sit centred on the line, turned by `up_vector` as in `frame_analysis`: depth toward it. Members run from point to point of the lines, so beams reach the column's centre line; nothing is cut at the joints. Floors and walls come from `building_slabs` and `building_walls`; several building outputs in one graph go into one file. Each branch is one building part.".into(),
             inputs: vec![
                 port("elements", ValueType::Curve, ParamAccess::List, None, "Member centre lines, e.g. the curves wired to `frame_analysis`"),
                 port("section", ValueType::Text, ParamAccess::List, None, &format!("Section with sizes in mm, from `frame_section`'s `section` or typed: `circle D`, `tube DxT`, `rectangle WxH`, `box WxHxT`, `i_beam WxHxWEBxFLANGE`, e.g. \"i_beam 120x240x6.2x9.8\"{per_curve}")),
@@ -48,8 +113,8 @@ impl NodeOp for BuildingFrameNode {
                 port("up_vector", ValueType::Vector, ParamAccess::List, Some(json!([0.0, 0.0, 1.0])), &format!("Direction the section's depth leans toward, as in `frame_analysis` (vertical members use +X){per_curve}")),
                 optional_port("names", ValueType::Text, ParamAccess::List, "A name per curve, shown in the BIM program; unnamed members are numbered (Column 1, Beam 1, ...). A curve with several members numbers them NAME.1, NAME.2"),
                 port("material", ValueType::Text, ParamAccess::List, Some(json!("")), &format!("Material or grade, e.g. \"S355\"; empty uses the name of `material_kind`{per_curve}")),
-                port("material_kind", ValueType::Text, ParamAccess::List, Some(json!("steel")), &format!("`steel`, `aluminium`, `wood`, `concrete` or `other`; sets the colour and the usual density{per_curve}")),
-                port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Density in kg/m³ for the weights; 0 = usual for `material_kind` (steel 7850, aluminium 2700, wood 420, concrete 2400){per_curve}")),
+                port("material_kind", ValueType::Text, ParamAccess::List, Some(json!("steel")), &format!("`steel`, `aluminium`, `wood`, `concrete`, `brick` or `other`; sets the colour and the usual density{per_curve}")),
+                port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Density in kg/m³ for the weights; 0 = usual for `material_kind` (steel 7850, aluminium 2700, wood 420, concrete 2400, brick 1800){per_curve}")),
                 port("e_modulus_mpa", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Young's modulus in MPa to record with the material; 0 leaves it out{per_curve}")),
                 port("yield_mpa", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Yield stress in MPa to record with a steel; 0 leaves it out{per_curve}")),
                 optional_port("storey_levels", ValueType::Number, ParamAccess::List, "Floor levels as heights in model units, in any order. Left out, they are the lowest point and every height of level beams at least 2 m above the level before. A member belongs to the level at its foot (a beam at its own height), or up to 0.5 m above it"),
@@ -80,7 +145,7 @@ impl NodeOp for BuildingFrameNode {
             let items = [
                 vec![Value::Mesh(building.to_mesh()?)],
                 kinds,
-                vec![Value::Number(building.mass_kg())],
+                vec![Value::Number(building.mass_kg()?)],
             ];
             for (tree, items) in out_trees[1..].iter_mut().zip(items) {
                 tree.insert_branch(path.clone(), items);
@@ -92,29 +157,17 @@ impl NodeOp for BuildingFrameNode {
 }
 
 fn building(s: &[&[Value]]) -> Result<Building, CoreError> {
-    let unit_m = single_item(s[11], "model_unit_m")?.as_number()?;
-    if !(unit_m.is_finite() && unit_m > 0.0) {
-        return Err(bad(format!("model_unit_m must be > 0, got {unit_m}")));
-    }
+    let unit_m = unit_of(s[11])?;
     let n = s[0].len();
     let text_each = |i: usize| one_or_each(texts(s[i])?, n, PORTS[i]);
-    let number_each = |i: usize| -> Result<Vec<f64>, CoreError> {
-        let values = one_or_each(numbers(s[i])?, n, PORTS[i])?;
-        match values.iter().find(|v| !(v.is_finite() && **v >= 0.0)) {
-            Some(v) => Err(bad(format!("{} must be 0 or more, got {v}", PORTS[i]))),
-            None => Ok(values),
-        }
-    };
+    let number_each = |i: usize| sizes(s[i], n, PORTS[i]);
     let sections: Vec<SectionShape> = text_each(1)?.iter().map(|t| t.parse()).collect::<Result<_, _>>()?;
     let kinds = text_each(2)?;
     let ups = s[3].iter().map(Value::as_vector).collect::<Result<Vec<_>, _>>()?;
     let ups = one_or_each(ups, n, "up_vector")?;
     let (materials, material_kinds) = (text_each(4)?, text_each(5)?);
     let (densities, stiffnesses, yields) = (number_each(6)?, number_each(7)?, number_each(8)?);
-    let names = texts(s[12])?;
-    if !names.is_empty() && names.len() != n {
-        return Err(bad(format!("names has {} values for {n} curves; give one per curve", names.len())));
-    }
+    let names = names_for(s[12], n, "names", "curve")?;
 
     let mut members = Vec::new();
     for (i, curve) in s[0].iter().enumerate() {
@@ -126,70 +179,34 @@ fn building(s: &[&[Value]]) -> Result<Building, CoreError> {
                     .ok_or_else(|| bad(format!("kind must be auto, column, beam or brace, got '{other}'")))?,
             ),
         };
-        let material_kind = MaterialKind::from_name(&material_kinds[i]).ok_or_else(|| {
-            bad(format!("material_kind must be steel, aluminium, wood, concrete or other, got '{}'", material_kinds[i]))
-        })?;
-        if yields[i] > 0.0 && material_kind != MaterialKind::Steel {
-            return Err(bad(format!("yield_mpa is recorded for steel only; set it to 0 for {}", material_kind.as_str())));
-        }
-        let density = match densities[i] {
-            0.0 => material_kind
-                .usual_density()
-                .ok_or_else(|| bad("material_kind 'other' has no usual density; set density_kg_m3"))?,
-            given => given,
-        };
-        let mut name = materials[i].clone();
-        if name.is_empty() {
-            name = material_kind.as_str().to_string();
-            name[..1].make_ascii_uppercase();
-        }
         let known = |mpa: f64| (mpa > 0.0).then_some(mpa * 1e6);
-        let material = Material {
-            name,
-            kind: material_kind,
-            density_kg_m3: density,
-            e_modulus_pa: known(stiffnesses[i]),
-            yield_pa: known(yields[i]),
-        };
+        let mut material = material(&materials[i], &material_kinds[i], densities[i])?;
+        if yields[i] > 0.0 && material.kind != MaterialKind::Steel {
+            return Err(bad(format!("yield_mpa is recorded for steel only; set it to 0 for {}", material.kind.as_str())));
+        }
+        (material.e_modulus_pa, material.yield_pa) = (known(stiffnesses[i]), known(yields[i]));
         let runs = straight_runs(curve.points(), curve.is_closed(), unit_m);
         let several = runs.len() > 1;
         for (k, ends) in runs.into_iter().enumerate() {
-            let name = names.get(i).filter(|n| !n.is_empty());
             members.push(BuildingMember {
                 ends,
                 up: ups[i],
                 shape: sections[i],
                 material: material.clone(),
                 kind: kind.unwrap_or_else(|| MemberKind::from_slope(slope_deg(ends))),
-                name: name.map(|n| if several { format!("{n}.{}", k + 1) } else { n.clone() }),
+                name: names[i].as_ref().map(|n| if several { format!("{n}.{}", k + 1) } else { n.clone() }),
                 key: format!("{i}/{k}"),
             });
         }
     }
 
-    let (levels, level_names) = (numbers(s[13])?, texts(s[14])?);
-    if !level_names.is_empty() && level_names.len() != levels.len() {
-        return Err(bad(format!(
-            "storey_names has {} names for {} storey_levels; give one per level",
-            level_names.len(),
-            levels.len()
-        )));
-    }
-    let mut storeys: Vec<Storey> = levels
-        .iter()
-        .enumerate()
-        .map(|(i, &elevation)| Storey { name: level_names.get(i).cloned().unwrap_or_default(), elevation })
-        .collect();
-    storeys.sort_by(|a, b| a.elevation.total_cmp(&b.elevation));
-    for (i, s) in storeys.iter_mut().enumerate().filter(|(_, s)| s.name.is_empty()) {
-        s.name = format!("Level {i}");
-    }
     let out = Building {
         project: single_item(s[9], "project_name")?.as_text()?.trim().to_string(),
         name: single_item(s[10], "building_name")?.as_text()?.trim().to_string(),
         unit_m,
-        storeys,
+        storeys: storeys(s[13], s[14])?,
         members,
+        ..Default::default()
     };
     out.check()?;
     Ok(out)
@@ -238,7 +255,7 @@ mod tests {
         let report = serde_json::to_value(out.inspection_report(&doc)).unwrap();
         let stats = &report["outputs"][0]["building_stats"];
         assert_eq!(stats["members"], json!({ "column": 6, "beam": 10, "brace": 8 }));
-        assert_eq!(stats["storeys"][2], json!({ "name": "Roof", "elevation_m": 7.0, "members": 5 }));
+        assert_eq!(stats["storeys"][2], json!({ "name": "Roof", "elevation_m": 7.0, "members": 5, "walls": 0, "slabs": 0 }));
         assert_eq!(stats["sections"]["CHS 76.1x4"], 8);
         // The building shows on its own, and once when its mesh is there too.
         let faces = out.collect_merged_mesh().unwrap().faces().len();
@@ -281,6 +298,6 @@ mod tests {
         let b = try_run(g).unwrap().collect_building().unwrap();
         assert_eq!((b.project.as_str(), b.name.as_str()), ("P", "B"));
         assert_eq!(b.levels().iter().map(|l| l.name.clone()).collect::<Vec<_>>(), ["Level 0", "First", "Roof"]);
-        assert_eq!(b.storey_of(&b.levels()), [0, 2]);
+        assert_eq!(b.on_storey(&b.levels()).members, [0, 2]);
     }
 }

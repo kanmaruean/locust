@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 161-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 164-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), buildings for BIM (frames, walls and slabs with openings to IFC), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -23,6 +23,7 @@
 - [examples/steel_frame_building.json](examples/steel_frame_building.json): Unbraced two-storey steel building frame with rigid joints checked with `frame_analysis` (box columns and I-beams from `frame_section`, floor line loads, wind, self-weight).
 - [examples/portal_frame_sizing.json](examples/portal_frame_sizing.json): Minimum-weight portal frame with `locust optimize` (`frame_section` sizes as genes, utilization, deflection and wall slenderness constraints).
 - [examples/braced_frame_ifc.json](examples/braced_frame_ifc.json): Braced two-storey steel frame checked with `frame_analysis` and exported to `.ifc` as columns, beams and braces with sections and materials (`building_frame`).
+- [examples/small_building_ifc.json](examples/small_building_ifc.json): Two-storey building with a steel frame, slabs with a stair opening, mitred brick walls with a door and windows, and partitions, put together with `building_join` and exported to `.ifc`.
 - [examples/truss_tower_sizing.json](examples/truss_tower_sizing.json): Minimum-weight tube sizing of the braced tower with `locust optimize` (genes, objective `mass_kg`, utilization and deflection constraints).
 - [examples/truss_tower_tradeoff.json](examples/truss_tower_tradeoff.json): Weight against stiffness of the braced tower: two `objectives`, Pareto front from `locust optimize`.
 - [examples/twisted_tower.json](examples/twisted_tower.json): Parametric lofted twisted tower.

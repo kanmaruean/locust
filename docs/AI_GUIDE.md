@@ -23,7 +23,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `optimize_graph`
    - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
-   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf` or `.svg` for drawings, and `.ifc` for building frames)
+   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf` or `.svg` for drawings, and `.ifc` for buildings)
    - MCP: `eval_graph`
 
 ## 2. Graph JSON Schema
@@ -101,7 +101,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Space frames / MultiPipe strut networks | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Lattice-filled parts (unit cells, Voronoi foam, gyroid infill) | `unit_cell_lattice`, `populate_solid` + `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`; `brep_pipe` for exact struts | `.stl`, `.glb`, `.obj`; `.step` via `brep_pipe` (exact) or `faceted_brep` |
 | Structural checks and sizing (trusses, portal and building frames, beams) | `truss_analysis` (pin joints), `frame_analysis` + `frame_section` (rigid joints), `locust optimize` | `.glb` (utilization colours), `.png` via `render` |
-| Steel, timber or concrete frames for BIM programs | `building_frame` with `frame_section`, next to `frame_analysis` or `truss_analysis` | `.ifc` (columns, beams, braces), `.glb` |
+| Buildings for BIM programs: steel, timber or concrete frames, walls with doors and windows, floors and roofs | `building_frame` with `frame_section`, next to `frame_analysis` or `truss_analysis`; `building_walls`, `building_slabs`, `building_join` | `.ifc` (columns, beams, braces, walls, slabs, openings), `.glb` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids) or `import_mesh` (OBJ/STL), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
 | 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves`, `drawing_sheet` on `brep_*` solids or meshes | `.dxf`, `.svg`, `.png` via `render` |
@@ -120,7 +120,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (161 Operators)
+## 5. Operator Quick Reference (164 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -137,7 +137,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
 - **Finishing solids**: `brep_fillet`, `brep_chamfer`, `brep_offset`, `brep_shell`, `brep_measure`, and `brep_edges` / `brep_faces` to list and pick edges and faces
-- **Structure**: `truss_analysis`, `frame_analysis`, `frame_section`, `building_frame` (beams, columns and braces for IFC)
+- **Structure**: `truss_analysis`, `frame_analysis`, `frame_section`, `building_frame` (beams, columns and braces for IFC), `building_walls`, `building_slabs`, `building_join`
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Panel**: `surface_grid`, `surface_panels`, `place_in_cells`
 - **Physics**: `form_find`
@@ -201,12 +201,25 @@ These replace most small `script_list` nodes. Every list operator works branch b
 
 - **From an analysis**: wire the curves of `frame_analysis` or `truss_analysis` into `elements`, and `section` of `frame_section` into `section`, so the frame in the file is the frame that was checked. Set the same `model_unit_m` and `up_vector`. Sections can also be typed: `circle D`, `tube DxT`, `rectangle WxH`, `box WxHxT`, `i_beam WxHxWEBxFLANGE` in mm.
 - **Members**: each straight run of a curve is one member, even with points along it (a column drawn through two floors stays whole; draw two lines for two pieces). Slope decides the kind: 75 degrees or more is a column, 20 or less a beam, anything between a brace. Set `kind` where that is wrong, e.g. `beam` for a steep rafter. `names` gives members the names shown in the BIM program.
-- **Materials**: `material` is the grade shown (`S355`), `material_kind` its family (steel, aluminium, wood, concrete, other). `density_kg_m3`, `e_modulus_mpa` and `yield_mpa` are recorded when given; only the density has a usual value.
-- **Storeys**: given as `storey_levels` (with `storey_names`), or found: the lowest point, then every height with level beams at least 2 m above the storey before. A column or brace belongs to the storey at its foot, a beam to the one at its height; members up to 0.5 m under a level still belong to it.
-- **What the file holds**: project, site, building and storeys; each member with its type, profile, material, centre line, extruded solid, slope, length, cross-section and painted area, volume and weight. Several `building_frame` outputs go into one file. Meshes and solids of other nodes are left out, and the export says which (`export_note`).
+- **Materials**: `material` is the grade shown (`S355`), `material_kind` its family (steel, aluminium, wood, concrete, brick, other). `density_kg_m3`, `e_modulus_mpa` and `yield_mpa` are recorded when given; only the density has a usual value.
+- **Storeys**: given as `storey_levels` (with `storey_names`), or found: the tops of level slabs at least 2 m apart, then the lowest point and every height of level beams at least 2 m from those. A column or brace belongs to the storey at its foot, a beam to the one at its height, a wall to the one at its foot, a slab to the one at its top; parts up to 0.5 m under a level still belong to it.
+- **What the file holds**: project, site, building and storeys; each member with its type, profile, material, centre line, extruded solid, slope, length, cross-section and painted area, volume and weight. All `building` outputs go into one file. Meshes and solids of other nodes are left out, and the export says which (`export_note`).
 - **Ids**: a member's id comes from the project and building name, the node and output it came through, and its place in the list. Changing sizes, sections or positions keeps it; renaming the project or node, or adding a curve before it, does not. `project_name` is the graph's name unless set: give different projects different names.
-- **Limits**: members run from point to point, so beams reach the column's centre line and nothing is trimmed at joints. Sections have sharp corners (no root radius), so an I-beam weighs a little less than the rolled one. Loads, supports, hinges and results are not written, nor floors, walls or map coordinates.
+- **Limits**: members run from point to point, so beams reach the column's centre line and nothing is trimmed at joints. Sections have sharp corners (no root radius), so an I-beam weighs a little less than the rolled one. Loads, supports, hinges, results and map coordinates are not written.
 - **Other formats**: `mesh` gives the same members with their real sections for `.glb`, `.stl` or drawings (`drawing_view`).
+
+### Walls and Slabs for BIM (`building_walls`, `building_slabs`, `building_join`)
+
+These add the rest of the building to the same `.ifc` file. Output each node's `building` next to the frame's, or put them together with `building_join`; see `examples/small_building_ifc.json`.
+
+- **Walls**: `building_walls` stands a wall on each straight run of a level line, `height` high (model units) and `thickness_mm` thick. `side` puts it on the line or beside it: draw the room's outline counter-clockwise and use `right` for walls outside it. A wall per storey is better than one through all of them, since storeys are how BIM programs sort walls.
+- **Corners**: two walls that end at the same point with the same foot and height are mitred; a wall that ends on another one, or within its thickness, stops at its face. This also works between nodes, so outer walls and thinner partitions can come from two of them. The joined shape shows in `building_join`'s `mesh` and in the file; a node's own `mesh` and `mass_kg` know only its own walls. Walls that cross without ending there are not cut: draw them as pieces. Where three or more walls meet and none runs straight on, their ends overlap.
+- **Doors and windows**: `opening_points` are the middle of each opening's bottom edge, on the wall: z is the floor for a door, the sill for a window. Each finds its wall by itself; `opening_width_mm` and `opening_height_mm` give its size. An opening must fit between the wall's corners and not overlap another.
+- **Slabs**: `building_slabs` takes closed flat outlines of any shape, as the top face (`outline_at`). A sloping outline makes a pitched roof plane with its thickness square to it. `openings` are closed outlines of stairs and shafts: each cuts one slab, the one it lies in at its height, so copy a shaft to every floor. A notch at the edge belongs in the outline.
+- **Heights that fit**: a wall from floor to floor stands on `z` of its floor with the storey height less the slab's thickness, or runs past the slab's edge outside it. Nothing is cut where a slab, a wall and a column share space, and then all of them count in `mass_kg`.
+- **Joining**: `building_join` names the project and the building, sets `storey_levels` and `storey_names` for all parts, and gives one mesh and mass. Without it the export joins the graph's building outputs by itself, with the levels and names given in any of them.
+- **What the file holds**: `IfcWall` and `IfcSlab` with type, material layer, thickness, areas, volumes and weights with and without openings, whether they are external and load-bearing; each opening as an `IfcOpeningElement` that the program cuts out; and which walls are joined.
+- **Limits**: one material layer per wall or slab. Walls are upright, of one height (no gable tops), with rectangular openings; a curved wall becomes short straight ones. Openings are empty: no door or window objects in them. Roofs are single slabs, and stairs, railings and rooms are not made.
 
 ### Lattices (`unit_cell_lattice`, `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`)
 
@@ -435,6 +448,7 @@ See `examples/` for complete working graphs:
 - `examples/steel_frame_building.json` — Unbraced two-storey steel building frame (box columns, I-beams from `frame_section`) with floor line loads and wind, checked by `frame_analysis` (moments, bent shape, moment diagrams, utilization-coloured mesh)
 - `examples/portal_frame_sizing.json` — Portal frame with in-plane pinned bases: `locust optimize` finds the lightest tube columns and box beam that keep utilization ≤ 1, deflection ≤ span/250 and walls no thinner than 1/40 of the section
 - `examples/braced_frame_ifc.json` — Braced two-storey steel frame (box columns, I-beams, tube braces) checked by `frame_analysis` and written as columns, beams and braces on named storeys with `building_frame` (→ `.ifc`)
+- `examples/small_building_ifc.json` — Two-storey building with a steel frame, slabs with a stair opening, mitred brick walls with a door and windows, and partitions, put together with `building_join` (→ `.ifc`)
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/truss_tower_tradeoff.json` — The same tower with two objectives, mass and top displacement: `locust optimize` returns the weight-against-stiffness Pareto front of safe designs
 - `examples/climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor shaded by four blocks, with a sun path (`weather_clear_sky` → `weather_data` → `solar_radiation`, `sun_hours`, `sun_path`)

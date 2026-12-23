@@ -20,6 +20,7 @@ pub mod registry;
 pub mod schema;
 pub mod script;
 pub mod vectors;
+pub mod walls_slabs;
 
 pub use error::{GraphError, Result, ValidationIssue, ValidationReport};
 pub use eval::{
