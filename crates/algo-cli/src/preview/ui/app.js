@@ -486,8 +486,12 @@ window.locustWindow = {
   redo() { editCommand('redo', redo); },
   save() { save(false); },
   async saveAndClose() {
-    await save(false);
-    tellWindow({ kind: 'save-finished', unsaved: !!isDirty() });
+    // The app waits for this answer, so it comes even when saving throws.
+    try {
+      await save(false);
+    } finally {
+      tellWindow({ kind: 'save-finished', unsaved: !!isDirty() });
+    }
   },
   exportAs(format) { exportAs(format); },
   run() { scheduleEval(true); },

@@ -7,13 +7,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use algo_app::files;
 use algo_app::page::{self, Message, PageItem};
 use algo_app::recent::Recent;
 use algo_app::start;
@@ -30,6 +29,7 @@ use crate::platform;
 
 const SAVE: &str = "Save";
 const DONT_SAVE: &str = "Don't Save";
+const EXPORT_FAILED: &str = "The export failed";
 const GUIDE: &str = "https://github.com/kanmaruean/locust#readme";
 /// Web pages offer Reload in their context menu, which would drop unsaved edits. Text fields keep
 /// theirs for copy and paste.
@@ -46,10 +46,10 @@ pub enum AppEvent {
     CloseAnswer(WindowId, MessageDialogResult),
     /// An export arrived in a temporary file, or failed.
     Exported(WindowId, Option<PathBuf>),
-    /// Where to put it, or `None` when cancelled.
+    /// Where to put it or why it can't go there, or `None` when cancelled.
     ExportTo {
         from: PathBuf,
-        to: Option<PathBuf>,
+        to: Option<Result<PathBuf, String>>,
     },
     /// Quit, after asking about unsaved edits.
     Quit,
@@ -179,8 +179,8 @@ impl App {
             AppEvent::NewAt(path) => self.new_graph(path, target),
             AppEvent::OpenAt(paths) => self.open_all(&paths, target),
             AppEvent::CloseAnswer(window, answer) => self.close_answered(window, &answer),
-            AppEvent::Exported(window, file) => self.exported(window, file),
-            AppEvent::ExportTo { from, to } => self.export_to(&from, to),
+            AppEvent::Exported(window, file) => self.exported(window, file, target),
+            AppEvent::ExportTo { from, to } => self.export_to(&from, to, target),
             AppEvent::Quit => self.quitting = true,
             AppEvent::Told => {}
         }
@@ -322,7 +322,7 @@ impl App {
                 String::new()
             })
             .with_download_started_handler(move |url, to| {
-                let Ok(folder) = temp_folder() else {
+                let Ok(folder) = files::temp_folder() else {
                     return false;
                 };
                 *to = folder.join("export");
@@ -330,8 +330,11 @@ impl App {
                 true
             })
             .with_download_completed_handler(move |url, _, ok| {
-                let file = downloads.borrow_mut().remove(&url).filter(|_| ok);
-                let _ = done.send_event(AppEvent::Exported(id, file));
+                let file = downloads.borrow_mut().remove(&url);
+                if !ok {
+                    file.iter().for_each(|f| files::drop_temp(f));
+                }
+                let _ = done.send_event(AppEvent::Exported(id, file.filter(|_| ok)));
             });
         let view = platform::build_view(view, &window).map_err(|e| e.to_string())?;
 
@@ -356,20 +359,20 @@ impl App {
         Ok(())
     }
 
-    fn new_graph(&mut self, mut path: PathBuf, target: &Target) {
-        if path.extension().is_none() {
-            path.set_extension("json");
-        }
-        let open =
-            platform::real_path(&path).is_ok_and(|p| self.docs.values().any(|d| d.path == p));
-        let made = if open {
-            Err("It is open in a window. Close that first, or choose another name.".to_string())
-        } else {
+    fn new_graph(&mut self, path: PathBuf, target: &Target) {
+        let made = files::with_extension(path.clone(), "json").and_then(|path| {
+            let real = platform::real_path(&path);
+            if real.is_ok_and(|p| self.docs.values().any(|d| d.path == p)) {
+                return Err(
+                    "It is open in a window. Close that first, or choose another name.".into(),
+                );
+            }
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            write_atomic(&path, start::empty_graph(&name).as_bytes()).map_err(|e| e.to_string())
-        };
+            write_atomic(&path, start::empty_graph(&name).as_bytes()).map_err(|e| e.to_string())?;
+            Ok(path)
+        });
         match made {
-            Ok(()) => self.open_all(&[path], target),
+            Ok(path) => self.open_all(&[path], target),
             Err(e) => self.tell(
                 &format!("“{}” could not be made", file_name(&path)),
                 &e,
@@ -484,52 +487,44 @@ impl App {
     // Exports
     // -----------------------------------------------------------------------------------------
 
-    fn exported(&mut self, window: WindowId, file: Option<PathBuf>) {
+    fn exported(&mut self, window: WindowId, file: Option<PathBuf>, target: &Target) {
         let Some(doc) = self.docs.get(&window) else {
-            file.iter().for_each(|f| drop_temp(f));
+            file.iter().for_each(|f| files::drop_temp(f));
             return;
         };
         let Some(from) = file else {
-            let dialog = message_box(
-                &doc.window,
-                "The export failed",
+            self.tell(
+                EXPORT_FAILED,
                 "The file could not be written to disk.",
+                target,
             );
-            self.when(dialog.show(), |_| AppEvent::Told);
             return;
         };
-        let name = Path::new(&doc.export_name)
-            .file_name()
-            .unwrap_or("model".as_ref())
-            .to_string_lossy();
+        let name = file_name(Path::new(&doc.export_name));
+        let extension = name.rsplit('.').next().unwrap_or_default().to_string();
         let mut dialog = AsyncFileDialog::new()
             .set_parent(&doc.window)
             .set_title("Export")
+            .add_filter(extension.to_uppercase(), &[&extension])
             .set_file_name(name);
         if let Some(folder) = doc.path.parent() {
             dialog = dialog.set_directory(folder);
         }
-        self.when(dialog.save_file(), |to| AppEvent::ExportTo {
+        self.when(dialog.save_file(), move |to| AppEvent::ExportTo {
             from,
-            to: to.map(|f| f.path().to_path_buf()),
+            to: to.map(|f| files::with_extension(f.path().to_path_buf(), &extension)),
         });
     }
 
-    fn export_to(&mut self, from: &Path, to: Option<PathBuf>) {
+    fn export_to(&mut self, from: &Path, to: Option<Result<PathBuf, String>>, target: &Target) {
         // Copied, not moved: the temporary folder can be on another disk.
-        let failed = to.and_then(|to| fs::copy(from, &to).err().map(|e| (to, e)));
-        drop_temp(from);
-        if let Some((to, e)) = failed
-            && let Some(doc) = self
-                .focused
-                .and_then(|id| self.docs.get(&id))
-                .or_else(|| self.docs.values().next())
-        {
-            let title = format!("“{}” could not be written", file_name(&to));
-            self.when(
-                message_box(&doc.window, &title, &e.to_string()).show(),
-                |_| AppEvent::Told,
-            );
+        let copy = |to: PathBuf| {
+            files::copy_contents(from, &to).map_err(|e| format!("{}: {e}", to.display()))
+        };
+        let done = to.map(|to| to.and_then(copy));
+        files::drop_temp(from);
+        if let Some(Err(e)) = done {
+            self.tell(EXPORT_FAILED, &e, target);
         }
     }
 
@@ -776,21 +771,4 @@ fn file_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
-}
-
-/// A new folder for one export.
-fn temp_folder() -> std::io::Result<PathBuf> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let folder = std::env::temp_dir().join(format!("locust-export-{}-{n}", std::process::id()));
-    fs::create_dir(&folder)?;
-    Ok(folder)
-}
-
-/// Remove an export's temporary file and its folder.
-fn drop_temp(file: &Path) {
-    let _ = fs::remove_file(file);
-    if let Some(folder) = file.parent() {
-        let _ = fs::remove_dir(folder);
-    }
 }
