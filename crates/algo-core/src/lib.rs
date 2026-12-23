@@ -3,6 +3,7 @@ pub mod brep;
 mod brep_bool;
 pub mod building;
 pub mod climate;
+mod close_edges;
 mod collision;
 pub mod csg;
 pub mod curve_offset;

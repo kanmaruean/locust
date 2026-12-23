@@ -27,6 +27,11 @@ pub struct ViewFrame {
     pub eye: DVec3,
 }
 
+/// Whether a direction runs along x, y or z.
+pub(super) fn along_axis(v: DVec3) -> bool {
+    v.to_array().iter().filter(|x| x.abs() < 1e-6).count() == 2
+}
+
 impl ViewFrame {
     pub const NAMES: [&str; 7] = ["top", "bottom", "front", "back", "left", "right", "iso"];
 
@@ -890,6 +895,75 @@ pub(crate) fn check_crease(deg: f64) -> Result<()> {
     }
 }
 
+/// An end of what a view shows, across or up the drawing, that is seen as it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SquareEnd {
+    /// Place across or up the drawing.
+    at: f64,
+    /// How far towards the viewer it reaches, from least to greatest.
+    depth: [f64; 2],
+    /// Depth gained per step up (or across) the drawing, for outlines of round surfaces that lean
+    /// towards the viewer. Their depth is the one at the drawing's origin.
+    lean: f64,
+}
+
+impl SquareEnd {
+    pub(super) fn moved(self, by: f64) -> Self {
+        Self { at: self.at + by, ..self }
+    }
+
+    pub(super) fn is_at(&self, place: f64, near: f64) -> bool {
+        (self.at - place).abs() <= near
+    }
+
+    /// Whether the two are equally far from the viewer somewhere, so the size between them on the
+    /// drawing is their real distance.
+    pub(super) fn level_with(&self, other: &Self, near: f64) -> bool {
+        (self.lean - other.lean).abs() <= 1e-6
+            && self.depth[0] <= other.depth[1] + near
+            && other.depth[0] <= self.depth[1] + near
+    }
+}
+
+/// The least and greatest x, and y, of a view's edges, where those are seen as they are: an edge
+/// ends there that runs along the drawing or straight away from the viewer, or a round surface
+/// has its outline there, square to the way measured. A block seen across its corner has only
+/// slanted edges at its ends, so its width on the drawing is none of its sizes.
+///
+/// Edges are in view coordinates, each with whether it is the outline of a round surface.
+pub(crate) fn square_ends(edges: &[(DVec3, DVec3, bool)]) -> [Vec<SquareEnd>; 2] {
+    // Room for corners typed to a few decimals.
+    const STRAIGHT: f64 = 1e-4;
+    [0, 1].map(|k| {
+        let reach = edges.iter().flat_map(|e| [e.0[k], e.1[k]]);
+        let (lo, hi) = reach.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+        let near = 1e-6 * (hi - lo);
+        let mut ends: Vec<SquareEnd> = Vec::new();
+        for &(a, b, round) in edges {
+            for end in [lo, hi] {
+                let way = b - a;
+                let slack = STRAIGHT * way.length();
+                let there = [a, b].map(|p| (p[k] - end).abs() <= near);
+                let flat = way.z.abs() <= slack && way[k].abs() > 100.0 * slack;
+                let away = way.z != 0.0 && way.truncate().length() <= slack;
+                let found = if round && there[0] && there[1] && way[1 - k] != 0.0 {
+                    let lean = way.z / way[1 - k];
+                    let depth = a.z - a[1 - k] * lean;
+                    SquareEnd { at: end, depth: [depth; 2], lean }
+                } else if (there[0] || there[1]) && (flat || away) {
+                    SquareEnd { at: end, depth: [a.z.min(b.z), a.z.max(b.z)], lean: 0.0 }
+                } else {
+                    continue;
+                };
+                if !ends.contains(&found) {
+                    ends.push(found);
+                }
+            }
+        }
+        ends
+    })
+}
+
 /// Draw `sources` as seen in `spec.frame`.
 pub fn view_drawing(sources: &[Source], spec: &ViewSpec) -> Result<Drawing> {
     check_crease(spec.crease_deg)?;
@@ -909,7 +983,8 @@ pub fn view_drawing(sources: &[Source], spec: &ViewSpec) -> Result<Drawing> {
         .enumerate()
         .flat_map(|(i, s)| feature_chords(s, i, frame, spec.crease_deg, size))
         .collect();
-    let mut drawing = Drawing { frame: Some(*frame), ..Drawing::default() };
+    let edges: Vec<_> = chords.iter().map(|c| (c.a, c.b, c.round.is_some())).collect();
+    let mut drawing = Drawing { frame: Some(*frame), square_ends: square_ends(&edges), ..Drawing::default() };
     let pieces = edge_pieces(&mut drawing, &chords, &Blinds::new(&triangles, size), None, spec, size);
     finish(&mut drawing, pieces, size);
     Ok(drawing)
@@ -975,7 +1050,9 @@ pub(crate) fn finish(drawing: &mut Drawing, pieces: Vec<(Rank, Piece)>, size: f6
 
 /// Curves projected onto the drawing plane, unchanged otherwise.
 pub fn curves_drawing(curves: &[&Polyline], frame: &ViewFrame, layer: Layer) -> Drawing {
-    let mut drawing = Drawing { frame: Some(*frame), ..Drawing::default() };
+    let edges: Vec<_> =
+        curves.iter().flat_map(|c| c.segments()).map(|(a, b)| (frame.project(a), frame.project(b), false)).collect();
+    let mut drawing = Drawing { frame: Some(*frame), square_ends: square_ends(&edges), ..Drawing::default() };
     let layer = drawing.layer(Layer { name: layer_name(&layer.name), ..layer });
     for c in curves {
         let mut pts: Vec<DVec2> = c.points().iter().map(|&p| frame.flat(p)).collect();

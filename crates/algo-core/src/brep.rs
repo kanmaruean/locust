@@ -5,10 +5,10 @@ use std::io::Write;
 
 use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
-use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape};
+use truck_meshalgo::prelude::{MeshedShape, PolygonMesh, PolylineableCurve, RobustMeshableShape};
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, EuclideanSpace, Face, InnerSpace, Invertible, KnotVec,
-    Leader, Line, Matrix4, ParametricCurve, ParametricSurface, ParametricSurface3D, Plane, Point3, PolylineCurve,
+    Leader, Line, Matrix4, MetricSpace, ParametricCurve, ParametricSurface, ParametricSurface3D, Plane, Point3, PolylineCurve,
     Processor, Rad, RevolutedCurve, Shell, Solid, SquareMatrix, Surface, Transformed, Vector3, Wire, builder,
 };
 use truck_stepio::out::{StepHeaderDescriptor, StepModels};
@@ -19,7 +19,7 @@ use crate::export::STEP_SCHEMA;
 use crate::geometry::{Mesh, Polyline};
 use crate::plane::RigidMove;
 use crate::step_revolution::{balls_as_spheres, turn_over, unstretched};
-use crate::surface_search::Searched;
+use crate::surface_search::{Searched, mesh_by_truck};
 
 pub(crate) fn to_pt3(v: DVec3) -> Point3 {
     Point3::new(v.x, v.y, v.z)
@@ -1091,15 +1091,71 @@ pub(crate) fn mesh_shell(shell: &Shell, tolerance: f64) -> MeshedShell {
     meshed
 }
 
-/// [`mesh_faces`] for a mesh that leaves the kernel: curved faces such as a ball's are brought
-/// within the tolerance too. That takes longer and leaves the faces' boundaries as they are, so
-/// booleans, which mesh their solids to find crossings and see that results close, do without.
-fn mesh_faces_closely(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
+/// [`mesh_faces`] for a mesh that leaves the kernel: curved faces such as a ball's, and those of
+/// extruded curves such as a cylinder's side, are brought within the tolerance too. That takes
+/// longer and leaves the faces' boundaries as they are, so booleans, which mesh their solids to
+/// find crossings and see that results close, do without. Where two surfaces barely touch, the
+/// crossing they find depends on those triangles.
+pub(crate) fn mesh_faces_closely(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
     let meshed = mesh_faces(solid, tolerance);
     for (shell, mesh) in solid.boundaries().iter().zip(&meshed) {
         crate::ruled_face::mesh_curved_faces(shell, mesh, tolerance);
     }
+    crate::ruled_face::part_shared_sides(solid.boundaries(), &meshed);
     meshed
+}
+
+/// [`mesh_faces_closely`] with a point in the middle of the edges that would mesh as one line;
+/// `None` when the solid has none.
+fn mesh_faces_apart(solid: &Solid, tolerance: f64) -> Option<Vec<MeshedShell>> {
+    let shells = solid.boundaries();
+    let parted: Vec<_> = shells.iter().map(|shell| crate::close_edges::parted(shell, tolerance)).collect();
+    if parted.iter().all(Option::is_none) {
+        return None;
+    }
+    let mesh = |(shell, parted): (&Shell, &Option<_>)| {
+        let meshed = match parted {
+            Some(parted) => triangulate_faces(parted, tolerance),
+            None => triangulate_faces(shell, tolerance),
+        };
+        crate::thin_face::mesh_thin_faces(shell, &meshed, tolerance);
+        crate::ruled_face::mesh_ruled_faces(shell, &meshed, tolerance);
+        crate::ruled_face::mesh_curved_faces(shell, &meshed, tolerance);
+        meshed
+    };
+    let meshed: Vec<_> = shells.iter().zip(&parted).map(mesh).collect();
+    crate::ruled_face::part_shared_sides(shells, &meshed);
+    Some(meshed)
+}
+
+/// A solid's faces meshed one by one and welded into one mesh.
+struct WeldedFaces {
+    meshed: Vec<MeshedShell>,
+    vertices: Vec<DVec3>,
+    faces: Vec<[u32; 3]>,
+    /// No gaps, and two triangles to every edge.
+    closed: bool,
+    /// No gaps, but more than two triangles to an edge.
+    folded: bool,
+}
+
+impl WeldedFaces {
+    /// The mesh of `solid` at a tolerance, with edges that came out as one line parted where
+    /// that closes it.
+    fn at(solid: &Solid, tolerance: f64) -> Result<Self> {
+        let first = Self::weld(solid, mesh_faces_closely(solid, tolerance))?;
+        let apart = if first.folded { mesh_faces_apart(solid, tolerance) } else { None };
+        let apart = apart.and_then(|meshed| Self::weld(solid, meshed).ok());
+        Ok(apart.filter(|mesh| mesh.closed).unwrap_or(first))
+    }
+
+    fn weld(solid: &Solid, meshed: Vec<MeshedShell>) -> Result<Self> {
+        let (vertices, faces) = weld_meshed_shells(solid, &meshed)?;
+        let stats = Mesh::new(vertices.clone(), faces.clone()).map(|mesh| mesh.stats());
+        let closed = stats.as_ref().is_ok_and(|s| s.is_watertight);
+        let folded = stats.is_ok_and(|s| s.open_boundary_edges == 0 && s.non_manifold_edges > 0);
+        Ok(Self { meshed, vertices, faces, closed, folded })
+    }
 }
 
 /// A solid's mesh with, for each triangle, the face it came from (numbered through the shells in
@@ -1115,31 +1171,22 @@ pub(crate) struct FacedMesh {
 
 /// [`tessellate_solid_closed`], keeping track of faces and edges.
 pub(crate) fn tessellate_solid_faces(solid: &Solid, tolerance: f64) -> Result<FacedMesh> {
-    type Welded = (Vec<MeshedShell>, Vec<DVec3>, Vec<[u32; 3]>);
-    let mesh_at = |tol: f64| -> Result<Welded> {
-        let meshed = mesh_faces_closely(solid, tol);
-        let (vertices, faces) = weld_meshed_shells(solid, &meshed)?;
-        Ok((meshed, vertices, faces))
-    };
-    let closes = |vertices: &[DVec3], faces: &[[u32; 3]]| {
-        Mesh::new(vertices.to_vec(), faces.to_vec()).is_ok_and(|mesh| mesh.stats().is_watertight)
-    };
-    let mut best = mesh_at(tolerance)?;
-    if !closes(&best.1, &best.2) {
+    let mut best = WeldedFaces::at(solid, tolerance)?;
+    if !best.closed {
         for fraction in CLOSING_TOLERANCES {
             let finer = tolerance * fraction;
             if finer < Brep::MIN_TESSELLATION_TOL {
                 break;
             }
-            if let Ok(m) = mesh_at(finer)
-                && closes(&m.1, &m.2)
+            if let Ok(m) = WeldedFaces::at(solid, finer)
+                && m.closed
             {
                 best = m;
                 break;
             }
         }
     }
-    let (meshed, vertices, faces) = best;
+    let WeldedFaces { meshed, vertices, faces, .. } = best;
 
     // The welded vertex at each face mesh's position: the nearest one, found by cells wider than
     // the weld distance.
@@ -1226,30 +1273,23 @@ pub(crate) fn tessellate_solid_closed(
     solid: &Solid,
     tolerance: f64,
 ) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
-    let stats = |(vertices, faces): &(Vec<DVec3>, Vec<[u32; 3]>)| {
-        Mesh::new(vertices.clone(), faces.clone()).map(|mesh| mesh.stats())
-    };
-    let closes = |mesh: &_| stats(mesh).is_ok_and(|s| s.is_watertight);
-    let mesh_at = |tol: f64| weld_meshed_shells(solid, &mesh_faces_closely(solid, tol));
-    let first = mesh_at(tolerance)?;
-    if closes(&first) {
-        return Ok(first);
+    let first = WeldedFaces::at(solid, tolerance)?;
+    if first.closed {
+        return Ok((first.vertices, first.faces));
     }
-    let flattened =
-        stats(&first).is_ok_and(|s| s.open_boundary_edges == 0 && s.non_manifold_edges > 0);
-    let finer_still: &[f64] = if flattened { &PARTING_TOLERANCES } else { &[] };
+    let finer_still: &[f64] = if first.folded { &PARTING_TOLERANCES } else { &[] };
     for fraction in CLOSING_TOLERANCES.iter().chain(finer_still) {
         let finer_tolerance = tolerance * fraction;
         if finer_tolerance < Brep::MIN_TESSELLATION_TOL {
             break;
         }
-        if let Ok(finer) = mesh_at(finer_tolerance)
-            && closes(&finer)
+        if let Ok(finer) = WeldedFaces::at(solid, finer_tolerance)
+            && finer.closed
         {
-            return Ok(finer);
+            return Ok((finer.vertices, finer.faces));
         }
     }
-    Ok(first)
+    Ok((first.vertices, first.faces))
 }
 
 /// Welds the face meshes of `solid`'s shells, meshed by [`mesh_faces`], into one
@@ -1275,10 +1315,6 @@ pub(crate) fn weld_meshed_shells(
         }
     }
     let interior = interior_positions(&poly);
-    let positions = poly.positions();
-
-    // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
-    // truck's 1e-6 tolerance) using 27-neighbor spatial hashing so boundary cells never split seams.
     let (lo, hi) = vertex_bounds(solid);
     let diag = (hi - lo).length();
     let weld_tol = if diag.is_finite() && diag > 0.0 {
@@ -1286,6 +1322,89 @@ pub(crate) fn weld_meshed_shells(
     } else {
         3.0e-6
     };
+    let (mut vertices, mut faces) = weld_positions(&poly, &interior, &position_face, weld_tol)?;
+    let open = open_sides(&faces);
+    if open > 0 && move_onto_edges(&mut poly, meshed, &interior, &position_face, weld_tol, diag * LOOSEST_EDGE) {
+        let (moved, joined) = weld_positions(&poly, &interior, &position_face, weld_tol)?;
+        if open_sides(&joined) < open {
+            (vertices, faces) = (moved, joined);
+        }
+    }
+
+    reconcile_manifold_winding(&mut faces);
+    resolve_overloaded_edges(&vertices, &mut faces);
+    close_tessellation_pinholes(solid, &vertices, &mut faces);
+    Ok((vertices, faces))
+}
+
+/// The furthest a file's edges can lie off its surfaces for the faces beside them to be joined
+/// there, as a part of the solid's size.
+const LOOSEST_EDGE: f64 = 1e-3;
+
+/// How many sides of the triangles have no other triangle on them.
+fn open_sides(faces: &[[u32; 3]]) -> usize {
+    let sides = |&[a, b, c]: &[u32; 3]| [(a, b), (b, c), (c, a)];
+    let all: std::collections::HashSet<(u32, u32)> = faces.iter().flat_map(sides).collect();
+    all.iter().filter(|&&(a, b)| !all.contains(&(b, a))).count()
+}
+
+/// Moves the points on the boundaries of the faces' meshes, all in `poly`, onto the points of the
+/// edges they stand for, where those are further off than the weld reaches, up to `loosest`. A
+/// file's edges can lie off the surfaces they bound; each face's mesh runs along its own surface
+/// beside such an edge, and the two miss each other. Says whether it moved any.
+fn move_onto_edges(
+    poly: &mut PolygonMesh,
+    meshed: &[MeshedShell],
+    interior: &[bool],
+    position_face: &[usize],
+    weld_tol: f64,
+    loosest: f64,
+) -> bool {
+    let positions = poly.positions_mut();
+    let nearest = |from: Point3, to: &mut dyn Iterator<Item = (usize, Point3)>| {
+        to.map(|(i, p)| (p.distance2(from), i)).min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let mut moved = false;
+    let mut start = 0;
+    let meshed_faces = meshed.iter().flat_map(|shell| shell.face_iter()).filter(|face| face.surface().is_some());
+    for (index, face) in meshed_faces.enumerate() {
+        let end = start + position_face[start..].partition_point(|&f| f == index);
+        let boundary: Vec<(usize, Point3)> =
+            (start..end).filter(|&i| !interior[i]).map(|i| (i, positions[i])).collect();
+        start = end;
+        let on_edges: Vec<Point3> = face
+            .absolute_boundaries()
+            .iter()
+            .flat_map(|wire| wire.edge_iter())
+            .flat_map(|edge| edge.curve().iter().copied().collect::<Vec<_>>())
+            .collect();
+        for &(i, p) in &boundary {
+            let Some((off2, k)) = nearest(p, &mut on_edges.iter().copied().enumerate()) else { break };
+            if off2 <= weld_tol * weld_tol || off2 > loosest * loosest {
+                continue;
+            }
+            // Not a point that stands for another place, such as a corner of the whole surface.
+            let back = nearest(on_edges[k], &mut boundary.iter().copied());
+            if back.is_some_and(|(least, _)| least == off2) {
+                positions[i] = on_edges[k];
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
+/// The vertices and triangles of `poly` with positions closer than `weld_tol` made one.
+fn weld_positions(
+    poly: &PolygonMesh,
+    interior: &[bool],
+    position_face: &[usize],
+    weld_tol: f64,
+) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
+    let positions = poly.positions();
+
+    // Weld vertices shared along B-Rep face seams (including curved seam evaluations within
+    // truck's 1e-6 tolerance) using 27-neighbor spatial hashing so boundary cells never split seams.
     let weld_tol2 = weld_tol * weld_tol;
     let quant = |x: f64| -> i64 {
         let scaled = (x / weld_tol).floor();
@@ -1371,9 +1490,6 @@ pub(crate) fn weld_meshed_shells(
         }
     }
 
-    reconcile_manifold_winding(&mut faces);
-    resolve_overloaded_edges(&vertices, &mut faces);
-    close_tessellation_pinholes(solid, &vertices, &mut faces);
     Ok((vertices, faces))
 }
 
@@ -1404,8 +1520,8 @@ fn interior_positions(poly: &truck_meshalgo::prelude::PolygonMesh) -> Vec<bool> 
     interior
 }
 
-fn snap_robust_face_boundaries(
-    orig: &truck_modeling::Face,
+fn snap_robust_face_boundaries<C: PolylineableCurve>(
+    orig: &truck_topology::Face<Point3, C, Surface>,
     poly: &mut truck_meshalgo::prelude::PolygonMesh,
     tol: f64,
 ) {
@@ -1489,13 +1605,23 @@ pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
     // Internal callers mesh at fractions of a fine tolerance (boolean retries, closing retries);
     // truck panics below its floor, so they get the floor instead.
     let tol = tol.max(Brep::MIN_TESSELLATION_TOL);
-    let meshed = shell.triangulation(tol);
+    let meshed = triangulate_faces(shell, tol);
+    crate::thin_face::mesh_thin_faces(shell, &meshed, tol);
+    meshed
+}
+
+/// Each face of `shell` meshed by truck, a second way where the first fails.
+fn triangulate_faces<C: PolylineableCurve>(
+    shell: &truck_topology::Shell<Point3, C, Surface>,
+    tol: f64,
+) -> MeshedShell {
+    let meshed = mesh_by_truck(shell, tol);
     for (dst, orig) in meshed.face_iter().zip(shell.face_iter()) {
         // Near a tip truck finds no parameters for a point, or those of a point on the far side of
         // the axis, and then meshes far more than the face.
         if dst.surface().is_none() || has_tip(&orig.surface()) {
             let single = truck_topology::Shell::from(vec![orig.clone()])
-                .mapped(|p| *p, Curve::clone, |s| Searched(s.clone()))
+                .mapped(|p| *p, C::clone, |s| Searched(s.clone()))
                 .robust_triangulation(tol);
             if let Some(mut poly) = single.face_iter().next().and_then(|f| f.surface()) {
                 snap_robust_face_boundaries(orig, &mut poly, tol);
@@ -1503,7 +1629,6 @@ pub(crate) fn triangulate_shell_robust(shell: &Shell, tol: f64) -> MeshedShell {
             }
         }
     }
-    crate::thin_face::mesh_thin_faces(shell, &meshed);
     meshed
 }
 

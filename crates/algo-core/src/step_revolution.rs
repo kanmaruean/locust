@@ -267,7 +267,32 @@ fn patch(
     let margin = (0.05 * (TAU - gap)).min(0.25 * gap);
     let start = gap_start + gap - margin;
     let turn = TAU - gap + 2.0 * margin;
+    Ok(swept(&profile, origin, axis, transform, start, turn))
+}
 
+/// A surface of revolution all the way round as an exact rational B-spline surface, with the same
+/// parameters the same way round; `None` when its profile is an intersection curve.
+pub(crate) fn whole_turn(surface: &Processor<RevolutedCurve<Curve>, Matrix4>) -> Option<NurbsSurface<Vector4>> {
+    let turned = surface.entity();
+    let profile = as_nurbs(turned.entity_curve())?;
+    let axis = turned.axis().normalize();
+    let mut whole = swept(&profile, turned.origin(), axis, surface.transform(), 0.0, TAU);
+    if !surface.orientation() {
+        whole.swap_axes();
+    }
+    Some(whole)
+}
+
+/// `profile` turned about (`origin`, `axis`), from the angle `start` on by `turn`, and then mapped
+/// by `transform`.
+fn swept(
+    profile: &NurbsCurve<Vector4>,
+    origin: Point3,
+    axis: Vector3,
+    transform: &Matrix4,
+    start: f64,
+    turn: f64,
+) -> NurbsSurface<Vector4> {
     // Each arc of at most 90° is a rational quadratic: its ends on the circle, and between them
     // the corner of the tangents, at 1 / cos(half) times the radius with weight cos(half). As a
     // map of homogeneous points: turn, and scale the part along the axis and the weight.
@@ -294,7 +319,7 @@ fn patch(
 
     let profile = profile.non_rationalized();
     let control = profile.control_points().iter().map(|p| columns.iter().map(|m| m * p).collect()).collect();
-    Ok(NurbsSurface::new(BSplineSurface::new((profile.knot_vec().clone(), KnotVec::from(knots)), control)))
+    NurbsSurface::new(BSplineSurface::new((profile.knot_vec().clone(), KnotVec::from(knots)), control))
 }
 
 /// The widest gap between neighbouring angles in [0, 2π), the one across 2π included, and the
