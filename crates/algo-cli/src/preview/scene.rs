@@ -506,6 +506,14 @@ impl<'a> SceneBuilder<'a> {
     }
 }
 
+/// The points of one `form_find` node that the window shows for pulling, or why it can't be pulled.
+#[derive(Debug)]
+pub struct Particles {
+    pub node: String,
+    /// Where the model has each point, and where it is now.
+    pub points: Result<[Vec<[f64; 3]>; 2], String>,
+}
+
 /// Start of a binary scene: these 4 bytes, the length of the JSON part as a little-endian u32,
 /// the JSON, zero bytes up to a multiple of 4, then the arrays.
 pub const BINARY_MAGIC: &[u8; 4] = b"LCS1";
@@ -515,7 +523,10 @@ pub const BINARY_MAGIC: &[u8; 4] = b"LCS1";
 /// number of values }`: positions as little-endian f32 xyz, indices as u32, colours as u8 RGB per
 /// triangle. A layer whose key is in `have` (the page already holds it) is sent as
 /// `"reuse": true` with its counts and no arrays.
-pub fn encode_binary(mut meta: JsonValue, layers: &[Layer], have: &BTreeSet<String>) -> Vec<u8> {
+///
+/// `particles` come as `{ "node", "start", "points" }` with little-endian f64 xyz in world
+/// coordinates, as the graph names a pulled point by where it starts, or as `{ "node", "problem" }`.
+pub fn encode_binary(mut meta: JsonValue, layers: &[Layer], have: &BTreeSet<String>, particles: &[Particles]) -> Vec<u8> {
     let mut bin: Vec<u8> = Vec::new();
     let put_f32 = |bin: &mut Vec<u8>, p: &Positions| {
         let at = bin.len();
@@ -586,6 +597,20 @@ pub fn encode_binary(mut meta: JsonValue, layers: &[Layer], have: &BTreeSet<Stri
         out_layers.push(l);
     }
     meta["layers"] = JsonValue::Array(out_layers);
+    let mut put_f64 = |points: &[[f64; 3]]| {
+        let at = bin.len();
+        bin.extend(points.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        json!({ "at": at, "len": points.len() * 3 })
+    };
+    if !particles.is_empty() {
+        meta["particles"] = particles
+            .iter()
+            .map(|p| match &p.points {
+                Ok([start, now]) => json!({ "node": p.node, "start": put_f64(start), "points": put_f64(now) }),
+                Err(problem) => json!({ "node": p.node, "problem": problem }),
+            })
+            .collect();
+    }
     let text = serde_json::to_vec(&meta).unwrap_or_default();
     let mut out = Vec::with_capacity(8 + text.len() + 3 + bin.len());
     out.extend_from_slice(BINARY_MAGIC);

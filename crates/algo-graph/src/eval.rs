@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
 use algo_core::{Brep, BrepStats, Building, DataTree, MemberKind, Mesh, MeshStats, Value};
@@ -877,6 +878,8 @@ struct CachedNode {
     signature: u64,
     /// Everything the node put in the values map: its outputs, and for a `loop_end`, its body's.
     values: Vec<((String, String), DataTree<Value>)>,
+    /// How long the run that gave them took.
+    took: Duration,
 }
 
 impl EvalCache {
@@ -898,6 +901,18 @@ impl EvalCache {
     /// Nodes whose outputs the last evaluation took from the cache.
     pub fn reused(&self) -> &[String] {
         &self.reused
+    }
+
+    /// What a node gave on one of its outputs when it last ran. Nodes that run inside a loop are
+    /// kept with their `loop_end` and have nothing of their own here.
+    pub fn output(&self, node_id: &str, port: &str) -> Option<&DataTree<Value>> {
+        let node = self.nodes.get(node_id)?;
+        node.values.iter().find(|((id, p), _)| id == node_id && p == port).map(|(_, tree)| tree)
+    }
+
+    /// How long a node took when it last ran.
+    pub fn run_time(&self, node_id: &str) -> Option<Duration> {
+        self.nodes.get(node_id).map(|n| n.took)
     }
 
     /// The values and signature of an output inside a group node, by the path to its node
@@ -1177,6 +1192,7 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             cache.nodes.remove(node_id);
+            let started = Instant::now();
             if let Some(group) = self.group_of(self.node_lookup[node_id.as_str()]) {
                 let given = self.given_signatures(node_id, group, &signatures, given);
                 let inner = cache.inside.entry(node_id.clone()).or_default();
@@ -1184,6 +1200,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 self.eval_node(node_id, values)?;
             }
+            let took = started.elapsed();
             // A plain node sets only its own outputs; a loop_end also sets its loop_start's and its
             // body's, as they stand after the last pass.
             let touched = |id: &str| {
@@ -1203,6 +1220,7 @@ impl<'a> Evaluator<'a> {
                 CachedNode {
                     signature,
                     values: added,
+                    took,
                 },
             );
             cache.ran.push(node_id.clone());

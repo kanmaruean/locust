@@ -1034,3 +1034,205 @@ fn groups_are_saved_and_listed_for_other_graphs() {
     // Like every call, these need the token.
     assert_eq!(handle(&state, without_token(get("/api/groups"))).status, 401);
 }
+
+/// A square net held at its corners and pushed up, `count` x `count` quads.
+fn vault(count: usize) -> JsonValue {
+    json!({
+        "nodes": [
+            { "id": "grid", "op": "mesh_plane", "inputs": { "width": 10, "depth": 10, "u_count": count, "v_count": count } },
+            { "id": "relax", "op": "form_find", "inputs": {
+                "anchors": [[-5, -5, 0], [5, -5, 0], [5, 5, 0], [-5, 5, 0]], "load": [0, 0, 1], "mesh_strength": 400 } }
+        ],
+        "wires": [{ "from": "grid.mesh", "to": "relax.meshes" }],
+        "outputs": ["relax.meshes", "relax.converged"]
+    })
+}
+
+/// The vault with its corner at (5, 5, 0) pulled somewhere else.
+fn pulled_to(count: usize, target: [f64; 3]) -> JsonValue {
+    let mut graph = vault(count);
+    graph["nodes"][1]["inputs"]["pull_points"] = json!([[5, 5, 0]]);
+    graph["nodes"][1]["inputs"]["pull_targets"] = json!([target]);
+    graph
+}
+
+/// What the page asks for while a point of `relax` is dragged.
+fn drag_frame(state: &PreviewState, graph: &JsonValue) -> (JsonValue, [Vec<[f64; 3]>; 2]) {
+    let resp = handle(
+        state,
+        post("/api/eval", json!({ "graph": graph, "format": "binary", "draft": true, "points_of": ["relax"], "pulling": "relax" })),
+    );
+    let (meta, bin) = decode_binary(&resp);
+    let entry = &meta["particles"][0];
+    assert_eq!(entry["node"], "relax", "{meta}");
+    let points = ["start", "points"].map(|k| f64_points(bin, &entry[k]));
+    (meta, points)
+}
+
+fn f64_points(bin: &[u8], r: &JsonValue) -> Vec<[f64; 3]> {
+    let at = r["at"].as_u64().unwrap() as usize;
+    let len = r["len"].as_u64().unwrap() as usize;
+    let v: Vec<f64> = bin[at..at + len * 8].chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    v.chunks(3).map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// A run's answer without what differs from one run to the next: times and what was kept.
+fn result_of(state: &PreviewState, graph: &JsonValue) -> JsonValue {
+    let mut r = body_json(&handle(state, post("/api/eval", json!({ "graph": graph }))));
+    assert_eq!(r["ok"], true, "{r}");
+    for key in ["eval_ms", "timing"] {
+        r.as_object_mut().unwrap().remove(key);
+    }
+    r
+}
+
+#[test]
+fn drag_frames_follow_the_pulled_point_and_settle_into_the_full_shape() {
+    let (_dir, state) = state_with(GRAPH, "drag");
+    result_of(&state, &vault(12));
+    let corner = |p: &[f64; 3]| *p == [5.0, 5.0, 0.0];
+    let mut last = Vec::new();
+    for step in 1..=5 {
+        let target = [5.0, 5.0, 0.4 * f64::from(step)];
+        let (meta, [start, now]) = drag_frame(&state, &pulled_to(12, target));
+        assert_eq!((start.len(), now.len()), (169, 169));
+        let k = start.iter().position(corner).expect("the pulled point is named by where it starts");
+        assert_eq!(now[k], target, "it is where the pointer has it");
+        assert_ne!(now, last, "and the rest follows");
+        assert_eq!(meta["draft"], true);
+        last = now;
+    }
+    // The pointer rests: the page keeps asking until the shape has settled.
+    let graph = pulled_to(12, [5.0, 5.0, 2.0]);
+    let mut frames = 0;
+    let settled = loop {
+        let (meta, [_, now]) = drag_frame(&state, &graph);
+        frames += 1;
+        assert!(frames < 500, "it never settles");
+        if meta["settled"] == true {
+            break now;
+        }
+    };
+    // This net has one shape in balance, so the frames end where the full run does.
+    let resp = handle(&state, post("/api/eval", json!({ "graph": graph, "format": "binary", "points_of": ["relax"] })));
+    let (meta, bin) = decode_binary(&resp);
+    assert_eq!(meta["timing"]["nodes_run"], 1, "the full run is not the frames' result");
+    for (a, b) in settled.iter().zip(f64_points(bin, &meta["particles"][0]["points"])) {
+        assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-3), "{a:?} is not {b:?}");
+    }
+}
+
+#[test]
+fn drag_frames_leave_later_runs_exports_and_the_file_as_they_were() {
+    let graph = pulled_to(10, [6.0, 5.5, 1.5]);
+    let (_fresh_dir, fresh) = state_with(GRAPH, "drag_fresh");
+    let expected = result_of(&fresh, &graph);
+    let export = |state: &PreviewState| handle(state, post("/api/export?format=obj", json!({ "graph": graph, "pulling": "relax" }))).body;
+    let expected_file = export(&fresh);
+
+    let (_dir, state) = state_with(GRAPH, "drag_after");
+    result_of(&state, &vault(10));
+    for target in [[5.0, 5.0, 3.0], [7.0, 7.0, 0.0], [6.0, 5.5, 1.5]] {
+        let (_, [_, now]) = drag_frame(&state, &pulled_to(10, target));
+        assert_eq!(now.len(), 121);
+    }
+    // Straight after a frame of the very same graph.
+    assert_eq!(export(&state), expected_file);
+    drag_frame(&state, &graph);
+    assert_eq!(result_of(&state, &graph), expected);
+    let working = body_json(&handle(&state, get("/api/working")));
+    assert_eq!((working["source"].as_str(), working["text"].as_str()), (Some("file"), Some(GRAPH)));
+    assert_eq!(fs::read_to_string(&state.graph_path).unwrap(), GRAPH);
+}
+
+#[test]
+fn a_drag_frame_that_cannot_go_on_from_the_last_shape_runs_the_graph_as_sent() {
+    let full = |graph: &JsonValue| {
+        let (_dir, state) = state_with(GRAPH, "drag_full");
+        drag_frame(&state, graph).1
+    };
+    let (_dir, state) = state_with(GRAPH, "drag_fallback");
+    // Nothing has run yet.
+    let graph = pulled_to(6, [5.0, 5.0, 1.0]);
+    let (meta, points) = drag_frame(&state, &graph);
+    assert_eq!((meta["settled"].clone(), points[1].len()), (json!(true), 49));
+    // The model has other points than the last shape.
+    let finer = pulled_to(8, [5.0, 5.0, 1.0]);
+    let (meta, points) = drag_frame(&state, &finer);
+    assert_eq!(meta["settled"], true);
+    assert_eq!(points, full(&finer));
+    // The iteration limit is wired, so there is no typing in another.
+    let mut wired = pulled_to(8, [5.0, 5.0, 2.0]);
+    wired["nodes"].as_array_mut().unwrap().push(json!({ "id": "limit", "op": "list_length", "inputs": { "list": vec![0; 5000] } }));
+    wired["wires"].as_array_mut().unwrap().push(json!({ "from": "limit.length", "to": "relax.max_iterations" }));
+    let (meta, points) = drag_frame(&state, &wired);
+    assert_eq!(meta["settled"], true, "{meta}");
+    assert_eq!(points, full(&wired));
+    // A graph that can't run at all says why, as without a drag.
+    let mut off = pulled_to(8, [5.0, 5.0, 2.0]);
+    off["nodes"][1]["inputs"]["pull_points"] = json!([[5.2, 5, 0]]);
+    let r = body_json(&handle(&state, post("/api/eval", json!({ "graph": off, "format": "binary", "pulling": "relax" }))));
+    assert_eq!((r["ok"].clone(), r["node_id"].clone()), (json!(false), json!("relax")));
+    assert!(r["message"].as_str().unwrap().contains("pull point 0"), "{r}");
+}
+
+#[test]
+fn drag_frames_stay_short_on_a_model_that_takes_long_to_run() {
+    let (_dir, state) = state_with(GRAPH, "drag_time");
+    let first = body_json(&handle(&state, post("/api/eval", json!({ "graph": vault(32) }))));
+    let full_ms = first["eval_ms"].as_f64().unwrap();
+    let mut times: Vec<f64> = (1..=15)
+        .map(|k| drag_frame(&state, &pulled_to(32, [5.0, 5.0, 0.1 * f64::from(k)])).0["eval_ms"].as_f64().unwrap())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    // 25 ms is what a frame aims at, whatever the build; the rest is room for a busy machine.
+    assert!(times[7] < 100.0, "a frame takes {times:?} ms, the full run {full_ms} ms");
+}
+
+#[test]
+fn nodes_that_cannot_be_pulled_say_why() {
+    let (_dir, state) = state_with(GRAPH, "drag_why");
+    let problem = |graph: &JsonValue| {
+        let ask = json!({ "graph": graph, "format": "binary", "points_of": ["relax", "grid", "gone"] });
+        let meta = decode_binary(&handle(&state, post("/api/eval", ask))).0;
+        assert_eq!(meta["ok"], true, "{meta}");
+        assert_eq!(meta["particles"].as_array().unwrap().len(), 1, "only form_find nodes have points to pull");
+        assert!(meta["particles"][0].get("points").is_none(), "{meta}");
+        meta["particles"][0]["problem"].as_str().unwrap().to_string()
+    };
+    let mut wired = vault(4);
+    wired["nodes"].as_array_mut().unwrap().push(json!({ "id": "top", "op": "point", "inputs": { "x": 5, "y": 5, "z": 2 } }));
+    wired["wires"].as_array_mut().unwrap().push(json!({ "from": "top.point", "to": "relax.pull_targets" }));
+    wired["nodes"][1]["inputs"]["pull_points"] = json!([5, 5, 0]);
+    assert_eq!(problem(&wired), "its pull_targets is wired from top.point");
+
+    let mut branches = vault(4);
+    branches["nodes"][0]["inputs"]["width"] = json!([10, 12]);
+    branches["nodes"][1]["inputs"] = json!({});
+    branches["nodes"].as_array_mut().unwrap().push(json!({ "id": "each", "op": "graft" }));
+    branches["wires"] = json!([{ "from": "grid.mesh", "to": "each.data" }, { "from": "each.data", "to": "relax.meshes" }]);
+    assert_eq!(problem(&branches), "it runs on 2 branches, and a pull would act on all of them");
+
+    let mut looped = vault(4);
+    looped["nodes"].as_array_mut().unwrap().extend([
+        json!({ "id": "begin", "op": "loop_start", "inputs": { "iterations": 2 } }),
+        json!({ "id": "end", "op": "loop_end" }),
+    ]);
+    looped["nodes"][1]["inputs"] = json!({});
+    looped["wires"] = json!([
+        { "from": "grid.mesh", "to": "begin.data_0" },
+        { "from": "begin.loop", "to": "end.loop" },
+        { "from": "begin.data_0", "to": "relax.meshes" },
+        { "from": "relax.meshes", "to": "end.data_0" }
+    ]);
+    looped["outputs"] = json!(["end.data_0"]);
+    assert_eq!(problem(&looped), "it runs in a loop, and a pull would act on every pass");
+
+    let mut idle = vault(4);
+    idle["outputs"] = json!(["grid.mesh"]);
+    assert!(problem(&idle).contains("did not run"));
+
+    // Without being asked, a run says nothing about them.
+    let r = handle(&state, post("/api/eval", json!({ "graph": vault(4), "format": "binary" })));
+    assert!(decode_binary(&r).0.get("particles").is_none());
+}
