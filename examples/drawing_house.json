@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "drawing_house",
-  "description": "A small house drawn at real size (mm): floor plan cut 1200 above the floor with grid lines laid over it, a section and a front elevation on one sheet, with walls and slabs on layers of their own. Export to DXF to finish in CAD.",
+  "description": "A small house drawn at real size (mm): floor plan cut 1200 above the floor with grid lines laid over it, a section and a front elevation on one sheet, with walls and slabs on layers of their own, dimensions, room names and levels, framed on A3 with a title block. Export to DXF or SVG.",
   "nodes": [
     { "id": "outer", "op": "rectangle", "inputs": { "center": [0.0, 0.0, 0.0], "width": 8000.0, "depth": 6000.0 } },
     { "id": "inner", "op": "rectangle", "inputs": { "center": [0.0, 0.0, 0.0], "width": 7600.0, "depth": 5600.0 } },
@@ -27,11 +27,18 @@
     { "id": "grid_layer", "op": "drawing_curves", "inputs": { "layer": "GRID", "color": 1, "linetype": "center", "lineweight_mm": 0.13 } },
     { "id": "plan_and_grid", "op": "merge_lists" },
     { "id": "plan", "op": "drawing_sheet", "inputs": { "arrange": "overlay" } },
+    { "id": "plan_front", "op": "drawing_dimensions", "inputs": { "points": [[-4000.0, -3000.0, 0.0], [-3350.0, -3000.0, 0.0], [-1850.0, -3000.0, 0.0], [-1100.0, -3000.0, 0.0], [-100.0, -3000.0, 0.0], [1650.0, -3000.0, 0.0], [3150.0, -3000.0, 0.0], [4000.0, -3000.0, 0.0]], "sizes": "both", "ends": "tick" } },
+    { "id": "plan_left", "op": "drawing_dimensions", "inputs": { "points": [[-4000.0, -3000.0, 0.0], [-4000.0, -2800.0, 0.0], [-4000.0, 2800.0, 0.0], [-4000.0, 3000.0, 0.0]], "along": "vertical", "sizes": "both", "ends": "tick" } },
+    { "id": "plan_back", "op": "drawing_dimensions", "inputs": { "points": [[-4000.0, 3000.0, 0.0], [-3800.0, 3000.0, 0.0], [950.0, 3000.0, 0.0], [1050.0, 3000.0, 0.0], [3800.0, 3000.0, 0.0], [4000.0, 3000.0, 0.0]], "side": "above", "ends": "tick" } },
+    { "id": "rooms", "op": "drawing_notes", "inputs": { "points": [[-1500.0, 0.0, 0.0], [2400.0, 0.0, 0.0]], "texts": ["LIVING ROOM\n26.6 m²", "BEDROOM\n15.4 m²"], "arrow": false, "text_height_mm": 3.0 } },
     { "id": "section", "op": "drawing_section", "inputs": { "origin": [-600.0, 0.0, 0.0], "direction": [1.0, 0.0, 0.0], "layer_prefix": ["WALL", "SLAB"] } },
+    { "id": "heights", "op": "drawing_dimensions", "inputs": { "points": [[0.0, 3300.0, -200.0], [0.0, 3300.0, 0.0], [0.0, 3600.0, 2800.0], [0.0, 3600.0, 3000.0]], "along": "vertical", "sizes": "both", "ends": "tick" } },
+    { "id": "roof_note", "op": "drawing_notes", "inputs": { "points": [[0.0, 1500.0, 2900.0]], "texts": ["ROOF SLAB 200"], "offset_mm": [8.0, 12.0, 0.0] } },
     { "id": "elevation", "op": "drawing_view", "inputs": { "view": "front", "hidden_lines": false, "layer_prefix": ["WALL", "SLAB"] } },
     { "id": "two", "op": "merge_lists" },
     { "id": "three", "op": "merge_lists" },
-    { "id": "sheet", "op": "drawing_sheet", "inputs": { "arrange": "row", "titles": ["FLOOR PLAN", "SECTION A-A", "FRONT ELEVATION"] } }
+    { "id": "block", "op": "title_block", "inputs": { "project": "Small house", "title": "Plan, section and elevation", "number": "A-101", "revision": "A", "date": "2026-12-23", "more": ["Client: ", "Status: For review"] } },
+    { "id": "sheet", "op": "drawing_sheet", "inputs": { "arrange": "row", "titles": ["FLOOR PLAN", "SECTION A-A", "FRONT ELEVATION"], "paper": "A3", "notes": ["All sizes are in millimetres.", "Walls 200 outside and 100 inside.", "Check sizes on site before building."] } }
   ],
   "wires": [
     { "from": "outer.curve", "to": "shell.curve" },
@@ -59,11 +66,18 @@
     { "from": "plan_and_grid.list", "to": "plan.drawings" },
     { "from": "house.list", "to": "section.geometry" },
     { "from": "house.list", "to": "elevation.geometry" },
-    { "from": "plan.drawing", "to": "two.a" },
-    { "from": "section.drawing", "to": "two.b" },
+    { "from": "plan.drawing", "to": "plan_front.drawing" },
+    { "from": "plan_front.drawing", "to": "plan_left.drawing" },
+    { "from": "plan_left.drawing", "to": "plan_back.drawing" },
+    { "from": "plan_back.drawing", "to": "rooms.drawing" },
+    { "from": "section.drawing", "to": "heights.drawing" },
+    { "from": "heights.drawing", "to": "roof_note.drawing" },
+    { "from": "rooms.drawing", "to": "two.a" },
+    { "from": "roof_note.drawing", "to": "two.b" },
     { "from": "two.list", "to": "three.a" },
     { "from": "elevation.drawing", "to": "three.b" },
-    { "from": "three.list", "to": "sheet.drawings" }
+    { "from": "three.list", "to": "sheet.drawings" },
+    { "from": "block.title_block", "to": "sheet.title_block" }
   ],
   "outputs": ["sheet.drawing"]
 }

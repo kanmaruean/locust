@@ -4,7 +4,8 @@ use std::io::Write;
 
 use glam::DVec2;
 
-use super::{Drawing, HATCH_SPACING, Shape, hatch_lines};
+use super::text::{lay_lines, strokes};
+use super::{Align, Drawing, HATCH_SPACING, Shape, hatch_lines};
 use crate::error::{CoreError, Result};
 use crate::render::glyph_5x7;
 
@@ -73,14 +74,43 @@ impl Canvas {
         }
     }
 
-    fn text(&mut self, top_center: DVec2, height: f64, text: &str, color: [u8; 3]) {
+    /// A filled triangle.
+    fn solid(&mut self, p: [DVec2; 3], color: [u8; 3]) {
+        let around = (p[1] - p[0]).perp_dot(p[2] - p[0]);
+        if around.abs() < 1e-12 {
+            return;
+        }
+        let lo = p[0].min(p[1]).min(p[2]).floor().max(DVec2::ZERO);
+        let hi = p[0].max(p[1]).max(p[2]).ceil().min(DVec2::new(self.w as f64, self.h as f64));
+        for y in lo.y as usize..hi.y.max(0.0) as usize {
+            for x in lo.x as usize..hi.x.max(0.0) as usize {
+                // Covered by a quarter for each of four points of the pixel inside.
+                let inside = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().filter(|&(u, v)| {
+                    let c = DVec2::new(x as f64 + u, y as f64 + v);
+                    (0..3).all(|k| (p[(k + 1) % 3] - p[k]).perp_dot(c - p[k]) * around >= 0.0)
+                });
+                let cover = inside.count() as f64 / 4.0;
+                if cover > 0.0 {
+                    self.blend(x, y, color, cover);
+                }
+            }
+        }
+    }
+
+    /// Upright text as sharp pixels, its middle, left or right end at `top.x`.
+    fn text(&mut self, top: DVec2, height: f64, text: &str, align: Align, color: [u8; 3]) {
         let px = height / 7.0;
         let width = px * (6.0 * text.chars().count() as f64 - 1.0);
+        let before = match align {
+            Align::Left => 0.0,
+            Align::Center => 0.5 * width,
+            Align::Right => width,
+        };
         for (k, ch) in text.chars().enumerate() {
-            let left = top_center.x - 0.5 * width + 6.0 * px * k as f64;
+            let left = top.x - before + 6.0 * px * k as f64;
             for (row, bits) in glyph_5x7(ch.to_ascii_uppercase()).into_iter().enumerate() {
                 for col in (0..5).filter(|c| bits >> (4 - c) & 1 == 1) {
-                    let lo = DVec2::new(left + px * col as f64, top_center.y + px * row as f64);
+                    let lo = DVec2::new(left + px * col as f64, top.y + px * row as f64);
                     let hi = lo + DVec2::splat(px);
                     let range = |a: f64, b: f64, n: usize| {
                         (a.round().max(0.0) as usize).min(n)..(b.round().max(0.0) as usize).min(n)
@@ -107,7 +137,9 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let (w, h) = (f64::from(width), f64::from(height));
     let size = (hi - lo).max(DVec2::splat(1e-9 * (hi - lo).length()));
-    let zoom = (0.92 * w / size.x).min(0.92 * h / size.y);
+    // A framed sheet brings its own margin.
+    let fill = if drawing.page.is_some() { 0.99 } else { 0.92 };
+    let zoom = (fill * w / size.x).min(fill * h / size.y);
     let mid = 0.5 * (lo + hi);
     let at = |p: DVec2| DVec2::new(0.5 * w + (p.x - mid.x) * zoom, 0.5 * h - (p.y - mid.y) * zoom);
     let scale = drawing.resolved_scale();
@@ -128,24 +160,41 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
         let thick = f64::from(layer.lineweight) / 25.0 * w.min(h) / 800.0;
         let pattern: Vec<f64> = layer.linetype.pattern().iter().map(|x| x * scale * zoom).collect();
-        match &e.shape {
-            Shape::Text { at: p, height, text } => canvas.text(at(*p), height * scale * zoom, text, color),
-            Shape::Hatch(loops) => {
-                let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
-                for (a, b) in hatch_lines(loops, spacing, tol) {
-                    canvas.line(at(a), at(b), thick, color, &[], 0.0);
-                }
-            }
-            shape => {
-                for (mut pts, closed) in shape.outlines(tol) {
-                    if closed {
-                        pts.push(pts[0]);
+        for shape in e.shape.drawn(scale).iter() {
+            match shape {
+                Shape::Solid(p) => canvas.solid(p.map(at), color),
+                Shape::Text { at: p, height, text, angle, align, valign } => {
+                    let h = height * scale;
+                    if *angle == 0.0 && h * zoom < 10.0 {
+                        for (start, line) in lay_lines(text, *align, *valign) {
+                            canvas.text(at(*p + DVec2::new(0.0, start.y + 1.0) * h), h * zoom, line, *align, color);
+                        }
+                    } else {
+                        let turn = DVec2::from_angle(*angle) * h;
+                        let thick = (0.12 * h * zoom).max(1.0);
+                        for (a, b) in strokes(text, *align, *valign) {
+                            canvas.line(at(*p + turn.rotate(a)), at(*p + turn.rotate(b)), thick, color, &[], 0.0);
+                        }
                     }
-                    let mut phase = 0.0;
-                    for pair in pts.windows(2) {
-                        let (a, b) = (at(pair[0]), at(pair[1]));
-                        canvas.line(a, b, thick, color, &pattern, phase);
-                        phase += a.distance(b);
+                }
+                Shape::Dimension(_) | Shape::Leader { .. } => unreachable!("drawn as lines and text above"),
+                Shape::Hatch(loops) => {
+                    let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
+                    for (a, b) in hatch_lines(loops, spacing, tol) {
+                        canvas.line(at(a), at(b), thick, color, &[], 0.0);
+                    }
+                }
+                shape => {
+                    for (mut pts, closed) in shape.outlines(tol) {
+                        if closed {
+                            pts.push(pts[0]);
+                        }
+                        let mut phase = 0.0;
+                        for pair in pts.windows(2) {
+                            let (a, b) = (at(pair[0]), at(pair[1]));
+                            canvas.line(a, b, thick, color, &pattern, phase);
+                            phase += a.distance(b);
+                        }
                     }
                 }
             }

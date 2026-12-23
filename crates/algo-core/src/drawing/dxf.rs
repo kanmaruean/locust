@@ -1,10 +1,15 @@
 //! Writing a drawing as ASCII DXF, AutoCAD 2000 format (AC1015): millimetres at real size, with
-//! layers, line types and line weights, and all the tables and dictionaries AutoCAD expects.
+//! layers, line types and line weights, dimensions, and all the tables and dictionaries AutoCAD
+//! expects.
+
+mod annotations;
 
 use std::fmt::Display;
 use std::io::Write;
 
 use glam::{DVec2, DVec3};
+
+use annotations::{Block, Style};
 
 use super::{Drawing, HATCH_SPACING, Linetype, Path, Shape, layer_name, tidy};
 use crate::error::{CoreError, Result};
@@ -66,6 +71,8 @@ fn dxf_text(text: &str) -> String {
 struct Dxf<'a, W: Write> {
     w: &'a mut W,
     next: u32,
+    /// The block entities are written into: model space, or a dimension's own.
+    owner: u32,
 }
 
 impl<W: Write> Dxf<'_, W> {
@@ -121,10 +128,10 @@ impl<W: Write> Dxf<'_, W> {
         self.put(2, name)
     }
 
-    /// The start of an entity in model space; returns its handle.
+    /// The start of an entity; returns its handle.
     fn entity(&mut self, kind: &str, layer: &str, class: &str) -> Result<u32> {
         let h = self.free();
-        self.part(kind, h, MODEL, layer, &[class])?;
+        self.part(kind, h, self.owner, layer, &[class])?;
         Ok(h)
     }
 
@@ -214,7 +221,7 @@ impl<W: Write> Dxf<'_, W> {
         self.put(42, format_args!("{bulge:?}"))
     }
 
-    fn shape(&mut self, layer: &str, shape: &Shape, scale: f64) -> Result<()> {
+    fn shape(&mut self, layer: &str, shape: &Shape, scale: f64, blocks: &mut Vec<Block>) -> Result<()> {
         match shape {
             Shape::Line(a, b) => {
                 self.entity("LINE", layer, "AcDbLine")?;
@@ -248,18 +255,12 @@ impl<W: Write> Dxf<'_, W> {
             }
             Shape::Path(p) => self.lwpolyline(layer, p, 0.0),
             Shape::Hatch(loops) => self.hatch(layer, loops, HATCH_SPACING * scale),
-            Shape::Text { at, height, text } => {
-                let h = height * scale;
-                self.entity("TEXT", layer, "AcDbText")?;
-                let width = 0.8 * h * text.chars().count() as f64;
-                self.at3(10, DVec3::new(at.x - 0.5 * width, at.y - h, 0.0))?;
-                self.num(40, h)?;
-                self.put(1, dxf_text(text))?;
-                self.put(72, 1)?;
-                self.at3(11, at.extend(0.0))?;
-                self.put(100, "AcDbText")?;
-                self.put(73, 3)
+            Shape::Solid(p) => self.solid(layer, *p),
+            Shape::Text { at, height, text, angle, align, valign } => {
+                self.text(layer, *at, height * scale, text, *angle, (*align, *valign))
             }
+            Shape::Dimension(d) => self.dimensions(layer, d, scale, blocks),
+            Shape::Leader { .. } => self.leader(layer, shape, scale),
             Shape::Curve(c) => {
                 let pts = c.points();
                 let z = pts[0].z;
@@ -333,13 +334,16 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     // Entities first, into memory, so the header can say which handles are taken.
     let names: Vec<String> = drawing.layers.iter().map(|l| dxf_text(&layer_name(&l.name))).collect();
     let mut body = Vec::new();
-    let mut d = Dxf { w: &mut body, next: FIRST_FREE + 2 * drawing.layers.len() as u32 + 16 };
+    let mut blocks = Vec::new();
+    let styles = Style::all(drawing);
+    let fixed = FIRST_FREE + (2 * drawing.layers.len() + styles.len()) as u32 + 16;
+    let mut d = Dxf { w: &mut body, next: fixed, owner: MODEL };
     for e in &drawing.entities {
-        d.shape(&names[e.layer], &e.shape, scale)?;
+        d.shape(&names[e.layer], &e.shape, scale, &mut blocks)?;
     }
     let seed = d.next;
 
-    let mut d = Dxf { w: writer, next: FIRST_FREE };
+    let mut d = Dxf { w: writer, next: FIRST_FREE, owner: MODEL };
     d.put(999, "Written by Locust")?;
     d.section("HEADER")?;
     d.put(9, "$ACADVER")?;
@@ -355,6 +359,9 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     for (name, code, value) in [("$LTSCALE", 40, scale), ("$DIMSCALE", 40, scale), ("$TEXTSIZE", 40, 2.5 * scale)] {
         d.put(9, name)?;
         d.num(code, value)?;
+    }
+    if let Some(style) = styles.first() {
+        style.header(&mut d)?;
     }
     // Millimetres, metric patterns, line weights shown, dashes sized in model units everywhere.
     for (name, code, value) in
@@ -470,7 +477,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.record("APPID", 0x12, T_APPID, "AcDbRegAppTableRecord", "ACAD")?;
     d.put(70, 0)?;
     d.put(0, "ENDTAB")?;
-    d.table("DIMSTYLE", T_DIMSTYLE, 1)?;
+    d.table("DIMSTYLE", T_DIMSTYLE, 1 + styles.len())?;
     d.put(100, "AcDbDimStyleTable")?;
     d.record("DIMSTYLE", 0x27, T_DIMSTYLE, "AcDbDimStyleTableRecord", "Standard")?;
     d.put(70, 0)?;
@@ -481,19 +488,27 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(code, v)?;
     }
     d.handle(340, STYLE_STANDARD)?;
+    for s in &styles {
+        let h = d.free();
+        d.dimstyle(h, T_DIMSTYLE, s, scale)?;
+    }
     d.put(0, "ENDTAB")?;
-    d.table("BLOCK_RECORD", T_BLOCK, 2)?;
+    d.table("BLOCK_RECORD", T_BLOCK, 2 + blocks.len())?;
     for (h, name, layout) in [(MODEL, "*Model_Space", MODEL_LAYOUT), (PAPER, "*Paper_Space", PAPER_LAYOUT)] {
         d.record("BLOCK_RECORD", h, T_BLOCK, "AcDbBlockTableRecord", name)?;
         d.handle(340, layout)?;
+    }
+    for b in &blocks {
+        d.record("BLOCK_RECORD", b.record, T_BLOCK, "AcDbBlockTableRecord", &b.name)?;
+        d.handle(340, 0)?;
     }
     d.put(0, "ENDTAB")?;
     d.put(0, "ENDSEC")?;
 
     d.section("BLOCKS")?;
-    for (owner, begin, end, name) in
-        [(MODEL, MODEL_BEGIN, MODEL_END, "*Model_Space"), (PAPER, PAPER_BEGIN, PAPER_END, "*Paper_Space")]
-    {
+    let spaces = [(MODEL, MODEL_BEGIN, MODEL_END, "*Model_Space"), (PAPER, PAPER_BEGIN, PAPER_END, "*Paper_Space")];
+    let own = blocks.iter().map(|b| (b.record, b.begin, b.end, b.name.as_str(), &b.body[..]));
+    for (owner, begin, end, name, body) in spaces.map(|(o, b, e, n)| (o, b, e, n, &[][..])).into_iter().chain(own) {
         for (kind, h, class) in [("BLOCK", begin, "AcDbBlockBegin"), ("ENDBLK", end, "AcDbBlockEnd")] {
             d.put(0, kind)?;
             d.handle(5, h)?;
@@ -506,10 +521,12 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
             d.put(100, class)?;
             if kind == "BLOCK" {
                 d.put(2, name)?;
-                d.put(70, 0)?;
+                // A dimension's block has no name of its own.
+                d.put(70, name.starts_with("*D") as u8)?;
                 d.at3(10, DVec3::ZERO)?;
                 d.put(3, name)?;
                 d.put(1, "")?;
+                d.w.write_all(body)?;
             }
         }
     }

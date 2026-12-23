@@ -3,17 +3,21 @@
 //!
 //! A [`Drawing`] is flat geometry at real size (1 unit = 1 mm) on named layers. Lines, arcs,
 //! circles and ellipses of exact solids stay exact entities; only freeform curves become
-//! polylines. Text heights, hatch spacing and dash lengths are paper sizes, multiplied by the
-//! drawing's plot scale when it is written.
+//! polylines. Text heights, hatch spacing, dash lengths and how far dimensions stand off are paper
+//! sizes, multiplied by the drawing's plot scale when it is written.
 
+mod annotate;
 mod dxf;
 mod merge;
 mod png;
 mod section;
+mod sheet;
 mod source;
 mod svg;
+mod text;
 mod view;
 
+use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use glam::{DVec2, DVec3};
@@ -21,11 +25,19 @@ use glam::{DVec2, DVec3};
 use crate::error::{CoreError, Result};
 use crate::geometry::Polyline;
 
+use annotate::leader_parts;
+use text::{strokes, text_size};
+
+pub use annotate::{
+    Along, DimStyle, Dimension, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, check_text_height, size_text,
+};
 pub use dxf::write_dxf;
 pub use png::render_drawing_png;
 pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
+pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
 pub use source::Source;
 pub use svg::write_svg;
+pub use text::{Align, VAlign};
 pub use view::{ViewFrame, ViewSpec, curves_drawing, view_drawing};
 
 /// How a layer's lines are dashed.
@@ -185,8 +197,13 @@ pub enum Shape {
     Path(Path),
     /// A region filled with 45 degree lines: its outline first, then its holes.
     Hatch(Vec<Path>),
-    /// Text with its top centre at `at` and its capital height in paper millimetres.
-    Text { at: DVec2, height: f64, text: String },
+    /// A filled triangle.
+    Solid([DVec2; 3]),
+    /// Text of one or more lines, turned by `angle`, its capital height in paper millimetres.
+    Text { at: DVec2, height: f64, text: String, angle: f64, align: Align, valign: VAlign },
+    Dimension(Dimension),
+    /// Text at the end of a line with an arrow at `tip`, `out` paper millimetres away.
+    Leader { tip: DVec2, out: DVec2, height: f64, text: String },
     /// A curve in space, for writing a graph's own curves to DXF without flattening them.
     Curve(Polyline),
 }
@@ -199,8 +216,28 @@ fn arc_points(start: f64, end: f64, n: usize) -> impl Iterator<Item = f64> {
 }
 
 impl Shape {
-    /// The shape's outlines as point lists (`true` when closed), arcs within `tol`. Text gives none;
-    /// a hatch gives its boundary.
+    /// Upright text with its top centre at `at`.
+    fn title(at: DVec2, height: f64, text: String) -> Self {
+        Self::Text { at, height, text, angle: 0.0, align: Align::Center, valign: VAlign::Top }
+    }
+
+    /// Whether the shape is sized on paper: text, dimensions and notes, not the model's geometry.
+    fn on_paper(&self) -> bool {
+        matches!(self, Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. })
+    }
+
+    /// Dimensions and notes as the lines, arrows and text they are drawn with at a plot scale;
+    /// any other shape as it is.
+    fn drawn(&self, scale: f64) -> Cow<'_, [Shape]> {
+        match self {
+            Self::Dimension(d) => d.drawn(scale).into_iter().flat_map(|d| d.parts).collect(),
+            Self::Leader { tip, out, height, text } => leader_parts(*tip, *out, *height, text, scale).into(),
+            s => Cow::Borrowed(std::slice::from_ref(s)),
+        }
+    }
+
+    /// The shape's outlines as point lists (`true` when closed), arcs within `tol`. Text,
+    /// dimensions and notes give none; a hatch gives its boundary.
     pub fn outlines(&self, tol: f64) -> Vec<(Vec<DVec2>, bool)> {
         match self {
             Self::Line(a, b) => vec![(vec![*a, *b], false)],
@@ -222,7 +259,8 @@ impl Shape {
             }
             Self::Path(p) => vec![(p.flatten(tol), p.closed)],
             Self::Hatch(loops) => loops.iter().map(|p| (p.flatten(tol), true)).collect(),
-            Self::Text { .. } => Vec::new(),
+            Self::Solid(p) => vec![(p.to_vec(), true)],
+            Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } => Vec::new(),
             Self::Curve(c) => vec![(c.points().iter().map(|p| p.truncate()).collect(), c.is_closed())],
         }
     }
@@ -237,10 +275,40 @@ impl Shape {
             }
             Self::Path(p) => Self::Path(p.moved(by)),
             Self::Hatch(loops) => Self::Hatch(loops.iter().map(|p| p.moved(by)).collect()),
-            Self::Text { at, height, text } => Self::Text { at: at + by, height, text },
+            Self::Solid(p) => Self::Solid(p.map(|p| p + by)),
+            Self::Text { at, height, text, angle, align, valign } => {
+                Self::Text { at: at + by, height, text, angle, align, valign }
+            }
+            Self::Dimension(d) => Self::Dimension(d.moved(by)),
+            Self::Leader { tip, out, height, text } => Self::Leader { tip: tip + by, out, height, text },
             Self::Curve(c) => {
                 let moved = c.translate(by.extend(0.0));
                 Self::Curve(moved.unwrap_or(c))
+            }
+        }
+    }
+
+    /// The shape drawn `k` times bigger about the origin, text at the height it had on paper.
+    fn scaled(&self, k: f64) -> Self {
+        let path = |p: &Path| Path { vertices: p.vertices.iter().map(|&(p, b)| (p * k, b)).collect(), closed: p.closed };
+        match self.clone() {
+            Self::Line(a, b) => Self::Line(a * k, b * k),
+            Self::Circle { center, radius } => Self::Circle { center: center * k, radius: radius * k },
+            Self::Arc { center, radius, start, end } => Self::Arc { center: center * k, radius: radius * k, start, end },
+            Self::Ellipse { center, major, ratio, start, end } => {
+                Self::Ellipse { center: center * k, major: major * k, ratio, start, end }
+            }
+            Self::Path(p) => Self::Path(path(&p)),
+            Self::Hatch(loops) => Self::Hatch(loops.iter().map(path).collect()),
+            Self::Solid(p) => Self::Solid(p.map(|p| p * k)),
+            Self::Text { at, height, text, angle, align, valign } => {
+                Self::Text { at: at * k, height, text, angle, align, valign }
+            }
+            Self::Dimension(d) => Self::Dimension(d.scaled(k)),
+            Self::Leader { tip, out, height, text } => Self::Leader { tip: tip * k, out, height, text },
+            Self::Curve(c) => {
+                let points = c.points().iter().map(|p| *p * k).collect();
+                Self::Curve(Polyline::new(points, c.is_closed()).unwrap_or(c))
             }
         }
     }
@@ -293,12 +361,31 @@ impl Shape {
                     (first..=last).for_each(|k| add(at(peak + k as f64 * PI)));
                 }
             }
-            Self::Text { at, height, text } => {
-                let half = 0.45 * height * scale * text.chars().count() as f64;
-                add(*at - DVec2::new(half, height * scale));
-                add(*at + DVec2::new(half, 0.0));
+            Self::Text { at, height, text, angle, align, valign } => {
+                let h = height * scale;
+                let size = text_size(text) * h;
+                let x = match align {
+                    Align::Left => 0.0,
+                    Align::Center => -0.5 * size.x,
+                    Align::Right => -size.x,
+                };
+                let top = match valign {
+                    VAlign::Top => 0.0,
+                    VAlign::Middle => 0.5 * size.y,
+                    VAlign::Base => size.y,
+                };
+                let turn = DVec2::from_angle(*angle);
+                for (x, y) in [(x, top), (x + size.x, top), (x, top - size.y), (x + size.x, top - size.y)] {
+                    add(*at + turn.rotate(DVec2::new(x, y)));
+                }
             }
-            Self::Line(..) | Self::Curve(_) => {
+            Self::Dimension(_) | Self::Leader { .. } => {
+                for (a, b) in self.drawn(scale).iter().filter_map(|s| s.bounds(scale)) {
+                    add(a);
+                    add(b);
+                }
+            }
+            Self::Line(..) | Self::Solid(_) | Self::Curve(_) => {
                 self.outlines(0.0).into_iter().flat_map(|o| o.0).for_each(add);
             }
         }
@@ -320,6 +407,11 @@ pub struct Drawing {
     pub entities: Vec<Entity>,
     /// Model millimetres per paper millimetre (50 for 1:50); zero picks one that fits A3.
     pub plot_scale: f64,
+    /// The view it was drawn with, by which points of the model find their place on it; none
+    /// for a sheet of several views.
+    pub frame: Option<ViewFrame>,
+    /// The sheet of paper drawn round it: lower left corner, and its size on paper.
+    pub page: Option<(DVec2, DVec2)>,
 }
 
 /// The usual drawing scales, as model millimetres per paper millimetre.
@@ -373,12 +465,32 @@ impl Drawing {
             .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
     }
 
-    /// The first usual scale at which the geometry fits an A3 sheet with margins.
+    /// Corners of the geometry alone, without text, dimensions and notes.
+    fn geometry_bounds(&self) -> Option<(DVec2, DVec2)> {
+        self.bounds_at(1.0, |s| !s.on_paper())
+    }
+
+    /// The first usual scale at which the geometry, dimensions and notes fit an A3 sheet with
+    /// margins.
     fn auto_scale(&self) -> f64 {
-        let Some((lo, hi)) = self.bounds_at(1.0, |s| !matches!(s, Shape::Text { .. })) else { return 1.0 };
-        let size = hi - lo;
-        let need = (size.max_element() / 380.0).max(size.min_element() / 260.0);
-        if need > 0.0 { standard_scale(need) } else { 1.0 }
+        let need = |scale: f64| {
+            let (lo, hi) = self.bounds_at(scale, |s| !matches!(s, Shape::Text { .. }))?;
+            let size = hi - lo;
+            Some((size.max_element() / 380.0).max(size.min_element() / 260.0)).filter(|n| *n > 0.0)
+        };
+        let from = self.geometry_bounds().map_or(1.0, |(lo, hi)| (hi - lo).max_element() / 380.0);
+        let mut scale = match need(if from > 0.0 { standard_scale(from) } else { 1.0 }) {
+            Some(n) => standard_scale(n),
+            None => return 1.0,
+        };
+        // Dimensions keep their size on paper, so they grow with the scale.
+        for _ in 0..12 {
+            match need(scale) {
+                Some(n) if n > scale * (1.0 + 1e-9) => scale = standard_scale(n),
+                _ => break,
+            }
+        }
+        scale
     }
 
     /// The plot scale the drawing is written with.
@@ -403,20 +515,26 @@ impl Drawing {
         if finite { Ok(()) } else { Err(CoreError::NonFiniteCoordinate { context: "drawing" }) }
     }
 
-    /// The straight pieces to show on screen: arcs as chords, hatches as their lines.
+    /// The straight pieces to show on screen: arcs as chords, hatches as their lines, text as strokes.
     pub fn display_lines(&self) -> Vec<(Vec<DVec2>, bool)> {
         let Some((lo, hi)) = self.bounds() else { return Vec::new() };
         let tol = 2e-4 * (hi - lo).length();
         let spacing = HATCH_SPACING * self.resolved_scale();
-        self.entities
-            .iter()
-            .flat_map(|e| match &e.shape {
-                Shape::Hatch(loops) => {
-                    hatch_lines(loops, spacing, tol).into_iter().map(|(a, b)| (vec![a, b], false)).collect()
-                }
-                s => s.outlines(tol),
-            })
-            .collect()
+        let scale = self.resolved_scale();
+        let lines = |s: &Shape| match s {
+            Shape::Hatch(loops) => {
+                hatch_lines(loops, spacing, tol).into_iter().map(|(a, b)| (vec![a, b], false)).collect()
+            }
+            Shape::Text { at, height, text, angle, align, valign } => {
+                let turn = DVec2::from_angle(*angle) * height * scale;
+                strokes(text, *align, *valign)
+                    .into_iter()
+                    .map(|(a, b)| (vec![*at + turn.rotate(a), *at + turn.rotate(b)], false))
+                    .collect()
+            }
+            s => s.outlines(tol),
+        };
+        self.entities.iter().flat_map(|e| e.shape.drawn(scale).iter().flat_map(&lines).collect::<Vec<_>>()).collect()
     }
 }
 
@@ -470,95 +588,6 @@ pub(crate) fn hatch_lines(loops: &[Path], spacing: f64, tol: f64) -> Vec<(DVec2,
     out
 }
 
-/// How [`sheet`] places its drawings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arrange {
-    /// Left to right, bottoms level.
-    Row,
-    /// Top to bottom, left edges level.
-    Column,
-    /// On top of each other, unmoved.
-    Overlay,
-}
-
-impl Arrange {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "row" => Some(Self::Row),
-            "column" => Some(Self::Column),
-            "overlay" => Some(Self::Overlay),
-            _ => None,
-        }
-    }
-}
-
-const TITLE_HEIGHT: f64 = 5.0;
-const SCALE_HEIGHT: f64 = 3.0;
-
-/// Put drawings on one sheet with titles under them. The first drawing keeps its coordinates.
-/// `gap` and `plot_scale` of zero pick a 20 mm paper gap and a usual scale that fits A3.
-pub fn sheet(drawings: &[&Drawing], arrange: Arrange, gap: f64, titles: &[&str], plot_scale: f64) -> Result<Drawing> {
-    for (value, what) in [(gap, "gap"), (plot_scale, "plot_scale")] {
-        if !value.is_finite() || value < 0.0 {
-            return Err(CoreError::InvalidParameter(format!("sheet {what} must be zero or more, got {value}")));
-        }
-    }
-    let lay_out = |scale: f64| {
-        let gap = if gap > 0.0 { gap } else { 20.0 * scale };
-        let mut out = Drawing { plot_scale, ..Drawing::default() };
-        // The sheet so far: its corners with titles.
-        let mut used: Option<(DVec2, DVec2)> = None;
-        let mut first: Option<(DVec2, DVec2)> = None;
-        for (i, d) in drawings.iter().enumerate() {
-            let Some((lo, hi)) = d.bounds_at(scale, |_| true) else { continue };
-            let title = titles.get(i).map(|t| t.trim()).filter(|t| !t.is_empty());
-            let by = match (arrange, used, first) {
-                (Arrange::Row, Some((_, right)), Some((base, _))) => DVec2::new(right.x + gap - lo.x, base.y - lo.y),
-                (Arrange::Column, Some((bottom, _)), Some((base, _))) => {
-                    DVec2::new(base.x - lo.x, bottom.y - gap - hi.y)
-                }
-                _ => DVec2::ZERO,
-            };
-            out.add_moved(d, by);
-            let (mut lo, hi) = (lo + by, hi + by);
-            first.get_or_insert((lo, hi));
-            if let Some(title) = title {
-                let layer = out.layer(Layer::new("TEXT", 7, Linetype::Continuous, 25));
-                let x = 0.5 * (lo.x + hi.x);
-                let mut y = lo.y - 6.0 * scale;
-                out.push(layer, Shape::Text { at: DVec2::new(x, y), height: TITLE_HEIGHT, text: title.to_string() });
-                y -= (TITLE_HEIGHT + 2.0) * scale;
-                out.push(
-                    layer,
-                    Shape::Text { at: DVec2::new(x, y), height: SCALE_HEIGHT, text: format!("SCALE {}", scale_label(scale)) },
-                );
-                lo.y = y - SCALE_HEIGHT * scale;
-            }
-            used = Some(used.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
-        }
-        out
-    };
-    if plot_scale > 0.0 {
-        return Ok(lay_out(plot_scale));
-    }
-    // Gaps and titles grow with the scale, so try the usual scales until the sheet fits.
-    let mut scale = drawings.iter().map(|d| d.auto_scale()).fold(0.0, f64::max);
-    if scale <= 0.0 {
-        scale = 1.0;
-    }
-    let mut out = lay_out(scale);
-    for _ in 0..12 {
-        let need = out.auto_scale();
-        if need <= scale * (1.0 + 1e-9) {
-            break;
-        }
-        scale = need;
-        out = lay_out(scale);
-    }
-    out.plot_scale = scale;
-    Ok(out)
-}
-
 /// `1:50`, or `2:1` for an enlargement.
 pub fn scale_label(scale: f64) -> String {
     let short = |x: f64| {
@@ -592,5 +621,7 @@ fn unit(v: DVec3, what: &str) -> Result<DVec3> {
     v.try_normalize().ok_or_else(|| bad(format!("{what} cannot be a zero vector")))
 }
 
+#[cfg(test)]
+mod annotate_tests;
 #[cfg(test)]
 mod tests;
