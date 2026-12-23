@@ -42,7 +42,10 @@ impl Run {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let home = std::env::temp_dir().join(format!("locust-{name}-{}", std::process::id()));
-        fs::create_dir_all(home.join("temp")).unwrap();
+        // File dialogs complain about a user without a desktop.
+        for folder in ["temp", "Desktop", "Documents", "Downloads"] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
         let graphs: Vec<PathBuf> = graphs.iter().map(|g| home.join(g)).collect();
         for graph in &graphs {
             fs::write(graph, GRAPH).unwrap();
