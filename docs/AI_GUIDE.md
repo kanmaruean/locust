@@ -297,7 +297,8 @@ Each of the first four takes a `drawing` and gives it back with something added,
 - **`drawing_notes`**: text on an arrow to each point, or centred on it with `arrow: false` (room names). `\n` in a text starts a new line.
 - **Sheets**: `drawing_sheet` with `paper` (`A3`, `A4 portrait`, `594x420`) draws the paper's edge and a border, puts the `title_block` in the lower right corner and numbered `notes` beside it, and picks the largest usual scale that fits. A `plot_scale` that does not fit is refused, naming one that does. `title_block` fills in the scale and paper size itself; `more: ["Client: ACME"]` adds boxes.
 - **In CAD**: DXF gets true `DIMENSION` entities (linear, radius, diameter, angular) with dimension styles named `LOCUST-...`, and `LEADER`s. Moving or stretching them measures again. The frame is in model space at real size: plot the border's window at the sheet's scale. A framed SVG is the size of the paper and prints at scale.
-- **Limits**: isometric and slanted views refuse dimensions, as their sizes are foreshortened. Text is not moved off lines of the drawing it lands on: look at a render and adjust.
+- **Slanted views** (isometrics, and any `direction` not along an axis) show most lengths shorter than they are. `along: "aligned"` writes the true length from the first point to the last all the same: a 100 mm edge on an isometric reads 100. In DXF its dimension style carries the factor (`DIMLFAC`), so CAD programs measure the true length too. `horizontal` and `vertical` sizes, overall sizes and angles are written where the view shows them as they are, such as heights on an elevation or the front of a building turned in plan that you look at square on, and refused elsewhere.
+- **Limits**: text is not moved off lines of the drawing it lands on: look at a render and adjust.
 
 ### Climate & Energy Analysis
 

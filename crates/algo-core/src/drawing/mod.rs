@@ -38,7 +38,7 @@ pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
 pub use source::Source;
 pub use svg::write_svg;
 pub use text::{Align, VAlign};
-pub use view::{ViewFrame, ViewSpec, curves_drawing, view_drawing};
+pub use view::{SquareEnd, ViewFrame, ViewSpec, curves_drawing, view_drawing};
 
 /// How a layer's lines are dashed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +410,9 @@ pub struct Drawing {
     /// The view it was drawn with, by which points of the model find their place on it; none
     /// for a sheet of several views.
     pub frame: Option<ViewFrame>,
+    /// Where its geometry ends across (x) and up (y), for ends that slanted views show as they
+    /// are. Sizes between two that are equally deep are the model's.
+    pub square_ends: [Vec<SquareEnd>; 2],
     /// The sheet of paper drawn round it: lower left corner, and its size on paper.
     pub page: Option<(DVec2, DVec2)>,
 }
@@ -503,6 +506,9 @@ impl Drawing {
         for e in &other.entities {
             let shape = if by == DVec2::ZERO { e.shape.clone() } else { e.shape.moved(by) };
             self.push(map[e.layer], shape);
+        }
+        for (k, ends) in other.square_ends.iter().enumerate() {
+            self.square_ends[k].extend(ends.iter().map(|e| e.moved(by[k])));
         }
     }
 

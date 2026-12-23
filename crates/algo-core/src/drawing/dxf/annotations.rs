@@ -26,15 +26,17 @@ pub(super) struct Block {
 pub(super) struct Style {
     look: DimStyle,
     level: bool,
+    /// Real size over size on the drawing.
+    times: f64,
 }
 
 impl Style {
     fn of(shape: &Shape) -> Option<Self> {
         match shape {
-            Shape::Dimension(d) => Some(Self { look: d.style(), level: matches!(d, Dimension::Round { .. }) }),
+            Shape::Dimension(d) => Some(Self { look: d.style(), level: matches!(d, Dimension::Round { .. }), times: d.times() }),
             // As `leader_parts` draws them: arrows no longer than 3.5 mm.
             Shape::Leader { height, .. } => {
-                Some(Self { look: DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5) }, level: true })
+                Some(Self { look: DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5) }, level: true, times: 1.0 })
             }
             _ => None,
         }
@@ -43,8 +45,11 @@ impl Style {
     pub(super) fn all(drawing: &Drawing) -> Vec<Self> {
         let mut out: Vec<Self> = Vec::new();
         for s in drawing.entities.iter().filter_map(|e| Self::of(&e.shape)) {
-            if !out.contains(&s) {
-                out.push(s);
+            // New dimensions start with the first style, which must measure as is.
+            for s in [Self { times: 1.0, ..s }, s] {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
             }
         }
         out
@@ -82,7 +87,8 @@ impl Style {
             (false, Ends::Arrow) => "ARROW",
             (false, Ends::Tick) => "TICK",
         };
-        format!("LOCUST-{kind}-{}-{}MM", self.look.decimals, self.look.text_height).replace('.', "_")
+        let times = if self.times == 1.0 { String::new() } else { format!("-X{}", self.times) };
+        format!("LOCUST-{kind}-{}-{}MM{times}", self.look.decimals, self.look.text_height).replace('.', "_")
     }
 }
 
@@ -126,6 +132,9 @@ impl<W: Write> Dxf<'_, W> {
             (147, look.gap()),
         ] {
             self.num(code, v)?;
+        }
+        if style.times != 1.0 {
+            self.num(144, style.times)?;
         }
         // Text level or along the line; over the line, or at its end; zeros at the end dropped.
         let level = style.level as u8;
@@ -257,13 +266,13 @@ impl<W: Write> Dxf<'_, W> {
                 inside.shape("0", part, scale, &mut Vec::new())?;
             }
             self.next = inside.next;
-            self.dimension(layer, &name, &style, &drawn)?;
+            self.dimension(layer, &name, &style, &drawn, drawn.size / dim.times())?;
             blocks.push(Block { record, begin, end, name, body });
         }
         Ok(())
     }
 
-    fn dimension(&mut self, layer: &str, block: &str, style: &str, drawn: &Drawn) -> Result<()> {
+    fn dimension(&mut self, layer: &str, block: &str, style: &str, drawn: &Drawn, measured: f64) -> Result<()> {
         // An angle is given by its two sides, which more programs read than three points; those
         // are for angles past half a turn, where the sides alone would say the other one.
         let wide = drawn.size >= std::f64::consts::PI - 1e-9;
@@ -283,7 +292,7 @@ impl<W: Write> Dxf<'_, W> {
         self.put(71, 5)?;
         self.put(72, 1)?;
         self.num(41, 1.0)?;
-        self.put(42, format_args!("{:?}", drawn.size))?;
+        self.put(42, format_args!("{measured:?}"))?;
         // Without a text of its own it shows the size measured.
         if !drawn.text.is_empty() {
             self.put(1, words(&drawn.text, true))?;
