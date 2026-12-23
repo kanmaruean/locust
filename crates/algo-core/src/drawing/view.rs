@@ -909,7 +909,7 @@ pub fn view_drawing(sources: &[Source], spec: &ViewSpec) -> Result<Drawing> {
         .enumerate()
         .flat_map(|(i, s)| feature_chords(s, i, frame, spec.crease_deg, size))
         .collect();
-    let mut drawing = Drawing::default();
+    let mut drawing = Drawing { frame: Some(*frame), ..Drawing::default() };
     let pieces = edge_pieces(&mut drawing, &chords, &Blinds::new(&triangles, size), None, spec, size);
     finish(&mut drawing, pieces, size);
     Ok(drawing)
@@ -975,7 +975,7 @@ pub(crate) fn finish(drawing: &mut Drawing, pieces: Vec<(Rank, Piece)>, size: f6
 
 /// Curves projected onto the drawing plane, unchanged otherwise.
 pub fn curves_drawing(curves: &[&Polyline], frame: &ViewFrame, layer: Layer) -> Drawing {
-    let mut drawing = Drawing::default();
+    let mut drawing = Drawing { frame: Some(*frame), ..Drawing::default() };
     let layer = drawing.layer(Layer { name: layer_name(&layer.name), ..layer });
     for c in curves {
         let mut pts: Vec<DVec2> = c.points().iter().map(|&p| frame.flat(p)).collect();

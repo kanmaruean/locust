@@ -308,7 +308,7 @@ fn scales_and_sheets() {
     assert_eq!(scale_label(50.0), "1:50");
     assert_eq!(scale_label(0.5), "2:1");
     let front = view_drawing(&[src(Mesh::box_centered(DVec3::ZERO, DVec3::new(8000.0, 6000.0, 3000.0)).unwrap())], &view("front")).unwrap();
-    let s = sheet(&[&big, &front], Arrange::Row, 0.0, &["PLAN", "FRONT"], 0.0).unwrap();
+    let s = sheet(&[&big, &front], Arrange::Row, 0.0, &["PLAN", "FRONT"], 0.0, None).unwrap();
     assert_eq!(s.plot_scale, 50.0);
     let (lo, hi) = s.bounds().unwrap();
     near(lo.x, -4000.0, 1e-6);
@@ -319,7 +319,7 @@ fn scales_and_sheets() {
     // Bottoms are level in a row, and lines stay 1:1.
     let bottoms: Vec<f64> = s.entities.iter().filter_map(|e| match e.shape { Shape::Line(a, b) if a.y == b.y => Some(a.y), _ => None }).collect();
     assert!(bottoms.iter().filter(|y| (**y + 3000.0).abs() < 1e-6).count() == 2, "{bottoms:?}");
-    let over = sheet(&[&big, &front], Arrange::Overlay, 0.0, &[], 20.0).unwrap();
+    let over = sheet(&[&big, &front], Arrange::Overlay, 0.0, &[], 20.0, None).unwrap();
     assert_eq!((over.plot_scale, over.entities.len()), (20.0, big.entities.len() + front.entities.len()));
 }
 
@@ -328,7 +328,7 @@ fn dxf_is_complete_and_escapes_text() {
     let mut d = Drawing::default();
     let l = d.layer(Layer::new("แปลน", 7, Linetype::Hidden, 24));
     d.push(l, Shape::Arc { center: DVec2::ZERO, radius: 5.0, start: -FRAC_PI_2, end: 0.0 });
-    d.push(l, Shape::Text { at: DVec2::ZERO, height: 5.0, text: "ชั้น 1\n(A)".into() });
+    d.push(l, Shape::title(DVec2::ZERO, 5.0, "ชั้น 1 (A)".into()));
     let mut out = Vec::new();
     write_dxf(&d, &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();

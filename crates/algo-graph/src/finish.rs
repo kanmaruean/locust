@@ -31,22 +31,34 @@ pub(crate) fn per_branch(
     outs: &[&str],
     mut f: impl FnMut(&[&[Value]], &[Value]) -> Result<Vec<Vec<Value>>, CoreError>,
 ) -> Result<Outputs, CoreError> {
+    per_branch_with(inputs, ports, optional, outs, |b, more| f(b, more.first().copied().unwrap_or(&[])))
+}
+
+/// [`per_branch`] for any number of optional ports: `f` gets a list for each, empty when it is
+/// unwired.
+pub(crate) fn per_branch_with(
+    inputs: &BTreeMap<String, DataTree<Value>>,
+    ports: &[&str],
+    optional: &[&str],
+    outs: &[&str],
+    mut f: impl FnMut(&[&[Value]], &[&[Value]]) -> Result<Vec<Vec<Value>>, CoreError>,
+) -> Result<Outputs, CoreError> {
     let mut trees: Vec<&DataTree<Value>> = ports
         .iter()
         .map(|n| require_input(inputs, n))
         .collect::<Result<_, _>>()?;
-    let opt: Vec<&DataTree<Value>> = optional
+    let opt: Vec<Option<&DataTree<Value>>> = optional
         .iter()
-        .filter_map(|n| inputs.get(*n))
-        .filter(|t| t.branches().iter().any(|(_, items)| !items.is_empty()))
+        .map(|n| inputs.get(*n).filter(|t| t.branches().iter().any(|(_, items)| !items.is_empty())))
         .collect();
-    let has_opt = !opt.is_empty();
-    trees.extend(opt);
+    trees.extend(opt.iter().flatten());
     let mut out_trees: Vec<DataTree<Value>> = outs.iter().map(|_| DataTree::new()).collect();
     for (path, slices) in DataTree::match_branches(&trees) {
         let (main, extra) = slices.split_at(ports.len());
-        let near: &[Value] = if has_opt { extra[0] } else { &[] };
-        let lists = f(main, near)?;
+        let mut given = extra.iter().copied();
+        let more: Vec<&[Value]> =
+            opt.iter().map(|o| o.and_then(|_| given.next()).unwrap_or(&[])).collect();
+        let lists = f(main, &more)?;
         for (tree, items) in out_trees.iter_mut().zip(lists) {
             tree.insert_branch(path.clone(), items);
         }
@@ -54,7 +66,7 @@ pub(crate) fn per_branch(
     Ok(outs.iter().map(|n| n.to_string()).zip(out_trees).collect())
 }
 
-fn points(values: &[Value]) -> Result<Vec<DVec3>, CoreError> {
+pub(crate) fn points(values: &[Value]) -> Result<Vec<DVec3>, CoreError> {
     values.iter().map(Value::as_point).collect()
 }
 

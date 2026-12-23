@@ -1,0 +1,419 @@
+//! Nodes that finish a drawing: dimensions, notes and the title block. The work is done by
+//! `algo_core::drawing`.
+
+use std::collections::BTreeMap;
+
+use algo_core::drawing::{
+    Along, DimStyle, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, TitleBlock,
+};
+use algo_core::{CoreError, DataTree, Drawing, Value, ValueType};
+use glam::{DVec2, DVec3};
+use serde_json::json;
+
+use crate::drawing::{bad, flag, number, texts};
+use crate::finish::{per_branch_with, points};
+use crate::lists::whole;
+use crate::nodes::single_item;
+use crate::registry::{NodeMeta, NodeOp, ParamAccess, PortSpec, optional_port, out_port, port};
+
+type Outputs = BTreeMap<String, DataTree<Value>>;
+
+const DRAWING: &str = "The drawing to add to: a view, section or `overlay` sheet. Points are given in the model's coordinates and placed as its view sees them (on a sheet of several views, x and y are the sheet's own)";
+const TEXTS: &str = "Text in place of the size, one per dimension; `<>` stands for the size (`<> TYP.`). Empty keeps the size";
+const DECIMALS: &str = "Most decimals written; zeros at the end are left out";
+const TEXT_HEIGHT: &str = "Height of capitals on paper in mm; arrows and gaps keep in proportion";
+
+fn drawing_port() -> PortSpec {
+    port("drawing", ValueType::Drawing, ParamAccess::Item, None, DRAWING)
+}
+
+fn style_ports() -> [PortSpec; 2] {
+    [
+        port("decimals", ValueType::Int, ParamAccess::Item, Some(json!(2)), DECIMALS),
+        port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.5)), TEXT_HEIGHT),
+    ]
+}
+
+fn style(ends: Ends, decimals: &[Value], height: &[Value]) -> Result<DimStyle, CoreError> {
+    let decimals = whole(single_item(decimals, "decimals")?, "decimals")?;
+    let decimals =
+        u8::try_from(decimals).ok().filter(|d| *d <= 8).ok_or_else(|| bad(format!("decimals must be from 0 to 8, got {decimals}")))?;
+    Ok(DimStyle { ends, decimals, text_height: number(height, "text_height_mm")? })
+}
+
+fn drawing_of(slice: &[Value]) -> Result<Drawing, CoreError> {
+    Ok(single_item(slice, "drawing")?.as_drawing()?.clone())
+}
+
+/// One of a few words, whatever its case.
+fn choice<T: Copy>(slice: &[Value], port: &str, options: &[(&str, T)]) -> Result<T, CoreError> {
+    let text = single_item(slice, port)?.as_text()?.trim().to_ascii_lowercase();
+    options.iter().find(|o| o.0 == text).map(|o| o.1).ok_or_else(|| {
+        let names: Vec<&str> = options.iter().map(|o| o.0).collect();
+        bad(format!("unknown {port} '{text}'; use {}", names.join(", ")))
+    })
+}
+
+pub(crate) struct DrawingDimensionsNode;
+impl NodeOp for DrawingDimensionsNode {
+    fn meta(&self) -> NodeMeta {
+        let [decimals, height] = style_ports();
+        NodeMeta {
+            op: "drawing_dimensions".into(),
+            category: "drawing".into(),
+            description: "Add dimensions to a plan, elevation or section: a chain through `points`, or the drawing's overall size when none are given. The dimension line stands clear of the drawing, and further dimensions on the same side stack outside it. In DXF they are real dimensions, which CAD programs measure, restyle and edit as their own, on layer `DIMENSIONS`. Chain this node for each side; sizes are always the model's, whatever the plot scale.".into(),
+            inputs: vec![
+                drawing_port(),
+                optional_port("points", ValueType::Point, ParamAccess::List, "Points of the model to measure between, in any order; those above one another count once. Leave unwired for the overall size"),
+                port("along", ValueType::Text, ParamAccess::Item, Some(json!("horizontal")), "`horizontal` or `vertical` on the drawing, or `aligned` with the line from the first point to the last"),
+                port("sizes", ValueType::Text, ParamAccess::Item, Some(json!("chain")), "`chain` between neighbouring points, `total` from first to last, or `both`"),
+                port("side", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "Where the dimension line stands: `below`, `above`, `left`, `right`; `auto` is below, left for vertical sizes, and above for aligned ones"),
+                port("offset_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Paper distance from the edge of the drawing (from the points, for `aligned`) to the first dimension line; 0 picks the next free row"),
+                optional_port("line_at", ValueType::Point, ParamAccess::Item, "A point of the model the dimension line passes through instead, to dimension inside a drawing"),
+                port("ends", ValueType::Text, ParamAccess::Item, Some(json!("arrow")), "`arrow`, or `tick` for the slanted strokes of building drawings"),
+                optional_port("texts", ValueType::Text, ParamAccess::List, "Text in place of the size, one per dimension from left to right or bottom to top, the total last; `<>` stands for the size (`<> TYP.`). Empty keeps the size"),
+                decimals,
+                height,
+            ],
+            outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
+        }
+    }
+
+    fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
+        per_branch_with(
+            inputs,
+            &["drawing", "along", "sizes", "side", "offset_mm", "ends", "decimals", "text_height_mm"],
+            &["points", "line_at", "texts"],
+            &["drawing"],
+            |b, optional| {
+                let mut drawing = drawing_of(b[0])?;
+                let ends = choice(b[5], "ends", &[("arrow", Ends::Arrow), ("tick", Ends::Tick)])?;
+                let points = points(optional[0])?;
+                if points.len() == 1 {
+                    return Err(bad("one point has no size to it; give two or more, or none for the overall size"));
+                }
+                drawing.add_linear(&LinearSpec {
+                    points,
+                    along: choice(b[1], "along", &[
+                        ("horizontal", Along::Horizontal),
+                        ("vertical", Along::Vertical),
+                        ("aligned", Along::Aligned),
+                    ])?,
+                    sizes: choice(b[2], "sizes", &[("chain", Sizes::Chain), ("total", Sizes::Total), ("both", Sizes::Both)])?,
+                    side: choice(b[3], "side", &[
+                        ("auto", Side::Auto),
+                        ("below", Side::Below),
+                        ("above", Side::Above),
+                        ("left", Side::Left),
+                        ("right", Side::Right),
+                    ])?,
+                    offset: number(b[4], "offset_mm")?,
+                    at: match optional[1] {
+                        [] => None,
+                        p => Some(single_item(p, "line_at")?.as_point()?),
+                    },
+                    texts: texts(optional[2])?,
+                    style: style(ends, b[6], b[7])?,
+                })?;
+                Ok(vec![vec![Value::Drawing(drawing)]])
+            },
+        )
+    }
+}
+
+pub(crate) struct DrawingRadiusDimensionsNode;
+impl NodeOp for DrawingRadiusDimensionsNode {
+    fn meta(&self) -> NodeMeta {
+        let [decimals, height] = style_ports();
+        NodeMeta {
+            op: "drawing_radius_dimensions".into(),
+            category: "drawing".into(),
+            description: "Add diameters of circles (`Ø12`) and radii of arcs (`R5`) to a drawing, read from the circles and arcs on it: those nearest `points`, or, with none given, every different size once with its count (`4x Ø12`). Holes, shafts and rounded edges of `brep_*` solids show as true circles when seen along their axis; meshes have none. Real radius and diameter dimensions in DXF, on layer `DIMENSIONS`.".into(),
+            inputs: vec![
+                drawing_port(),
+                optional_port("points", ValueType::Point, ParamAccess::List, "Points of the model near the centre or edge of each circle to dimension. Leave unwired for every size once"),
+                port("kind", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "`diameter`, `radius`, or `auto`: diameters of whole circles and radii of arcs"),
+                port("angle_deg", ValueType::Number, ParamAccess::List, Some(json!(45.0)), "Direction from the centre to the text, one per circle (the last repeats); an arc not drawn there takes its middle"),
+                port("offset_mm", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "Paper distance from the circle to its text, one per circle (the last repeats); 0 brings the text just outside the drawing where that is near"),
+                optional_port("texts", ValueType::Text, ParamAccess::List, "Text in place of the size, one per circle; `<>` stands for the size (`<> H7`). Empty keeps the size"),
+                decimals,
+                height,
+            ],
+            outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
+        }
+    }
+
+    fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
+        per_branch_with(
+            inputs,
+            &["drawing", "kind", "angle_deg", "offset_mm", "decimals", "text_height_mm"],
+            &["points", "texts"],
+            &["drawing"],
+            |b, optional| {
+                let mut drawing = drawing_of(b[0])?;
+                let numbers = |v: &[Value]| v.iter().map(Value::as_number).collect::<Result<Vec<f64>, _>>();
+                drawing.add_round(&RoundSpec {
+                    points: points(optional[0])?,
+                    kind: choice(b[1], "kind", &[
+                        ("auto", RoundKind::Auto),
+                        ("diameter", RoundKind::Diameter),
+                        ("radius", RoundKind::Radius),
+                    ])?,
+                    angles_deg: numbers(b[2])?,
+                    offsets: numbers(b[3])?,
+                    texts: texts(optional[1])?,
+                    style: style(Ends::Arrow, b[4], b[5])?,
+                })?;
+                Ok(vec![vec![Value::Drawing(drawing)]])
+            },
+        )
+    }
+}
+
+pub(crate) struct DrawingAngleDimensionsNode;
+impl NodeOp for DrawingAngleDimensionsNode {
+    fn meta(&self) -> NodeMeta {
+        let [decimals, height] = style_ports();
+        NodeMeta {
+            op: "drawing_angle_dimensions".into(),
+            category: "drawing".into(),
+            description: "Add angles to a drawing: at each `vertex`, counterclockwise on the drawing from the direction of `from` to that of `to`. Roof pitches, bends, truss members. Real angular dimensions in DXF, on layer `DIMENSIONS`.".into(),
+            inputs: vec![
+                drawing_port(),
+                port("vertex", ValueType::Point, ParamAccess::List, None, "Corner of each angle, a point of the model"),
+                port("from", ValueType::Point, ParamAccess::List, None, "A point on the first side of each angle"),
+                port("to", ValueType::Point, ParamAccess::List, None, "A point on the second side of each angle"),
+                port("radius_mm", ValueType::Number, ParamAccess::Item, Some(json!(15.0)), "Radius of the dimension arc on paper"),
+                optional_port("texts", ValueType::Text, ParamAccess::List, TEXTS),
+                decimals,
+                height,
+            ],
+            outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
+        }
+    }
+
+    fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
+        per_branch_with(
+            inputs,
+            &["drawing", "vertex", "from", "to", "radius_mm", "decimals", "text_height_mm"],
+            &["texts"],
+            &["drawing"],
+            |b, optional| {
+                let mut drawing = drawing_of(b[0])?;
+                let corners: Vec<Vec<DVec3>> = b[1..4].iter().map(|v| points(v)).collect::<Result<_, _>>()?;
+                let count = corners.iter().map(Vec::len).max().unwrap_or(0);
+                if corners.iter().any(Vec::is_empty) {
+                    return Err(bad("an angle needs a `vertex`, a `from` and a `to`, and one of them is empty"));
+                }
+                let texts = texts(optional[0])?;
+                if texts.len() > count {
+                    return Err(bad(format!("{} texts for {count} angle(s); give one per angle at most", texts.len())));
+                }
+                let style = style(Ends::Arrow, b[5], b[6])?;
+                for i in 0..count {
+                    let at = |k: usize| corners[k][i.min(corners[k].len() - 1)];
+                    let text = texts.get(i).map_or("", String::as_str);
+                    drawing.add_angle([at(0), at(1), at(2)], number(b[4], "radius_mm")?, text, style)?;
+                }
+                Ok(vec![vec![Value::Drawing(drawing)]])
+            },
+        )
+    }
+}
+
+pub(crate) struct DrawingNotesNode;
+impl NodeOp for DrawingNotesNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "drawing_notes".into(),
+            category: "drawing".into(),
+            description: "Write on a drawing: text at the end of an arrow to each point (materials, treatments, levels), or centred on the point with `arrow` off (room names, part marks). A line break in a text starts a new line. Goes on layer `NOTES`, arrows as CAD leaders. General notes for the whole sheet go in `drawing_sheet`'s `notes`.".into(),
+            inputs: vec![
+                drawing_port(),
+                port("points", ValueType::Point, ParamAccess::List, None, "Points of the model the notes are about"),
+                port("texts", ValueType::Text, ParamAccess::List, None, "What to write, one per point (the last repeats); an empty one is left out"),
+                port("arrow", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Draw an arrow to the point with the text at its end; off centres the text on the point"),
+                port("offset_mm", ValueType::Vector, ParamAccess::List, Some(json!([12.0, 12.0, 0.0])), "From the point to the end of its arrow on paper, right and up, one per point (the last repeats)"),
+                port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.5)), "Height of capitals on paper in mm"),
+            ],
+            outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its notes")],
+        }
+    }
+
+    fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
+        let ports = ["drawing", "points", "texts", "arrow", "offset_mm", "text_height_mm"];
+        per_branch_with(inputs, &ports, &[], &["drawing"], |b, _| {
+            let mut drawing = drawing_of(b[0])?;
+            let (points, texts) = (points(b[1])?, texts(b[2])?);
+            if texts.len() > points.len() {
+                return Err(bad(format!("{} texts for {} point(s); give one per point at most", texts.len(), points.len())));
+            }
+            let offsets: Vec<DVec3> = b[4].iter().map(Value::as_vector).collect::<Result<_, _>>()?;
+            let arrow = flag(b[3], "arrow")?;
+            for (i, &p) in points.iter().enumerate() {
+                let Some(text) = texts.get(i).or(texts.last()) else { break };
+                let out = offsets.get(i).or(offsets.last()).map_or(DVec2::splat(12.0), |o| o.truncate());
+                drawing.add_note(p, text, arrow.then_some(out), number(b[5], "text_height_mm")?)?;
+            }
+            Ok(vec![vec![Value::Drawing(drawing)]])
+        })
+    }
+}
+
+pub(crate) struct TitleBlockNode;
+impl NodeOp for TitleBlockNode {
+    fn meta(&self) -> NodeMeta {
+        let field = |name: &str, description: &str| {
+            port(name, ValueType::Text, ParamAccess::Item, Some(json!("")), description)
+        };
+        NodeMeta {
+            op: "title_block".into(),
+            category: "drawing".into(),
+            description: "A title block for `drawing_sheet`'s `title_block`: 180 mm wide on paper, with boxes for the project, title, drawing number, revision, names and date; the sheet fills in the scale and paper size. Boxes left empty stay on the sheet to fill in by hand. For a block of your own, draw it in paper millimetres with `drawing_curves` and `drawing_notes`; `<SCALE>` and `<PAPER>` in its text are filled in too.".into(),
+            inputs: vec![
+                field("project", "Project name"),
+                field("title", "What the sheet shows"),
+                field("number", "Drawing number, such as `A-101`"),
+                field("revision", "Revision, such as `B`"),
+                field("company", "Company, in a box of its own on top; left out when empty"),
+                field("drawn_by", "Who drew it"),
+                field("checked_by", "Who checked it"),
+                field("date", "Date, as it should read"),
+                optional_port("more", ValueType::Text, ParamAccess::List, "More boxes, each written `Label: value` (`Client: ACME`, `Material: S275`)"),
+            ],
+            outputs: vec![out_port("title_block", ValueType::Drawing, "The title block")],
+        }
+    }
+
+    fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
+        let ports = ["project", "title", "number", "revision", "company", "drawn_by", "checked_by", "date"];
+        per_branch_with(inputs, &ports, &["more"], &["title_block"], |b, optional| {
+            let field = |i: usize| Ok::<_, CoreError>(single_item(b[i], ports[i])?.as_text()?.to_string());
+            let more = texts(optional[0])?
+                .iter()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| {
+                    let (label, value) = t
+                        .split_once(':')
+                        .ok_or_else(|| bad(format!("`more` needs a label and a value with a colon between, such as `Client: ACME`; got '{t}'")))?;
+                    Ok((label.trim().to_uppercase(), value.trim().to_string()))
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            let block = TitleBlock {
+                project: field(0)?,
+                title: field(1)?,
+                number: field(2)?,
+                revision: field(3)?,
+                company: field(4)?,
+                drawn_by: field(5)?,
+                checked_by: field(6)?,
+                date: field(7)?,
+                more,
+            };
+            Ok(vec![vec![Value::Drawing(block.drawing())]])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use algo_core::drawing::{Shape, write_dxf};
+
+    use super::*;
+    use crate::{GraphDoc, default_registry, evaluate};
+
+    /// A 100 x 60 x 10 block with a bore of 12 and whatever drawing nodes a test adds.
+    fn run(nodes: serde_json::Value, wires: serde_json::Value, output: &str) -> Result<Drawing, String> {
+        let mut all = vec![
+            json!({ "id": "block", "op": "brep_box", "inputs": { "size_x": 100.0, "size_y": 60.0, "size_z": 10.0 } }),
+            json!({ "id": "bore", "op": "brep_cylinder", "inputs": { "base": [20.0, 10.0, -20.0], "radius": 6.0, "height": 40.0 } }),
+            json!({ "id": "part", "op": "brep_difference", "inputs": { "tolerance": 0.01 } }),
+            json!({ "id": "plan", "op": "drawing_view", "inputs": { "view": "top" } }),
+        ];
+        all.extend(nodes.as_array().unwrap().iter().cloned());
+        let mut joins = vec![
+            json!({ "from": "block.brep", "to": "part.a" }),
+            json!({ "from": "bore.brep", "to": "part.b" }),
+            json!({ "from": "part.brep", "to": "plan.geometry" }),
+        ];
+        joins.extend(wires.as_array().unwrap().iter().cloned());
+        let doc: GraphDoc =
+            serde_json::from_value(json!({ "version": "0.1", "nodes": all, "wires": joins, "outputs": [output] })).unwrap();
+        evaluate(&doc, &default_registry()).map_err(|e| e.to_string())?.collect_drawing()
+    }
+
+    fn dimension_texts(d: &Drawing) -> Vec<String> {
+        let mut out = Vec::new();
+        write_dxf(d, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // The text entities inside the dimensions' own blocks.
+        let blocks = text.split("SECTION\r\n  2\r\nBLOCKS").nth(1).unwrap().split("ENDSEC").next().unwrap();
+        blocks.split("AcDbText\r\n").skip(1).step_by(2).filter_map(|t| t.split("  1\r\n").nth(1)?.lines().next().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn a_dimensioned_plan_goes_on_a_framed_sheet() {
+        let d = run(
+            json!([
+                { "id": "across", "op": "drawing_dimensions", "inputs": { "points": [[-50.0, 0.0, 0.0], [20.0, 10.0, 0.0], [50.0, 0.0, 0.0]], "sizes": "both" } },
+                { "id": "up", "op": "drawing_dimensions", "inputs": { "along": "vertical", "texts": ["<> TYP."] } },
+                { "id": "holes", "op": "drawing_radius_dimensions" },
+                { "id": "corner", "op": "drawing_angle_dimensions", "inputs": { "vertex": [-50.0, -30.0, 0.0], "from": [50.0, -30.0, 0.0], "to": [-50.0, 30.0, 0.0] } },
+                { "id": "notes", "op": "drawing_notes", "inputs": { "points": [[0.0, 0.0, 5.0], [-20.0, 0.0, 5.0]], "texts": ["FACE A", ""] } },
+                { "id": "block_1", "op": "title_block", "inputs": { "project": "Jig", "more": ["Client: ACME"] } },
+                { "id": "sheet", "op": "drawing_sheet", "inputs": { "titles": ["PLAN"], "paper": "A4", "notes": ["Deburr."] } }
+            ]),
+            json!([
+                { "from": "plan.drawing", "to": "across.drawing" }, { "from": "across.drawing", "to": "up.drawing" },
+                { "from": "up.drawing", "to": "holes.drawing" }, { "from": "holes.drawing", "to": "corner.drawing" },
+                { "from": "corner.drawing", "to": "notes.drawing" }, { "from": "notes.drawing", "to": "sheet.drawings" },
+                { "from": "block_1.title_block", "to": "sheet.title_block" }
+            ]),
+            "sheet.drawing",
+        )
+        .unwrap();
+        assert_eq!(dimension_texts(&d), ["70", "30", "100", "60 TYP.", "%%c12", "90%%d"]);
+        assert_eq!(d.page.map(|p| p.1), Some(DVec2::new(297.0, 210.0)));
+        let notes = d.entities.iter().filter(|e| matches!(&e.shape, Shape::Leader { text, .. } if text == "FACE A")).count();
+        assert_eq!(notes, 1);
+    }
+
+    #[test]
+    fn a_title_block_alone_frames_the_sheet_on_a3() {
+        let d = run(
+            json!([{ "id": "tb", "op": "title_block" }, { "id": "sheet", "op": "drawing_sheet" }]),
+            json!([{ "from": "plan.drawing", "to": "sheet.drawings" }, { "from": "tb.title_block", "to": "sheet.title_block" }]),
+            "sheet.drawing",
+        )
+        .unwrap();
+        assert_eq!((d.page.map(|p| p.1), d.plot_scale), (Some(DVec2::new(420.0, 297.0)), 0.5));
+    }
+
+    #[test]
+    fn bad_settings_are_explained() {
+        let with = |node: serde_json::Value| {
+            run(json!([node]), json!([{ "from": "plan.drawing", "to": "d.drawing" }]), "d.drawing").unwrap_err()
+        };
+        for (inputs, says) in [
+            (json!({ "along": "sideways" }), "horizontal, vertical, aligned"),
+            (json!({ "side": "left" }), "`below` or `above`"),
+            (json!({ "points": [[0.0, 0.0, 0.0]] }), "one point"),
+            (json!({ "points": [[0.0, 0.0, 0.0], [0.0, 9.0, 0.0]] }), "apart horizontally"),
+            (json!({ "along": "aligned" }), "at least two"),
+            (json!({ "texts": ["a", "b"] }), "2 texts for 1"),
+            (json!({ "decimals": 12 }), "from 0 to 8"),
+            (json!({ "text_height_mm": 0.0 }), "text_height_mm"),
+        ] {
+            let err = with(json!({ "id": "d", "op": "drawing_dimensions", "inputs": inputs }));
+            assert!(err.contains(says), "{err}");
+        }
+        let sheet = |inputs: serde_json::Value| {
+            run(json!([{ "id": "s", "op": "drawing_sheet", "inputs": inputs }]), json!([{ "from": "plan.drawing", "to": "s.drawings" }]), "s.drawing")
+                .unwrap_err()
+        };
+        assert!(sheet(json!({ "paper": "B7" })).contains("unknown paper"));
+        assert!(sheet(json!({ "paper": "A4", "plot_scale": 0.1 })).contains("do not fit A4 paper"));
+        let err = run(json!([{ "id": "t", "op": "title_block", "inputs": { "more": ["no colon"] } }]), json!([]), "t.title_block").unwrap_err();
+        assert!(err.contains("Client: ACME"), "{err}");
+    }
+}
