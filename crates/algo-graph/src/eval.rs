@@ -2891,6 +2891,39 @@ mod tests {
         assert!(run(r#"{ "momentum": 1 }"#).contains("momentum"));
         assert!(run(r#"{ "angle_strength": 10, "angle_deg": 200 }"#).contains("180 degrees"));
         assert!(run(r#"{ "collision_radius": 0.1, "collision_strength": 0 }"#).contains("collision_strength"));
+        assert!(run(r#"{ "pull_points": [[0, 0, 0], [1, 0, 0]], "pull_targets": [0, 0, 1] }"#)
+            .contains("2 pull_points and 1 pull_targets"));
+        assert!(run(r#"{ "pull_points": [[3, 0, 0]], "pull_targets": [[3, 0, 1]] }"#).contains("pull point 0"));
+        assert!(run(r#"{ "start_from": [[0, 0, 0]] }"#).contains("start_from has 1 points"));
+    }
+
+    #[test]
+    fn form_find_holds_pulled_points_and_goes_on_from_another_run() {
+        use glam::DVec3;
+        // Springs that pull to zero length share the line between their ends evenly.
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "net", "op": "polyline", "inputs": { "points": [[0, 0, 0], [1, 0, 0], [2, 0, 0]] } },
+                    { "id": "flat", "op": "form_find", "inputs": { "rest_length_factor": 0, "anchors": [[0, 0, 0], [2, 0, 0]] } },
+                    { "id": "up", "op": "form_find", "inputs": { "rest_length_factor": 0, "anchors": [[0, 0, 0], [2, 0, 0]],
+                        "pull_points": [2, 0, 0], "pull_targets": [2, 0, 6] } }
+                ],
+                "wires": [
+                    { "from": "net.curve", "to": "flat.curves" },
+                    { "from": "net.curve", "to": "up.curves" },
+                    { "from": "flat.points", "to": "up.start_from" }
+                ],
+                "outputs": ["up.points", "up.start_points", "flat.points"]
+            }"#,
+        )
+        .unwrap();
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let points = |ep: &str| -> Vec<DVec3> { endpoint_values(&out, ep).iter().map(|v| v.as_point().unwrap()).collect() };
+        let up = points("up.points");
+        assert!(up[1].distance(DVec3::new(1.0, 0.0, 3.0)) < 1e-6, "{up:?}");
+        assert_eq!(up[2], DVec3::new(2.0, 0.0, 6.0));
+        assert_eq!(points("up.start_points"), [DVec3::ZERO, DVec3::X, DVec3::new(2.0, 0.0, 0.0)]);
     }
 
     #[test]
