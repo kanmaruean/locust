@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 
 use algo_core::building::straight_runs;
 use algo_core::{
-    Building, CoreError, DataTree, Slab, SlabFace, SlabKind, SlabOpening, Value, ValueType, Wall, WallOpening, WallSide,
+    Building, CoreError, DataTree, OpeningKind, OpensTo, Slab, SlabFace, SlabKind, SlabOpening, Value, ValueType, Wall,
+    WallOpening, WallSide,
 };
 use serde_json::json;
 
-use crate::building::{bad, material, names_for, sizes, storeys, texts, unit_of};
+use crate::building::{bad, material, material_kind, names_for, sizes, storeys, texts, unit_of};
 use crate::nodes::{one_or_each, require_input, single_item};
 use crate::registry::{NodeMeta, NodeOp, ParamAccess, PortSpec, optional_port, out_port, port};
 
@@ -63,9 +64,9 @@ fn unit_port() -> PortSpec {
     port("model_unit_m", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Length of one model unit in metres: 1 for metres, 0.001 for millimetres. The same as in `building_frame`")
 }
 
-const WALL_PORTS: [&str; 12] = [
+const WALL_PORTS: [&str; 15] = [
     "lines", "height", "thickness_mm", "side", "opening_width_mm", "opening_height_mm", "material", "material_kind",
-    "density_kg_m3", "load_bearing", "external", "model_unit_m",
+    "density_kg_m3", "load_bearing", "external", "model_unit_m", "opening_kind", "door_opens_to", "frame_material",
 ];
 const WALL_OPTIONAL: [&str; 3] = ["opening_points", "names", "opening_names"];
 const WALL_OUTS: [&str; 5] = ["building", "mesh", "areas_m2", "volumes_m3", "mass_kg"];
@@ -79,7 +80,7 @@ impl NodeOp for BuildingWallsNode {
         NodeMeta {
             op: "building_walls".into(),
             category: "structure".into(),
-            description: "Turn lines on the floor into the upright walls of a building, with doors, windows and passages cut out of them, for BIM programs: output `building` and export with `--out house.ifc` (IFC4). Each straight run of a line or polyline is one wall. Walls that meet at their ends with the same foot and height get a mitred corner, and a wall that ends on another one stops at its face, also between several of these nodes. Give openings as points on the walls: the middle of the bottom edge, so z is the floor for a door and the sill for a window. They stay openings in the file, so the BIM program cuts them and doors and windows can be put in there. Several building outputs in one graph go into one file. Each branch is one building part.".into(),
+            description: "Turn lines on the floor into the upright walls of a building, with doors, windows and passages in them, for BIM programs: output `building` and export with `--out house.ifc` (IFC4). Each straight run of a line or polyline is one wall. Walls that meet at their ends with the same foot and height get a mitred corner, and a wall that ends on another one stops at its face, also between several of these nodes. Give openings as points on the walls: the middle of the bottom edge, so z is the floor for a door and the sill for a window. They stay openings in the file, so the BIM program cuts them. `opening_kind` puts a door or window in them, with a frame and leaves or glass, which the program lists as doors and windows; without it they are empty holes. Several building outputs in one graph go into one file. Each branch is one building part.".into(),
             inputs: vec![
                 port("lines", ValueType::Curve, ParamAccess::List, None, "Lines along the foot of the walls, level. A closed outline makes a ring of walls"),
                 port("height", ValueType::Number, ParamAccess::List, None, &format!("Height of the walls in model units{each}")),
@@ -88,17 +89,20 @@ impl NodeOp for BuildingWallsNode {
                 optional_port("opening_points", ValueType::Point, ParamAccess::List, "Middle of the bottom edge of each opening, on its wall"),
                 port("opening_width_mm", ValueType::Number, ParamAccess::List, Some(json!(900.0)), &format!("Width of the openings in mm{hole}")),
                 port("opening_height_mm", ValueType::Number, ParamAccess::List, Some(json!(2100.0)), &format!("Height of the openings in mm{hole}")),
+                port("opening_kind", ValueType::Text, ParamAccess::List, Some(json!("opening")), &format!("What stands in the openings: `opening` (nothing, a hole), `door` or `door_left` (hinges on the left), `door_right`, `door_double` (two leaves), `window`, `window_2_panes` or `window_3_panes` (side by side), or `auto`: a door when the opening starts at the wall's foot, a window otherwise. Hinges are left or right as seen by someone who pushes the door open, the way IFC counts them{hole}")),
+                port("door_opens_to", ValueType::Text, ParamAccess::List, Some(json!("left")), &format!("Side of the wall a door swings to: `left` or `right` of the line, looking along it (`left` is inside a counter-clockwise outline). The door stands flush with that face{hole}")),
+                port("frame_material", ValueType::Text, ParamAccess::List, Some(json!("wood")), &format!("What window frames, door frames and door leaves are made of: `wood`, `aluminium`, `steel`, `concrete`, `brick`, `glass`, or `other` for plastic{hole}")),
                 optional_port("names", ValueType::Text, ParamAccess::List, "A name per line, shown in the BIM program; unnamed walls are numbered (Wall 1, ...). A line with several walls numbers them NAME.1, NAME.2"),
-                optional_port("opening_names", ValueType::Text, ParamAccess::List, "A name per opening, e.g. \"Door D1\"; unnamed ones are numbered"),
+                optional_port("opening_names", ValueType::Text, ParamAccess::List, "A name per opening, e.g. \"Door D1\", which its door or window gets too; unnamed ones are numbered"),
                 material, material_kind, density, load_bearing, external,
                 unit_port(),
             ],
             outputs: vec![
                 out_port("building", ValueType::Building, "The walls, for `.ifc` export or `building_join`; previews and renders show it"),
-                out_port("mesh", ValueType::Mesh, "The walls with their openings cut, as a mesh in model units, for `.glb` and other mesh exports, drawings and other nodes"),
+                out_port("mesh", ValueType::Mesh, "The walls with their openings cut and the doors and windows in them, as a mesh in model units, for `.glb` and other mesh exports, drawings and other nodes"),
                 out_port("areas_m2", ValueType::Number, "Area of one side of each wall in m², openings taken off"),
                 out_port("volumes_m3", ValueType::Number, "Volume of each wall in m³, openings taken off"),
-                out_port("mass_kg", ValueType::Number, "Total mass in kg"),
+                out_port("mass_kg", ValueType::Number, "Total mass of the walls in kg, doors and windows left out"),
             ],
         }
     }
@@ -131,7 +135,7 @@ fn walls(s: &[&[Value]]) -> Result<Building, CoreError> {
     let kinds = one_or_each(texts(s[7])?, n, "material_kind")?;
     let densities = sizes(s[8], n, "density_kg_m3")?;
     let (load_bearing, external) = (flags(s[9], n, "load_bearing")?, flags(s[10], n, "external")?);
-    let names = names_for(s[13], n, "names", "line")?;
+    let names = names_for(s[16], n, "names", "line")?;
 
     let mut out = Building { unit_m, ..Default::default() };
     for (i, line) in s[0].iter().enumerate() {
@@ -157,14 +161,26 @@ fn walls(s: &[&[Value]]) -> Result<Building, CoreError> {
         }
     }
 
-    let count = s[12].len();
+    let count = s[15].len();
     if count > 0 {
         let (widths, heights) = (sizes(s[4], count, "opening_width_mm")?, sizes(s[5], count, "opening_height_mm")?);
-        let names = names_for(s[14], count, "opening_names", "point")?;
+        let names = names_for(s[17], count, "opening_names", "point")?;
+        let kinds = one_or_each(texts(s[12])?, count, "opening_kind")?;
+        let sides = one_or_each(texts(s[13])?, count, "door_opens_to")?;
+        let frames = one_or_each(texts(s[14])?, count, "frame_material")?;
         for (i, name) in names.into_iter().enumerate() {
             let opening =
                 WallOpening { at: 0.0, sill: 0.0, width_mm: widths[i], height_mm: heights[i], filling: None, name, key: format!("{i}") };
-            out.add_wall_opening(s[12][i].as_point()?, opening).map_err(|e| at_item("opening_points", i, e))?;
+            let kind = OpeningKind::from_name(&kinds[i]).ok_or_else(|| {
+                let words: Vec<&str> = OpeningKind::WORDS.iter().map(|(word, _)| *word).collect();
+                bad(format!("opening_kind must be one of {}, got '{}'", words.join(", "), kinds[i]))
+            })?;
+            let opens_to = OpensTo::from_name(&sides[i])
+                .ok_or_else(|| bad(format!("door_opens_to must be left or right, got '{}'", sides[i])))?;
+            let frame = material_kind(&frames[i], "frame_material")?;
+            let point = s[15][i].as_point()?;
+            let opening = out.add_wall_opening(point, opening).map_err(|e| at_item("opening_points", i, e))?;
+            opening.filling = kind.filling(opening.at_foot(unit_m), opens_to, frame);
         }
     }
     Ok(out)
@@ -285,7 +301,7 @@ impl NodeOp for BuildingJoinNode {
             outputs: vec![
                 out_port("building", ValueType::Building, "All parts, for `.ifc` export"),
                 out_port("mesh", ValueType::Mesh, "All parts as a mesh, in the model units of the first one"),
-                out_port("mass_kg", ValueType::Number, "Total mass in kg; where a column stands in a wall or a beam in a slab, both count"),
+                out_port("mass_kg", ValueType::Number, "Total mass in kg, doors and windows left out; where a column stands in a wall or a beam in a slab, both count"),
             ],
         }
     }
