@@ -26,6 +26,8 @@ truck-stepio = "0.3"
 # STEP file parser, for reading files (truck-stepio reads the shells from its parse).
 ruststep = "0.4"
 truck-topology = "0.6"
+# Constrained Delaunay triangulation, which truck meshes its faces with too.
+spade = "2.15"
 # Pure-Rust embedded scripting for the `script` nodes. No default features: no random hash
 # seeds, no clock, no file-module imports, so scripts stay deterministic and sandboxed.
 rhai = { version = "1.27", default-features = false, features = ["std", "no_time", "no_module", "no_custom_syntax", "only_i64"] }

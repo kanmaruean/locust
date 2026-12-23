@@ -17,3 +17,4 @@ truck-stepio.workspace = true
 ruststep.workspace = true
 base64.workspace = true
 truck-topology.workspace = true
+spade.workspace = true

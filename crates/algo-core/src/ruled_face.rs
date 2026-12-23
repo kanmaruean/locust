@@ -20,7 +20,8 @@
 //!
 //! A curve turned around an axis gets a grid of points, close enough together along each parameter
 //! but not across the grid's squares, and beside a cut triangles reach from the boundary over
-//! several squares. There too, sides that stray are flipped and split.
+//! several squares. Those points are replaced by evenly spaced ones (`even_points.rs`), which
+//! takes fewer. The few sides that still stray are flipped and split.
 //!
 //! The sides along the boundary stay as they are, so a face still meets its neighbours.
 
@@ -67,7 +68,7 @@ fn bring_near(shell: &Shell, meshed: &MeshedShell, tol: f64, curved: bool) {
             .surface()
             .and_then(|poly| FaceMesh::new(&surface, &poly))
             .filter(|mesh| matches!(mesh.layout, Layout::Curved) == curved)
-            .and_then(|mesh| mesh.brought_near(tol));
+            .and_then(|mesh| if curved { mesh.laid_evenly(tol) } else { mesh.brought_near(tol) });
         if let Some(mesh) = mesh {
             meshed_face.set_surface(Some(mesh.into_polygon()));
         }
@@ -393,24 +394,91 @@ impl<'a> FaceMesh<'a> {
         })
     }
 
+    /// The sides to split to bring the mesh within `tol` of the surface.
+    fn sides_to_split(&self, tol: f64) -> Vec<(usize, usize)> {
+        let mut sides: Vec<_> = self.straying(tol).collect();
+        if matches!(self.layout, Layout::Curved) && sides.is_empty() {
+            sides.extend(self.sides_of_deep_triangles(tol));
+        }
+        sides
+    }
+
+    fn is_near(&self, tol: f64) -> bool {
+        !self.is_folded() && self.sides_to_split(tol).is_empty()
+    }
+
+    /// The mesh with evenly spaced points inside, or brought nearer the surface where they can't
+    /// be laid; `None` when it is near enough and has no more triangles than that.
+    fn laid_evenly(self, tol: f64) -> Option<Self> {
+        let even = self.with_even_points(tol).map(|mut even| {
+            even.mend(tol);
+            even
+        });
+        match even {
+            Some(even)
+                if !even.is_folded()
+                    && (even.triangles.len() < self.triangles.len() || !self.is_near(tol)) =>
+            {
+                Some(even)
+            }
+            _ => self.brought_near(tol),
+        }
+    }
+
+    /// The mesh with the points inside it replaced by those of [`crate::even_points`].
+    fn with_even_points(&self, tol: f64) -> Option<Self> {
+        let mut number = vec![None; self.positions.len()];
+        let mut kept = Vec::new();
+        let mut sides = Vec::new();
+        for (a, b) in self.triangles.iter().flat_map(|&corners| sides_of(corners)) {
+            if !self.sides.contains_key(&(b, a)) {
+                sides.push([a, b].map(|i| {
+                    *number[i].get_or_insert_with(|| {
+                        kept.push(i);
+                        kept.len() - 1
+                    })
+                }));
+            }
+        }
+        let mut uvs: Vec<Vector2> = kept.iter().map(|&i| self.uvs[i]).collect();
+        let (inside, triangles) = crate::even_points::fill(self.surface, &uvs, &sides, tol)?;
+        let mut positions: Vec<Point3> = kept.iter().map(|&i| self.positions[i]).collect();
+        let mut normals: Vec<Vector3> = kept.iter().map(|&i| self.normals[i]).collect();
+        positions.extend(inside.iter().map(|uv| self.surface.subs(uv.x, uv.y)));
+        normals.extend(inside.iter().map(|uv| self.surface.normal(uv.x, uv.y)));
+        uvs.extend(inside);
+        let mut mesh = Self {
+            surface: self.surface,
+            layout: Layout::Curved,
+            positions,
+            normals,
+            flat: uvs.clone(),
+            uvs,
+            sides: HashMap::with_capacity(triangles.len() * 3),
+            triangles: Vec::with_capacity(triangles.len()),
+            tip: None,
+            clockwise: self.clockwise,
+            least_area: self.least_area,
+        };
+        for corners in triangles {
+            mesh.add_triangle(corners);
+        }
+        Some(mesh)
+    }
+
     /// The mesh with its sides brought nearer the surface and no folds; `None` when nothing needs
     /// to change, or the folds can't be undone.
     fn brought_near(mut self, tol: f64) -> Option<Self> {
-        let curved = matches!(self.layout, Layout::Curved);
-        let straying = |mesh: &Self| -> Vec<(usize, usize)> {
-            let mut sides: Vec<_> = mesh.straying(tol).collect();
-            if curved && sides.is_empty() {
-                sides.extend(mesh.sides_of_deep_triangles(tol));
-            }
-            sides
-        };
-        if !self.is_folded() && straying(&self).is_empty() {
-            return None;
-        }
+        let changed = !self.is_near(tol) && self.mend(tol);
+        (changed && !self.is_folded()).then_some(self)
+    }
+
+    /// Flips and splits sides until none strays more than `tol`. Says whether it changed any.
+    fn mend(&mut self, tol: f64) -> bool {
         let mut changed = self.flip_sides(tol);
         if !matches!(self.layout, Layout::Unrolled(_)) {
             for _ in 0..SPLIT_ROUNDS {
-                let straying = straying(&self);
+                let straying = self.sides_to_split(tol);
                 if straying.is_empty() {
                     break;
                 }
@@ -421,7 +489,7 @@ impl<'a> FaceMesh<'a> {
                 self.flip_sides(tol);
             }
         }
-        (changed && !self.is_folded()).then_some(self)
+        changed
     }
 
     /// Splits a side inside the mesh, and the two triangles beside it, at the point of the surface
@@ -646,6 +714,18 @@ mod tests {
                 assert!(mesh.stats().is_watertight, "{case}");
             }
         }
+    }
+
+    #[test]
+    fn balls_mesh_with_few_triangles() {
+        let (radius, tol) = (5.0, 0.002);
+        let ball = Brep::sphere(DVec3::ZERO, radius).unwrap();
+        let count = ball.to_mesh(tol).unwrap().stats().face_count as f64;
+        // The largest triangle within the tolerance is an equal-sided one with its middle that
+        // deep, and its corners sqrt(2 radius tol) from there.
+        let largest = 0.75 * 3f64.sqrt() * 2.0 * radius * tol;
+        let fewest = 4.0 * std::f64::consts::PI * radius * radius / largest;
+        assert!(count < 1.45 * fewest, "{count} triangles, at best {fewest}");
     }
 
     #[test]

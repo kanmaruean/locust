@@ -8,6 +8,7 @@ pub mod curve_offset;
 pub mod drawing;
 pub mod energy;
 pub mod error;
+mod even_points;
 pub mod export;
 pub mod finish;
 pub mod fea;
