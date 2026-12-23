@@ -4,7 +4,7 @@
 use std::fmt;
 
 use glam::{DVec2, DVec3};
-use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
+use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation, mitigate_underflow};
 
 use super::wall::opening_label;
 use super::{Building, Material, invalid, part_error};
@@ -389,7 +389,8 @@ fn fill(rings: &[&[DVec2]]) -> Result<Vec<[u32; 3]>> {
     let mut mesh = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
     let mut handles = Vec::new();
     for p in rings.iter().copied().flatten() {
-        handles.push(mesh.insert(Point2::new(p.x, p.y)).map_err(|_| failed())?);
+        // Rounding can leave a corner a hair off an axis, closer than the triangulation takes.
+        handles.push(mesh.insert(mitigate_underflow(Point2::new(p.x, p.y))).map_err(|_| failed())?);
     }
     if mesh.num_vertices() != handles.len() {
         return Err(failed());
@@ -498,6 +499,16 @@ mod tests {
         assert!(body.axes[0].z.abs() < 1e-12 && body.axes[1].z > 0.0 && body.axes[2].z > 0.0);
         assert_eq!(SlabKind::from_slope(body.slope_deg()), SlabKind::Roof);
         check_mesh(&b);
+    }
+
+    #[test]
+    fn a_pitched_roof_may_have_its_outline_at_an_angle() {
+        // Rounding leaves the first corner next to an axis of the slab rather than on it.
+        for turn in (0..360).step_by(7) {
+            let (sin, cos) = f64::from(turn).to_radians().sin_cos();
+            let corners = [[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [0.0, 4.0]].map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
+            check_mesh(&building(vec![slab(&corners.map(|[x, y]| [x, y, 3.0 + 0.5 * x]))]));
+        }
     }
 
     #[test]
