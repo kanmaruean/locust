@@ -174,6 +174,32 @@ fn measure_the_two_pieces_of_a_tilted_cut() {
     assert!((moment / piece.volume - piece.centroid).length() < 3e-5, "{}", piece.centroid);
 }
 
+/// Where a cut leaves a face that narrows to a point, the chords of its two sides cross, and the
+/// kernel's mesh of it leaves out a corner.
+#[test]
+fn measure_faces_that_narrow_to_a_point() {
+    let ring = revolved(&[(3.4, -1.3), (5.4, -1.3), (4.8, 1.3), (3.4, 1.3)])
+        .rotate_axis(DVec3::ZERO, DVec3::new(-0.9, 1.5, 0.1), 220.0)
+        .unwrap()
+        .translate(DVec3::new(0.9, 1.2, -0.9))
+        .unwrap();
+    let outline = poly(&[(-3.85, -2.6), (3.85, -2.6), (3.85, -0.5), (-1.75, -0.5), (-1.75, 2.6), (-3.85, 2.6)]);
+    let angle = Brep::extrude_curve(&outline, DVec3::new(0.0, 0.0, 5.6))
+        .unwrap()
+        .translate(DVec3::new(0.0, 0.0, -2.8))
+        .unwrap()
+        .rotate_axis(DVec3::ZERO, DVec3::new(-1.8, 0.7, 0.5), 170.0)
+        .unwrap()
+        .translate(DVec3::new(1.3, 0.0, 0.8))
+        .unwrap();
+    // By hand: a cone's frustum less the round hole, and the L's area times its length.
+    let ring_volume = PI * 2.6 * ((5.4 * 5.4 + 5.4 * 4.8 + 4.8 * 4.8) / 3.0 - 3.4 * 3.4);
+    let angle_volume = (7.7 * 2.1 + 2.1 * 3.1) * 5.6;
+    let both = vol(&ring.intersection(&angle, 0.01).unwrap());
+    close(vol(&ring.difference(&angle, 0.01).unwrap()) + both, ring_volume, 1e-7);
+    close(vol(&ring.union(&angle, 0.01).unwrap()) + both, ring_volume + angle_volume, 1e-7);
+}
+
 #[test]
 fn box_blends_match_opencascade() {
     let b = bx();
