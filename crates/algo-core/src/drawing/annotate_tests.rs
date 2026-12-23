@@ -166,6 +166,64 @@ fn elevations_take_the_models_points_and_slanted_views_are_refused() {
 }
 
 #[test]
+fn slanted_views_give_true_sizes_or_none() {
+    // A 100 x 60 x 40 block, and the same block turned 45 degrees in plan.
+    let block = |look: [f64; 3], turned: bool| {
+        let r = 0.5f64.sqrt();
+        let turn = |x: f64, y: f64| if turned { [r * (x - y), r * (x + y), 0.0] } else { [x, y, 0.0] };
+        let base = Polyline::new([turn(0.0, 0.0), turn(100.0, 0.0), turn(100.0, 60.0), turn(0.0, 60.0)].map(DVec3::from).to_vec(), true).unwrap();
+        let solid = Brep::extrude_curve(&base, DVec3::Z * 40.0).unwrap();
+        let spec = ViewSpec { frame: ViewFrame::looking(look.into()).unwrap(), hidden: false, crease_deg: 30.0, prefixes: vec![] };
+        view_drawing(&[Source::new(&Value::Brep(solid), 0.0).unwrap()], &spec).unwrap()
+    };
+    let sizes = |mut d: Drawing, points: &[[f64; 3]], along: Along| {
+        d.add_linear(&linear(points, along)).map(|()| drawn(&d).iter().map(|x| x.size).collect::<Vec<_>>())
+    };
+    let shows = |r: Result<Vec<f64>>, want: &[f64]| {
+        let got = r.unwrap();
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3), "{got:?} is not {want:?}");
+    };
+    let refused = |r: Result<Vec<f64>>| assert!(r.as_ref().is_err_and(|e| e.to_string().contains("foreshortened")), "{r:?}");
+    let (corner, length, height) = ([0.0; 3], [100.0, 0.0, 0.0], [0.0, 0.0, 40.0]);
+
+    // Seen across its corner, the block shows true heights and nothing else.
+    let across = [1.0, 1.0, 0.0];
+    refused(sizes(block(across, false), &[corner, length], Along::Horizontal));
+    refused(sizes(block(across, false), &[corner, length], Along::Aligned));
+    refused(sizes(block(across, false), &[], Along::Horizontal));
+    shows(sizes(block(across, false), &[corner, height], Along::Vertical), &[40.0]);
+    shows(sizes(block(across, false), &[], Along::Vertical), &[40.0]);
+    // A rod leaning away is as high as it looks, but longer.
+    let rod = [corner, [30.0, 30.0, 40.0]];
+    shows(sizes(block(across, false), &rod, Along::Vertical), &[40.0]);
+    refused(sizes(block(across, false), &rod, Along::Aligned));
+
+    // Looking down at it, only what runs across is true.
+    let down = [0.0, 1.0, -1.0];
+    refused(sizes(block(down, false), &[corner, height], Along::Vertical));
+    refused(sizes(block(down, false), &[], Along::Vertical));
+    shows(sizes(block(down, false), &[corner, length], Along::Horizontal), &[100.0]);
+    shows(sizes(block(down, false), &[], Along::Horizontal), &[100.0]);
+
+    // Seen square to the wall of the turned block, points of the wall are true, also when typed
+    // to three decimals. A point further back is not.
+    let square = [-1.0, 1.0, 0.0];
+    let wall = [corner, [35.355, 35.355, 40.0], [70.711, 70.711, 0.0]];
+    shows(sizes(block(square, true), &wall, Along::Horizontal), &[50.0, 50.0]);
+    shows(sizes(block(square, true), &[corner, [70.711, 70.711, 0.0]], Along::Aligned), &[100.0]);
+    refused(sizes(block(square, true), &[corner, [28.284, 113.137, 0.0]], Along::Horizontal));
+
+    // An angle is true when the view shows it as it is.
+    let angle = |d: &mut Drawing, from: [f64; 3], to: [f64; 3]| d.add_angle([DVec3::ZERO, from.into(), to.into()], 15.0, "", STYLE);
+    let mut d = block(across, false);
+    angle(&mut d, length, height).unwrap();
+    let shown = drawn(&d)[0].size;
+    near(shown.min(2.0 * PI - shown), 0.5 * PI, 1e-9);
+    assert!(angle(&mut d, length, [100.0, 0.0, 40.0]).unwrap_err().to_string().contains("foreshortened"));
+    angle(&mut block(square, true), [70.711, 70.711, 0.0], [70.711, 70.711, 40.0]).unwrap();
+}
+
+#[test]
 fn aligned_sizes_follow_the_slope() {
     let mut d = plate();
     // Given right to left, the text still reads from below.
