@@ -465,6 +465,8 @@ impl App {
     }
 
     fn tell(&mut self, title: &str, text: &str, target: &Target) {
+        // For those who started the app in a terminal, and when no window can open.
+        eprintln!("{title}: {text}");
         let Some(window) = self.dialog_window(target) else {
             return;
         };

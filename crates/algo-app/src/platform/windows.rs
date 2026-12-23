@@ -47,19 +47,30 @@ fn need_webview2() {
     if wry::webview_version().is_ok_and(|version| !version.is_empty()) {
         return;
     }
-    let answer = MessageDialog::new()
-        .set_level(MessageLevel::Error)
-        .set_title("Locust")
-        .set_description(format!(
-            "Locust needs the Microsoft Edge WebView2 Runtime, which is not installed on this \
-             PC.\n\nRun its installer from Microsoft, then start Locust again:\n{GET_WEBVIEW2}"
-        ))
-        .set_buttons(MessageButtons::OkCancelCustom(GET.into(), "Close".into()))
-        .show();
-    if matches!(answer, MessageDialogResult::Custom(button) if button == GET) {
+    let text = format!(
+        "Locust needs the Microsoft Edge WebView2 Runtime, which is not installed on this PC.\n\n\
+         Run its installer from Microsoft, then start Locust again:\n{GET_WEBVIEW2}"
+    );
+    let buttons = MessageButtons::OkCancelCustom(GET.into(), "Close".into());
+    if show_error(&text, buttons) == MessageDialogResult::Custom(GET.into()) {
         open_url(GET_WEBVIEW2);
     }
     std::process::exit(1);
+}
+
+/// Show an error that no window of the app can show, and wait for the answer. The window tests
+/// set `LOCUST_APP_TEST`, as nobody is there to answer: then it is only printed.
+fn show_error(text: &str, buttons: MessageButtons) -> MessageDialogResult {
+    eprintln!("{text}");
+    if std::env::var_os("LOCUST_APP_TEST").is_some() {
+        return MessageDialogResult::Cancel;
+    }
+    MessageDialog::new()
+        .set_level(MessageLevel::Error)
+        .set_title("Locust")
+        .set_description(text)
+        .set_buttons(buttons)
+        .show()
 }
 
 pub fn ask_before_quitting(proxy: EventLoopProxy<AppEvent>) {
@@ -91,7 +102,9 @@ fn icon(sprite: &Sprite, size: usize) -> Option<Icon> {
 pub fn view_builder() -> WebViewBuilder<'static> {
     // A builder borrows its context, which on Windows holds nothing but the folder. It is a few
     // bytes for every window opened, so it is left behind when the window closes.
-    let context = Box::leak(Box::new(WebContext::new(Some(data_folder()))));
+    let folder = data_folder();
+    let _ = std::fs::create_dir_all(&folder);
+    let context = Box::leak(Box::new(WebContext::new(Some(folder))));
     WebViewBuilder::new_with_web_context(context)
         .with_theme(Theme::Dark)
         // Reload, print, find, zoom and developer tools. Copy and paste still work.
@@ -114,22 +127,18 @@ fn data_folder() -> PathBuf {
         .join(r"Locust\WebView2")
 }
 
-/// When the first web view fails there is no window to show a message in, and no console to print
-/// it to, so this says why.
+/// When a web view fails there is mostly no window to show a message in, and no console to print
+/// it to, so this says why, once.
 pub fn build_view(view: WebViewBuilder<'static>, window: &Window) -> wry::Result<WebView> {
     static SAID: Once = Once::new();
     let built = view.build(window);
     if let Err(e) = &built {
+        let text = format!(
+            "Microsoft Edge WebView2 could not show the window.\n\n{e}\n\nIts data is in:\n{}",
+            data_folder().display()
+        );
         SAID.call_once(|| {
-            MessageDialog::new()
-                .set_level(MessageLevel::Error)
-                .set_title("Locust")
-                .set_description(format!(
-                    "Microsoft Edge WebView2 could not show the window.\n\n{e}\n\nIt keeps its \
-                     data in:\n{}",
-                    data_folder().display()
-                ))
-                .show();
+            show_error(&text, MessageButtons::Ok);
         });
     }
     built
@@ -237,4 +246,25 @@ unsafe extern "system" fn on_message(
     }
     // SAFETY: these are the arguments this procedure got.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Running at all shows that the program has its manifest: Windows stops one without it.
+    #[test]
+    fn shortcuts_are_text_that_the_menu_does_not_take() {
+        let (title, keys) = shortcut("Redo", Some("CmdOrCtrl+Shift+Z"));
+        assert_eq!(title, "Redo\tCtrl+Shift+Z");
+        assert!(keys.is_none());
+        assert_eq!(shortcut("GLB…", None).0, "GLB…");
+    }
+
+    #[test]
+    fn webview2_keeps_its_data_in_the_users_folder() {
+        let folder = data_folder();
+        assert!(folder.is_absolute() && folder.ends_with(r"Locust\WebView2"));
+        assert!(!folder.starts_with(std::env::current_exe().unwrap().parent().unwrap()));
+    }
 }
