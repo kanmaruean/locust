@@ -1,7 +1,8 @@
-//! Meshing faces swept by a straight line within the chord tolerance: cut cylinders, cones and
-//! flat rings, and the twisted patches of a loft.
+//! Meshing faces within the chord tolerance: those swept by a straight line (cut cylinders, cones
+//! and flat rings, and the twisted patches of a loft), and those swept by a curve turned around an
+//! axis, such as a ball's.
 //!
-//! Truck puts points inside a face where its surface bends, and misses both of these.
+//! Truck puts points inside a face where its surface bends, and misses the first two.
 //!
 //! A line turned around an axis is straight along one parameter, so such a face gets no points
 //! inside: its triangles only join boundary points, chosen by distance in (u, v). A face with its
@@ -16,6 +17,10 @@
 //! is near the blend of its corners, which this one is from the start, so a twisted patch becomes
 //! two triangles at any tolerance. Its edges are straight, so the points it lacks are all inside:
 //! sides that stray are split, and flipped, until none does.
+//!
+//! A curve turned around an axis gets a grid of points, close enough together along each parameter
+//! but not across the grid's squares, and beside a cut triangles reach from the boundary over
+//! several squares. There too, sides that stray are flipped and split.
 //!
 //! The sides along the boundary stay as they are, so a face still meets its neighbours.
 
@@ -36,18 +41,32 @@ const LEAST_GAIN: f64 = 1e-3;
 /// Boundary points this near a cone's axis are its tip (truck's own tolerance).
 const TIP_RADIUS: f64 = 1e-6;
 
-/// Times the sides of a twisted patch that still stray are split. The halves of a side stray a
-/// quarter as far as it did, so a patch takes far fewer; the limit is for rounding.
+/// How deep a triangle's middle lies under a ball, at the least, as a part of its deepest point
+/// (the centre of the circle through its corners), when that isn't on a side.
+const MIDDLE_DEPTH: f64 = 8.0 / 9.0;
+
+/// Times the sides of a twisted or round face that still stray are split. The halves of a side
+/// stray a quarter as far as it did, so a face takes far fewer; the limit is for rounding.
 const SPLIT_ROUNDS: usize = 20;
 
 /// Meshes again the faces of `shell` swept by a straight line whose mesh in `meshed` strays from
 /// the surface by more than `tol` between its points, or folds over itself.
 pub(crate) fn mesh_ruled_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
+    bring_near(shell, meshed, tol, false);
+}
+
+/// The same for the faces swept by a curve turned around an axis, such as a ball's.
+pub(crate) fn mesh_curved_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
+    bring_near(shell, meshed, tol, true);
+}
+
+fn bring_near(shell: &Shell, meshed: &MeshedShell, tol: f64, curved: bool) {
     for (face, meshed_face) in shell.face_iter().zip(meshed.face_iter()) {
         let surface = face.surface();
         let mesh = meshed_face
             .surface()
             .and_then(|poly| FaceMesh::new(&surface, &poly))
+            .filter(|mesh| matches!(mesh.layout, Layout::Curved) == curved)
             .and_then(|mesh| mesh.brought_near(tol));
         if let Some(mesh) = mesh {
             meshed_face.set_surface(Some(mesh.into_polygon()));
@@ -139,6 +158,8 @@ enum Layout {
     Unrolled(Unrolled),
     /// A patch between four corners: its parameters.
     Patch,
+    /// A curve turned around an axis: its parameters.
+    Curved,
 }
 
 impl Layout {
@@ -149,28 +170,31 @@ impl Layout {
                 let corners = patch.control_points();
                 (corners.len() == 2 && corners[0].len() == 2).then_some(Self::Patch)
             }
-            _ => Unrolled::new(surface, middle).map(Self::Unrolled),
+            Surface::RevolutedCurve(_) => {
+                Some(Unrolled::new(surface, middle).map_or(Self::Curved, Self::Unrolled))
+            }
+            _ => None,
         }
     }
 
     fn flat(&self, uv: Vector2) -> Vector2 {
         match self {
             Self::Unrolled(unrolled) => unrolled.flat(uv),
-            Self::Patch => uv,
+            Self::Patch | Self::Curved => uv,
         }
     }
 
     fn uv(&self, flat: Vector2) -> Vector2 {
         match self {
             Self::Unrolled(unrolled) => unrolled.uv(flat),
-            Self::Patch => flat,
+            Self::Patch | Self::Curved => flat,
         }
     }
 
     fn is_tip(&self, uv: Vector2) -> bool {
         match self {
             Self::Unrolled(unrolled) => unrolled.is_tip(uv),
-            Self::Patch => false,
+            Self::Patch | Self::Curved => false,
         }
     }
 }
@@ -333,7 +357,12 @@ impl<'a> FaceMesh<'a> {
     /// How far the side from `a` to `b` lies above or below the surface, a part `at` of the way.
     fn gap(&self, (a, b): (usize, usize), at: f64) -> f64 {
         let point = self.positions[a] + (self.positions[b] - self.positions[a]) * at;
-        let uv = self.layout.uv(self.flat[a] + (self.flat[b] - self.flat[a]) * at);
+        self.off(point, self.flat[a] + (self.flat[b] - self.flat[a]) * at)
+    }
+
+    /// How far `point` lies above or below the surface at `flat`.
+    fn off(&self, point: Point3, flat: Vector2) -> f64 {
+        let uv = self.layout.uv(flat);
         (point - self.surface.subs(uv.x, uv.y)).dot(self.surface.normal(uv.x, uv.y)).abs()
     }
 
@@ -347,16 +376,41 @@ impl<'a> FaceMesh<'a> {
             })
     }
 
+    /// The longest side inside the mesh of each triangle that is more than `tol` off the surface
+    /// between its sides: on a ball a triangle can be deeper there than along them.
+    fn sides_of_deep_triangles(&self, tol: f64) -> impl Iterator<Item = (usize, usize)> {
+        let deep = move |&[a, b, c]: &[usize; 3]| {
+            let [p, q, r] = [a, b, c].map(|i| self.positions[i]);
+            let middle = p + ((q - p) + (r - p)) / 3.0;
+            self.off(middle, (self.flat[a] + self.flat[b] + self.flat[c]) / 3.0) > tol * MIDDLE_DEPTH
+        };
+        let length = |(a, b): (usize, usize)| (self.positions[b] - self.positions[a]).magnitude2();
+        self.triangles.iter().copied().filter(move |t| deep(t)).filter_map(move |corners| {
+            sides_of(corners)
+                .into_iter()
+                .filter(|&(a, b)| self.sides.contains_key(&(b, a)))
+                .max_by(|&s, &t| length(s).total_cmp(&length(t)))
+        })
+    }
+
     /// The mesh with its sides brought nearer the surface and no folds; `None` when nothing needs
     /// to change, or the folds can't be undone.
     fn brought_near(mut self, tol: f64) -> Option<Self> {
-        if !self.is_folded() && self.straying(tol).next().is_none() {
+        let curved = matches!(self.layout, Layout::Curved);
+        let straying = |mesh: &Self| -> Vec<(usize, usize)> {
+            let mut sides: Vec<_> = mesh.straying(tol).collect();
+            if curved && sides.is_empty() {
+                sides.extend(mesh.sides_of_deep_triangles(tol));
+            }
+            sides
+        };
+        if !self.is_folded() && straying(&self).is_empty() {
             return None;
         }
         let mut changed = self.flip_sides(tol);
-        if matches!(self.layout, Layout::Patch) {
+        if !matches!(self.layout, Layout::Unrolled(_)) {
             for _ in 0..SPLIT_ROUNDS {
-                let straying: Vec<(usize, usize)> = self.straying(tol).collect();
+                let straying = straying(&self);
                 if straying.is_empty() {
                     break;
                 }
@@ -395,8 +449,12 @@ impl<'a> FaceMesh<'a> {
     /// mesh and then wherever that diagonal lies nearer the surface, until none does. Says
     /// whether it flipped any.
     fn flip_sides(&mut self, tol: f64) -> bool {
-        let mut waiting: Vec<(usize, usize)> =
-            self.triangles.iter().flat_map(|&corners| sides_of(corners)).collect();
+        // A ball's sides are many and nearly all sound, so only those that stray are tried.
+        let mut waiting: Vec<(usize, usize)> = if matches!(self.layout, Layout::Curved) && !self.is_folded() {
+            self.straying(tol).collect()
+        } else {
+            self.triangles.iter().flat_map(|&corners| sides_of(corners)).collect()
+        };
         // Every flip unfolds the mesh or brings it nearer the surface, so this ends by itself;
         // the limit is for rounding.
         let most_flips = 50 * self.triangles.len();

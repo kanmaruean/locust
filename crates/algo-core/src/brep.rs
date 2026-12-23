@@ -1091,6 +1091,17 @@ pub(crate) fn mesh_shell(shell: &Shell, tolerance: f64) -> MeshedShell {
     meshed
 }
 
+/// [`mesh_faces`] for a mesh that leaves the kernel: curved faces such as a ball's are brought
+/// within the tolerance too. That takes longer and leaves the faces' boundaries as they are, so
+/// booleans, which mesh their solids to find crossings and see that results close, do without.
+fn mesh_faces_closely(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
+    let meshed = mesh_faces(solid, tolerance);
+    for (shell, mesh) in solid.boundaries().iter().zip(&meshed) {
+        crate::ruled_face::mesh_curved_faces(shell, mesh, tolerance);
+    }
+    meshed
+}
+
 /// A solid's mesh with, for each triangle, the face it came from (numbered through the shells in
 /// order; `None` for a triangle added to close a gap), and each edge as the mesh divides it. In
 /// the solid's own coordinates.
@@ -1106,7 +1117,7 @@ pub(crate) struct FacedMesh {
 pub(crate) fn tessellate_solid_faces(solid: &Solid, tolerance: f64) -> Result<FacedMesh> {
     type Welded = (Vec<MeshedShell>, Vec<DVec3>, Vec<[u32; 3]>);
     let mesh_at = |tol: f64| -> Result<Welded> {
-        let meshed = mesh_faces(solid, tol);
+        let meshed = mesh_faces_closely(solid, tol);
         let (vertices, faces) = weld_meshed_shells(solid, &meshed)?;
         Ok((meshed, vertices, faces))
     };
@@ -1219,7 +1230,8 @@ pub(crate) fn tessellate_solid_closed(
         Mesh::new(vertices.clone(), faces.clone()).map(|mesh| mesh.stats())
     };
     let closes = |mesh: &_| stats(mesh).is_ok_and(|s| s.is_watertight);
-    let first = tessellate_solid(solid, tolerance)?;
+    let mesh_at = |tol: f64| weld_meshed_shells(solid, &mesh_faces_closely(solid, tol));
+    let first = mesh_at(tolerance)?;
     if closes(&first) {
         return Ok(first);
     }
@@ -1231,7 +1243,7 @@ pub(crate) fn tessellate_solid_closed(
         if finer_tolerance < Brep::MIN_TESSELLATION_TOL {
             break;
         }
-        if let Ok(finer) = tessellate_solid(solid, finer_tolerance)
+        if let Ok(finer) = mesh_at(finer_tolerance)
             && closes(&finer)
         {
             return Ok(finer);
