@@ -29,6 +29,8 @@
 //!   be 1000 times larger (or strengths 1000 times smaller) for the same shape. Pressure is a
 //!   force per area and scales the same way.
 //! - **Anchor**: restrains a particle along chosen global axes.
+//! - **Pull**: holds a particle at a place of its own, away from where the model has it. Rest
+//!   lengths, angles and volumes still come from the model, so the rest of the shape follows.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -122,6 +124,13 @@ pub struct FormFindInput {
     pub meshes: Vec<FormMesh>,
     /// Anchor points with fixed global axes `[x, y, z]`; each must sit on a particle.
     pub anchors: Vec<(DVec3, [bool; 3])>,
+    /// Particles held somewhere else: each particle that starts at the first point is held at
+    /// the second along all axes, whether or not it is also an anchor.
+    pub pulls: Vec<(DVec3, DVec3)>,
+    /// Particle positions to begin from in place of the model's, in the order of
+    /// [`FormFindResult::start_points`]. Goals are still measured on the model, and anchors
+    /// still hold particles where the model has them.
+    pub start_from: Option<Vec<DVec3>>,
     /// Constant force applied to every particle that a goal uses.
     pub uniform_load: DVec3,
     /// Extra point loads, each on a particle.
@@ -202,6 +211,8 @@ struct MeshShape {
 pub struct FormFindResult {
     /// Final particle positions.
     pub particles: Vec<DVec3>,
+    /// Where the model has each particle: the points anchors, loads and pulls are found by.
+    pub start_points: Vec<DVec3>,
     /// Particle index of each input curve point, per curve.
     pub curve_particles: Vec<Vec<usize>>,
     /// Particle index of each input mesh vertex, per mesh.
@@ -592,6 +603,14 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
     if n == 0 {
         return Err(invalid("form_find needs curves or a mesh"));
     }
+    if let Some(from) = &input.start_from {
+        if from.len() != n {
+            return Err(invalid(format!("start_from has {} points, but the model has {n} particles", from.len())));
+        }
+        for &p in from {
+            finite(p, "start_from")?;
+        }
+    }
 
     // Springs: one per distinct particle pair, coincident springs of the same kind merged.
     let mut springs: Vec<Spring> = Vec::new();
@@ -843,6 +862,24 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
             fixed[i][a] |= axes[a];
         }
     }
+    let mut pulled: BTreeMap<usize, DVec3> = BTreeMap::new();
+    for (k, &(p, target)) in input.pulls.iter().enumerate() {
+        finite(p, "pull point")?;
+        finite(target, "pull target")?;
+        let i = index.find(p).ok_or_else(|| {
+            invalid(format!(
+                "pull point {k} at ({:.4}, {:.4}, {:.4}) is not on any curve point or mesh vertex (tolerance {tol})",
+                p.x, p.y, p.z
+            ))
+        })?;
+        if pulled.insert(i, target).is_some_and(|other| other != target) {
+            return Err(invalid(format!(
+                "pull point {k} at ({:.4}, {:.4}, {:.4}) is pulled to two different places",
+                p.x, p.y, p.z
+            )));
+        }
+        fixed[i] = [true; 3];
+    }
     let mut load: Vec<DVec3> =
         used.iter().map(|&u| if u { input.uniform_load } else { DVec3::ZERO }).collect();
     for (k, &(p, f)) in input.point_loads.iter().enumerate() {
@@ -938,7 +975,19 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
     }
 
     // Solve.
-    let mut pos = start;
+    let mut pos = start.clone();
+    if let Some(from) = &input.start_from {
+        for i in 0..n {
+            for a in 0..3 {
+                if !fixed[i][a] {
+                    pos[i][a] = from[i][a];
+                }
+            }
+        }
+    }
+    for (&i, &target) in &pulled {
+        pos[i] = target;
+    }
     let mut vel = vec![DVec3::ZERO; n];
     let mut move_sum = vec![DVec3::ZERO; n];
     let mut weight_sum = vec![0.0f64; n];
@@ -1170,6 +1219,7 @@ pub fn form_find(input: &FormFindInput) -> Result<FormFindResult> {
         .collect();
     Ok(FormFindResult {
         particles: pos,
+        start_points: start,
         curve_particles,
         mesh_particles,
         springs,
@@ -1196,6 +1246,8 @@ mod tests {
             curves,
             meshes: Vec::new(),
             anchors: Vec::new(),
+            pulls: Vec::new(),
+            start_from: None,
             uniform_load: DVec3::ZERO,
             point_loads: Vec::new(),
             planar_faces: Vec::new(),
@@ -1245,6 +1297,109 @@ mod tests {
         }
         // Lowest at the middle, and every interior point below the chord.
         assert!(z.iter().all(|&v| v >= z[5] - 1e-9));
+    }
+
+    /// A line of points on the x axis, joined by springs with a rest length factor.
+    fn row(x: &[f64], rest: f64) -> FormFindInput {
+        base(vec![FormCurve {
+            points: x.iter().map(|&x| DVec3::new(x, 0.0, 0.0)).collect(),
+            closed: false,
+            goals: goals(rest, 10.0),
+        }])
+    }
+
+    fn assert_at(got: DVec3, want: [f64; 3]) {
+        assert!(got.distance(DVec3::from_array(want)) < 1e-8, "{got:?} is not at {want:?}");
+    }
+
+    #[test]
+    fn a_pulled_anchor_takes_its_end_of_the_net_along() {
+        // Equal springs that pull to zero length share the line between the two ends evenly.
+        let mut input = row(&[0.0, 1.0, 2.0, 3.0, 4.0], 0.0);
+        input.anchors = vec![(DVec3::ZERO, [true; 3]), (DVec3::new(4.0, 0.0, 0.0), [true; 3])];
+        input.pulls = vec![(DVec3::new(4.0, 0.0, 0.0), DVec3::new(4.0, 2.0, 4.0))];
+        let r = form_find(&input).unwrap();
+        assert!(r.converged);
+        for i in 0..5 {
+            let t = i as f64;
+            assert_at(r.particles[i], [t, t / 2.0, t]);
+            assert_eq!(r.start_points[i], DVec3::new(t, 0.0, 0.0), "the model stays as it was");
+        }
+        assert_eq!(r.particles[4], DVec3::new(4.0, 2.0, 4.0));
+    }
+
+    #[test]
+    fn a_pulled_free_point_stretches_springs_measured_on_the_model() {
+        // Springs of rest length 1 and 2, pulled from 3 to 6 long: equal strengths stretch
+        // equally, 1.5 each, so the point between them ends at 1 + 1.5.
+        let mut input = row(&[0.0, 1.0, 3.0], 1.0);
+        input.anchors = vec![(DVec3::ZERO, [true; 3])];
+        input.pulls = vec![(DVec3::new(3.0, 0.0, 0.0), DVec3::new(6.0, 0.0, 0.0))];
+        let r = form_find(&input).unwrap();
+        assert!(r.converged);
+        assert_at(r.particles[1], [2.5, 0.0, 0.0]);
+        assert_at(r.particles[2], [6.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_pull_carries_loads_as_an_anchor_does() {
+        // A spring 1 long of strength 10 under a unit load stretches by 2 / 10 and hangs straight
+        // down from where its other end is pulled to.
+        let mut input = row(&[0.0, 1.0], 1.0);
+        input.point_loads = vec![(DVec3::X, DVec3::NEG_Z)];
+        assert!(form_find(&input).unwrap_err().to_string().contains("nothing anchors it along z"));
+        input.pulls = vec![(DVec3::ZERO, DVec3::new(2.0, 0.0, 5.0))];
+        let r = form_find(&input).unwrap();
+        assert!(r.converged);
+        assert_at(r.particles[1], [2.0, 0.0, 5.0 - 1.2]);
+    }
+
+    #[test]
+    fn pulls_that_make_no_sense_are_reported() {
+        let error = |pulls: &[(DVec3, DVec3)]| {
+            let mut input = row(&[0.0, 1.0], 1.0);
+            input.pulls = pulls.to_vec();
+            form_find(&input).map(|_| ()).unwrap_err().to_string()
+        };
+        let off = error(&[(DVec3::ZERO, DVec3::Y), (DVec3::new(0.5, 0.0, 0.0), DVec3::Y)]);
+        assert!(off.contains("pull point 1 at (0.5000, 0.0000, 0.0000) is not on any curve point"), "{off}");
+        let twice = error(&[(DVec3::X, DVec3::Y), (DVec3::X, DVec3::Z)]);
+        assert!(twice.contains("two different places"), "{twice}");
+        assert!(error(&[(DVec3::X, DVec3::splat(f64::NAN))]).contains("non-finite"));
+        // Saying the same thing twice is no contradiction.
+        let mut input = row(&[0.0, 1.0], 1.0);
+        input.pulls = vec![(DVec3::X, DVec3::Y); 2];
+        assert_eq!(form_find(&input).unwrap().particles[1], DVec3::Y);
+    }
+
+    #[test]
+    fn starting_from_another_shape_reaches_the_same_equilibrium() {
+        // Two springs that pull to zero length hold a loaded point at the middle of their ends,
+        // moved by load / strength: the only shape in balance, wherever the run begins.
+        let mut input = row(&[0.0, 1.0, 2.0], 0.0);
+        input.anchors = vec![(DVec3::ZERO, [true; 3]), (DVec3::new(2.0, 0.0, 0.0), [true; 3])];
+        input.point_loads = vec![(DVec3::X, DVec3::NEG_Z)];
+        let full = form_find(&input).unwrap();
+        // The anchors stay on the model even when the shape begun from has them elsewhere.
+        input.start_from = Some(vec![DVec3::splat(9.0), DVec3::new(5.0, -3.0, 7.0), DVec3::splat(-9.0)]);
+        let moved = form_find(&input).unwrap();
+        for r in [&full, &moved] {
+            assert!(r.converged);
+            assert_at(r.particles[0], [0.0, 0.0, 0.0]);
+            assert_at(r.particles[1], [1.0, 0.0, -0.1]);
+            assert_at(r.particles[2], [2.0, 0.0, 0.0]);
+            assert_eq!(r.start_points[1], DVec3::X);
+        }
+        // Begun from the answer, there is nothing left to do.
+        input.start_from = Some(full.particles.clone());
+        let again = form_find(&input).unwrap();
+        assert!(again.converged && again.iterations < full.iterations / 2, "{} of {}", again.iterations, full.iterations);
+
+        input.start_from = Some(vec![DVec3::ZERO; 2]);
+        let wrong = form_find(&input).unwrap_err().to_string();
+        assert!(wrong.contains("start_from has 2 points, but the model has 3 particles"), "{wrong}");
+        input.start_from = Some(vec![DVec3::splat(f64::INFINITY); 3]);
+        assert!(form_find(&input).is_err());
     }
 
     #[test]

@@ -16,6 +16,7 @@
 pub mod http;
 pub mod link;
 pub mod live;
+mod pull;
 pub mod scene;
 pub mod terminal;
 
@@ -52,6 +53,7 @@ const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
 const GRAPH_JS: &str = include_str!("ui/graph.js");
 const GROUPS_JS: &str = include_str!("ui/groups.js");
+const PULL_JS: &str = include_str!("ui/pull.js");
 const STYLE_CSS: &str = include_str!("ui/style.css");
 const TERMINAL_HTML: &str = include_str!("ui/terminal.html");
 const TERMINAL_JS: &str = include_str!("ui/terminal.js");
@@ -123,6 +125,21 @@ impl PreviewState {
         let mut cache = std::mem::take(&mut *self.eval_cache.lock().unwrap_or_else(PoisonError::into_inner));
         let result = evaluate_cached(doc, &self.registry, &mut cache);
         (result, cache)
+    }
+
+    /// [`Self::evaluate`] for one frame of a drag that pulls points of `node`: a few iterations on
+    /// from its last shape (see [`pull`]), or the graph as sent where that can't run. The flag
+    /// tells whether the shape has settled.
+    fn evaluate_frame(&self, doc: &GraphDoc, node: &str) -> (Result<EvalOutput, GraphError>, EvalCache, bool) {
+        let mut cache = std::mem::take(&mut *self.eval_cache.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(frame) = pull::frame(doc, node, &cache)
+            && let Ok(out) = evaluate_cached(&frame, &self.registry, &mut cache)
+        {
+            let settled = pull::converged(&out, node);
+            return (Ok(out), cache, settled);
+        }
+        let result = evaluate_cached(doc, &self.registry, &mut cache);
+        (result, cache, true)
     }
 
     fn keep_eval_cache(&self, cache: EvalCache) {
@@ -314,6 +331,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         ("GET", "/app.js") => Response::new(200, js, APP_JS),
         ("GET", "/graph.js") => Response::new(200, js, GRAPH_JS),
         ("GET", "/groups.js") => Response::new(200, js, GROUPS_JS),
+        ("GET", "/pull.js") => Response::new(200, js, PULL_JS),
         ("GET", "/style.css") => Response::new(200, css, STYLE_CSS),
         ("GET", "/terminal.html") => terminal_page(),
         ("GET", "/terminal.js") => Response::new(200, js, TERMINAL_JS),
@@ -356,7 +374,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         }
         (
             _,
-            "/" | "/index.html" | "/app.js" | "/graph.js" | "/groups.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
+            "/" | "/index.html" | "/app.js" | "/graph.js" | "/groups.js" | "/pull.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
             | "/vendor/xterm.css" | "/vendor/addon-fit.js" | "/api/ping" | "/api/state" | "/api/stamp"
             | "/api/updates" | "/api/groups" | "/api/term/list" | "/api/term/read",
         ) => Response::error(405, "method not allowed"),
@@ -815,6 +833,12 @@ struct EvalRequest {
     /// Coarse solids, for quick redraws while a slider is dragged.
     #[serde(default)]
     draft: bool,
+    /// The `form_find` nodes whose points the window shows for pulling (binary answers only).
+    #[serde(default)]
+    points_of: Vec<String>,
+    /// The one whose points are being dragged: this run is a frame of the drag.
+    #[serde(default)]
+    pulling: Option<String>,
 }
 
 /// Parse a graph sent by the page and load the `--text` files into it.
@@ -907,7 +931,13 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     }
 
     let started = Instant::now();
-    let (result, eval_cache) = state.evaluate(&doc);
+    let (result, eval_cache, settled) = match &body.pulling {
+        Some(node) => state.evaluate_frame(&doc, node),
+        None => {
+            let (result, cache) = state.evaluate(&doc);
+            (result, cache, true)
+        }
+    };
     let eval_ms = started.elapsed().as_secs_f64() * 1000.0;
     let (nodes_run, nodes_reused) = (eval_cache.ran().len(), eval_cache.reused().len());
     let out = match result {
@@ -1001,6 +1031,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
     };
     let preview_report = summarize(&preview_outputs);
     *state.summaries.lock().unwrap_or_else(PoisonError::into_inner) = next_kept;
+    let particles: Vec<_> = body.points_of.iter().filter_map(|node| pull::particles(&doc, node, &out, &eval_cache)).collect();
     state.keep_eval_cache(eval_cache);
     let report_ms = summarized.elapsed().as_secs_f64() * 1000.0;
 
@@ -1010,6 +1041,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
         "triangles": budget.triangles,
         "origin": origin,
         "draft": body.draft,
+        "settled": settled,
         "report": report,
         "preview_report": preview_report,
         "notes": notes,
@@ -1027,7 +1059,7 @@ fn api_eval(state: &PreviewState, req: &Request) -> Response {
         Response::new(
             200,
             "application/octet-stream",
-            encode_binary(payload, &layers, &have),
+            encode_binary(payload, &layers, &have, &particles),
         )
     } else {
         payload["layers"] = json!(layers);
