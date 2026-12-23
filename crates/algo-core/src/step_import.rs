@@ -20,7 +20,8 @@ use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, Cut, EuclideanSpace, InnerSpace, Invertible,
     KnotVec, Line, Matrix4, MetricSpace, NurbsCurve, NurbsSurface, ParametricCurve,
     ParametricSurface, ParametricSurface3D, Point3, Processor, RevolutedCurve,
-    SearchNearestParameter, Solid, SquareMatrix, Surface, Transform, Transformed, Vector3, Vector4,
+    SearchNearestParameter, Solid, SquareMatrix, Surface, TOLERANCE, Transform, Transformed,
+    Vector3, Vector4,
 };
 use truck_stepio::r#in::alias::{
     Conic3D, Curve3D as StepCurve, ElementarySurface, Surface as StepSurface, SweptCurve,
@@ -35,6 +36,7 @@ use crate::error::{CoreError, Result};
 use crate::geometry::Mesh;
 use crate::import::triangulate_polygon;
 use crate::step_revolution::{as_nurbs, widest_gap};
+use crate::surface_search::search_nearest_parameter;
 
 mod round_faces;
 
@@ -224,6 +226,12 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
             Ok(Ok(Imported::Solid(breps, approx))) => {
                 if approx > 0 {
                     out.notes.push(format!("shell #{id}: {approx} curves had no exact form here and were fitted within 1e-6 of the file's"));
+                }
+                if let Some(gap) = breps.first().and_then(loose_edges) {
+                    out.notes.push(format!(
+                        "shell #{id}: the file's edges are up to {gap:.1e} mm off the surfaces they bound, \
+                         so its faces meet only that closely"
+                    ));
                 }
                 out.breps.extend(breps);
             }
@@ -1033,7 +1041,10 @@ fn import_shell(
     let mut approximated = 0;
     let mut boundaries = Vec::new();
     for s in &shells {
-        match exact_shell(s) {
+        // Where the kernel fails on a shell, there is still its mesh.
+        let exact = catch_unwind(AssertUnwindSafe(|| exact_shell(s)))
+            .unwrap_or_else(|_| Err("the CAD kernel failed on it".into()));
+        match exact {
             Ok((ks, approx)) => {
                 approximated += approx;
                 boundaries.push(ks);
@@ -1144,19 +1155,20 @@ fn surface_in_domain<S>(
 fn trim_edges(mut cs: StepShell) -> StepShell {
     for e in &mut cs.edges {
         let [p, q] = [e.vertices.0, e.vertices.1].map(|v| cs.vertices[v]);
+        let line = StepCurve::Line(Line(p, q));
         let read = match &e.curve {
             StepCurve::Conic(Conic3D::Hyperbola(read)) => read,
             StepCurve::BSplineCurve(b) => {
-                e.curve = StepCurve::BSplineCurve(trim(b.clone(), p, q, join));
+                e.curve = trim(b.clone(), p, q, join).map_or(line, StepCurve::BSplineCurve);
                 continue;
             }
             StepCurve::NurbsCurve(n) => {
-                e.curve = StepCurve::NurbsCurve(trim(n.clone(), p, q, join_rational));
+                e.curve = trim(n.clone(), p, q, join_rational).map_or(line, StepCurve::NurbsCurve);
                 continue;
             }
             StepCurve::Polyline(pl) if pl.len() > 1 => {
                 let spline = polyline_bspline(&pl.iter().copied().collect::<Vec<_>>());
-                e.curve = StepCurve::BSplineCurve(trim(spline, p, q, join));
+                e.curve = trim(spline, p, q, join).map_or(line, StepCurve::BSplineCurve);
                 continue;
             }
             _ => continue,
@@ -1178,6 +1190,45 @@ fn trim_edges(mut cs: StepShell) -> StepShell {
         e.curve = StepCurve::Conic(conic);
     }
     cs
+}
+
+/// How far, in mm, a solid's edges lie off the surfaces they bound, when that is more than the
+/// finest meshes in use would show.
+fn loose_edges(brep: &Brep) -> Option<f64> {
+    let limit = (brep.vertex_diagonal() * 1e-4).min(1e-3);
+    let mut widest = 0.0f64;
+    for face in brep
+        .solid()
+        .boundaries()
+        .iter()
+        .flat_map(|shell| shell.face_iter())
+    {
+        let surface = face.surface();
+        let mut hint = None;
+        for edge in face.edge_iter() {
+            let curve = edge.curve();
+            let (t0, t1) = curve.range_tuple();
+            for k in 0..=EDGE_SAMPLES {
+                let part = k as f64 / EDGE_SAMPLES as f64;
+                let part = if edge.orientation() { part } else { 1.0 - part };
+                let p = curve.subs(t0 + (t1 - t0) * part);
+                let from = |start: Option<(f64, f64)>| {
+                    let at = search_nearest_parameter(&surface, p, start, 100)?;
+                    Some((at, surface.subs(at.0, at.1).distance(p)))
+                };
+                // From a poor start the search can end on another part of the surface.
+                let found = from(hint).filter(|found| found.1 <= limit);
+                if let Some((at, off)) = found.or_else(|| {
+                    let both = [from(hint), from(None)].into_iter().flatten();
+                    both.min_by(|a, b| a.1.total_cmp(&b.1))
+                }) {
+                    hint = Some(at);
+                    widest = widest.max(off);
+                }
+            }
+        }
+    }
+    (widest > limit).then_some(widest)
 }
 
 /// The part of a unit curve from one parameter to another, either way along it, moved into place.
@@ -1337,9 +1388,12 @@ fn exact_shell(shell: &StepShell) -> std::result::Result<(KernelShell, usize), S
         }
         return Ok((ball.boundaries()[0].compress(), 0));
     }
-    let whole_ring = edgeless_face(shell).is_some_and(|face| {
-        matches!(&face.surface, StepSurface::ElementarySurface(e)
-            if matches!(e.as_ref(), ElementarySurface::ToroidalSurface(_)))
+    let whole_ring = edgeless_face(shell).is_some_and(|face| match &face.surface {
+        StepSurface::ElementarySurface(e) => {
+            matches!(e.as_ref(), ElementarySurface::ToroidalSurface(_))
+        }
+        // Cut into patches if it closes on itself, and refused then if it doesn't.
+        surface => is_spline(surface),
     });
     let edgeless = |f: &CompressedFace<StepSurface>| f.boundaries.iter().all(Vec::is_empty);
     if !whole_ring && shell.faces.iter().any(edgeless) {
@@ -1354,6 +1408,13 @@ fn exact_shell(shell: &StepShell) -> std::result::Result<(KernelShell, usize), S
         face.surface = crate::brep::flat_turn_as_plane(&face.surface);
     }
     Ok((parted, approximated))
+}
+
+fn is_spline(surface: &StepSurface) -> bool {
+    matches!(
+        surface,
+        StepSurface::BSplineSurface(_) | StepSurface::NurbsSurface(_)
+    )
 }
 
 /// Where a solid touches itself at one point, a file has one vertex for both sides, which truck
@@ -1415,13 +1476,24 @@ fn whole_sphere(surface: &StepSurface, map: &Matrix4) -> Option<(Brep, bool)> {
 }
 
 /// Points on the faces that have no edges to tell their size: a whole ball or ring, at every
-/// quarter turn of its surface's two angles.
+/// quarter turn of its surface's two angles, or a whole closed spline surface.
 fn whole_face_points(cs: &StepShell) -> Vec<Point3> {
     let quarter = |k: i32| f64::from(k) * std::f64::consts::FRAC_PI_2;
+    let points = |surface: &StepSurface| -> Vec<Point3> {
+        match surface.try_range_tuple() {
+            (Some((u0, u1)), Some((v0, v1))) if is_spline(surface) => (0..81)
+                .map(|k| [k / 9, k % 9].map(|k| f64::from(k) / 8.0))
+                .map(|[a, b]| surface.subs(u0 + (u1 - u0) * a, v0 + (v1 - v0) * b))
+                .collect(),
+            _ => (0..16)
+                .map(|k| surface.subs(quarter(k / 4), quarter(k % 4)))
+                .collect(),
+        }
+    };
     cs.faces
         .iter()
         .filter(|f| f.boundaries.iter().all(Vec::is_empty))
-        .flat_map(|f| (0..16).map(|k| f.surface.subs(quarter(k / 4), quarter(k % 4))))
+        .flat_map(|f| points(&f.surface))
         .collect()
 }
 
@@ -1764,9 +1836,10 @@ fn edge_curve(c: &StepCurve, p: Point3, q: Point3) -> std::result::Result<(Curve
 
 /// `curve` cut down to the part from the point nearest `p` to the one nearest `q`. On a closed
 /// curve that part can run on through the curve's start, where `join` puts its halves together.
-fn trim<C>(mut curve: C, p: Point3, q: Point3, join: impl Fn(C, C) -> C) -> C
+/// `None` where that part is too short for truck to cut out, and so as good as straight.
+fn trim<C>(mut curve: C, p: Point3, q: Point3, join: impl Fn(C, C) -> C) -> Option<C>
 where
-    C: ParametricCurve<Point = Point3>
+    C: ParametricCurve<Point = Point3, Vector = Vector3>
         + BoundedCurve
         + Cut
         + Invertible
@@ -1777,16 +1850,16 @@ where
     let tol = 1e-7 * (1.0 + p.to_vec().magnitude().max(q.to_vec().magnitude()));
     let (front, back) = (curve.subs(t0), curve.subs(t1));
     if front.distance(p) < tol && back.distance(q) < tol {
-        return curve;
+        return Some(curve);
     }
     let loops = front.distance(back) < tol;
     if !loops && p.distance(q) < tol {
-        return curve;
+        return Some(curve);
     }
     let (mut a, da) = nearest_in_range(&curve, p);
     let (mut b, db) = nearest_in_range(&curve, q);
     if !(da.is_finite() && db.is_finite()) {
-        return curve;
+        return Some(curve);
     }
     if loops {
         // The curve's start is its end too: leave from the one and arrive at the other.
@@ -1802,17 +1875,28 @@ where
             b
         };
         if a >= b {
-            let after = curve.cut(a);
-            let _ = curve.cut(b);
-            return join(after, curve);
+            // Truck leaves nothing of a part this short.
+            return match (t1 - a <= TOLERANCE, b - t0 <= TOLERANCE) {
+                (true, true) => None,
+                (true, false) => Some(sub_curve(curve, t0, b)),
+                (false, true) => Some(curve.cut(a)),
+                (false, false) => {
+                    let after = curve.cut(a);
+                    let _ = curve.cut(b);
+                    Some(join(after, curve))
+                }
+            };
         }
     }
     let (lo, hi, flip) = if a <= b { (a, b, false) } else { (b, a, true) };
+    if hi - lo <= TOLERANCE {
+        return None;
+    }
     curve = sub_curve(curve, lo, hi);
     if flip {
         curve.invert();
     }
-    curve
+    Some(curve)
 }
 
 /// One spline carried on by another of the same degree that starts where it ends.
@@ -1847,28 +1931,63 @@ fn join_knots(first: &KnotVec, second: &KnotVec, degree: usize) -> KnotVec {
 /// The parameter in the curve's own range nearest `p`, and the distance there. A rational
 /// curve's search can wander past its range, where the formula still gives points on the same
 /// conic, so the search starts from the best of a sampling and the answer is kept in range.
+///
+/// Where a curve closes, or comes back past itself, a point can be as near to the samples of
+/// another part of it as to those of its own, so the search tries each part that could be nearer.
 fn nearest_in_range<C>(curve: &C, p: Point3) -> (f64, f64)
 where
-    C: ParametricCurve<Point = Point3>
+    C: ParametricCurve<Point = Point3, Vector = Vector3>
         + BoundedCurve
         + SearchNearestParameter<truck_modeling::D1, Point = Point3>,
 {
     const N: usize = 64;
     let (t0, t1) = curve.range_tuple();
+    let at = |k: usize| t0 + (t1 - t0) * k as f64 / N as f64;
+    let samples: Vec<Point3> = (0..=N).map(|k| curve.subs(at(k))).collect();
+    let off = |k: usize| samples[k].distance(p);
+    let beside = |k: usize| (k.saturating_sub(1), (k + 1).min(N));
+    let mut valleys: Vec<usize> = (0..=N)
+        .filter(|&k| {
+            let (before, after) = beside(k);
+            off(k) <= off(before) && off(k) <= off(after)
+        })
+        .collect();
+    valleys.sort_by(|&a, &b| off(a).total_cmp(&off(b)));
     let (mut bt, mut bd) = (t0, f64::INFINITY);
-    for k in 0..=N {
-        let t = t0 + (t1 - t0) * k as f64 / N as f64;
-        let d = curve.subs(t).distance(p);
-        if d < bd {
-            (bt, bd) = (t, d);
+    for k in valleys {
+        let (before, after) = beside(k);
+        let step = [before, after].map(|j| samples[j].distance(samples[k]));
+        if off(k) - step[0].max(step[1]) >= bd {
+            continue;
         }
-    }
-    if let Some(t) = curve.search_nearest_parameter(p, bt, 100)
-        && (t0..=t1).contains(&t)
-    {
-        let d = curve.subs(t).distance(p);
-        if d < bd {
-            return (t, d);
+        if off(k) < bd {
+            (bt, bd) = (at(k), off(k));
+        }
+        let (mut lo, mut hi) = (at(before), at(after));
+        let found = curve
+            .search_nearest_parameter(p, at(k), 100)
+            .filter(|t| (lo..=hi).contains(t))
+            .or_else(|| {
+                // Towards `p` from either side, if there is a nearest point between them.
+                let uphill = |t: f64| (curve.subs(t) - p).dot(curve.der(t)) > 0.0;
+                if uphill(lo) || !uphill(hi) {
+                    return None;
+                }
+                for _ in 0..60 {
+                    let middle = 0.5 * (lo + hi);
+                    if uphill(middle) {
+                        hi = middle;
+                    } else {
+                        lo = middle;
+                    }
+                }
+                Some(0.5 * (lo + hi))
+            });
+        if let Some(t) = found {
+            let d = curve.subs(t).distance(p);
+            if d < bd {
+                (bt, bd) = (t, d);
+            }
         }
     }
     (bt, bd)
@@ -1878,7 +1997,7 @@ where
 /// when cut, so the second cut is placed by its point, not its old parameter.
 fn sub_curve<C>(mut curve: C, lo: f64, hi: f64) -> C
 where
-    C: ParametricCurve<Point = Point3>
+    C: ParametricCurve<Point = Point3, Vector = Vector3>
         + BoundedCurve
         + Cut
         + SearchNearestParameter<truck_modeling::D1, Point = Point3>,
@@ -2575,19 +2694,165 @@ mod tests {
         assert!(read_step(&fixture("box_in.step"), f64::NAN).is_err());
     }
 
-    /// A face closed on a spline surface is not rebuilt yet, whether a seam closes it or the file
-    /// leaves that out: it comes in as a closed mesh of the file's own surfaces, with a note.
+    /// Near the point where a closed curve starts and ends, the search has to run on from the end
+    /// that the place is at.
     #[test]
-    fn closed_spline_faces_fall_back_to_meshes() {
-        // The second file's splines are periodic: their knots run on past both their ends.
-        for name in ["loft_vase.step", "vase_no_seams.step"] {
+    fn nearest_places_beside_the_ends_of_a_closed_curve() {
+        let at = |x, y| Point3::new(x, y, 0.0);
+        let points = vec![
+            at(0., 0.),
+            at(10., 0.),
+            at(10., 10.),
+            at(0., 10.),
+            at(0., 0.),
+        ];
+        let curve = BSplineCurve::new(KnotVec::bezier_knot(4), points);
+        for t in [0.0, 0.002, 0.005, 0.4, 0.995, 0.998, 1.0] {
+            let p = curve.subs(t);
+            let (found, off) = nearest_in_range(&curve, p);
+            assert!(
+                off < 1e-9 && curve.subs(found).distance(p) < 1e-9,
+                "{t}: {found}, {off} off"
+            );
+        }
+    }
+
+    /// Holes whose edges lie beside their surfaces, as files from programs with loose tolerances
+    /// have them.
+    #[test]
+    fn edges_beside_their_surfaces_still_close_the_mesh() {
+        let text = fixture("plate_holes.step");
+        let loose = text.replacen("('',#283,4.)", "('',#283,4.0005)", 1);
+        assert_ne!(loose, text);
+        let r = read_step(&loose, 1.0).unwrap();
+        assert_eq!(
+            (r.breps.len(), r.meshes.len(), r.notes.len()),
+            (1, 0, 0),
+            "{:?}",
+            r.notes
+        );
+        for tolerance in [0.02, 0.005, 0.002, 0.001, 0.0005] {
+            let stats = r.breps[0].to_mesh(tolerance).unwrap().stats();
+            assert!(stats.is_watertight, "at {tolerance}: {stats:?}");
+        }
+        // Further off, the file is said to be loose.
+        let text = fixture("box_fillet.step");
+        assert!(read_step(&text, 1.0).unwrap().notes.is_empty());
+        let start = text.find("CYLINDRICAL_SURFACE").unwrap();
+        let end = start + text[start..].find(')').unwrap();
+        let radius = start + text[start..end].rfind(',').unwrap() + 1;
+        let wider = text[radius..end].trim().parse::<f64>().unwrap() + 0.003;
+        let r = read_step(&format!("{}{wider}{}", &text[..radius], &text[end..]), 1.0).unwrap();
+        assert_eq!(r.breps.len(), 1, "{:?}", r.notes);
+        assert!(
+            r.notes.len() == 1 && r.notes[0].contains("up to 3.0e-3 mm off"),
+            "{:?}",
+            r.notes
+        );
+        assert!(r.breps[0].to_mesh(0.001).unwrap().stats().is_watertight);
+    }
+
+    /// Faces on spline surfaces that close on themselves, written by OpenCascade, with its volumes
+    /// from before writing, or exact ones.
+    #[test]
+    fn closed_spline_faces_become_solids() {
+        let pi = std::f64::consts::PI;
+        let files = [
+            // The side of a loft between circles, as one face with a seam.
+            ("loft_vase", 5768.551),
+            // The same without the seam. Its splines are periodic: their knots run on past both
+            // their ends.
+            ("vase_no_seams", 5768.551),
+            // A notch across the seam, and a round hole clear of it that goes through both sides.
+            ("vase_holes", 18321.267639073),
+            // Between lobed outlines, no two alike, and cut across the seam.
+            ("lobed_loft_cut", 11408.747604831),
+            // The surface comes to one point, where every angle is the same.
+            ("loft_to_a_tip", 9076.393683111),
+            // The same with the point and a part of the seam cut away.
+            ("loft_to_a_tip_cut", 8420.666097247),
+            // Closed both ways, and cut where the two seams cross.
+            ("spline_ring_cut", 3707.095),
+            // A whole ball as one spline surface, which comes to a point at both ends.
+            ("spline_ball", 4.0 / 3.0 * pi * 512.0),
+            // An ellipse turned about an axis, which no angle around a tube describes.
+            ("oval_ring", 2.0 * pi * 15.0 * pi * 5.0 * 3.0),
+            // A part of that, where a cut ends just where another one passes.
+            ("oval_ring_part", 3330.991486907),
+            // Two cuts cross on an edge, which is split there once.
+            ("spline_ring_part", 3102.608990520),
+            // The surface almost folds over beside its rim, so that places on the rim have false
+            // nearest ones inside.
+            ("folded_loft", 5808.952941097),
+            // Edges that end at a point the surface comes to, at a slant.
+            ("loft_to_a_tip_notched", 66350.266537195),
+        ];
+        for (name, expected) in files {
+            let r = read_step(&fixture(&format!("{name}.step")), 1.0).unwrap();
+            let found = (r.breps.len(), r.meshes.len());
+            assert_eq!(found, (1, 0), "{name}: {:?}", r.notes);
+            let solid = &r.breps[0];
+            let measured = crate::finish::measure(solid, None).unwrap().volume;
+            let off = measured / expected - 1.0;
+            assert!(off.abs() < 1e-6, "{name}: {measured}");
+            for tolerance in [0.3, 0.02] {
+                let mesh = solid.to_mesh(tolerance).unwrap();
+                let stats = mesh.stats();
+                assert!(stats.is_watertight, "{name} at {tolerance}: {stats:?}");
+                let off = volume(&mesh) / expected - 1.0;
+                assert!(off.abs() < 0.25 * tolerance, "{name} at {tolerance}: {off}");
+            }
+        }
+    }
+
+    #[test]
+    fn closed_spline_solids_can_be_cut_and_written() {
+        let r = read_step(&fixture("loft_to_a_tip.step"), 1.0).unwrap();
+        let solid = &r.breps[0];
+        let volume = |b: &Brep| crate::finish::measure(b, None).unwrap().volume;
+        let whole = volume(solid);
+
+        let mut file = Vec::new();
+        write_step(&[solid], &mut file).unwrap();
+        let back = read_step(std::str::from_utf8(&file).unwrap(), 1.0).unwrap();
+        assert_eq!(back.breps.len(), 1, "{:?}", back.notes);
+        assert!((volume(&back.breps[0]) / whole - 1.0).abs() < 1e-9);
+
+        // Through the tip of the surface's patches, and beside it.
+        let half =
+            Brep::box_centered(DVec3::new(20.3, 0.7, 16.0), DVec3::new(40.0, 60.0, 60.0)).unwrap();
+        let rest = volume(&solid.difference(&half, 0.01).unwrap());
+        let part = volume(&solid.intersection(&half, 0.01).unwrap());
+        assert!(
+            rest > 0.3 * whole && part > 0.3 * whole,
+            "{rest} and {part}"
+        );
+        assert!(
+            ((rest + part) / whole - 1.0).abs() < 1e-7,
+            "{rest} + {part}"
+        );
+    }
+
+    /// A cut that ends a hair past the seam leaves a strip of the face far narrower than its mesh
+    /// is near it. The strip's long sides have to stay whole for the faces beside it. In the
+    /// second file it is 5e-6 mm wide, and its short sides are too short for truck to cut out of
+    /// the rims.
+    #[test]
+    fn a_hair_of_a_closed_spline_face_meshes_closed() {
+        for (name, volume) in [
+            ("hair_past_seam.step", 10932.761183331),
+            ("sliver_past_seam.step", 14323.117696320),
+        ] {
             let r = read_step(&fixture(name), 1.0).unwrap();
-            assert_eq!((r.breps.len(), r.meshes.len()), (0, 1), "{name}");
-            let note = r.notes.concat();
-            assert!(note.contains("a closed spline surface"), "{name}: {note}");
-            assert!(!note.contains("left out"), "{name}: {note}");
-            let v = volume(&r.meshes[0]);
-            assert!((v / 5768.551 - 1.0).abs() < 0.03, "{name}: volume {v}");
+            let found = (r.breps.len(), r.meshes.len());
+            assert_eq!(found, (1, 0), "{name}: {:?}", r.notes);
+            let measured = crate::finish::measure(&r.breps[0], None).unwrap().volume;
+            let off = measured / volume - 1.0;
+            assert!(off.abs() < 1e-9, "{name}: {measured}");
+            for tolerance in [0.3, 0.05, 0.02, 0.005] {
+                let stats = r.breps[0].to_mesh(tolerance).unwrap().stats();
+                assert!(stats.is_watertight, "{name} at {tolerance}: {stats:?}");
+            }
         }
     }
 
@@ -2657,6 +2922,32 @@ mod tests {
         }
     }
 
+    /// A hole that cuts 0.0004 mm into the rim of a cavity, through a window 0.05 mm long between
+    /// two arcs that both mesh as the line between its corners.
+    #[test]
+    fn a_hole_that_just_cuts_into_a_cavity_comes_in_as_a_solid() {
+        let text = fixture("grazing_hole.step");
+        let r = read_step(&text, 1.0).unwrap();
+        assert_eq!((r.breps.len(), r.meshes.len()), (1, 0), "{:?}", r.notes);
+        let volume = crate::finish::measure(&r.breps[0], None).unwrap().volume;
+        assert!((volume - 344.215371).abs() < 1e-5, "{volume}");
+        for tolerance in [0.2, 0.05, 0.02, 0.002] {
+            let stats = r.breps[0].to_mesh(tolerance).unwrap().stats();
+            assert!(stats.is_watertight, "at {tolerance}: {stats:?}");
+            // The mesh that drawings are made from.
+            let faced = crate::brep::tessellate_solid_faces(r.breps[0].solid(), tolerance).unwrap();
+            let stats = Mesh::new(faced.vertices, faced.faces).unwrap().stats();
+            assert!(stats.is_watertight, "faces at {tolerance}: {stats:?}");
+        }
+        // With one arc for both sides the window has no width, and the solid isn't sound.
+        let shut = text.replace("('',#501,#503,#537,.T.)", "('',#501,#503,#505,.T.)");
+        assert_ne!(shut, text);
+        let r = read_step(&shut, 1.0).unwrap();
+        assert_eq!((r.breps.len(), r.meshes.len()), (0, 1), "{:?}", r.notes);
+        let note = r.notes.concat();
+        assert!(note.contains("imported as a mesh, not an exact"), "{note}");
+    }
+
     #[test]
     fn locust_step_files_read_back() {
         let a =
@@ -2677,7 +2968,8 @@ mod tests {
             let (v0, v1) = (volume(&m0), volume(&m1));
             assert!((v0 - v1).abs() < 1e-3 * v0, "volume {v0} vs {v1}");
             // Not the middles of the meshes: a ball read back has its mesh points elsewhere.
-            let [c0, c1] = [&brep, &r.breps[0]].map(|b| crate::finish::measure(b, None).unwrap().centroid);
+            let [c0, c1] =
+                [&brep, &r.breps[0]].map(|b| crate::finish::measure(b, None).unwrap().centroid);
             assert!(c0.distance(c1) < 1e-6, "{c0} vs {c1}");
         }
 

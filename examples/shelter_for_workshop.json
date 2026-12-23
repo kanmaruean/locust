@@ -1,0 +1,39 @@
+{
+  "version": "0.1",
+  "name": "shelter_for_workshop",
+  "description": "A steel shelter with a plywood roof, ready for the workshop. The roof is folded and twisted, so it is cut into triangles, which are always flat (`surface_panels`); `cutting_sheets` lays them on 2440 x 1220 mm sheets with labels that lead back to the roof. `parts_list` counts the frame's members with lengths and weights, the rafters 40 mm shorter at each end for the beams they meet. Units are metres. Export `--out shelter.dxf` for the sheets and the keys that show where parts go, `--out shelter.csv` for both lists, and `--out shelter.glb` for the model.",
+  "nodes": [
+    {"id": "columns", "op": "line", "inputs": {"start": [[0, 0, 0], [3, 0, 0], [6, 0, 0], [0, 3, 0], [3, 3, 0], [6, 3, 0]], "end": [[0, 0, 2.4], [3, 0, 2.4], [6, 0, 2.4], [0, 3, 2.4], [3, 3, 2.5], [6, 3, 2.6]]}},
+    {"id": "purlins", "op": "line", "inputs": {"start": [[0, 0, 2.4], [0, 1.5, 3.2], [0, 3, 2.4]], "end": [[6, 0, 2.4], [6, 1.5, 2.9], [6, 3, 2.6]]}},
+    {"id": "rafters", "op": "line", "inputs": {"start": [[0, 0, 2.4], [3, 0, 2.4], [6, 0, 2.4], [0, 3, 2.4], [3, 3, 2.5], [6, 3, 2.6]], "end": [[0, 1.5, 3.2], [3, 1.5, 3.05], [6, 1.5, 2.9], [0, 1.5, 3.2], [3, 1.5, 3.05], [6, 1.5, 2.9]]}},
+    {"id": "upright", "op": "merge_lists"},
+    {"id": "members", "op": "merge_lists"},
+    {"id": "frame", "op": "building_frame", "inputs": {"section": ["box 80x80x4", "box 80x80x4", "box 80x80x4", "box 80x80x4", "box 80x80x4", "box 80x80x4", "box 60x100x4", "box 60x100x4", "box 60x100x4", "box 60x100x4", "box 60x100x4", "box 60x100x4", "box 60x100x4", "box 60x100x4", "box 60x100x4"], "kind": ["column", "column", "column", "column", "column", "column", "beam", "beam", "beam", "beam", "beam", "beam", "beam", "beam", "beam"], "names": ["Column A1", "Column A2", "Column A3", "Column B1", "Column B2", "Column B3", "Front beam", "Ridge", "Back beam", "Rafter A1", "Rafter A2", "Rafter A3", "Rafter B1", "Rafter B2", "Rafter B3"], "material": "S235"}},
+    {"id": "parts", "op": "parts_list", "inputs": {"end_trim_mm": [0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 40, 40, 40, 40, 40]}},
+    {"id": "edge_ridge", "op": "merge_lists"},
+    {"id": "edges", "op": "merge_lists"},
+    {"id": "front", "op": "line", "inputs": {"start": [0, 0, 2.45], "end": [6, 0, 2.45]}},
+    {"id": "top", "op": "line", "inputs": {"start": [0, 1.5, 3.25], "end": [6, 1.5, 2.95]}},
+    {"id": "rear", "op": "line", "inputs": {"start": [0, 3, 2.45], "end": [6, 3, 2.65]}},
+    {"id": "grid", "op": "surface_grid", "inputs": {"u_count": 6, "v_count": 4}},
+    {"id": "panels", "op": "surface_panels", "inputs": {"pattern": "triangle", "gap": 0.01, "thickness": 0.012}},
+    {"id": "sheets", "op": "cutting_sheets", "inputs": {"sheet_width_mm": 2440, "sheet_height_mm": 1220, "material": "Plywood", "thickness_mm": 12, "density_kg_m3": 600}}
+  ],
+  "wires": [
+    {"from": "columns.curve", "to": "upright.a"},
+    {"from": "purlins.curve", "to": "upright.b"},
+    {"from": "upright.list", "to": "members.a"},
+    {"from": "rafters.curve", "to": "members.b"},
+    {"from": "members.list", "to": "frame.elements"},
+    {"from": "frame.building", "to": "parts.building"},
+    {"from": "front.curve", "to": "edge_ridge.a"},
+    {"from": "top.curve", "to": "edge_ridge.b"},
+    {"from": "edge_ridge.list", "to": "edges.a"},
+    {"from": "rear.curve", "to": "edges.b"},
+    {"from": "edges.list", "to": "grid.surface"},
+    {"from": "grid.points", "to": "panels.points"},
+    {"from": "panels.outlines", "to": "sheets.outlines"},
+    {"from": "panels.openings", "to": "sheets.holes"}
+  ],
+  "outputs": ["frame.mesh", "panels.meshes", "sheets.drawing", "sheets.key", "parts.key", "parts.table", "sheets.table", "sheets.left_out", "sheets.sheet_count", "sheets.used", "parts.total_kg"]
+}

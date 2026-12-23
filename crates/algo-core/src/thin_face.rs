@@ -8,9 +8,14 @@
 //! third of the ball instead of the sliver, which turns the solid's mesh inside out or adds a
 //! ball's worth of volume.
 //!
+//! Truck also puts points inside a face, on a grid. In a narrow one some come to lie on its
+//! boundary, whose sides they divide where the neighbouring face's are whole.
+//!
 //! [`mesh_thin_faces`] finds those faces and meshes them as the narrow strip between the two
 //! sides of their boundary, on the boundary points their neighbours use, so the solid's mesh
 //! still closes.
+
+use std::collections::HashMap;
 
 use truck_meshalgo::prelude::{Faces, MetricSpace, PolygonMesh, StandardAttributes};
 use truck_modeling::{
@@ -29,8 +34,9 @@ const EDGE_SAMPLES: usize = 32;
 const HAIR_WIDTH: f64 = 1e-6;
 
 /// Meshes again, as narrow strips, the faces of `shell` whose mesh in `meshed` covers the whole
-/// surface only because their boundary polygon came out flat or turned over.
-pub(crate) fn mesh_thin_faces(shell: &Shell, meshed: &MeshedShell) {
+/// surface only because their boundary polygon came out flat or turned over, and those whose mesh
+/// ends in other points than their boundary's where a strip is as near the surface as `tol`.
+pub(crate) fn mesh_thin_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
     for (face, meshed_face) in shell.face_iter().zip(meshed.face_iter()) {
         let surface = face.surface();
         let (Some(urange), Some(vrange)) = surface.try_range_tuple() else {
@@ -40,10 +46,13 @@ pub(crate) fn mesh_thin_faces(shell: &Shell, meshed: &MeshedShell) {
         let [wire] = wires.as_slice() else {
             continue;
         };
-        let covers_surface = meshed_face
-            .surface()
-            .is_some_and(|mesh| has_all_corners(&mesh, urange, vrange));
-        if !covers_surface {
+        let Some(mesh) = meshed_face.surface() else {
+            continue;
+        };
+        let count: usize = wire.edge_iter().map(|edge| edge.curve().len() - 1).sum();
+        let covers_surface = has_all_corners(&mesh, urange, vrange);
+        let divided = !ends_in(&mesh, count);
+        if !covers_surface && !divided {
             continue;
         }
         let mut points: Vec<Point3> = Vec::new();
@@ -54,11 +63,52 @@ pub(crate) fn mesh_thin_faces(shell: &Shell, meshed: &MeshedShell) {
         let Some(params) = parameters_along(&surface, &points) else {
             continue;
         };
-        if turn(&params) > 0.0 || !is_outer_boundary(face, &surface) {
-            continue;
+        if covers_surface && turn(&params) <= 0.0 && is_outer_boundary(face, &surface) {
+            meshed_face.set_surface(Some(strip(&surface, &points, &params)));
+        } else if divided && turn(&params) > 0.0 {
+            let strip = strip(&surface, &points, &params);
+            if fits(&strip, &surface, tol) {
+                meshed_face.set_surface(Some(strip));
+            }
         }
-        meshed_face.set_surface(Some(strip(&surface, &points, &params)));
     }
+}
+
+/// Whether `count` sides of a mesh's triangles have no other triangle on them, as when it ends in
+/// just the points of its one outline.
+fn ends_in(mesh: &PolygonMesh, count: usize) -> bool {
+    // Euler's formula for a sheet without holes, which nearly every face is. It saves going
+    // through the sides, whichever way round truck has the triangles.
+    if 2 * mesh.positions().len() == mesh.tri_faces().len() + count + 2 {
+        return true;
+    }
+    let mut uses: HashMap<(usize, usize), usize> = HashMap::new();
+    for t in mesh.tri_faces() {
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let (a, b) = (t[i].pos, t[j].pos);
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    uses.values().filter(|&&n| n == 1).count() == count
+}
+
+/// Whether no triangle of a strip is turned over, and the middles of their sides are within `tol`
+/// of the surface, with a little to spare for the boundary's own.
+fn fits(strip: &PolygonMesh, surface: &Surface, tol: f64) -> bool {
+    let (positions, params) = (strip.positions(), strip.uv_coords());
+    strip.tri_faces().iter().all(|t| {
+        let corners = t.map(|v| v.pos);
+        let [a, b, c] = corners.map(|i| params[i]);
+        let turn = (b - a).perp_dot(c - a);
+        turn >= -1e-12 * (b - a).magnitude() * (c - a).magnitude()
+            && [(0, 1), (1, 2), (2, 0)].iter().all(|&(i, j)| {
+                let (i, j) = (corners[i], corners[j]);
+                let uv = (params[i] + params[j]) * 0.5;
+                let middle = positions[i] + (positions[j] - positions[i]) * 0.5;
+                let off = (middle - surface.subs(uv.x, uv.y)).dot(surface.normal(uv.x, uv.y));
+                off.abs() <= 1.1 * tol
+            })
+    })
 }
 
 /// Whether the mesh has vertices at all four corners of the surface's parameter rectangle, as it

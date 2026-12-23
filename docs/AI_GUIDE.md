@@ -23,7 +23,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `optimize_graph`
    - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
-   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf` or `.svg` for drawings, and `.ifc` for buildings)
+   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf` or `.svg` for drawings, `.ifc` for buildings, and `.csv` for parts lists)
    - MCP: `eval_graph`
 
 ## 2. Graph JSON Schema
@@ -108,6 +108,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Panelled facades, roofs and canopies; a part repeated over a surface | `surface_grid`, then `surface_panels` or `place_in_cells` | `.glb`, `.stl`, `.obj`; `.step` with exact solids placed `rigid` or `fit` |
+| Lists and cutting files for the workshop | `parts_list` on a `building_frame`; `cutting_sheets` on `surface_panels` outlines | `.csv` (tables), `.dxf` or `.svg` (sheets) |
 
 **STEP export behavior**:
 - If the graph outputs `brep` solids → exports exact NURBS ISO 10303-21 (`step_mode: "advanced_nurbs_brep"`).
@@ -120,7 +121,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (170 Operators)
+## 5. Operator Quick Reference (172 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -140,6 +141,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Structure**: `truss_analysis`, `frame_analysis`, `frame_section`, `load_case` (named loads for combinations), `building_frame` (beams, columns and braces for IFC), `building_walls`, `building_slabs`, `building_join`
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Panel**: `surface_grid`, `surface_panels`, `place_in_cells`
+- **Fabrication**: `parts_list` (members with lengths and weights as CSV), `cutting_sheets` (panels laid flat, labelled and packed on sheets)
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
 - **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `section_curves`, `contour_curves` (cuts as curves in space)
@@ -257,6 +259,17 @@ Clad a surface: divide it into a grid, then cut the grid into panels or put a pa
 - **Flatness**: `warp` is how far each panel's corners are from one plane; compare it with what the material can take (cold-bent glass, sheet metal). `flat: true` flattens each panel by that much, so neighbours no longer meet exactly. `triangle` panels are always flat. To make quads nearly flat without steps, form-find with `mesh_planar_quads` first.
 - **Parts**: draw the part once in the xy plane with z pointing out of the surface. `place_in_cells.mode` `morph` stretches the part's rectangle over each cell and its height along the normals (wire `surface_grid.normals`), so parts drawn to the rectangle's edges join up; long straight edges stay straight, so subdivide a part that should curve inside a cell. `fit` scales a rigid part into the cell and `rigid` only moves and turns it, with the part's origin at the cell's middle; both keep exact solids exact. `part_index` picks a part per cell (-1 leaves it empty) and `scale` varies the height (`morph`) or size per cell.
 
+### Parts Lists and Cutting Sheets (`parts_list`, `cutting_sheets`, `.csv`)
+
+Take a design to the workshop: members as a list, panels flat on sheets. See `shelter_for_workshop.json`.
+
+- **Members**: wire `building_frame.building` (or `building_join.building`) into `parts_list`. Members of one kind, section, material and length (within 0.5 mm, cut to the longest) are one part, `M1`, `M2`, ..., with a quantity, weights and the names of its members as the IFC file has them. Lengths run along the centre lines, joint to joint, so they are usually longer than the real pieces: give `end_trim_mm` once the joints are known (one value, or one per member in the order of `kinds`), and `cut_length_mm` is filled in. Sections have sharp corners, so rolled ones weigh a little differently from the catalogue. Walls and slabs are not listed.
+- **Panels**: wire `surface_panels.outlines` into `cutting_sheets.outlines` and `openings` into `holes`; any flat closed curves work too. Set `model_unit_m` (1 for metres, the default; 0.001 for millimetres), `sheet_width_mm` and `sheet_height_mm`, and `material`, `thickness_mm` and `density_kg_m3` for weights. All panels wired in are one job with labels that never repeat; material and thickness can differ per panel, and each sheet holds one kind.
+- **Panels that aren't flat** have no true size on a sheet. One with a corner more than `flat_tolerance_mm` (1 mm) from a plane is left out, and `left_out`, the table and a note on the drawing name it. Check that `left_out` is empty before handing files over. To fix it use the `triangle` pattern, or `flat: true` on `surface_panels`.
+- **On the sheet** a part shows the side its normal points to and is never turned over. The arrow before its label points to its top in the design (+z, or +y for level panels). Parts are packed by their outline, hollow ones by the convex outline around them, and nothing is put inside openings. `turning: "grain"` keeps each part's up direction along the sheet's width, `quarter` allows quarter turns only. The width of the cut is not taken off: the machine does that, and `spacing_mm` has to leave room for it.
+- **Layers**: `CUT` outlines, `CUT-HOLES` openings, `LABELS` marks as single lines that can be engraved, `SHEET` and `NOTES` for reading only. `key` is a drawing of the panels in place with their labels, on `KEY` layers of its own, `KEY-LEFT-OUT` for ones left out; leave it out of the outputs if the cutter should not see it.
+- **CSV**: `--out list.csv` writes every table the graph outputs (each text of more than one line), one after the other with an empty line between; for a file per table, output one `table` at a time.
+
 ### Form-Finding (`form_find`)
 
 `form_find` is a particle solver (projection goals with momentum, pure Rust) that relaxes curves and meshes into equilibrium shapes:
@@ -282,7 +295,7 @@ Clad a surface: divide it into a grid, then cut the grid into panels or put a pa
 ### File Import (`import_step`, `import_mesh`)
 
 - **Getting the file in**: import nodes take a file's contents in their `file` input (text, or a `data:...;base64,` URL for binary files such as most STL). Give it with `--file NODE.file=PATH` on `locust eval`, `validate`, `render`, `optimize` or `preview` (any file; binary goes in as base64), with `files: {"NODE.file": "/abs/path/part.step"}` on the MCP tools `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph`, or with the Open file button on the node in `locust preview`. The file is set for that run only: saved and optimized graphs keep the input as it was, not the file. Without a file the node stops with an error that says how to give one. `preview_show_graph` sends no files, so a graph shown that way needs its file opened in the window.
-- **`import_step`**: STEP (AP203, AP214, AP242) to exact B-Rep `breps`, one per solid and per placed copy in an assembly, converted to millimetres from the file's unit (`unit` says which; `scale` multiplies after that). Planes, cylinders, cones, spheres, tori, B-spline/NURBS surfaces, linear extrusions and revolutions come in exact; circles and ellipses become exact rational curves, other curves are fitted within 1e-6. A face that goes all the way round its axis (a shaft, a ball, a ring) comes in as several faces side by side, each at most 150° wide. Imported solids work with every `brep_*` node, lattices (`shape`), `brep_to_mesh`, and STEP export. What can't be rebuilt exactly comes out in `meshes`, tessellated from the file's own surfaces: one closed spline face going all the way round, open surface bodies, faceted shells (`FACETED_BREP`, as Locust's mesh STEP export writes), and solids bigger than B-Reps support (1e6 mm across). `report` lists each fallback and why; read it, and say so to the user, when `meshes` is not empty. A STEP file also carries colours, names and PMI that are not read.
+- **`import_step`**: STEP (AP203, AP214, AP242) to exact B-Rep `breps`, one per solid and per placed copy in an assembly, converted to millimetres from the file's unit (`unit` says which; `scale` multiplies after that). Planes, cylinders, cones, spheres, tori, B-spline/NURBS surfaces, linear extrusions and revolutions come in exact; circles and ellipses become exact rational curves, other curves are fitted within 1e-6. A face that goes all the way round (a shaft, a ball, a ring, the side of a loft or a pipe) comes in as several faces side by side, each at most 150° wide. Imported solids work with every `brep_*` node, lattices (`shape`), `brep_to_mesh`, and STEP export. What can't be rebuilt exactly comes out in `meshes`, tessellated from the file's own surfaces: solids with odd geometry (such as a surface that folds over itself), open surface bodies, faceted shells (`FACETED_BREP`, as Locust's mesh STEP export writes), and solids bigger than B-Reps support (1e6 mm across). `report` lists each fallback and why; read it, and say so to the user, when `meshes` is not empty. It also says when the file's own edges lie off its surfaces, and how far: the faces then meet only that closely. A STEP file also carries colours, names and PMI that are not read.
 - **`import_mesh`**: OBJ or STL (`format`: `auto`, `obj`, `stl`) to `meshes` (one per OBJ `o`/`g` part or STL solid, with `names`) and `mesh` (all merged). OBJ polygons are triangulated (concave ones too); texture coordinates, normals, materials, lines and curves are ignored. STL corners at the same position are joined, so a closed STL comes in watertight; `report` says whether each part is closed (lattices and `form_find` obstacles need closed meshes). These formats store no units: coordinates are taken as mm, so set `scale` (1000 for metres, 25.4 for inches).
 - **Large and far-off files**: files up to 64 MB. Parts far from the origin keep their position (solids are kept in a local frame, as built ones are).
 
@@ -310,7 +323,8 @@ Each of the first four takes a `drawing` and gives it back with something added,
 - **`drawing_notes`**: text on an arrow to each point, or centred on it with `arrow: false` (room names). `\n` in a text starts a new line.
 - **Sheets**: `drawing_sheet` with `paper` (`A3`, `A4 portrait`, `594x420`) draws the paper's edge and a border, puts the `title_block` in the lower right corner and numbered `notes` beside it, and picks the largest usual scale that fits. A `plot_scale` that does not fit is refused, naming one that does. `title_block` fills in the scale and paper size itself; `more: ["Client: ACME"]` adds boxes.
 - **In CAD**: DXF gets true `DIMENSION` entities (linear, radius, diameter, angular) with dimension styles named `LOCUST-...`, and `LEADER`s. Moving or stretching them measures again. The frame is in model space at real size: plot the border's window at the sheet's scale. A framed SVG is the size of the paper and prints at scale.
-- **Limits**: isometric and slanted views refuse dimensions, as their sizes are foreshortened. Text is not moved off lines of the drawing it lands on: look at a render and adjust.
+- **Slanted views** (isometrics, and any `direction` not along an axis) show most lengths shorter than they are. `along: "aligned"` writes the true length from the first point to the last all the same: a 100 mm edge on an isometric reads 100. In DXF its dimension style carries the factor (`DIMLFAC`), so CAD programs measure the true length too. `horizontal` and `vertical` sizes, overall sizes and angles are written where the view shows them as they are, such as heights on an elevation or the front of a building turned in plan that you look at square on, and refused elsewhere.
+- **Limits**: text is not moved off lines of the drawing it lands on: look at a render and adjust.
 
 ### Climate & Energy Analysis
 
@@ -449,7 +463,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio:
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
-- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg" | "ifc", "step": "auto" | "exact" }`
+- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg" | "ifc" | "csv", "step": "auto" | "exact" }`
 - `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
 - `list_groups`: `{ "name": "column" }` (optional): the user's saved node groups with their inputs and outputs; with `name`, also the definition to copy into a graph's `groups`
@@ -498,6 +512,7 @@ See `examples/` for complete working graphs:
 - `examples/attractor_grid.json` — DataTree `grid_2d` + `flatten` + `distance` + `remap` facade
 - `examples/panelled_facade.json` — Curved facade through three plan curves in brick-bond panels, openings growing toward a point (`surface_grid` + `surface_panels`)
 - `examples/hexagon_canopy.json` — Form-found canopy clad in flat hexagonal panels (`flat`, `warp`)
+- `examples/shelter_for_workshop.json` — Steel shelter with a twisted plywood roof in triangles: parts list, panels nested on sheets, and keys that show where each part goes (`parts_list`, `cutting_sheets` → `.dxf`, `.csv`)
 - `examples/tower_shading_parts.json` — Twisting tower with one of two shading frames bent into every cell (`place_in_cells` with `part_index`)
 - `examples/boolean_bracket.json` — Mesh CSG union & difference bracket
 - `examples/spline_vase.json` — Periodic cubic B-Spline loft + Loop subdivision

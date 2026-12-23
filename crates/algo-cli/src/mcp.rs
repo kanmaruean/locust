@@ -185,7 +185,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_graph",
-            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves), or .ifc (frames, walls and slabs from the `building_` nodes, for BIM programs).",
+            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves), or .ifc (frames, walls and slabs from the `building_` nodes, for BIM programs), or .csv (tables from `parts_list` and `cutting_sheets`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,7 +199,7 @@ fn tool_definitions() -> Value {
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, .svg, or .ifc)."
+                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, .svg, .ifc, or .csv)."
                     },
                     "show_in_preview": {
                         "type": "boolean",
@@ -212,7 +212,7 @@ fn tool_definitions() -> Value {
                     },
                     "format": {
                         "type": "string",
-                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg", "ifc"],
+                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg", "ifc", "csv"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
                     },
                     "step": {

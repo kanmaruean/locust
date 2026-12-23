@@ -176,6 +176,37 @@ fn measure_the_two_pieces_of_a_tilted_cut() {
 
 /// Where a cut leaves a face that narrows to a point, the chords of its two sides cross, and the
 /// kernel's mesh of it leaves out a corner.
+/// `profile` turned around Z, then turned about `axis` and moved.
+fn placed(profile: &[(f64, f64)], axis: [f64; 3], angle: f64, by: [f64; 3]) -> Brep {
+    let turned = revolved(profile).rotate_axis(DVec3::ZERO, axis.into(), angle).unwrap();
+    turned.translate(by.into()).unwrap()
+}
+
+/// Cuts that just touch a seam leave a face whose outline crosses itself by a few thousandths.
+/// Volumes from OpenCascade.
+#[test]
+fn measure_cuts_that_graze_a_seam() {
+    let ring = [(2.975, -1.1795), (4.094, -1.1795), (3.7583, 1.1795), (2.975, 1.1795)];
+    let ring = placed(&ring, [-0.2673, 0.6425, -0.8372], 263.6849, [0.8183, 0.2977, 2.0142]);
+    let rod = Brep::cylinder(DVec3::new(0.0, 0.0, -3.926), 2.411, 7.852).unwrap();
+    let rod = rod.rotate_axis(DVec3::ZERO, DVec3::new(-1.0193, 0.9502, 0.4656), 333.4656).unwrap();
+    let rod = rod.translate(DVec3::new(0.5046, 1.7587, -0.2885)).unwrap();
+    for tolerance in [0.01, 0.003] {
+        close(vol(&ring.difference(&rod, tolerance).unwrap()), 41.097905216, 1e-6);
+    }
+
+    let cone = [(0.0, -3.7545), (2.069, -3.7545), (1.844, 3.7545), (0.0, 3.7545)];
+    let cone = placed(&cone, [-0.6763, 0.9627, 0.4147], 68.9445, [0.9217, 1.3025, 0.522]);
+    let ring = [(2.453, -1.8125), (4.07, -1.8125), (3.5849, 1.8125), (2.453, 1.8125)];
+    let ring = placed(&ring, [1.8617, 0.8848, -1.6489], 131.3984, [2.0491, 2.1341, -1.453]);
+    let cut = cone.difference(&ring, 0.01).unwrap();
+    close(vol(&cut), 69.989684711, 1e-6);
+    let mut file = Vec::new();
+    crate::write_step(&[&cut], &mut file).unwrap();
+    let read = crate::step_import::read_step(std::str::from_utf8(&file).unwrap(), 1.0).unwrap();
+    close(vol(&read.breps[0]), 69.989684711, 1e-6);
+}
+
 #[test]
 fn measure_faces_that_narrow_to_a_point() {
     let ring = revolved(&[(3.4, -1.3), (5.4, -1.3), (4.8, 1.3), (3.4, 1.3)])

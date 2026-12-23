@@ -232,6 +232,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(crate::panel::SurfacePanelsNode);
     reg.register(crate::panel::PlaceInCellsNode);
 
+    // For the workshop
+    reg.register(crate::fabrication::PartsListNode);
+    reg.register(crate::fabrication::CuttingSheetsNode);
+
     reg
 }
 

@@ -1,8 +1,8 @@
 //! Meshing faces within the chord tolerance: those swept by a straight line (cut cylinders, cones
-//! and flat rings, and the twisted patches of a loft), and those swept by a curve turned around an
-//! axis, such as a ball's.
+//! and flat rings, extruded curves, and the twisted patches of a loft), and those swept by a curve
+//! turned around an axis, such as a ball's.
 //!
-//! Truck puts points inside a face where its surface bends, and misses the first two.
+//! Truck puts points inside a face where its surface bends, and misses the first three.
 //!
 //! A line turned around an axis is straight along one parameter, so such a face gets no points
 //! inside: its triangles only join boundary points, chosen by distance in (u, v). A face with its
@@ -12,6 +12,13 @@
 //! is divided to the tolerance all around the turn, so every point has another near its own ruling
 //! to join. This is done on the face [`Unrolled`] flat, where a chord runs straight. In (u, v) it
 //! bends on a cone, and a triangle that looks sound there can lie folded over in space.
+//!
+//! A curve pushed along a line, such as the side of [`crate::Brep::cylinder`], is a spline. Truck
+//! divides one along both parameters at once, as often along the line as around the curve, so the
+//! mesh is a fine grid inside, with triangles that reach over several of its squares beside a cut.
+//! It needs no points inside either: those of the boundary are joined across the face [`Extruded`]
+//! flat, and the sides flipped in the same way. Only the walls of a sliver need care, as both can
+//! join the same points ([`part_shared_sides`]).
 //!
 //! A patch between four corners is straight along both parameters. Truck divides a patch until it
 //! is near the blend of its corners, which this one is from the start, so a twisted patch becomes
@@ -25,12 +32,12 @@
 //!
 //! The sides along the boundary stay as they are, so a face still meets its neighbours.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use truck_meshalgo::prelude::{Faces, PolygonMesh, StandardAttributes, StandardVertex};
 use truck_modeling::{
     BoundedCurve, InnerSpace, ParametricCurve, ParametricSurface, ParametricSurface3D, Point3,
-    Shell, Surface, Vector2, Vector3,
+    Shell, Surface, Vector2, Vector3, Vector4,
 };
 
 use crate::brep::MeshedShell;
@@ -50,13 +57,26 @@ const MIDDLE_DEPTH: f64 = 8.0 / 9.0;
 /// stray a quarter as far as it did, so a face takes far fewer; the limit is for rounding.
 const SPLIT_ROUNDS: usize = 20;
 
+/// Corners of two faces this near each other are one point of the edge between them. Each lies
+/// within truck's tolerance of 1e-6 of it.
+const SAME_POINT: f64 = 3e-6;
+
+/// The size of the cells that find sides with the same ends.
+const SAME_CELL: f64 = 1e-4;
+
+/// Places along the curve of an extruded face where its length is worked out, per span between
+/// knots.
+const PLACES_PER_SPAN: usize = 16;
+
 /// Meshes again the faces of `shell` swept by a straight line whose mesh in `meshed` strays from
 /// the surface by more than `tol` between its points, or folds over itself.
 pub(crate) fn mesh_ruled_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
     bring_near(shell, meshed, tol, false);
 }
 
-/// The same for the faces swept by a curve turned around an axis, such as a ball's.
+/// The same for the faces swept by a curve, turned around an axis, such as a ball's, or pushed
+/// along a line, such as the side of [`crate::Brep::cylinder`]. Also where the mesh only has more
+/// triangles than it needs.
 pub(crate) fn mesh_curved_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
     bring_near(shell, meshed, tol, true);
 }
@@ -64,19 +84,114 @@ pub(crate) fn mesh_curved_faces(shell: &Shell, meshed: &MeshedShell, tol: f64) {
 fn bring_near(shell: &Shell, meshed: &MeshedShell, tol: f64, curved: bool) {
     for (face, meshed_face) in shell.face_iter().zip(meshed.face_iter()) {
         let surface = face.surface();
+        // Neither a patch nor turned around an axis, so left for the other call.
+        if !curved && is_curved_spline(&surface) {
+            continue;
+        }
         let mesh = meshed_face
             .surface()
             .and_then(|poly| FaceMesh::new(&surface, &poly))
-            .filter(|mesh| matches!(mesh.layout, Layout::Curved) == curved)
-            .and_then(|mesh| if curved { mesh.laid_evenly(tol) } else { mesh.brought_near(tol) });
+            .filter(|mesh| matches!(mesh.layout, Layout::Curved | Layout::Extruded(_)) == curved)
+            .and_then(|mesh| mesh.laid_again(tol));
         if let Some(mesh) = mesh {
             meshed_face.set_surface(Some(mesh.into_polygon()));
         }
     }
 }
 
+/// A face's number, and a side of its mesh.
+type FaceSide = (usize, (usize, usize));
+
+/// Parts the sides inside extruded faces that join the same two points as a side of another face.
+///
+/// Both walls of a sliver can do that, as they share their boundary, and four triangles would meet
+/// along the side. With a point of its own surface over the middle, one wall leaves it to the
+/// other.
+pub(crate) fn part_shared_sides(shells: &[Shell], meshed: &[MeshedShell]) {
+    let meshed: Vec<_> = meshed.iter().flat_map(|shell| shell.face_iter()).collect();
+    let splines: Vec<Option<Surface>> = shells
+        .iter()
+        .flat_map(|shell| shell.face_iter())
+        .map(|face| Some(face.surface()).filter(is_curved_spline))
+        .collect();
+    if splines.iter().all(Option::is_none) {
+        return;
+    }
+    let polygons: Vec<Option<PolygonMesh>> = meshed.iter().map(|face| face.surface()).collect();
+    let mut extruded: BTreeMap<usize, FaceMesh> = splines
+        .iter()
+        .zip(&polygons)
+        .enumerate()
+        .filter_map(|(face, (surface, poly))| {
+            let mesh = FaceMesh::new(surface.as_ref()?, poly.as_ref()?)?;
+            matches!(mesh.layout, Layout::Extruded(_)).then_some((face, mesh))
+        })
+        .collect();
+
+    // The sides inside them, by the cells near their middles.
+    let middle = |p: Point3, q: Point3| p + (q - p) * 0.5;
+    let cell = |p: Point3| [p.x, p.y, p.z].map(|x| (x / SAME_CELL).floor() as i64);
+    let mut inside: HashMap<[i64; 3], Vec<FaceSide>> = HashMap::new();
+    for (&face, mesh) in &extruded {
+        for (a, b) in mesh.triangles.iter().flat_map(|&corners| sides_of(corners)) {
+            if a < b && mesh.sides.contains_key(&(b, a)) {
+                let at = middle(mesh.positions[a], mesh.positions[b]);
+                let reach = Vector3::new(SAME_POINT, SAME_POINT, SAME_POINT);
+                let (low, high) = (cell(at - reach), cell(at + reach));
+                for x in low[0]..=high[0] {
+                    for y in low[1]..=high[1] {
+                        for z in low[2]..=high[2] {
+                            inside.entry([x, y, z]).or_default().push((face, (a, b)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let near = |p: Point3, q: Point3| (p - q).magnitude2() <= SAME_POINT * SAME_POINT;
+    let mut shared: BTreeSet<FaceSide> = BTreeSet::new();
+    for (other, poly) in polygons.iter().enumerate() {
+        let Some(poly) = poly else { continue };
+        for triangle in poly.tri_faces() {
+            let corners = triangle.map(|v| poly.positions()[v.pos]);
+            for (p, q) in [(0, 1), (1, 2), (2, 0)].map(|(i, j)| (corners[i], corners[j])) {
+                for &(face, (a, b)) in inside.get(&cell(middle(p, q))).into_iter().flatten() {
+                    let [a_at, b_at] = [a, b].map(|i| extruded[&face].positions[i]);
+                    // Of two extruded faces the first keeps the side.
+                    if (other < face || (other > face && !extruded.contains_key(&other)))
+                        && ((near(p, a_at) && near(q, b_at)) || (near(p, b_at) && near(q, a_at)))
+                    {
+                        shared.insert((face, (a, b)));
+                    }
+                }
+            }
+        }
+    }
+    let changed: BTreeSet<usize> = shared.iter().map(|&(face, _)| face).collect();
+    for (face, side) in shared {
+        extruded.get_mut(&face).expect("the side was found in it").split(side);
+    }
+    for face in changed {
+        let mesh = extruded.remove(&face).expect("a side of it was split");
+        meshed[face].set_surface(Some(mesh.into_polygon()));
+    }
+}
+
+/// Whether a surface is a spline with more to it than a patch between four corners.
+fn is_curved_spline(surface: &Surface) -> bool {
+    match surface {
+        Surface::NurbsSurface(_) => true,
+        Surface::BSplineSurface(spline) => {
+            let corners = spline.control_points();
+            corners.len() != 2 || corners[0].len() != 2
+        }
+        Surface::Plane(_) | Surface::RevolutedCurve(_) => false,
+    }
+}
+
 /// A cylinder, cone or flat ring cut open and laid flat, lengths kept (before the surface's own
 /// transform). The tip of a cone lands on the origin.
+#[derive(Clone)]
 struct Unrolled {
     u0: f64,
     /// The turn that lies along the x axis.
@@ -154,33 +269,191 @@ impl Unrolled {
     }
 }
 
+/// A curve pushed along a straight line, such as the side of [`crate::Brep::cylinder`], laid flat
+/// with lengths kept: along the line, against the length of the curve seen along it.
+#[derive(Clone)]
+struct Extruded<'a> {
+    surface: &'a Surface,
+    /// Whether `u` runs along the line and `v` along the curve.
+    line_first: bool,
+    line: Vector3,
+    /// The line's parameter where it starts, and its length per parameter.
+    start: f64,
+    pace: f64,
+    origin: Point3,
+    places: Vec<Place>,
+}
+
+/// A place along the curve of an [`Extruded`] face.
+#[derive(Clone, Copy)]
+struct Place {
+    at: f64,
+    /// The length of the curve up to here, and its length per parameter.
+    length: f64,
+    pace: f64,
+}
+
+impl<'a> Extruded<'a> {
+    /// `None` unless `surface` is a spline whose control points come in pairs, all the same step
+    /// apart.
+    fn new(surface: &'a Surface) -> Option<Self> {
+        let (net, (u_knots, v_knots)): (Vec<Vec<Vector4>>, _) = match surface {
+            Surface::NurbsSurface(nurbs) => (nurbs.control_points().clone(), nurbs.knot_vecs()),
+            Surface::BSplineSurface(spline) => {
+                let row = |row: &Vec<Point3>| row.iter().map(|p| p.to_homogeneous()).collect();
+                (spline.control_points().iter().map(row).collect(), spline.knot_vecs())
+            }
+            _ => return None,
+        };
+        let line_first = net.len() == 2;
+        let pairs: Vec<(Vector4, Vector4)> = if line_first {
+            net[0].iter().copied().zip(net[1].iter().copied()).collect()
+        } else if net[0].len() == 2 {
+            net.iter().map(|row| (row[0], row[1])).collect()
+        } else {
+            return None;
+        };
+        let step = (pairs[0].1 - pairs[0].0).truncate() / pairs[0].0.w;
+        let farthest = pairs.iter().map(|(p, _)| p.truncate().magnitude()).fold(0.0, f64::max);
+        let slack = 1e-9 * step.magnitude() + 1e-12 * farthest;
+        let is_extruded = pairs.iter().all(|&(p, q)| {
+            let off = (q - p).truncate() - step * p.w;
+            p.w > 0.0 && (q.w - p.w).abs() <= 1e-9 * p.w && off.magnitude() <= slack * p.w
+        });
+        if !is_extruded || step.magnitude() <= slack {
+            return None;
+        }
+        let (line_knots, knots) = if line_first { (u_knots, v_knots) } else { (v_knots, u_knots) };
+        // Straight between two points: four knots, the line between the middle ones.
+        if line_knots.len() != 4 {
+            return None;
+        }
+        let start = line_knots[1];
+        let mut extruded = Self {
+            surface,
+            line_first,
+            line: step.normalize(),
+            start,
+            pace: step.magnitude() / (line_knots[2] - start),
+            origin: Point3::new(0.0, 0.0, 0.0),
+            places: Vec::new(),
+        };
+        extruded.origin = extruded.point(knots[0]);
+        extruded.measure(&knots.to_single_multi().0).then_some(extruded)
+    }
+
+    /// Fills in the places along the curve, dividing each of the spans between `knots`. `false`
+    /// where the curve's pace jumps too much from one place to the next to read between them.
+    fn measure(&mut self, knots: &[f64]) -> bool {
+        self.places.push(Place { at: knots[0], length: 0.0, pace: self.pace_at(knots[0]) });
+        for span in knots.windows(2) {
+            for i in 1..=PLACES_PER_SPAN {
+                let from = self.places[self.places.len() - 1];
+                let at = span[0] + (span[1] - span[0]) * i as f64 / PLACES_PER_SPAN as f64;
+                let (middle, pace) = (self.pace_at((from.at + at) * 0.5), self.pace_at(at));
+                // Simpson's rule.
+                let mean = (from.pace + 4.0 * middle + pace) / 6.0;
+                // Within these, the cubics between two places never turn back, either way.
+                let even = (mean / 3.0)..=(mean * 3.0);
+                if mean <= 0.0 || !even.contains(&from.pace) || !even.contains(&pace) {
+                    return false;
+                }
+                let length = from.length + mean * (at - from.at);
+                self.places.push(Place { at, length, pace });
+            }
+        }
+        true
+    }
+
+    /// The point of the curve, where the line starts.
+    fn point(&self, at: f64) -> Point3 {
+        let (u, v) = if self.line_first { (self.start, at) } else { (at, self.start) };
+        self.surface.subs(u, v)
+    }
+
+    /// The length per parameter of the curve seen along the line.
+    fn pace_at(&self, at: f64) -> f64 {
+        let along = if self.line_first {
+            self.surface.vder(self.start, at)
+        } else {
+            self.surface.uder(at, self.start)
+        };
+        (along - self.line * self.line.dot(along)).magnitude()
+    }
+
+    /// The two places that `value` lies between; the first or last two past the ends.
+    fn around(&self, value: f64, key: impl Fn(&Place) -> f64) -> [Place; 2] {
+        let next = self.places.partition_point(|place| key(place) < value);
+        let next = next.clamp(1, self.places.len() - 1);
+        [self.places[next - 1], self.places[next]]
+    }
+
+    /// How far a point of the curve lies along the line from the curve's start.
+    fn height(&self, at: f64) -> f64 {
+        self.line.dot(self.point(at) - self.origin)
+    }
+
+    fn flat(&self, uv: Vector2) -> Vector2 {
+        let (along, at) = if self.line_first { (uv.x, uv.y) } else { (uv.y, uv.x) };
+        let ends = self.around(at, |place| place.at).map(|p| (p.at, p.length, p.pace));
+        let length = cubic(ends, at);
+        let height = self.height(at) + self.pace * (along - self.start);
+        if self.line_first { Vector2::new(height, length) } else { Vector2::new(length, height) }
+    }
+
+    fn uv(&self, flat: Vector2) -> Vector2 {
+        let (height, length) = if self.line_first { (flat.x, flat.y) } else { (flat.y, flat.x) };
+        let ends = self.around(length, |place| place.length).map(|p| (p.length, p.at, 1.0 / p.pace));
+        let at = cubic(ends, length);
+        let along = self.start + (height - self.height(at)) / self.pace;
+        if self.line_first { Vector2::new(along, at) } else { Vector2::new(at, along) }
+    }
+}
+
+/// The value at `x` of the cubic with these (x, value, slope) at two places, and of a straight line
+/// past them.
+fn cubic([(x0, y0, slope0), (x1, y1, slope1)]: [(f64, f64, f64); 2], x: f64) -> f64 {
+    if x <= x0 {
+        return y0 + slope0 * (x - x0);
+    }
+    if x >= x1 {
+        return y1 + slope1 * (x - x1);
+    }
+    let part = (x - x0) / (x1 - x0);
+    let rest = 1.0 - part;
+    y0 * rest * rest * (1.0 + 2.0 * part)
+        + y1 * part * part * (1.0 + 2.0 * rest)
+        + (x1 - x0) * part * rest * (slope0 * rest - slope1 * part)
+}
+
 /// Where a face's points lie on a plane, for telling which triangles are sound.
-enum Layout {
+#[derive(Clone)]
+enum Layout<'a> {
     Unrolled(Unrolled),
+    Extruded(Extruded<'a>),
     /// A patch between four corners: its parameters.
     Patch,
     /// A curve turned around an axis: its parameters.
     Curved,
 }
 
-impl Layout {
+impl<'a> Layout<'a> {
     /// `None` for any other surface.
-    fn new(surface: &Surface, middle: f64) -> Option<Self> {
+    fn new(surface: &'a Surface, middle: f64) -> Option<Self> {
         match surface {
-            Surface::BSplineSurface(patch) => {
-                let corners = patch.control_points();
-                (corners.len() == 2 && corners[0].len() == 2).then_some(Self::Patch)
-            }
             Surface::RevolutedCurve(_) => {
                 Some(Unrolled::new(surface, middle).map_or(Self::Curved, Self::Unrolled))
             }
-            _ => None,
+            Surface::Plane(_) => None,
+            _ if is_curved_spline(surface) => Extruded::new(surface).map(Self::Extruded),
+            _ => Some(Self::Patch),
         }
     }
 
     fn flat(&self, uv: Vector2) -> Vector2 {
         match self {
             Self::Unrolled(unrolled) => unrolled.flat(uv),
+            Self::Extruded(extruded) => extruded.flat(uv),
             Self::Patch | Self::Curved => uv,
         }
     }
@@ -188,6 +461,7 @@ impl Layout {
     fn uv(&self, flat: Vector2) -> Vector2 {
         match self {
             Self::Unrolled(unrolled) => unrolled.uv(flat),
+            Self::Extruded(extruded) => extruded.uv(flat),
             Self::Patch | Self::Curved => flat,
         }
     }
@@ -195,7 +469,7 @@ impl Layout {
     fn is_tip(&self, uv: Vector2) -> bool {
         match self {
             Self::Unrolled(unrolled) => unrolled.is_tip(uv),
-            Self::Patch | Self::Curved => false,
+            Self::Extruded(_) | Self::Patch | Self::Curved => false,
         }
     }
 }
@@ -203,7 +477,7 @@ impl Layout {
 /// One face's triangles, counter-clockwise in (u, v), with the triangle on each directed side.
 struct FaceMesh<'a> {
     surface: &'a Surface,
-    layout: Layout,
+    layout: Layout<'a>,
     positions: Vec<Point3>,
     uvs: Vec<Vector2>,
     normals: Vec<Vector3>,
@@ -218,11 +492,11 @@ struct FaceMesh<'a> {
 }
 
 impl<'a> FaceMesh<'a> {
-    /// `None` for a surface no straight line sweeps, and for a mesh that isn't plain triangles,
+    /// `None` for a flat surface or one that isn't swept, and for a mesh that isn't plain triangles,
     /// each side used once each way, with a parameter and a normal for every position.
     fn new(surface: &'a Surface, poly: &PolygonMesh) -> Option<Self> {
         let count = poly.positions().len();
-        if !matches!(surface, Surface::RevolutedCurve(_) | Surface::BSplineSurface(_))
+        if matches!(surface, Surface::Plane(_))
             || poly.tri_faces().len() != poly.faces().len()
             || poly.uv_coords().len() != count
             || poly.normals().len() != count
@@ -407,26 +681,53 @@ impl<'a> FaceMesh<'a> {
         !self.is_folded() && self.sides_to_split(tol).is_empty()
     }
 
-    /// The mesh with evenly spaced points inside, or brought nearer the surface where they can't
-    /// be laid; `None` when it is near enough and has no more triangles than that.
-    fn laid_evenly(self, tol: f64) -> Option<Self> {
-        let even = self.with_even_points(tol).map(|mut even| {
-            even.mend(tol);
-            even
+    /// The mesh with the points inside it laid again where that takes fewer triangles, evenly
+    /// spaced on a round face and none at all on an extruded one, or else brought nearer the
+    /// surface as it is; `None` when nothing needs to change.
+    fn laid_again(self, tol: f64) -> Option<Self> {
+        let again = match self.layout {
+            Layout::Curved => self.with_even_points(tol),
+            Layout::Extruded(_) => self.with_no_points_inside(),
+            Layout::Unrolled(_) | Layout::Patch => None,
+        };
+        let again = again.map(|mut again| {
+            again.mend(tol);
+            again
         });
-        match even {
-            Some(even)
-                if !even.is_folded()
-                    && (even.triangles.len() < self.triangles.len() || !self.is_near(tol)) =>
+        match again {
+            Some(again)
+                if !again.is_folded()
+                    && (again.triangles.len() < self.triangles.len() || !self.is_near(tol)) =>
             {
-                Some(even)
+                Some(again)
             }
             _ => self.brought_near(tol),
         }
     }
 
+    /// The mesh with its boundary's points joined across the face, and no others.
+    fn with_no_points_inside(&self) -> Option<Self> {
+        self.with_points_inside(|boundary, sides| {
+            let flat: Vec<Vector2> = boundary.iter().map(|&i| self.flat[i]).collect();
+            Some((Vec::new(), crate::even_points::join(&flat, sides)?))
+        })
+    }
+
     /// The mesh with the points inside it replaced by those of [`crate::even_points`].
     fn with_even_points(&self, tol: f64) -> Option<Self> {
+        self.with_points_inside(|boundary, sides| {
+            let uvs: Vec<Vector2> = boundary.iter().map(|&i| self.uvs[i]).collect();
+            crate::even_points::fill(self.surface, &uvs, sides, tol)
+        })
+    }
+
+    /// The mesh with other points inside it. `fill` gets the numbers of the boundary's points and
+    /// the boundary's sides between them, and gives the parameters of the points inside and the
+    /// triangles, which number the boundary's points first.
+    fn with_points_inside(
+        &self,
+        fill: impl FnOnce(&[usize], &[[usize; 2]]) -> Option<(Vec<Vector2>, Vec<[usize; 3]>)>,
+    ) -> Option<Self> {
         let mut number = vec![None; self.positions.len()];
         let mut kept = Vec::new();
         let mut sides = Vec::new();
@@ -440,19 +741,21 @@ impl<'a> FaceMesh<'a> {
                 }));
             }
         }
+        let (inside, triangles) = fill(&kept, &sides)?;
         let mut uvs: Vec<Vector2> = kept.iter().map(|&i| self.uvs[i]).collect();
-        let (inside, triangles) = crate::even_points::fill(self.surface, &uvs, &sides, tol)?;
+        let mut flat: Vec<Vector2> = kept.iter().map(|&i| self.flat[i]).collect();
         let mut positions: Vec<Point3> = kept.iter().map(|&i| self.positions[i]).collect();
         let mut normals: Vec<Vector3> = kept.iter().map(|&i| self.normals[i]).collect();
         positions.extend(inside.iter().map(|uv| self.surface.subs(uv.x, uv.y)));
         normals.extend(inside.iter().map(|uv| self.surface.normal(uv.x, uv.y)));
+        flat.extend(inside.iter().map(|&uv| self.layout.flat(uv)));
         uvs.extend(inside);
         let mut mesh = Self {
             surface: self.surface,
-            layout: Layout::Curved,
+            layout: self.layout.clone(),
             positions,
             normals,
-            flat: uvs.clone(),
+            flat,
             uvs,
             sides: HashMap::with_capacity(triangles.len() * 3),
             triangles: Vec::with_capacity(triangles.len()),
@@ -476,7 +779,7 @@ impl<'a> FaceMesh<'a> {
     /// Flips and splits sides until none strays more than `tol`. Says whether it changed any.
     fn mend(&mut self, tol: f64) -> bool {
         let mut changed = self.flip_sides(tol);
-        if !matches!(self.layout, Layout::Unrolled(_)) {
+        if !matches!(self.layout, Layout::Unrolled(_) | Layout::Extruded(_)) {
             for _ in 0..SPLIT_ROUNDS {
                 let straying = self.sides_to_split(tol);
                 if straying.is_empty() {
@@ -574,7 +877,7 @@ fn crossing([a, b, c, d]: [Vector2; 4]) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brep::{Brep, mesh_faces, triangulate_shell_robust};
+    use crate::brep::{Brep, mesh_faces, mesh_faces_closely, triangulate_shell_robust, weld_meshed_shells};
     use crate::geometry::{Mesh, Polyline};
     use glam::{DQuat, DVec2, DVec3};
 
@@ -636,10 +939,14 @@ mod tests {
 
     /// How far the mesh gets from the surface `off` measures to.
     fn stray(mesh: &Mesh, off: impl Fn(DVec3) -> f64) -> f64 {
+        stray_of(mesh.faces().iter().map(|face| face.map(|i| mesh.vertices()[i as usize])), off)
+    }
+
+    /// The same for triangles.
+    fn stray_of(triangles: impl Iterator<Item = [DVec3; 3]>, off: impl Fn(DVec3) -> f64) -> f64 {
         const N: usize = 8;
         let mut worst: f64 = 0.0;
-        for face in mesh.faces() {
-            let [a, b, c] = face.map(|i| mesh.vertices()[i as usize]);
+        for [a, b, c] in triangles {
             for i in 0..=N {
                 for j in 0..=N - i {
                     let (s, t) = (i as f64 / N as f64, j as f64 / N as f64);
@@ -664,6 +971,121 @@ mod tests {
                     assert!(mesh.stats().is_watertight, "{case}");
                 }
             }
+        }
+    }
+
+    /// The cylinder of [`CYLINDER`] as [`Brep::cylinder`] makes it, with splines for sides.
+    fn extruded_cylinder() -> Brep {
+        Brep::cylinder(DVec3::ZERO, 4.0, 5.0).unwrap()
+    }
+
+    /// A box at random, near or across the side of a cylinder.
+    fn random_tool(rng: &mut crate::random::Rng) -> Tool {
+        let at = rng.in_box(DVec3::new(-5.0, -5.0, 0.0), DVec3::new(5.0, 5.0, 5.0));
+        let size = rng.in_box(DVec3::splat(2.0), DVec3::new(9.0, 9.0, 12.0));
+        Tool { at, size, axis: rng.unit_vector(), angle: 90.0 * rng.next_f64() }
+    }
+
+    #[test]
+    fn cut_extruded_cylinders_mesh_as_well_as_turned_ones() {
+        // A tilted box out of the side of a taller cylinder: truck's own mesh of the extruded one
+        // is 1.25, 1.04 and 1.41 times the tolerance off, with 11 to 23 times the triangles.
+        let at = DVec3::new(-3.93, -2.75, 0.08);
+        let block = Brep::box_centered(DVec3::ZERO, DVec3::new(5.04, 5.71, 12.9)).unwrap();
+        let block = block.rotate_axis(DVec3::ZERO, DVec3::new(-0.65, -0.55, -0.94), 28.66).unwrap();
+        let block = block.translate(at).unwrap();
+        let tool = Tool { at, size: DVec3::new(5.04, 5.71, 12.9), axis: DVec3::new(-0.65, -0.55, -0.94), angle: 28.66 };
+        let profile = [(0.0, -6.0), (4.0, -6.0), (4.0, 6.0), (0.0, 6.0)];
+        let extruded = Brep::cylinder(DVec3::new(0.0, 0.0, -6.0), 4.0, 12.0).unwrap();
+        let [extruded, turned] =
+            [extruded, turned(&profile)].map(|solid| solid.difference(&block, 0.01).unwrap());
+        for tol in [0.005, 0.0025, 0.001] {
+            let mesh = extruded.to_mesh(tol).unwrap();
+            let off = stray(&mesh, |p| off_turned(&profile, p).max(-tool.off(p)));
+            let (count, most) = (mesh.faces().len(), turned.to_mesh(tol).unwrap().faces().len());
+            assert!(off <= 1.05 * tol, "tolerance {tol}: {off}");
+            assert!(count as f64 <= 1.1 * most as f64, "tolerance {tol}: {count} against {most}");
+            assert!(mesh.stats().is_watertight, "tolerance {tol}");
+        }
+    }
+
+    #[test]
+    fn random_cuts_of_extruded_cylinders_mesh_within_the_tolerance() {
+        let mut rng = crate::random::Rng::seeded(86, "cut cylinders");
+        for case in 0..16 {
+            let tool = random_tool(&mut rng);
+            let [extruded, turned] = [extruded_cylinder(), turned(CYLINDER)]
+                .map(|solid| solid.difference(&tool.brep(), 0.01).unwrap());
+            for tol in [0.1, 0.02, 0.005] {
+                // The flat faces are left out: one with a corner narrower than the tolerance can
+                // have an outline that crosses itself.
+                let mut off: f64 = 0.0;
+                for (shell, meshed) in extruded.solid().boundaries().iter().zip(&mesh_faces_closely(extruded.solid(), tol)) {
+                    for (face, meshed) in shell.face_iter().zip(meshed.face_iter()) {
+                        if matches!(face.surface(), Surface::NurbsSurface(_)) {
+                            let poly = meshed.surface().unwrap();
+                            let at = |i: usize| poly.positions()[i];
+                            let corners = |t: &[StandardVertex; 3]| t.map(|v| at(v.pos)).map(|p| DVec3::new(p.x, p.y, p.z));
+                            let triangles = poly.tri_faces().iter().map(corners);
+                            off = off.max(stray_of(triangles, |p| p.truncate().length() - 4.0));
+                        }
+                    }
+                }
+                let mesh = extruded.to_mesh(tol).unwrap();
+                let (count, most) = (mesh.faces().len(), turned.to_mesh(tol).unwrap().faces().len());
+                let case = format!("case {case}, tolerance {tol}: {off}, {count} against {most}");
+                assert!(off <= 1.05 * tol, "{case}");
+                assert!(count as f64 <= 1.1 * most as f64, "{case}");
+                assert!(mesh.stats().is_watertight, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn stretched_and_leaning_cylinders_have_no_points_inside() {
+        // Squeezed across a slant the side is an ellipse pushed along a line that isn't square to
+        // it. The inside of the cut then turns the faces over, with (u, v) the other way round.
+        let slanted = extruded_cylinder().rotate_axis(DVec3::ZERO, DVec3::X, 35.0).unwrap();
+        let oval = extruded_cylinder().scale_about(DVec3::ZERO, DVec3::new(1.0, 2.5, 1.0)).unwrap();
+        let leaning = slanted.scale_about(DVec3::ZERO, DVec3::new(1.3, 0.6, 1.6)).unwrap();
+        let tool = side_cut(20.0).brep();
+        for (name, solid) in [("oval", oval), ("leaning", leaning)] {
+            for solid in [solid.clone(), solid.difference(&tool, 0.01).unwrap(), tool.difference(&solid, 0.01).unwrap()] {
+                let mut round = 0;
+                for (shell, now) in solid.solid().boundaries().iter().zip(&mesh_faces_closely(solid.solid(), 0.01)) {
+                    let before = triangulate_shell_robust(shell, 0.01);
+                    for ((face, was), is) in shell.face_iter().zip(before.face_iter()).zip(now.face_iter()) {
+                        let surface = face.surface();
+                        let (was, is) = (was.surface().unwrap(), is.surface().unwrap());
+                        if !matches!(surface, Surface::NurbsSurface(_)) {
+                            continue;
+                        }
+                        round += 1;
+                        // The boundary's sides are the same, and every point is on one.
+                        let (count, sides) = parts(&is);
+                        assert_eq!(parts(&was).1, sides, "{name}");
+                        assert!(count < sides.len() && is.positions().len() <= sides.len(), "{name}");
+                        let mesh = FaceMesh::new(&surface, &is).unwrap();
+                        assert!(!mesh.is_folded() && mesh.straying(0.0105).next().is_none(), "{name}");
+                    }
+                }
+                assert!(round >= 2, "{name}: {round} faces");
+            }
+        }
+    }
+
+    #[test]
+    fn the_walls_of_a_sliver_share_no_side_inside() {
+        // The ball pokes 0.003 out of the rod. With no points inside the rod's wall it joined the
+        // same points of their common boundary as the ball's, and the mesh was not closed.
+        let ball = Brep::sphere(DVec3::new(0.0065, 0.5005, 1.9979), 1.4994).unwrap();
+        let rod = Brep::cylinder(DVec3::new(0.0035, 0.5, 0.5), 1.5, 3.0).unwrap();
+        let sliver = ball.difference(&rod, 0.01).unwrap();
+        for tol in [0.01, 0.005, 0.0002] {
+            let meshed = mesh_faces_closely(sliver.solid(), tol);
+            let (vertices, faces) = weld_meshed_shells(sliver.solid(), &meshed).unwrap();
+            let stats = Mesh::new(vertices, faces).unwrap().stats();
+            assert!(stats.is_watertight, "tolerance {tol}: {} crowded sides", stats.non_manifold_edges);
         }
     }
 
@@ -905,6 +1327,55 @@ mod tests {
     fn flat_loft_sides_stay_two_triangles() {
         let mesh = lofted(&sections(6, &[(4.0, 0.0, 0.0), (2.0, 5.0, 0.0)])).to_mesh(1e-4).unwrap();
         assert_eq!(mesh.faces().len(), 6 * 2 + 2 * 4);
+    }
+
+    #[test]
+    fn laying_an_extruded_curve_flat_keeps_lengths_and_comes_back() {
+        // A rational arc, seen askew once stretched, and a wavy spline, with (u, v) both ways round.
+        let slanted = extruded_cylinder().rotate_axis(DVec3::ZERO, DVec3::X, 35.0).unwrap();
+        let stretched = slanted.scale_about(DVec3::ZERO, DVec3::new(1.3, 0.6, 1.6)).unwrap();
+        let mut surfaces: Vec<Surface> = [extruded_cylinder(), stretched]
+            .iter()
+            .flat_map(|solid| solid.solid().face_iter().map(|face| face.surface()))
+            .filter(|surface| matches!(surface, Surface::NurbsSurface(_)))
+            .collect();
+        let row = |up: f64| {
+            let points = [(0.0, 0.0), (1.0, 2.0), (2.5, -1.0), (4.0, 1.5), (5.0, 0.0)];
+            points.map(|(x, y)| Point3::new(x, y + 0.3 * up, up)).to_vec()
+        };
+        let knots = truck_modeling::KnotVec::uniform_knot(3, 2);
+        let line = truck_modeling::KnotVec::bezier_knot(1);
+        let wavy = truck_modeling::BSplineSurface::new((line, knots), vec![row(0.0), row(3.0)]);
+        surfaces.push(Surface::BSplineSurface(wavy));
+        for surface in surfaces.clone() {
+            surfaces.push(truck_modeling::Invertible::inverse(&surface));
+        }
+        for surface in &surfaces {
+            let extruded = Extruded::new(surface).unwrap();
+            for (u, v) in [(0.0, 0.0), (0.3, 0.7), (0.9, 1.0), (0.45, 0.2), (1.0, 0.55)] {
+                let uv = Vector2::new(u, v);
+                assert!((extruded.uv(extruded.flat(uv)) - uv).magnitude() < 1e-5);
+                for step in [Vector2::new(1e-5, 0.0), Vector2::new(0.0, 1e-5), Vector2::new(1e-5, 1e-5)] {
+                    let to = uv - step;
+                    let flat = (extruded.flat(to) - extruded.flat(uv)).magnitude();
+                    let space = (surface.subs(to.x, to.y) - surface.subs(u, v)).magnitude();
+                    assert!((flat / space - 1.0).abs() < 1e-3, "{flat} against {space}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_extruded_splines_are_laid_flat() {
+        // Two different curves joined by straight lines, and a curve joined to a longer one.
+        let row = |z: f64, bow: f64| [(0.0, 0.0), (1.0, bow), (2.0, 0.0)].map(|(x, y)| Point3::new(x, y, z)).to_vec();
+        let surface = |rows: Vec<Vec<Point3>>| {
+            let knots = [1, 2].map(truck_modeling::KnotVec::bezier_knot);
+            Surface::BSplineSurface(truck_modeling::BSplineSurface::new(knots.into(), rows))
+        };
+        assert!(Extruded::new(&surface(vec![row(0.0, 1.0), row(3.0, 1.0)])).is_some());
+        assert!(Extruded::new(&surface(vec![row(0.0, 1.0), row(3.0, 1.1)])).is_none());
+        assert!(Extruded::new(&surface(vec![row(0.0, 1.0), row(0.0, 1.0)])).is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 170-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 172-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -34,6 +34,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **Multi-objective Optimization**: give two or more `objectives` and `locust optimize` returns the Pareto front (NSGA-II selection with differential evolution), e.g. truss weight against stiffness, with the most balanced design marked and every front design written out as a graph or a CSV row.
 - **Lattices**: fill any closed mesh or B-Rep solid with a strut lattice of unit cells (`unit_cell_lattice`: cubic, bcc, bccz, fcc, octet, diamond, kelvin) or of 3D Voronoi cells (`populate_solid` + `voronoi_lattice`), cut at the surface; thicken it into one watertight printable mesh with smooth joints and an optional outer skin (`lattice_mesh`), or fill the shape with gyroid and other minimal-surface walls (`tpms_lattice`). Strut lattices wire straight into `truss_analysis`, `brep_pipe` for STEP, and `locust optimize`.
 - **Surface Panelling**: divide a surface into a grid of points with normals (`surface_grid`): an open mesh, faces of a B-Rep solid (on the exact surface), or the surface through a set of curves. Then cut it into panels (`surface_panels`: quads, triangles, diamonds, hexagons or brick bond, with joints, thickness, openings that can vary from panel to panel, a flatness check and a flat option for glass and sheet material), or place a part in every cell (`place_in_cells`), bent to follow the surface or kept rigid, with a different part per cell if you like.
+- **Parts Lists & Cutting Sheets**: `parts_list` lists the members of a building frame as parts with marks, quantities, lengths and weights, and `cutting_sheets` lays panels flat at true size, labels them and packs them on sheets of material by their outlines. Export the sheets as DXF for the cutter and the tables as CSV for a spreadsheet; a key drawing shows where each labelled part goes. Panels that aren't flat are left out and named, never cut to a wrong shape.
 - **Multimodal Visual Feedback**: Built-in headless software rasterizer (`render`) outputs shaded + crease-edge wireframe PNG previews (`quad`, `hero`, `iso`, `front`, `back`, `right`, `left`, `top`) with zero GPU or display-server dependencies.
 - **Interactive Preview & Editing (`locust preview`)**: opens the graph in your browser on a local-only page: an orbit/pan/zoom 3D view of the outputs, a node graph editor to add, move, wire, rename, duplicate and delete nodes (with an add-node search, and node positions saved in the graph as `pos`), every input edited right on its node (sliders with optimizer gene ranges, checkboxes, point and list editors, and a JSON editor from the right-click menu), with a small Inputs card over the 3D view when the graph is hidden, live re-evaluation as you edit, any node's geometry shown on demand, undo and redo, export to GLB/STEP/STL/OBJ, and Save to write the reviewed design back to the graph file. Nothing is written until you press Save. The page also has terminals (Ctrl+`) for AI command-line tools such as Claude Code or Codex CLI, and graphs an AI sends through `locust mcp` show up in the window as they arrive, as an unsaved edit you can undo. The page is served on 127.0.0.1 only and needs the access token in the printed address; `--no-terminal` leaves the terminals out.
 - **Native MCP Server**: `locust mcp` exposes `catalog`, `validate_graph`, `eval_graph`, `render_graph` (returning inline base64 PNG image blocks directly to multimodal AI agents), `optimize_graph`, and `preview_get_graph` / `preview_show_graph` for working live in an open `locust preview` window. `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` take `files: {"NODE.PORT": "/path/to/file"}` to load files (STEP, STL, OBJ, EPW) into inputs.
@@ -81,13 +82,13 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 170 operators as JSON
+# Discover all 172 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
 locust validate examples/cad_flange.json
 
-# Evaluate, inspect diagnostics, and export to STEP, GLB, STL, or OBJ (DXF or SVG for drawings, IFC for buildings)
+# Evaluate, inspect diagnostics, and export to STEP, GLB, STL, or OBJ (DXF or SVG for drawings, IFC for buildings, CSV for parts lists)
 locust eval examples/cad_flange.json --out out/cad_flange.step --json
 locust eval examples/space_frame_basket_cad.json --out out/basket_nurbs.step --json
 locust eval examples/voronoi_lattice_ball_brep.json --out out/lattice.step --step exact   # fail rather than write faceted STEP
@@ -119,6 +120,10 @@ locust render examples/drawing_bearing_block.json --out out/block_drawing.png --
 locust eval examples/braced_frame_ifc.json --out out/frame.ifc
 # A whole small building: frame, slabs, walls, doors and windows
 locust eval examples/small_building_ifc.json --out out/building.ifc
+
+# To the workshop: roof panels laid flat on plywood sheets, and the lists of members and panels
+locust eval examples/shelter_for_workshop.json --out out/shelter.dxf
+locust eval examples/shelter_for_workshop.json --out out/shelter.csv
 
 # Node groups: save one from a graph, see what is saved, and copy one into another graph
 locust group save column --from examples/grouped_pavilion.json
@@ -171,8 +176,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 
 ## Workspace Layout
 
-- `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 170 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, parts lists and nested cutting sheets, OBJ/STL/STEP readers, and headless PNG renderer.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 172 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -210,6 +215,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `attractor_grid.json` — Point-attractor DataTree facade
   - `panelled_facade.json` — Curved facade through three plan curves in brick-bond panels, their openings growing toward a point (`surface_grid` + `surface_panels`)
   - `hexagon_canopy.json` — Form-found canopy clad in flat hexagonal glass panels with joints (`flat`, `warp`)
+  - `shelter_for_workshop.json` — Steel shelter with a twisted plywood roof in triangles: a parts list of its members and the panels nested on sheets, with keys (`parts_list` + `cutting_sheets` → `.dxf`, `.csv`)
   - `tower_shading_parts.json` — Twisting tower with one of two shading frames bent into every facade cell (`place_in_cells`)
   - `boolean_bracket.json` — Mesh CSG union boss & cylindrical bore
   - `spline_vase.json` — Closed cubic B-Spline lofted vessel with Loop subdivision
