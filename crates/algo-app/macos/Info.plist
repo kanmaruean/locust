@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Locust</string>
+	<key>CFBundleDisplayName</key>
+	<string>Locust</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.kanmaruean.locust</string>
+	<key>CFBundleExecutable</key>
+	<string>locust-app</string>
+	<key>CFBundleIconFile</key>
+	<string>Locust</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<!-- bundle.sh puts the version of the crate here. -->
+	<key>CFBundleShortVersionString</key>
+	<string>0</string>
+	<key>CFBundleVersion</key>
+	<string>0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.graphics-design</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- The pages come from the app's own server on 127.0.0.1, over plain HTTP. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<!-- Apps started from the Finder get no language, and shells in the terminal then garble
+	     anything but ASCII. -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+	</dict>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Locust graph</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<!-- Offered under Open With, never taking over JSON files. -->
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.json</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

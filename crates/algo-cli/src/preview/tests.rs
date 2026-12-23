@@ -1036,6 +1036,41 @@ fn groups_are_saved_and_listed_for_other_graphs() {
     assert_eq!(handle(&state, without_token(get("/api/groups"))).status, 401);
 }
 
+#[test]
+fn a_dropped_preview_frees_its_port_and_ends_its_terminals() {
+    let dir = TempDir::new("dropped");
+    let path = dir.0.join("graph.json");
+    fs::write(&path, r#"{ "nodes": [] }"#).unwrap();
+    let preview = Preview::start(&path, Vec::new(), Some(0), true, algo_graph::default_registry()).unwrap();
+    let port = preview.state.port;
+    assert!(preview.address().starts_with(&format!("http://127.0.0.1:{port}/?token=")));
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok(), "it answers while open");
+    let shell = || Spawn { program: None, cwd: dir.0.clone(), env: Vec::new(), cols: 80, rows: 24 };
+    let state = Arc::clone(&preview.state);
+    let terminals = state.terminals.as_ref().unwrap();
+    terminals.spawn(shell()).unwrap();
+
+    drop(preview);
+    assert!(terminals.list().is_empty());
+    assert!(terminals.spawn(shell()).is_err(), "no terminal opens in a closed preview");
+    // The server's thread lets go of the port just after it is told to stop.
+    let freed = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    });
+    assert!(freed, "port {port} is still taken");
+}
+
+#[test]
+fn a_wrong_or_broken_graph_file_is_refused_before_serving() {
+    let dir = TempDir::new("refused");
+    let missing = dir.0.join("missing.json");
+    assert!(check_graph_file(&missing).unwrap_err().contains("failed to read"));
+    let broken = dir.0.join("broken.json");
+    fs::write(&broken, "{ nodes").unwrap();
+    assert!(check_graph_file(&broken).unwrap_err().contains("failed to parse"));
+}
+
 /// A square net held at its corners and pushed up, `count` x `count` quads.
 fn vault(count: usize) -> JsonValue {
     json!({

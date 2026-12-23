@@ -1,0 +1,51 @@
+[package]
+name = "algo-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "locust-app"
+path = "src/main.rs"
+
+[dependencies]
+algo-cli.workspace = true
+algo-graph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+# For the window tests to look at a window's pixels.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+pollster = "0.4"
+wry = "0.58"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication"] }
+rfd = { version = "0.18", default-features = false }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+muda = { version = "0.22", default-features = false, features = ["common-controls-v6"] }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Shutdown", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# Compiles the icon, manifest and version into the .exe. It runs while building, so this means
+# building on Windows.
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
+# These link to the system's GTK 3 and WebKitGTK 4.1.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+muda = { version = "0.22", default-features = false, features = ["gtk3"] }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+tao = { version = "0.38", default-features = false, features = ["rwh_06", "x11"] }

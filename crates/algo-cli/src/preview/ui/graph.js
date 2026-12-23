@@ -1501,7 +1501,7 @@ const graphEditor = (() => {
     if (!visible() || !mine) return false;
     if (isTyping(e) || G.renameOf) return false;
     const mod = e.ctrlKey || e.metaKey;
-    const k = e.key.toLowerCase();
+    const k = keyOf(e);
     if (mod && k === 'd') { e.preventDefault(); duplicateSelection(); return true; }
     if (mod && k === 'g') {
       e.preventDefault();

@@ -456,8 +456,48 @@ function isDirty() {
 }
 
 function updateDirty() {
-  $('dirty').hidden = !isDirty();
+  const unsaved = !!isDirty();
+  $('dirty').hidden = !unsaved;
+  if (unsaved !== S.toldUnsaved) {
+    S.toldUnsaved = unsaved;
+    tellWindow({ kind: 'edited', unsaved });
+  }
 }
+
+// The desktop app (crates/algo-app) shows this page in a window of its own. There `window.ipc`
+// reaches the app; in a browser there is nobody to tell.
+function tellWindow(message) {
+  if (window.ipc) window.ipc.postMessage(JSON.stringify(message));
+}
+
+// While a field is typed in, undo and redo are the field's own. While the terminal has the
+// keyboard they do nothing, so the shortcut never changes a graph nobody is looking at.
+function editCommand(name, onGraph) {
+  const at = document.activeElement;
+  if (at && at.tagName === 'IFRAME') return;
+  if (isTyping({ target: at })) document.execCommand(name);
+  else onGraph();
+}
+
+// What the desktop app's menus and its close button call.
+window.locustWindow = {
+  undo() { editCommand('undo', undo); },
+  redo() { editCommand('redo', redo); },
+  save() { save(false); },
+  async saveAndClose() {
+    // The app waits for this answer, so it comes even when saving throws.
+    try {
+      await save(false);
+    } finally {
+      tellWindow({ kind: 'save-finished', unsaved: !!isDirty() });
+    }
+  },
+  exportAs(format) { exportAs(format); },
+  run() { scheduleEval(true); },
+  center(mode) { setCenter(mode); },
+  view(name) { viewer.setView(name); },
+  terminal() { if (!$('term-toggle').hidden) toggleTerminal(); },
+};
 
 // ---------------------------------------------------------------------------------------------
 // Input fields: the controls that edit a node's typed-in inputs. The node editor (graph.js) puts
@@ -2151,6 +2191,7 @@ async function exportAs(format) {
     }
     const blob = await res.blob();
     const name = (/filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '') || [])[1] || `model.${format}`;
+    tellWindow({ kind: 'export', name });
     const a = el('a', { href: URL.createObjectURL(blob), download: name });
     document.body.append(a);
     a.click();
@@ -2420,19 +2461,30 @@ function isTyping(e) {
   return t && (t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !['checkbox', 'range'].includes(t.type)));
 }
 
+// The key of a shortcut on every keyboard layout. On a Thai or Russian one `key` is a letter of that
+// alphabet, so the place on the keyboard counts, and for digits and ` it always does: with Ctrl,
+// the 2 of a Thai keyboard is a slash. The desktop app's shortcuts use this too.
+function keyOf(e) {
+  if (e.code === 'Backquote') return '`';
+  if (/^Digit/.test(e.code)) return e.code.slice(5);
+  if (/^Key/.test(e.code) && e.key.length === 1 && e.key > '\x7f') return e.code.slice(3).toLowerCase();
+  return e.key.toLowerCase();
+}
+
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(false); return; }
-  if (e.ctrlKey && e.key === '`' && !$('term-toggle').hidden) { e.preventDefault(); toggleTerminal(); return; }
-  if (mod && e.key.toLowerCase() === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
-  if (mod && e.key.toLowerCase() === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
+  const key = keyOf(e);
+  if (mod && key === 's') { e.preventDefault(); save(false); return; }
+  if (e.ctrlKey && key === '`' && !$('term-toggle').hidden) { e.preventDefault(); toggleTerminal(); return; }
+  if (mod && key === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if (mod && key === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
   if (e.key === 'Escape' && !$('menu').hidden) { hideMenu(); return; }
   if (e.key === 'Escape' && pullTool.cancel()) return;
   if (typeof graphEditor !== 'undefined' && graphEditor.onKey(e)) return;
   if (mod || e.altKey || isTyping(e)) return;
-  if (e.key === 'f' || e.key === 'F') viewer.fit();
-  if (e.key === 'p' || e.key === 'P') pullTool.toggle();
-  if (e.key === 'e' || e.key === 'E') { $('edges').checked = !$('edges').checked; viewer.redraw(); }
+  if (key === 'f') viewer.fit();
+  if (key === 'p') pullTool.toggle();
+  if (key === 'e') { $('edges').checked = !$('edges').checked; viewer.redraw(); }
 });
 
 $('undo').addEventListener('click', undo);

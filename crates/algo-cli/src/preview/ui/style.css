@@ -46,8 +46,11 @@ input:focus, textarea:focus, select:focus, button:focus-visible { outline: 1px s
 
 label.check { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; }
 
+/* In a narrow window the bar takes a second row, so that Save never ends up outside. */
 #bar {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -56,7 +59,9 @@ label.check { display: inline-flex; align-items: center; gap: 4px; cursor: point
 }
 .brand { font-weight: 700; letter-spacing: 0.02em; color: var(--accent); }
 .file-name { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.dirty { color: var(--warn); font-size: 12px; }
+.dirty { color: var(--warn); font-size: 12px; white-space: nowrap; }
+/* It only ever shows "Export…", and would be as wide as the longest format in the list. */
+#export { width: 96px; }
 .spacer { flex: 1; }
 
 .banner {

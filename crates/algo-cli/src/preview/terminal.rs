@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,15 @@ struct Terminal {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
 }
 
+impl Terminal {
+    /// Stop the program if it still runs.
+    fn end(&self) {
+        if lock(&self.shared.output).exit_code.is_none() {
+            let _ = lock(&self.killer).kill();
+        }
+    }
+}
+
 /// One read of a terminal's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
@@ -137,6 +146,8 @@ pub struct Terminals {
     next_id: AtomicU64,
     open: Mutex<BTreeMap<u64, Arc<Terminal>>>,
     activity: Arc<Activity>,
+    /// Set by [`Self::close_all`]: no terminal opens after it.
+    closed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -230,7 +241,13 @@ impl Terminals {
             for_waiter.activity.bump();
         });
 
-        lock(&self.open).insert(id, terminal);
+        let mut open = lock(&self.open);
+        // Under the lock `close_all` empties the list with, so none slips in behind it.
+        if self.closed.load(Ordering::SeqCst) {
+            terminal.end();
+            return Err("the preview is closing".into());
+        }
+        open.insert(id, terminal);
         Ok(id)
     }
 
@@ -322,11 +339,18 @@ impl Terminals {
         let terminal = lock(&self.open)
             .remove(&id)
             .ok_or_else(|| format!("there is no terminal {id}"))?;
-        if lock(&terminal.shared.output).exit_code.is_none() {
-            let _ = lock(&terminal.killer).kill();
-        }
+        terminal.end();
         self.activity.bump();
         Ok(())
+    }
+
+    /// Close every terminal and open no more.
+    pub fn close_all(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for terminal in std::mem::take(&mut *lock(&self.open)).into_values() {
+            terminal.end();
+        }
+        self.activity.bump();
     }
 }
 
