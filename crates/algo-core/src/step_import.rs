@@ -2386,6 +2386,16 @@ mod tests {
         b.to_mesh((b.vertex_diagonal() * 2e-4).max(1e-4)).unwrap()
     }
 
+    /// Locust used to write the flat ends of turned solids as lines turned square to the axis.
+    /// This is the end of a cone cut off by an extrusion, 0.38239352 mm³ by OpenCascade.
+    #[test]
+    fn flat_ends_written_as_turned_lines_measure_right() {
+        let r = read_step(&fixture("turned_flat_ends.step"), 1.0).unwrap();
+        assert_eq!((r.breps.len(), r.meshes.len()), (1, 0));
+        let volume = crate::finish::measure(&r.breps[0], None).unwrap().volume;
+        assert!((volume - 0.382_393_52).abs() < 1e-5, "{volume}");
+    }
+
     /// Files written by OpenCascade, with the volume and box OpenCascade itself reports for them.
     #[test]
     fn opencascade_files_import_as_exact_solids() {
