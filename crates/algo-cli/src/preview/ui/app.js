@@ -225,9 +225,7 @@ const S = {
   fieldDown: null,      // the input control the pointer holds (a slider being dragged)
   pendingRender: false, // a rebuild that waits for that control to be let go
   hiddenLayers: new Set(),
-  evalInFlight: false,
-  evalPending: false,
-  evalTimer: 0,
+  evalPhase: 'idle',    // 'idle', 'queued', 'running', or 'again': running, with another run to follow
   workingTimer: 0,
   toastTimer: 0,
   fittedOnce: false,
@@ -1099,10 +1097,17 @@ document.addEventListener('focusout', () => setTimeout(flushRenders, 0));
 // Evaluation
 // ---------------------------------------------------------------------------------------------
 
+// One run at a time, always of the newest graph, and every answer is drawn. Edits made while a run
+// is under way go into the next one together, so a slider that keeps moving redraws as often as
+// the graph can run.
 function scheduleEval(force) {
   if (!force && !$('auto').checked) return;
-  clearTimeout(S.evalTimer);
-  S.evalTimer = setTimeout(runEval, 25);
+  if (S.evalPhase === 'idle') {
+    S.evalPhase = 'queued';
+    setTimeout(runEval, 0); // edits made in one go are one run
+  } else if (S.evalPhase === 'running') {
+    S.evalPhase = 'again';
+  }
 }
 
 // A slider held down: solids are drawn coarse until it is let go.
@@ -1111,15 +1116,12 @@ function dragging() {
 }
 
 async function runEval() {
-  if (S.evalInFlight) { S.evalPending = true; return; }
-  S.evalInFlight = true;
-  S.evalPending = false;
+  S.evalPhase = 'running';
   $('busy').hidden = false;
   let result;
   try {
     const draft = dragging();
     const have = S.sendAll ? [] : viewer.keys();
-    S.sendAll = false;
     const res = await api('POST', '/api/eval', { graph: S.root, preview: [...S.preview], format: 'binary', have, draft });
     result = (res.headers.get('Content-Type') || '').startsWith('application/octet-stream')
       ? decodeScene(await res.arrayBuffer())
@@ -1127,17 +1129,13 @@ async function runEval() {
   } catch (e) {
     result = { ok: false, error: `The preview server did not answer (${e.message}). Is \`locust preview\` still running?` };
   }
-  S.evalInFlight = false;
-  if (S.evalPending) { runEval(); return; }
   // A layer sent as "you have it" that the viewer no longer holds: ask again for all of them.
-  if (result.ok && result.layers.some((l) => l.reuse && !viewer.has(l.key))) {
-    S.sendAll = true;
-    runEval();
-    return;
-  }
-  $('busy').hidden = true;
-  showResult(result);
-  if (result.ok && result.draft && !dragging()) scheduleEval(true);
+  S.sendAll = result.ok && result.layers.some((l) => l.reuse && !viewer.has(l.key));
+  const again = S.evalPhase === 'again' || S.sendAll || (result.ok && result.draft && !dragging());
+  S.evalPhase = 'idle';
+  if (again) scheduleEval(true);
+  else $('busy').hidden = true;
+  if (!S.sendAll) showResult(result);
 }
 
 // The binary answer of /api/eval: "LCS1", the JSON part's length (u32), the JSON, padding to 4
