@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape};
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, EuclideanSpace, Face, InnerSpace, Invertible, KnotVec,
-    Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Processor, Rad, RevolutedCurve, Shell, Solid,
-    SquareMatrix, Surface, Transformed, Vector3, Wire, builder,
+    Leader, Line, Matrix4, ParametricCurve, ParametricSurface, ParametricSurface3D, Plane, Point3, PolylineCurve,
+    Processor, Rad, RevolutedCurve, Shell, Solid, SquareMatrix, Surface, Transformed, Vector3, Wire, builder,
 };
 use truck_stepio::out::{StepHeaderDescriptor, StepModels};
 use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell, CompressedSolid};
@@ -694,12 +694,12 @@ impl Brep {
             let face = builder::try_attach_plane(&[wire]).map_err(|e| {
                 CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
             })?;
-            let solid = ensure_outward_solid(builder::rsweep(
+            let solid = ensure_outward_solid(with_flat_ends(builder::rsweep(
                 &face,
                 to_pt3(origin),
                 to_vec3(norm_axis),
                 rad,
-            ));
+            )));
             return Self::placed(solid, frame, "brep revolve");
         };
         // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
@@ -728,7 +728,7 @@ impl Brep {
                 "open profile did not form a closed solid (only its ends may touch the axis): {e}"
             ))
         })?;
-        Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
+        Self::placed(ensure_outward_solid(with_flat_ends(solid)), frame, "brep revolve")
     }
 
     /// Loft an ordered sequence of closed planar curves (matching point counts) into a ruled B-Rep solid.
@@ -2000,6 +2000,47 @@ fn reconcile_manifold_winding(faces: &mut [[u32; 3]]) {
             }
         }
     }
+}
+
+/// `surface`, or the plane it lies in when it is a straight line turned square to its axis: the
+/// flat end of a turned solid. The plane faces the same way.
+///
+/// As a turned surface a flat end has a pole in its middle, and a cut that passes near it bends
+/// sharply in the surface's parameters. OpenCascade misreads such faces, and here they came out of
+/// booleans and measuring wrong too.
+pub(crate) fn flat_turn_as_plane(surface: &Surface) -> Surface {
+    let Surface::RevolutedCurve(turned) = surface else {
+        return surface.clone();
+    };
+    let (line, axis) = (turned.entity().entity_curve(), turned.entity().axis().normalize());
+    let (t0, t1) = line.range_tuple();
+    let start = line.subs(t0);
+    let chord = line.subs(t1) - start;
+    let tol = 1e-9 * (1.0 + chord.magnitude());
+    let flat = [0.25, 0.5, 0.75, 1.0].iter().all(|&s| {
+        let off = line.subs(t0 + (t1 - t0) * s) - start;
+        off.dot(axis).abs() <= tol && (off - chord * s).magnitude() <= tol
+    });
+    if !flat || chord.magnitude() <= tol {
+        return surface.clone();
+    }
+    // An inverted surface has its parameters the other way round.
+    let on_line = |t: f64| if turned.orientation() { (t, 0.0) } else { (0.0, t) };
+    let point = |t: f64| surface.subs(on_line(t).0, on_line(t).1);
+    let middle = on_line((t0 + t1) * 0.5);
+    let normal = surface.normal(middle.0, middle.1);
+    // A line through the axis has no normal there.
+    let sound = normal.magnitude2() > 0.5;
+    if !sound {
+        return surface.clone();
+    }
+    let (at, along) = (point(t0), (point(t1) - point(t0)).normalize());
+    Surface::Plane(Plane::new(at, at + along, at + normal.cross(along)))
+}
+
+/// `solid` with its flat turned faces on planes: see [`flat_turn_as_plane`].
+fn with_flat_ends(solid: Solid) -> Solid {
+    solid.mapped(|p| *p, Curve::clone, flat_turn_as_plane)
 }
 
 /// Invert a closed B-Rep solid if its coarse tessellation has negative signed volume,

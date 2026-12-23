@@ -1349,7 +1349,10 @@ fn exact_shell(shell: &StepShell) -> std::result::Result<(KernelShell, usize), S
     }
     let (rebuilt, approximated) = rebuild_shell(shell)?;
     let split = round_faces::split_round_faces(rebuilt)?;
-    let parted = part_touching_corners(reframe_revolved_faces(split));
+    let mut parted = part_touching_corners(reframe_revolved_faces(split));
+    for face in &mut parted.faces {
+        face.surface = crate::brep::flat_turn_as_plane(&face.surface);
+    }
     Ok((parted, approximated))
 }
 
