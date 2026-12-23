@@ -46,11 +46,15 @@ pub(crate) fn storeys(levels: &[Value], names: &[Value]) -> Result<Vec<Storey>, 
     Ok(storeys)
 }
 
+pub(crate) fn material_kind(name: &str, port: &str) -> Result<MaterialKind, CoreError> {
+    MaterialKind::from_name(name).ok_or_else(|| {
+        bad(format!("{port} must be steel, aluminium, wood, concrete, brick, glass or other, got '{name}'"))
+    })
+}
+
 /// A material by its name (empty for its family's), family and density (0 for the usual one).
 pub(crate) fn material(name: &str, kind: &str, density: f64) -> Result<Material, CoreError> {
-    let kind = MaterialKind::from_name(kind).ok_or_else(|| {
-        bad(format!("material_kind must be steel, aluminium, wood, concrete, brick or other, got '{kind}'"))
-    })?;
+    let kind = material_kind(kind, "material_kind")?;
     let density_kg_m3 = match density {
         0.0 => kind
             .usual_density()
@@ -59,8 +63,7 @@ pub(crate) fn material(name: &str, kind: &str, density: f64) -> Result<Material,
     };
     let mut name = name.to_string();
     if name.is_empty() {
-        name = kind.as_str().to_string();
-        name[..1].make_ascii_uppercase();
+        name = kind.title();
     }
     Ok(Material { name, kind, density_kg_m3, e_modulus_pa: None, yield_pa: None })
 }
@@ -113,8 +116,8 @@ impl NodeOp for BuildingFrameNode {
                 port("up_vector", ValueType::Vector, ParamAccess::List, Some(json!([0.0, 0.0, 1.0])), &format!("Direction the section's depth leans toward, as in `frame_analysis` (vertical members use +X){per_curve}")),
                 optional_port("names", ValueType::Text, ParamAccess::List, "A name per curve, shown in the BIM program; unnamed members are numbered (Column 1, Beam 1, ...). A curve with several members numbers them NAME.1, NAME.2"),
                 port("material", ValueType::Text, ParamAccess::List, Some(json!("")), &format!("Material or grade, e.g. \"S355\"; empty uses the name of `material_kind`{per_curve}")),
-                port("material_kind", ValueType::Text, ParamAccess::List, Some(json!("steel")), &format!("`steel`, `aluminium`, `wood`, `concrete`, `brick` or `other`; sets the colour and the usual density{per_curve}")),
-                port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Density in kg/m³ for the weights; 0 = usual for `material_kind` (steel 7850, aluminium 2700, wood 420, concrete 2400, brick 1800){per_curve}")),
+                port("material_kind", ValueType::Text, ParamAccess::List, Some(json!("steel")), &format!("`steel`, `aluminium`, `wood`, `concrete`, `brick`, `glass` or `other`; sets the colour and the usual density{per_curve}")),
+                port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Density in kg/m³ for the weights; 0 = usual for `material_kind` (steel 7850, aluminium 2700, wood 420, concrete 2400, brick 1800, glass 2500){per_curve}")),
                 port("e_modulus_mpa", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Young's modulus in MPa to record with the material; 0 leaves it out{per_curve}")),
                 port("yield_mpa", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Yield stress in MPa to record with a steel; 0 leaves it out{per_curve}")),
                 optional_port("storey_levels", ValueType::Number, ParamAccess::List, "Floor levels as heights in model units, in any order. Left out, they are the lowest point and every height of level beams at least 2 m above the level before. A member belongs to the level at its foot (a beam at its own height), or up to 0.5 m above it"),

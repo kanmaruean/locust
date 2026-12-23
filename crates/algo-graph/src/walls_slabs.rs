@@ -52,8 +52,8 @@ fn flags(slice: &[Value], n: usize, port: &str) -> Result<Vec<bool>, CoreError> 
 fn material_ports(kind: &str, each: &str) -> [PortSpec; 5] {
     [
         port("material", ValueType::Text, ParamAccess::List, Some(json!("")), &format!("Material or grade, e.g. \"C30/37\"; empty uses the name of `material_kind`{each}")),
-        port("material_kind", ValueType::Text, ParamAccess::List, Some(json!(kind)), &format!("`concrete`, `brick`, `wood`, `steel`, `aluminium` or `other`; sets the colour and the usual density{each}")),
-        port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Density in kg/m³ for the weights; 0 = usual for `material_kind` (concrete 2400, brick 1800, wood 420, steel 7850, aluminium 2700){each}")),
+        port("material_kind", ValueType::Text, ParamAccess::List, Some(json!(kind)), &format!("`concrete`, `brick`, `wood`, `steel`, `aluminium`, `glass` or `other`; sets the colour and the usual density{each}")),
+        port("density_kg_m3", ValueType::Number, ParamAccess::List, Some(json!(0.0)), &format!("Density in kg/m³ for the weights; 0 = usual for `material_kind` (concrete 2400, brick 1800, wood 420, steel 7850, aluminium 2700, glass 2500){each}")),
         port("load_bearing", ValueType::Bool, ParamAccess::List, Some(json!(true)), &format!("Whether it carries load{each}")),
         port("external", ValueType::Bool, ParamAccess::List, Some(json!(false)), &format!("Whether it is on the outside of the building{each}")),
     ]
@@ -163,7 +163,7 @@ fn walls(s: &[&[Value]]) -> Result<Building, CoreError> {
         let names = names_for(s[14], count, "opening_names", "point")?;
         for (i, name) in names.into_iter().enumerate() {
             let opening =
-                WallOpening { at: 0.0, sill: 0.0, width_mm: widths[i], height_mm: heights[i], name, key: format!("{i}") };
+                WallOpening { at: 0.0, sill: 0.0, width_mm: widths[i], height_mm: heights[i], filling: None, name, key: format!("{i}") };
             out.add_wall_opening(s[12][i].as_point()?, opening).map_err(|e| at_item("opening_points", i, e))?;
         }
     }

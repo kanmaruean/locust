@@ -94,7 +94,7 @@ fn wrong_inputs_say_what_to_change() {
         (json!({ "height": 0 }), json!({}), "wall 0: the height must be at least 1 mm"),
         (json!({ "opening_points": [[0, 0, 0], [1000, 1000, 0]] }), json!({}), "opening_points 1: (1000.000, 1000.000, 0.000) is on no wall"),
         (json!({ "opening_points": [[1000, 0, 0]], "opening_names": ["A", "B"] }), json!({}), "one per point"),
-        (json!({ "material_kind": "straw" }), json!({}), "brick or other, got 'straw'"),
+        (json!({ "material_kind": "straw" }), json!({}), "brick, glass or other, got 'straw'"),
         (json!({}), json!({ "outline_at": "side" }), "top, middle or bottom"),
         (json!({}), json!({ "kind": "wall" }), "auto, floor, roof, base or landing"),
         (json!({}), json!({ "thickness_mm": 0 }), "thickness must be at least 1 mm"),

@@ -6,7 +6,7 @@
 
 use glam::{DVec2, DVec3};
 
-use super::{Building, Material, invalid, part_error};
+use super::{Building, Filling, Material, invalid, part_error};
 use crate::error::{CoreError, Result};
 
 /// Lengths closer than this, in metres, are the same.
@@ -38,7 +38,7 @@ impl WallSide {
     }
 }
 
-/// A rectangular hole through a wall: a door, window or passage.
+/// A rectangular hole through a wall: a passage, or the place of a door or window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallOpening {
     /// Middle of the opening along the wall from its start, in the building's units.
@@ -47,8 +47,17 @@ pub struct WallOpening {
     pub sill: f64,
     pub width_mm: f64,
     pub height_mm: f64,
+    /// The door or window in it, which goes by its name and key.
+    pub filling: Option<Filling>,
     pub name: Option<String>,
     pub key: String,
+}
+
+impl WallOpening {
+    /// Whether it starts at the wall's foot, as a door does.
+    pub fn at_foot(&self, unit_m: f64) -> bool {
+        self.sill.abs() * unit_m <= SAME_M
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -473,8 +482,8 @@ impl Building {
 
     /// Put an opening in the wall it stands on: `foot` is the middle of its bottom edge. Where
     /// walls meet it goes to one long enough for it. The opening's `at` and `sill` are worked out
-    /// here.
-    pub fn add_wall_opening(&mut self, foot: DVec3, mut opening: WallOpening) -> Result<()> {
+    /// here. Gives back the opening in its wall.
+    pub fn add_wall_opening(&mut self, foot: DVec3, mut opening: WallOpening) -> Result<&mut WallOpening> {
         let unit = self.unit_m;
         let mut best: Option<((bool, f64), usize, f64, f64)> = None;
         let half = opening.width_mm * 0.5e-3;
@@ -502,19 +511,18 @@ impl Building {
             )));
         };
         (opening.at, opening.sill) = (at, sill);
-        self.walls[i].openings.push(opening);
-        Ok(())
+        let openings = &mut self.walls[i].openings;
+        openings.push(opening);
+        Ok(openings.last_mut().expect("just added"))
     }
 }
 
-/// A wall's solid in the building's units and place.
-pub(super) fn placed_mesh(wall: &Wall, body: &WallBody, unit_m: f64) -> (Vec<DVec3>, Vec<[u32; 3]>) {
-    let (mut vertices, faces) = body.mesh();
+/// Bring points in a wall's axes (metres) to the building's units and place.
+pub(super) fn place(wall: &Wall, points: &mut [DVec3], unit_m: f64) {
     let [along, left] = wall.axes();
-    for v in &mut vertices {
+    for v in points {
         *v = wall.ends[0] + (along * v.x + left * v.y + DVec3::Z * v.z) / unit_m;
     }
-    (vertices, faces)
 }
 
 #[cfg(test)]
@@ -552,7 +560,7 @@ mod tests {
     }
 
     fn hole(width_mm: f64, height_mm: f64) -> WallOpening {
-        WallOpening { at: 0.0, sill: 0.0, width_mm, height_mm, name: None, key: "0".into() }
+        WallOpening { at: 0.0, sill: 0.0, width_mm, height_mm, filling: None, name: None, key: "0".into() }
     }
 
     fn footprint(b: &Building) -> f64 {

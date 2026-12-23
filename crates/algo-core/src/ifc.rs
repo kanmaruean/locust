@@ -679,7 +679,7 @@ mod tests {
             name: None,
             key: key.into(),
         };
-        let window = WallOpening { at: 2.0, sill: 0.9, width_mm: 1200.0, height_mm: 1300.0, name: Some("W1".into()), key: "0".into() };
+        let window = WallOpening { at: 2.0, sill: 0.9, width_mm: 1200.0, height_mm: 1300.0, filling: None, name: Some("W1".into()), key: "0".into() };
         let ring = |x: f64, y: f64, w: f64| [[x, y, 0.0], [x + w, y, 0.0], [x + w, y + w, 0.0], [x, y + w, 0.0]].map(DVec3::from).to_vec();
         Building {
             unit_m: 1.0,

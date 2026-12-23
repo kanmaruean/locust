@@ -1,10 +1,11 @@
 //! Buildings as BIM programs see them: beams, columns and braces with their sections and
-//! materials, walls and slabs with their openings, on storeys. [`write_ifc`](crate::ifc::write_ifc) saves one as an IFC file.
+//! materials, walls and slabs with their openings, doors and windows, on storeys. [`write_ifc`](crate::ifc::write_ifc) saves one as an IFC file.
 //!
 //! A [`Building`] keeps what the designer gave. What a file needs beyond that (which storey each
 //! part stands on, how walls join, names for the unnamed ones) is worked out when it is written,
 //! so parts from several nodes can be put together first.
 
+mod filling;
 mod slab;
 mod wall;
 
@@ -18,6 +19,7 @@ use crate::frame::member_axes;
 use crate::geometry::Mesh;
 use crate::section::SectionShape;
 
+pub use filling::{DoorLeaves, Filling, FillingBody, FillingKind, FillingPart, OpeningKind, OpensTo, WindowPanes};
 pub use slab::{ROOF_MIN_SLOPE_DEG, Slab, SlabBody, SlabFace, SlabKind, SlabOpening};
 pub use wall::{JoinAt, Wall, WallBody, WallJoin, WallOpening, WallSide};
 
@@ -105,11 +107,13 @@ pub enum MaterialKind {
     Wood,
     Concrete,
     Brick,
+    Glass,
     Other,
 }
 
 impl MaterialKind {
-    pub const ALL: [Self; 6] = [Self::Steel, Self::Aluminium, Self::Wood, Self::Concrete, Self::Brick, Self::Other];
+    pub const ALL: [Self; 7] =
+        [Self::Steel, Self::Aluminium, Self::Wood, Self::Concrete, Self::Brick, Self::Glass, Self::Other];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -118,6 +122,7 @@ impl MaterialKind {
             Self::Wood => "wood",
             Self::Concrete => "concrete",
             Self::Brick => "brick",
+            Self::Glass => "glass",
             Self::Other => "other",
         }
     }
@@ -134,6 +139,7 @@ impl MaterialKind {
             Self::Wood => Some(420.0),
             Self::Concrete => Some(2400.0),
             Self::Brick => Some(1800.0),
+            Self::Glass => Some(2500.0),
             Self::Other => None,
         }
     }
@@ -145,8 +151,16 @@ impl MaterialKind {
             Self::Wood => [196, 152, 96],
             Self::Concrete => [168, 166, 160],
             Self::Brick => [178, 112, 88],
+            Self::Glass => [168, 206, 224],
             Self::Other => [160, 160, 170],
         }
+    }
+
+    /// The name of a material nobody named.
+    pub fn title(self) -> String {
+        let mut name = self.as_str().to_string();
+        name[..1].make_ascii_uppercase();
+        name
     }
 }
 
@@ -405,7 +419,8 @@ impl Building {
         }
     }
 
-    /// Total mass in kg, openings left out.
+    /// Total mass in kg, openings, doors and windows left out: what a door or window weighs
+    /// depends on its make.
     pub fn mass_kg(&self) -> Result<f64> {
         let members = self.members.iter().map(|m| m.length() * self.unit_m * m.shape.properties()[0] * 1e-6 * m.material.density_kg_m3);
         let bodies = self.wall_bodies()?.0;
@@ -415,22 +430,29 @@ impl Building {
         Ok(members.chain(walls).chain(slabs).sum())
     }
 
-    /// The members with their real sections, the walls and slabs with their openings cut,
-    /// coloured by material, each a closed mesh.
+    /// The members with their real sections, the walls and slabs with their openings cut, and the
+    /// doors and windows, coloured by material, each a closed mesh.
     pub fn to_mesh(&self) -> Result<Mesh> {
         self.check()?;
         let (mut vertices, mut faces, mut colors) = (Vec::new(), Vec::new(), Vec::new());
         let mut plates = Vec::new();
         for (body, w) in self.wall_bodies()?.0.iter().zip(&self.walls) {
-            plates.push((wall::placed_mesh(w, body, self.unit_m), &w.material));
+            let mut parts = vec![(body.mesh(), w.material.kind)];
+            for (o, &hole) in w.openings.iter().zip(&body.holes) {
+                parts.extend(o.filling.iter().flat_map(|f| f.body(hole, body.faces).meshes(f)));
+            }
+            for ((points, _), _) in &mut parts {
+                wall::place(w, points, self.unit_m);
+            }
+            plates.extend(parts);
         }
         for (body, slab) in self.slab_bodies()?.iter().zip(&self.slabs) {
-            plates.push((slab::placed_mesh(body, self.unit_m)?, &slab.material));
+            plates.push((slab::placed_mesh(body, self.unit_m)?, slab.material.kind));
         }
         for ((points, triangles), material) in plates {
             let base = vertices.len() as u32;
             vertices.extend(points);
-            colors.extend(std::iter::repeat_n(material.kind.color(), triangles.len()));
+            colors.extend(std::iter::repeat_n(material.color(), triangles.len()));
             faces.extend(triangles.into_iter().map(|t| t.map(|i| base + i)));
         }
         for m in &self.members {
