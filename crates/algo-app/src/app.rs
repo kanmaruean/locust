@@ -33,7 +33,7 @@ const EXPORT_FAILED: &str = "The export failed";
 const GUIDE: &str = "https://github.com/kanmaruean/locust#readme";
 /// Web pages offer Reload in their context menu, which would drop unsaved edits. Text fields keep
 /// theirs for copy and paste, and so does the terminal, a page inside the page that gets this
-/// script too on Windows.
+/// script too.
 const NO_RELOAD: &str = "addEventListener('contextmenu', (e) => { \
     if (!(e.target instanceof Element && e.target.closest('input, textarea, .xterm'))) e.preventDefault(); });";
 
@@ -316,7 +316,7 @@ impl App {
         let done = self.proxy.clone();
         let view = web_view(&self.proxy, id, preview.state.url())
             .with_url(preview.address())
-            .with_initialization_script(NO_RELOAD)
+            .with_initialization_script_for_main_only(NO_RELOAD, false)
             .with_download_started_handler(move |url, to| {
                 let Ok(folder) = files::temp_folder() else {
                     return false;
