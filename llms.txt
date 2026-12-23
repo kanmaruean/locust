@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 169-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), buildings for BIM (frames, walls and slabs with openings to IFC), lattices, surface panelling, climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 171-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), buildings for BIM (frames, walls and slabs with openings to IFC), lattices, surface panelling, parts lists and cutting sheets (CSV, DXF), climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -32,6 +32,7 @@
 - [examples/attractor_grid.json](examples/attractor_grid.json): Point-attractor DataTree facade.
 - [examples/panelled_facade.json](examples/panelled_facade.json): Curved facade in brick-bond panels with openings that grow toward a point (`surface_grid`, `surface_panels`).
 - [examples/hexagon_canopy.json](examples/hexagon_canopy.json): Form-found canopy clad in flat hexagonal panels (`surface_panels` with `flat`).
+- [examples/shelter_for_workshop.json](examples/shelter_for_workshop.json): Steel shelter with a plywood roof, taken to the workshop: a parts list of the members and the roof panels laid flat and nested on sheets (`parts_list`, `cutting_sheets`, `.dxf` and `.csv`).
 - [examples/tower_shading_parts.json](examples/tower_shading_parts.json): Twisting tower with a shading part bent into every facade cell (`place_in_cells`).
 - [examples/boolean_bracket.json](examples/boolean_bracket.json): Mesh CSG boolean bracket.
 - [examples/spline_vase.json](examples/spline_vase.json): Periodic cubic B-Spline loft + Loop subdivision.
