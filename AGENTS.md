@@ -56,10 +56,14 @@ Generates parametric meshes and exact NURBS B-Rep CAD solids from declarative JS
 - Keep everything pure Rust (zero C++ FFI) and deterministic (`BTreeMap` ordering, finite-coordinate checks, validated mesh indices).
 - Encode units in port names (`angle_deg`, `radians`) to prevent AI ambiguity.
 - When adding an operator: implement `NodeOp` in `crates/algo-graph/src/nodes.rs` (or, for a family of operators with its own helpers such as the Rhai `script` nodes, in a module next to it like `script.rs`), register it in `default_registry()`, and add a unit test in `algo-core` or `algo-graph`.
-- Verify before committing:
+- Format only the files you change, and only those that already pass `rustfmt --edition 2024 --check FILE` before your change. Most files are not in rustfmt style, so `cargo fmt --all` rewrites most of the repo. rustfmt also follows `mod` lines into child files.
+- Mesh fixes keep triangle counts at or below `main`'s: place points better instead of adding more. Compare counts and distance from the exact surface with `main` on balls, tori and the files in `crates/algo-core/tests/step`, and list any case that goes up in the PR.
+- Keep `check_stl_precision` in `crates/algo-core/src/export.rs` as strict as it is. It compares f32 rounding with the model's size and can't see its smallest detail, so a looser limit would silently write damaged small features. A refused model can still be moved nearer the origin or exported as GLB, OBJ or STEP.
+- Give each git worktree its own `CARGO_TARGET_DIR`. Worktrees that share one overwrite each other's `algo-*` builds, and cargo still calls them fresh, so you test the wrong code.
+- Verify before committing. The tests take about a minute in release mode and about ten in debug. CI runs them in debug, which also catches integer overflow. For one area, use `cargo test --release -p algo-core --lib FILTER`.
 
 ```bash
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --release --workspace --no-fail-fast
 cargo build --release
 ```
