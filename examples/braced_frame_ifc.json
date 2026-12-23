@@ -1,0 +1,133 @@
+{
+  "version": "0.1",
+  "name": "braced_frame_ifc",
+  "description": "Braced steel frame of a two-storey building (metres) for BIM programs: export it with `--out frame.ifc` and it opens as named columns, beams and braces on three storeys, each with its section, S355 steel, length and weight. 2 x 1 bays of 6 m by 5 m, storeys 3.5 m. `frame_section` sizes SHS 120 columns, 240 mm deep I-beams and CHS 76.1 braces; its numbers go to `frame_analysis` and its `section` to `building_frame`, so the frame that is checked is the frame that is drawn. The braces are hinged at both ends and carry the wind. Outputs: `building` for `.ifc`, `mesh` with the real sections for `.glb`, and the check's peak values.",
+  "nodes": [
+    {
+      "id": "columns",
+      "op": "line",
+      "inputs": {
+        "start": [[0, 0, 0], [0, 5, 0], [6, 0, 0], [6, 5, 0], [12, 0, 0], [12, 5, 0]],
+        "end": [[0, 0, 7], [0, 5, 7], [6, 0, 7], [6, 5, 7], [12, 0, 7], [12, 5, 7]]
+      }
+    },
+    {
+      "id": "beams",
+      "op": "line",
+      "inputs": {
+        "start": [[0, 0, 3.5], [0, 5, 3.5], [0, 0, 7], [0, 5, 7], [0, 0, 3.5], [6, 0, 3.5], [12, 0, 3.5], [0, 0, 7], [6, 0, 7], [12, 0, 7]],
+        "end": [[12, 0, 3.5], [12, 5, 3.5], [12, 0, 7], [12, 5, 7], [0, 5, 3.5], [6, 5, 3.5], [12, 5, 3.5], [0, 5, 7], [6, 5, 7], [12, 5, 7]]
+      }
+    },
+    {
+      "id": "braces",
+      "op": "line",
+      "inputs": {
+        "start": [[0, 0, 0], [0, 5, 0], [0, 0, 3.5], [0, 5, 3.5], [0, 0, 0], [12, 0, 0], [0, 0, 3.5], [12, 0, 3.5]],
+        "end": [[6, 0, 3.5], [6, 5, 3.5], [6, 0, 7.0], [6, 5, 7.0], [0, 5, 3.5], [12, 5, 3.5], [0, 5, 7.0], [12, 5, 7.0]]
+      }
+    },
+    {
+      "id": "uprights",
+      "op": "merge_lists"
+    },
+    {
+      "id": "members",
+      "op": "merge_lists"
+    },
+    {
+      "id": "sections",
+      "op": "frame_section",
+      "inputs": {
+        "shape": ["box", "box", "box", "box", "box", "box", "i_beam", "i_beam", "i_beam", "i_beam", "i_beam", "i_beam", "i_beam", "i_beam", "i_beam", "i_beam", "tube", "tube", "tube", "tube", "tube", "tube", "tube", "tube"],
+        "width_mm": [120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 76.1, 76.1, 76.1, 76.1, 76.1, 76.1, 76.1, 76.1],
+        "height_mm": [120, 120, 120, 120, 120, 120, 240, 240, 240, 240, 240, 240, 240, 240, 240, 240, 0, 0, 0, 0, 0, 0, 0, 0],
+        "thickness_mm": [6, 6, 6, 6, 6, 6, 6.2, 6.2, 6.2, 6.2, 6.2, 6.2, 6.2, 6.2, 6.2, 6.2, 4, 4, 4, 4, 4, 4, 4, 4],
+        "flange_mm": [0, 0, 0, 0, 0, 0, 9.8, 9.8, 9.8, 9.8, 9.8, 9.8, 9.8, 9.8, 9.8, 9.8, 0, 0, 0, 0, 0, 0, 0, 0]
+      }
+    },
+    {
+      "id": "fe",
+      "op": "frame_analysis",
+      "inputs": {
+        "supports": [[0, 0, 0], [0, 5, 0], [6, 0, 0], [6, 5, 0], [12, 0, 0], [12, 5, 0]],
+        "load_points": [[0, 0, 3.5], [0, 5, 3.5], [0, 0, 7], [0, 5, 7]],
+        "loads_kn": [[10, 0, 0], [10, 0, 0], [5, 0, 0], [5, 0, 0]],
+        "line_loads_kn_m": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, -8], [0, 0, -8], [0, 0, -4], [0, 0, -4], [0, 0, -12], [0, 0, -12], [0, 0, -12], [0, 0, -6], [0, 0, -6], [0, 0, -6], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+        "yield_mpa": 355,
+        "release_start": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
+        "release_end": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true, true, true, true, true, true],
+        "self_weight": true
+      }
+    },
+    {
+      "id": "frame",
+      "op": "building_frame",
+      "inputs": {
+        "names": ["Column A1", "Column A2", "Column B1", "Column B2", "Column C1", "Column C2", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""],
+        "material": "S355",
+        "e_modulus_mpa": 210000,
+        "yield_mpa": 355,
+        "storey_levels": [0, 3.5, 7],
+        "storey_names": ["Ground floor", "First floor", "Roof"],
+        "project_name": "Braced frame example",
+        "building_name": "Office"
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "columns.curve",
+      "to": "uprights.a"
+    },
+    {
+      "from": "beams.curve",
+      "to": "uprights.b"
+    },
+    {
+      "from": "uprights.list",
+      "to": "members.a"
+    },
+    {
+      "from": "braces.curve",
+      "to": "members.b"
+    },
+    {
+      "from": "members.list",
+      "to": "fe.elements"
+    },
+    {
+      "from": "members.list",
+      "to": "frame.elements"
+    },
+    {
+      "from": "sections.section",
+      "to": "frame.section"
+    },
+    {
+      "from": "sections.area_mm2",
+      "to": "fe.area_mm2"
+    },
+    {
+      "from": "sections.iy_mm4",
+      "to": "fe.iy_mm4"
+    },
+    {
+      "from": "sections.iz_mm4",
+      "to": "fe.iz_mm4"
+    },
+    {
+      "from": "sections.j_mm4",
+      "to": "fe.j_mm4"
+    },
+    {
+      "from": "sections.wy_mm3",
+      "to": "fe.wy_mm3"
+    },
+    {
+      "from": "sections.wz_mm3",
+      "to": "fe.wz_mm3"
+    }
+  ],
+  "outputs": ["frame.building", "frame.mesh", "frame.kinds", "frame.mass_kg", "fe.max_utilization", "fe.max_displacement_mm", "fe.mass_kg"]
+}
