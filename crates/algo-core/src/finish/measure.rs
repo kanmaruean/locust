@@ -1,25 +1,25 @@
 //! Surface area, volume and centre of mass of an exact solid.
 //!
-//! Each face is meshed in its own parameter space and its exact surface is integrated over every
-//! parameter triangle with a 7-point Gauss rule: area is the integral of |dS|, volume the
-//! integral of p·n/3 and the first moments the integrals of x²n_x/2 (and so on) over the
-//! boundary (the divergence theorem). A boundary side of the parameter mesh is straight in the
-//! surface's parameters and not along the trimming curve it stands for, so the strip between the
-//! two is integrated as well. Flat faces bounded by straight edges come out exact and curved
-//! ones converge quickly as the tolerance shrinks. A mesh that doesn't run along each of its
-//! face's edges once is not a mesh of the face, and is made again finer.
+//! Volume and centre of mass are integrals over the solid's faces (the divergence theorem): of
+//! p·n/3 for the volume and of p²n/2 for the first moments. The integral over a face is in turn
+//! one along its outline, in the surface's own parameters (Green's theorem): at each point of the
+//! outline, the integral across the surface from a fixed line of parameters to that point. So no
+//! mesh is needed, and only the signs of the outline's turns count: one that crosses itself by the
+//! tolerance of a boolean, where a cut just touches a seam, is off by the square of that.
+//!
+//! Every integral is a Gauss rule over pieces that are halved until halving changes nothing. Flat
+//! faces bounded by straight edges come out exact. Where an edge lies off its surface, as in files
+//! from programs with loose tolerances, the strip between the two is integrated as well, so that
+//! the faces still close.
 
 use glam::{DVec2, DVec3};
-use truck_meshalgo::prelude::PolygonMesh;
-use std::collections::HashMap;
-
 use truck_modeling::{
-    BoundedCurve, Curve, EdgeID, Face, ParametricCurve, ParametricSurface, Point3, SearchParameter, Shell,
-    Surface,
+    BoundedCurve, Curve, Face, KnotVec, Leader, ParametricCurve, ParametricSurface, Point3, Surface,
 };
 
-use crate::brep::{Brep, triangulate_shell_robust, vertex_bounds};
+use crate::brep::{Brep, vertex_bounds};
 use crate::error::{CoreError, Result};
+use crate::surface_search::{nearest_within_rim, search_nearest_parameter};
 
 use super::model::{dv, dvec};
 
@@ -34,24 +34,6 @@ pub struct MassProps {
     pub centroid: DVec3,
 }
 
-// Dunavant's degree-5 rule on a triangle: barycentric (a, b) and weights summing to 1.
-const GAUSS7: [(f64, f64, f64); 7] = [
-    (1.0 / 3.0, 1.0 / 3.0, 0.225),
-    (0.059_715_871_789_769_8, 0.470_142_064_105_115_1, 0.132_394_152_788_506_2),
-    (0.470_142_064_105_115_1, 0.059_715_871_789_769_8, 0.132_394_152_788_506_2),
-    (0.470_142_064_105_115_1, 0.470_142_064_105_115_1, 0.132_394_152_788_506_2),
-    (0.797_426_985_353_087_3, 0.101_286_507_323_456_3, 0.125_939_180_544_827_1),
-    (0.101_286_507_323_456_3, 0.797_426_985_353_087_3, 0.125_939_180_544_827_1),
-    (0.101_286_507_323_456_3, 0.101_286_507_323_456_3, 0.125_939_180_544_827_1),
-];
-
-/// How far (in radians, about) a surface's parameter directions may turn from the middle of a
-/// triangle to its Gauss points.
-const MAX_TURN: f64 = 0.05;
-
-/// How many times over a parameter triangle may be split in four.
-const MAX_SPLITS: usize = 6;
-
 // The 5-point Gauss-Legendre rule on 0..1: points and weights.
 const GAUSS5: [(f64, f64); 5] = [
     (0.046_910_077_030_668, 0.118_463_442_528_094_5),
@@ -61,20 +43,27 @@ const GAUSS5: [(f64, f64); 5] = [
     (0.953_089_922_969_332, 0.118_463_442_528_094_5),
 ];
 
-/// Finer tolerances tried, as fractions of the asked one, for a face whose mesh misses some of
-/// its edges.
-const FACE_TOLERANCES: [f64; 4] = [0.5, 0.2, 0.05, 0.01];
+/// Tolerance taken when none is given, as a part of the solid's size.
+const DEFAULT_TOLERANCE: f64 = 2e-4;
 
-/// An edge of a face.
-struct Trim {
-    curve: Curve,
-    /// A box around it, to find quickly the edges that a boundary side can lie on.
-    bounds: (DVec3, DVec3),
-    length: f64,
-    /// How often the face runs along it: twice for a seam.
-    uses: f64,
-}
+/// How many times over a piece may be halved. A jump inside a piece takes many, and only the half
+/// with the jump goes on.
+const MAX_HALVINGS: usize = 30;
 
+/// The most halvings of one piece in all, for edges too rough ever to settle.
+const MAX_WORK: usize = 500;
+
+/// About how many pieces an outline's edge starts with, at least and at most.
+const EDGE_PIECES: (usize, usize) = (4, 16);
+
+/// Places across a face where the pieces of the integrals along its surface are tried.
+const TRIES: usize = 5;
+
+/// An outline that turns the wrong way round leaves the rest of the surface as the face, unless it
+/// is a face too narrow to have a turn: narrower than this everywhere.
+const HAIR_WIDTH: f64 = 1e-6;
+
+/// Area, volume and first moments, measured from the middle of the solid.
 #[derive(Default, Clone, Copy)]
 struct Sums {
     area: f64,
@@ -82,325 +71,636 @@ struct Sums {
     moment: DVec3,
 }
 
-/// Area, volume and centre of mass of `brep`, with its faces' trimming curves followed to within
-/// `tolerance` (a chord tolerance like [`Brep::to_mesh`]'s; `None` picks 2e-4 of the solid's
-/// size, which puts curved solids within about 1e-7 of their exact values).
+impl Sums {
+    fn add(&mut self, other: Self, times: f64) {
+        self.area += other.area * times;
+        self.volume += other.volume * times;
+        self.moment += other.moment * times;
+    }
+
+    fn times(self, by: f64) -> Self {
+        let mut out = Self::default();
+        out.add(self, by);
+        out
+    }
+
+    /// How far these are from `other`, as a part of a solid `size` big.
+    fn off(&self, other: &Self, size: f64) -> f64 {
+        let area = (self.area - other.area).abs() / size.powi(2);
+        let volume = (self.volume - other.volume).abs() / size.powi(3);
+        let moment = (self.moment - other.moment).abs().max_element() / size.powi(4);
+        area.max(volume).max(moment)
+    }
+
+    fn is_finite(&self) -> bool {
+        self.area.is_finite() && self.volume.is_finite() && self.moment.is_finite()
+    }
+}
+
+/// Area, volume and centre of mass of `brep`.
+///
+/// `tolerance` is a length like [`Brep::to_mesh`]'s: the integrals are as close as a mesh with
+/// that chord tolerance is near the surface, squared. `None` picks 2e-4 of the solid's size, which
+/// puts curved solids within about 1e-8 of their exact values.
 pub fn measure(brep: &Brep, tolerance: Option<f64>) -> Result<MassProps> {
     let solid = brep.solid();
     let (lo, hi) = vertex_bounds(solid);
-    let diag = (hi - lo).length();
-    let tol = match tolerance {
-        Some(t) => {
-            if !t.is_finite() || t <= 0.0 {
-                return Err(CoreError::InvalidParameter(format!(
-                    "measure tolerance must be a finite number > 0, got {t}"
-                )));
-            }
-            t
+    let size = (hi - lo).length();
+    let size = if size.is_finite() && size > 0.0 { size } else { 1.0 };
+    let part = match tolerance {
+        Some(t) if !t.is_finite() || t <= 0.0 => {
+            return Err(CoreError::InvalidParameter(format!(
+                "measure tolerance must be a finite number > 0, got {t}"
+            )));
         }
-        None => {
-            if diag.is_finite() && diag > 0.0 {
-                diag * 2e-4
-            } else {
-                1e-3
-            }
-        }
-    }
-    .max(Brep::MIN_TESSELLATION_TOL);
+        Some(t) => t / size,
+        None => DEFAULT_TOLERANCE,
+    };
+    let scale = Scale {
+        middle: (lo + hi) * 0.5,
+        size,
+        close: (1e-3 * part * part).clamp(1e-14, 1e-7),
+    };
     let mut total = Sums::default();
-    for shell in solid.boundaries() {
-        let meshed = triangulate_shell_robust(shell, tol);
-        for (fi, (face, mf)) in shell.face_iter().zip(meshed.face_iter()).enumerate() {
-            let poly = mf.surface().ok_or_else(|| {
-                CoreError::InvalidParameter(format!(
-                    "could not mesh face {fi} of the solid to measure it"
-                ))
-            })?;
-            let trims = trims_of(face, diag);
-            let surface = face.surface();
-            let (mut s, mut missed) = face_sums(&surface, &poly, mf.orientation(), &trims, diag, tol);
-            for finer in FACE_TOLERANCES.map(|fraction| tol * fraction) {
-                if missed <= 1e-4 * diag || finer < Brep::MIN_TESSELLATION_TOL {
-                    break;
-                }
-                let alone = triangulate_shell_robust(&Shell::from(vec![face.clone()]), finer);
-                let Some(poly) = alone[0].surface() else { continue };
-                let (again, misses) = face_sums(&surface, &poly, mf.orientation(), &trims, diag, finer);
-                if misses < missed {
-                    (s, missed) = (again, misses);
-                }
-            }
-            total.area += s.area;
-            total.volume += s.volume;
-            total.moment += s.moment;
-        }
+    for (fi, face) in solid.boundaries().iter().flat_map(|shell| shell.face_iter()).enumerate() {
+        let sums = face_sums(face, &scale)
+            .filter(Sums::is_finite)
+            .ok_or_else(|| CoreError::InvalidParameter(format!("could not measure face {fi} of the solid")))?;
+
+        total.add(sums, 1.0);
     }
     if !total.volume.is_finite() || total.volume.abs() <= 1e-300 {
         return Err(CoreError::InvalidParameter(
             "the solid encloses no volume".into(),
         ));
     }
-    let centroid = total.moment / total.volume + brep.origin();
     Ok(MassProps {
         area: total.area,
         volume: total.volume,
-        centroid,
+        centroid: total.moment / total.volume + scale.middle + brep.origin(),
     })
 }
 
-/// The edges of `face`, each once.
-fn trims_of(face: &Face, size: f64) -> Vec<Trim> {
-    let mut found: Vec<(EdgeID, Trim)> = Vec::new();
-    for e in face.edge_iter() {
-        if let Some((_, trim)) = found.iter_mut().find(|(id, _)| *id == e.id()) {
-            trim.uses += 1.0;
-            continue;
-        }
-        let curve = e.curve();
-        let pts = super::model::curve_points(&curve, 17);
-        let lo = pts.iter().fold(DVec3::splat(f64::INFINITY), |a, &p| a.min(p));
-        let hi = pts.iter().fold(DVec3::splat(f64::NEG_INFINITY), |a, &p| a.max(p));
-        let m = DVec3::splat((hi - lo).length() * 0.05 + 1e-6 * (1.0 + size));
-        let length = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-        found.push((e.id(), Trim { curve, bounds: (lo - m, hi + m), length, uses: 1.0 }));
-    }
-    found.into_iter().map(|(_, trim)| trim).collect()
-}
-
-/// The sums over a face, and the length of its edges that the mesh's boundary misses or runs
-/// along too often. Where a face is narrower than the tolerance the chords of its two sides
-/// cross, and truck leaves out the corners there or fills in beyond them.
-fn face_sums(
-    surface: &Surface,
-    poly: &PolygonMesh,
-    oriented: bool,
-    trims: &[Trim],
+/// What the integrals are measured from and how close they have to come.
+struct Scale {
+    middle: DVec3,
     size: f64,
-    tol: f64,
-) -> (Sums, f64) {
-    let pos: Vec<DVec3> = poly.positions().iter().map(|p| DVec3::new(p.x, p.y, p.z)).collect();
-    let uv: Vec<DVec2> = poly.uv_coords().iter().map(|p| DVec2::new(p.x, p.y)).collect();
-    let mut tris: Vec<[truck_meshalgo::prelude::StandardVertex; 3]> = poly.tri_faces().to_vec();
-    for q in poly.quad_faces() {
-        tris.push([q[0], q[1], q[2]]);
-        tris.push([q[0], q[2], q[3]]);
-    }
-    for f in poly.other_faces() {
-        for i in 1..f.len().saturating_sub(1) {
-            tris.push([f[0], f[i], f[i + 1]]);
-        }
-    }
-    // The exact surface's normal (from the parameterization) against the mesh's outward
-    // triangles decides the face's sign once, from the whole face.
-    let mut sign_votes = 0.0;
-    let mut exact: Vec<Option<[DVec2; 3]>> = Vec::with_capacity(tris.len());
-    for t in &tris {
-        let p = [pos[t[0].pos], pos[t[1].pos], pos[t[2].pos]];
-        let tri_n = (p[1] - p[0]).cross(p[2] - p[0]);
-        let uvs = match (t[0].uv, t[1].uv, t[2].uv) {
-            (Some(a), Some(b), Some(c)) if a < uv.len() && b < uv.len() && c < uv.len() => {
-                Some([uv[a], uv[b], uv[c]])
-            }
-            _ => None,
-        };
-        if let Some(q) = uvs {
-            let m = (q[0] + q[1] + q[2]) / 3.0;
-            let n = dvec(surface.uder(m.x, m.y).cross(surface.vder(m.x, m.y)));
-            sign_votes += n.normalize_or_zero().dot(tri_n);
-        }
-        exact.push(uvs);
-    }
-    // The mesh keeps the surface's own sense; the face's orientation turns it outward.
-    let sign = if (sign_votes < 0.0) == oriented { -1.0 } else { 1.0 };
-    let mut out = Sums::default();
-    let mut covered = vec![0.0; trims.len()];
-    let mut seg_count: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut face_turn = 0.0;
-    for (t, uvs) in tris.iter().zip(&exact) {
-        let Some(q) = uvs else { continue };
-        face_turn += turn(q);
-        for i in 0..3 {
-            let (a, b) = (t[i].uv.unwrap_or(0), t[(i + 1) % 3].uv.unwrap_or(0));
-            *seg_count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-        }
-    }
-    for (t, uvs) in tris.iter().zip(&exact) {
-        match uvs {
-            Some(q) => {
-                patch(surface, sign, *q, MAX_SPLITS, &mut out);
-                // Where a side of this triangle lies on the face's boundary, add the sliver
-                // between that side and the exact trimming curve. The side runs counter-clockwise
-                // seen from outside when the triangle does; one flat in parameter space turns
-                // like the rest of the face.
-                let own = if turn(q) == 0.0 { face_turn } else { turn(q) };
-                for i in 0..3 {
-                    let j = (i + 1) % 3;
-                    let (ia, ib) = (t[i].uv.unwrap_or(0), t[j].uv.unwrap_or(0));
-                    if seg_count.get(&(ia.min(ib), ia.max(ib))) != Some(&1) {
-                        continue;
-                    }
-                    let (pa, pb) = (pos[t[i].pos], pos[t[j].pos]);
-                    if let Some((k, ta, tb)) = trimming_curve(trims, (pa, pb), size, tol) {
-                        let curve = &trims[k].curve;
-                        let (t0, t1) = curve.range_tuple();
-                        covered[k] += (tb - ta).abs() / (t1 - t0);
-                        // A straight edge of a plane leaves no sliver.
-                        if matches!((curve, surface), (Curve::Line(_), Surface::Plane(_))) {
-                            continue;
-                        }
-                        let s = sliver(surface, sign, (q[i], q[j]), curve, (ta, tb));
-                        out.area += s.area * own.signum();
-                        out.volume += s.volume * own.signum();
-                        out.moment += s.moment * own.signum();
-                    }
-                }
-            }
-            None => {
-                // No parameters for this triangle: integrate the flat triangle itself.
-                let p = [pos[t[0].pos], pos[t[1].pos], pos[t[2].pos]];
-                let n2 = (p[1] - p[0]).cross(p[2] - p[0]);
-                let n = if oriented { n2 * 0.5 } else { n2 * -0.5 };
-                for &(a, b, w) in &GAUSS7 {
-                    let x = p[0] + (p[1] - p[0]) * a + (p[2] - p[0]) * b;
-                    out.area += n.length() * w;
-                    out.volume += x.dot(n) / 3.0 * w;
-                    out.moment += x * x * n * 0.5 * w;
-                }
-            }
-        }
-    }
-    let missed = trims.iter().zip(covered).map(|(trim, n)| (n - trim.uses).abs() * trim.length).sum();
-    (out, missed)
+    /// A piece is small enough when halving it changes less than this part of the solid.
+    close: f64,
 }
 
-/// Adds the exact surface over the parameter triangle `q`, split in four (at most `splits` times
-/// over) while the surface's directions turn too far across it for the Gauss rule. The mesh has
-/// such triangles where they are small in space or flat: around a cone's tip or a pole, and on a
-/// flat face with polar parameters.
-fn patch(surface: &Surface, sign: f64, q: [DVec2; 3], splits: usize, out: &mut Sums) {
-    let jac = turn(&q).abs() * 0.5;
-    if jac == 0.0 || !jac.is_finite() {
-        return;
-    }
-    let (e1, e2) = (q[1] - q[0], q[2] - q[0]);
-    let mut part = Sums::default();
-    let mut first: Option<[DVec3; 2]> = None;
-    for &(a, b, w) in &GAUSS7 {
-        let u = q[0] + e1 * a + e2 * b;
-        let (su, sv) = (dvec(surface.uder(u.x, u.y)), dvec(surface.vder(u.x, u.y)));
-        let dirs = [su.normalize_or_zero(), sv.normalize_or_zero()];
-        // The first point is the triangle's middle.
-        let middle = *first.get_or_insert(dirs);
-        if splits > 0 && (0..2).any(|i| dirs[i].distance(middle[i]) > MAX_TURN) {
-            let m = [(q[0] + q[1]) * 0.5, (q[1] + q[2]) * 0.5, (q[2] + q[0]) * 0.5];
-            for t in [[q[0], m[0], m[2]], [m[0], q[1], m[1]], [m[2], m[1], q[2]], m] {
-                patch(surface, sign, t, splits - 1, out);
+/// The sums over a face, seen from outside.
+fn face_sums(face: &Face, scale: &Scale) -> Option<Sums> {
+    let surface = face.surface();
+    let mut sheet = Sheet::new(&surface, scale);
+    let mut outline: Vec<Path> = Vec::new();
+    // How far the loops go around the axis, and how long they are.
+    let (mut around, mut length) = (0.0, 0.0);
+    for wire in face.absolute_boundaries() {
+        let mut ends: Option<(DVec2, DVec2)> = None;
+        for edge in wire.edge_iter() {
+            let path = EdgePath::new(&sheet, edge.curve(), edge.orientation(), ends.map(|e| e.1))?;
+            if let Some((_, last)) = ends {
+                outline.push(Path::Straight(last, path.from));
             }
-            return;
+            ends = Some((ends.map_or(path.from, |e| e.0), path.to));
+            length += path.length;
+            outline.push(Path::Edge(path));
         }
-        let p = dv(surface.subs(u.x, u.y));
-        let n = su.cross(sv) * sign;
-        let k = w * jac;
-        part.area += n.length() * k;
-        part.volume += p.dot(n) / 3.0 * k;
-        part.moment += p * p * n * 0.5 * k;
+        if let Some((first, last)) = ends {
+            // A loop around the axis comes back to its start a full turn further on.
+            let back = sheet.nearest_turn(first, last);
+            outline.push(Path::Straight(last, back));
+            around += back.y - first.y;
+        }
     }
-    out.area += part.area;
-    out.volume += part.volume;
-    out.moment += part.moment;
+    let (low, high) = outline.iter().flat_map(Path::reach).fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(low, high), at| (low.min(at), high.max(at)),
+    );
+    let sum = |sheet: &Sheet| {
+        let mut out = Sums::default();
+        for path in &outline {
+            out.add(path.sums(sheet), 1.0);
+        }
+        out
+    };
+    let mut out = if outline.is_empty() {
+        sheet.whole()?
+    } else if around.abs() > 1.0 {
+        // A loop around the axis with none to answer it: the face goes on to the tip on its left.
+        sheet.tips.into_iter().flatten().find_map(|tip| {
+            sheet.start_at(tip, (low.min(DVec2::new(tip, low.y)), high.max(DVec2::new(tip, high.y))));
+            Some(sum(&sheet)).filter(|sums| sums.area > 0.0)
+        })?
+    } else {
+        sheet.start_at(low.x, (low, high));
+        sum(&sheet)
+    };
+    if out.area < -0.5 * length * HAIR_WIDTH {
+        // Only holes: the face is the rest of the surface.
+        out.add(sheet.whole()?, 1.0);
+    }
+    // The area counts up whichever way the face is turned.
+    if !face.orientation() {
+        out.volume = -out.volume;
+        out.moment = -out.moment;
+    }
+    Some(out)
 }
 
-/// Twice the signed area of a triangle in parameter space.
-fn turn(q: &[DVec2; 3]) -> f64 {
-    (q[1] - q[0]).perp_dot(q[2] - q[0])
-}
-
-/// Which edge one boundary side of the mesh follows, with its curve's parameters at the side's
-/// ends `p.0` and `p.1`; `None` where the side lies on no edge.
+/// A face's surface over (x, y): its parameters, in the order that is easiest to integrate.
 ///
-/// Both ends can lie on several edges (a chord and its arc meet at both ends): the side follows
-/// the curve that stays closest to it, and none that strays further than the mesh would let it.
-fn trimming_curve(trims: &[Trim], p: (DVec3, DVec3), size: f64, tol: f64) -> Option<(usize, f64, f64)> {
-    // Truck's search answers with a point up to 1e-6 off.
-    let near = 2e-6 + 1e-7 * size;
-    let side = p.1 - p.0;
-    let mut best: Option<(f64, (usize, f64, f64))> = None;
-    for (k, Trim { curve: c, bounds: (lo, hi), .. }) in trims.iter().enumerate() {
-        let inside = |q: DVec3| q.cmpge(*lo).all() && q.cmple(*hi).all();
-        if !inside(p.0) || !inside(p.1) {
-            continue;
+/// The integrals across the surface run along x. On a surface turned around an axis that is along
+/// the profile, so that a loop around the axis doesn't need to close.
+struct Sheet<'a> {
+    surface: &'a Surface,
+    scale: &'a Scale,
+    /// Whether x is the surface's second parameter.
+    swapped: bool,
+    /// The full turn in y of a surface that goes around.
+    turn: Option<f64>,
+    /// The ends of the profile on the axis.
+    tips: [Option<f64>; 2],
+    /// The lowest and highest places the surface has. Its formula goes on past them, and that of
+    /// a fillet runs around the whole circle and through the same points again.
+    bounds: (DVec2, DVec2),
+    /// Where the integrals along x start.
+    start: f64,
+    /// Places in x, in order, between which the Gauss rule is close enough.
+    stops: Vec<f64>,
+}
+
+impl<'a> Sheet<'a> {
+    fn new(surface: &'a Surface, scale: &'a Scale) -> Self {
+        let (mut turn, mut tips) = (None, [None; 2]);
+        let endless = (f64::NEG_INFINITY, f64::INFINITY);
+        let (mut x, mut y) = (endless, endless);
+        let (swapped, stops) = match surface {
+            Surface::Plane(_) => (false, Vec::new()),
+            Surface::BSplineSurface(s) => fewer_pieces(s.uknot_vec(), s.vknot_vec(), s.degrees()),
+            Surface::NurbsSurface(s) => fewer_pieces(s.uknot_vec(), s.vknot_vec(), s.degrees()),
+            Surface::RevolutedCurve(turned) => {
+                let profile = turned.entity().entity_curve();
+                let (t0, t1) = profile.range_tuple();
+                turn = Some(std::f64::consts::TAU);
+                tips = [
+                    turned.entity().is_front_fixed().then_some(t0),
+                    turned.entity().is_back_fixed().then_some(t1),
+                ];
+                if !matches!(profile, Curve::Line(_)) {
+                    x = (t0, t1);
+                }
+                (!turned.orientation(), knots_of(profile).into_iter().map(|knot| knot.0).collect())
+            }
+        };
+        // truck gives planes, which go on without end, a range too.
+        let spline = matches!(surface, Surface::BSplineSurface(_) | Surface::NurbsSurface(_));
+        if let (true, (Some(u), Some(v))) = (spline, surface.try_range_tuple()) {
+            (x, y) = if swapped { (v, u) } else { (u, v) };
         }
-        let at = |t: f64| dv(c.subs(t));
-        let (r0, r1) = c.range_tuple();
-        // A curve runs on past its ends: along the next edge, where a circle is split in two.
-        let find = |q: DVec3| {
-            c.search_parameter(Point3::new(q.x, q.y, q.z), None, 30)
-                .map(|t| t.clamp(r0, r1))
-                .filter(|&t| at(t).distance(q) <= near)
+        // An edge that lies a little off the surface can have its place just outside.
+        let widened = |(low, high): (f64, f64)| {
+            let more = if low.is_finite() && high.is_finite() { 1e-3 * (high - low) } else { 0.0 };
+            (low - more, high + more)
         };
-        let (Some(ta), Some(tb)) = (find(p.0), find(p.1)) else { continue };
-        // The seam of a closed curve is found at either end of its range.
-        let closed = at(r0).distance(at(r1)) <= near;
-        let ends = |t: f64| {
-            let seam = closed && (at(t).distance(at(r0)) <= near);
-            if seam { vec![r0, r1] } else { vec![t] }
+        let (x, y) = (widened(x), widened(y));
+        let bounds = (DVec2::new(x.0, y.0), DVec2::new(x.1, y.1));
+        Self { surface, scale, swapped, turn, tips, bounds, start: 0.0, stops }
+    }
+
+    fn uv(&self, at: DVec2) -> (f64, f64) {
+        if self.swapped { (at.y, at.x) } else { (at.x, at.y) }
+    }
+
+    fn point(&self, at: DVec2) -> DVec3 {
+        let (u, v) = self.uv(at);
+        dv(self.surface.subs(u, v))
+    }
+
+    /// The derivatives in x and y.
+    fn slopes(&self, at: DVec2) -> (DVec3, DVec3) {
+        let (u, v) = self.uv(at);
+        let (du, dv) = (dvec(self.surface.uder(u, v)), dvec(self.surface.vder(u, v)));
+        if self.swapped { (dv, du) } else { (du, dv) }
+    }
+
+    /// The second derivatives in x, in x and y, and in y.
+    fn bends(&self, at: DVec2) -> [DVec3; 3] {
+        let (u, v) = self.uv(at);
+        let (uu, vv) = (dvec(self.surface.uuder(u, v)), dvec(self.surface.vvder(u, v)));
+        let uv = dvec(self.surface.uvder(u, v));
+        if self.swapped { [vv, uv, uu] } else { [uu, uv, vv] }
+    }
+
+    /// 1, or -1 where a loop counter-clockwise in the surface's parameters is clockwise in (x, y).
+    fn sense(&self) -> f64 {
+        if self.swapped { -1.0 } else { 1.0 }
+    }
+
+    /// `at` moved by whole turns to the one nearest to `near`.
+    fn nearest_turn(&self, at: DVec2, near: DVec2) -> DVec2 {
+        let turns = self.turn.map_or(0.0, |turn| ((near.y - at.y) / turn).round() * turn);
+        DVec2::new(at.x, at.y + turns)
+    }
+
+    /// The place whose point is nearest to `p`, going on from `at`.
+    fn find_from(&self, p: DVec3, mut at: DVec2) -> Option<DVec2> {
+        for _ in 0..12 {
+            let next = at + self.step_towards(p - self.point(at), at)?;
+            let next = next.clamp(self.bounds.0, self.bounds.1);
+            let step = next - at;
+            at = next;
+            let (sx, sy) = self.slopes(at);
+            if (sx * step.x).length() + (sy * step.y).length() <= 1e-12 * self.scale.size {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// The place whose point is nearest to `p`, and how far `p` is from it. It is looked for near
+    /// `near` first, and elsewhere only if `p` is more than `far` from the surface there.
+    fn find(&self, p: DVec3, near: Option<DVec2>, far: f64) -> Option<(DVec2, f64)> {
+        let measured = |at: DVec2| (at, self.point(at).distance(p));
+        let search = |hint: Option<DVec2>| {
+            let hint = hint.map(|at| self.uv(at));
+            let (u, v) = search_nearest_parameter(self.surface, Point3::new(p.x, p.y, p.z), hint, 100)?;
+            let found = if self.swapped { DVec2::new(v, u) } else { DVec2::new(u, v) };
+            let found = measured(found.clamp(self.bounds.0, self.bounds.1));
+            // The search stops within 1e-6 of the place.
+            let closer = self.find_from(p, found.0).map(measured).filter(|closer| closer.1 <= found.1);
+            Some(closer.unwrap_or(found))
         };
-        for &a in &ends(ta) {
-            for &b in &ends(tb) {
-                if a == b {
-                    continue;
+        // Newton's steps can leave a spline surface at its rim and not come back.
+        let within = || {
+            let hint = near.map(|near| self.uv(near));
+            let (u, v) = nearest_within_rim(self.surface, Point3::new(p.x, p.y, p.z), hint)?;
+            Some(measured(if self.swapped { DVec2::new(v, u) } else { DVec2::new(u, v) }))
+        };
+        let near_enough = |found: &(DVec2, f64)| found.1 <= far;
+        let (at, off) = near
+            // The angle around an axis is known without going on from anywhere.
+            .filter(|_| self.turn.is_none())
+            .and_then(|near| self.find_from(p, near))
+            .map(measured)
+            .filter(near_enough)
+            .or_else(|| within().filter(near_enough))
+            .or_else(|| search(near).filter(near_enough))
+            .or_else(|| {
+                let found = [near.and_then(|near| search(Some(near))), search(None), within()];
+                found.into_iter().flatten().min_by(|a, b| a.1.total_cmp(&b.1))
+            })?;
+        Some((near.map_or(at, |near| self.nearest_turn(at, near)), off))
+    }
+
+    /// The step in (x, y) that moves the surface's point by `by`, as near as it can.
+    fn step_towards(&self, by: DVec3, at: DVec2) -> Option<DVec2> {
+        let (sx, sy) = self.slopes(at);
+        solve([sx.length_squared(), sx.dot(sy), sy.length_squared()], DVec2::new(sx.dot(by), sy.dot(by)))
+    }
+
+    /// The sums per area of (x, y).
+    fn density(&self, at: DVec2) -> Sums {
+        let (sx, sy) = self.slopes(at);
+        let normal = if self.swapped { sy.cross(sx) } else { sx.cross(sy) };
+        let p = self.point(at) - self.scale.middle;
+        Sums { area: normal.length(), volume: p.dot(normal) / 3.0, moment: p * p * normal * 0.5 }
+    }
+
+    /// The sums from `a` to `b` in x, along the line at `y`.
+    fn piece(&self, (a, b): (f64, f64), y: f64) -> Sums {
+        let mut out = Sums::default();
+        for (part, weight) in GAUSS5 {
+            out.add(self.density(DVec2::new(a + (b - a) * part, y)), weight * (b - a));
+        }
+        out
+    }
+
+    /// The sums from the start to `at`, along x.
+    fn across(&self, at: DVec2) -> Sums {
+        let (from, to) = (self.start.min(at.x), self.start.max(at.x));
+        let mut out = Sums::default();
+        let mut last = from;
+        let first = self.stops.partition_point(|&stop| stop <= from);
+        for &stop in self.stops[first..].iter().take_while(|&&stop| stop < to).chain([&to]) {
+            out.add(self.piece((last, stop), at.y), 1.0);
+            last = stop;
+        }
+        if at.x < self.start { out.times(-1.0) } else { out }
+    }
+
+    /// Starts the integrals along x at `start`, in pieces short enough for a face within `reach`.
+    fn start_at(&mut self, start: f64, (low, high): (DVec2, DVec2)) {
+        self.start = start;
+        let mut waiting: Vec<(f64, f64, usize)> = Vec::new();
+        let mut last = low.x;
+        for stop in self.stops.iter().copied().filter(|&x| x > low.x && x < high.x).chain([high.x]) {
+            waiting.push((last, stop, MAX_HALVINGS));
+            last = stop;
+        }
+        let width = high.y - low.y;
+        let close = self.scale.close / width.max(1e-12);
+        let mut stops = Vec::new();
+        while let Some((a, b, halvings)) = waiting.pop() {
+            let middle = 0.5 * (a + b);
+            let settled = halvings == 0
+                || (0..TRIES).all(|i| {
+                    let y = low.y + width * (i as f64 + 0.5) / TRIES as f64;
+                    let mut halves = self.piece((a, middle), y);
+                    halves.add(self.piece((middle, b), y), 1.0);
+                    halves.off(&self.piece((a, b), y), self.scale.size) <= close
+                });
+            if settled {
+                stops.push(b);
+            } else {
+                waiting.extend([(a, middle, halvings - 1), (middle, b, halvings - 1)]);
+            }
+        }
+        stops.sort_by(f64::total_cmp);
+        self.stops = stops;
+    }
+
+    /// The sums over the whole surface.
+    fn whole(&mut self) -> Option<Sums> {
+        let (Some(u), Some(v)) = self.surface.try_range_tuple() else {
+            return None;
+        };
+        let (x, y) = if self.swapped { (v, u) } else { (u, v) };
+        let corners = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1)].map(DVec2::from);
+        self.start_at(x.0, (corners[0], corners[2]));
+        let mut out = Sums::default();
+        for i in 0..4 {
+            out.add(Path::Straight(corners[i], corners[(i + 1) % 4]).sums(self), 1.0);
+        }
+        Some(out.times(self.sense()))
+    }
+}
+
+/// A part of a face's outline in (x, y).
+enum Path {
+    Edge(EdgePath),
+    /// Between the ends of two edges: along the tip of a surface, or over a gap in a file.
+    Straight(DVec2, DVec2),
+}
+
+impl Path {
+    /// Places along it that tell how far it reaches.
+    fn reach(&self) -> Vec<DVec2> {
+        match self {
+            Self::Edge(path) => path.pieces.iter().map(|piece| piece.near).chain([path.to]).collect(),
+            Self::Straight(from, to) => vec![*from, *to],
+        }
+    }
+
+    /// Its part of the integral around the face.
+    fn sums(&self, sheet: &Sheet) -> Sums {
+        match self {
+            Self::Edge(path) => {
+                let mut out = Sums::default();
+                for piece in &path.pieces {
+                    let at = |s: f64| path.sums_at(sheet, s, piece).unwrap_or(NOT_FOUND);
+                    out.add(integral(&at, piece.span, sheet.scale), 1.0);
                 }
-                let stray = [0.25, 0.5, 0.75]
-                    .map(|s| {
-                        let off = at(a + (b - a) * s) - p.0;
-                        let along = off.dot(side) / side.length_squared().max(1e-300);
-                        (off - side * along.clamp(0.0, 1.0)).length()
-                    })
-                    .into_iter()
-                    .fold(0.0, f64::max);
-                if stray <= 4.0 * tol + near && best.is_none_or(|(least, _)| stray < least) {
-                    best = Some((stray, (k, a, b)));
+                out
+            }
+            &Self::Straight(from, to) => {
+                let step = to - from;
+                if step.y == 0.0 {
+                    return Sums::default();
                 }
+                let at = |s: f64| sheet.across(from + step * s).times(step.y * sheet.sense());
+                integral(&at, (0.0, 1.0), sheet.scale)
             }
         }
     }
-    best.map(|(_, found)| found)
 }
 
-/// The part of the face between a boundary side of the mesh, straight in parameter space from
-/// `uv.0` to `uv.1`, and the trimming curve over `t.0..t.1`; positive where the curve runs to the
-/// right of the side seen from outside.
-///
-/// The side is not straight in space unless the surface's parameters are: a straight cut across
-/// a revolved ring's flat end, meshed in one piece, bows in the end's radius and angle. The
-/// sliver is integrated as the ruled strip between the two curves, which lies on a flat face
-/// however its surface is parameterized and even across a pole, and on a curved one strays from
-/// it by the square of the sliver's own small width.
-fn sliver(surface: &Surface, sign: f64, uv: (DVec2, DVec2), c: &Curve, t: (f64, f64)) -> Sums {
-    const PANELS: usize = 4;
-    let mut out = Sums::default();
-    let step = uv.1 - uv.0;
-    for panel in 0..PANELS {
-        for (x, wx) in GAUSS5 {
-            let s = (panel as f64 + x) / PANELS as f64;
-            let q = uv.0 + step * s;
-            let (su, sv) = (dvec(surface.uder(q.x, q.y)), dvec(surface.vder(q.x, q.y)));
-            let (a, a_s) = (dv(surface.subs(q.x, q.y)), su * step.x + sv * step.y);
-            let x = t.0 + (t.1 - t.0) * s;
-            let (b, b_s) = (dv(c.subs(x)), dvec(c.der(x)) * (t.1 - t.0));
-            let outward = (su.cross(sv) * sign).normalize_or_zero();
+/// Sums that make the face count as one that can't be measured.
+const NOT_FOUND: Sums = Sums { area: f64::NAN, volume: f64::NAN, moment: DVec3::NAN };
+
+/// An edge of a face's outline, followed from 0 to 1 the way the outline runs.
+struct EdgePath {
+    curve: Curve,
+    forward: bool,
+    from: DVec2,
+    to: DVec2,
+    pieces: Vec<Piece>,
+    length: f64,
+}
+
+/// A part of an edge.
+struct Piece {
+    span: (f64, f64),
+    /// The place on the surface where it starts.
+    near: DVec2,
+    /// How far from the surface the edge can be expected to be along it.
+    far: f64,
+}
+
+impl EdgePath {
+    /// `last` is the place where the edge before it ended.
+    fn new(sheet: &Sheet, curve: Curve, forward: bool, last: Option<DVec2>) -> Option<Self> {
+        let (t0, t1) = curve.range_tuple();
+        let mut stops: Vec<f64> = first_stops(&curve).iter().map(|t| (t - t0) / (t1 - t0)).collect();
+        if !forward {
+            stops = stops.into_iter().rev().map(|s| 1.0 - s).collect();
+        }
+        let mut path = Self { curve, forward, from: DVec2::ZERO, to: DVec2::ZERO, pieces: Vec::new(), length: 0.0 };
+        let on_it = 1e-6 * sheet.scale.size;
+        let ends: Vec<f64> = [0.0].into_iter().chain(stops).chain([1.0]).collect();
+        // The middle of the edge is clear of the surface's tips, where any angle will do.
+        let middle = ends.len() / 2;
+        let mut found = vec![(DVec2::ZERO, 0.0); ends.len()];
+        found[middle] = sheet.find(path.point(ends[middle]), last, on_it)?;
+        for i in (0..middle).rev() {
+            found[i] = sheet.find(path.point(ends[i]), Some(found[i + 1].0), on_it)?;
+        }
+        for i in middle + 1..ends.len() {
+            found[i] = sheet.find(path.point(ends[i]), Some(found[i - 1].0), on_it)?;
+        }
+        for i in 1..ends.len() {
+            path.length += path.point(ends[i - 1]).distance(path.point(ends[i]));
+            path.pieces.push(Piece {
+                span: (ends[i - 1], ends[i]),
+                near: found[i - 1].0,
+                far: on_it.max(4.0 * found[i - 1].1.max(found[i].1)),
+            });
+        }
+        path.from = path.end(sheet, 0.0, &path.pieces[0], found[0].0)?;
+        path.to = path.end(sheet, 1.0, path.pieces.last()?, found[ends.len() - 1].0)?;
+        Some(path)
+    }
+
+    fn point(&self, s: f64) -> DVec3 {
+        dv(self.curve.subs(self.parameter(s)))
+    }
+
+    fn parameter(&self, s: f64) -> f64 {
+        let (t0, t1) = self.curve.range_tuple();
+        t0 + (t1 - t0) * if self.forward { s } else { 1.0 - s }
+    }
+
+    /// The place of an end of the edge. At a tip of the surface the angle is the one that the
+    /// edge comes in at.
+    fn end(&self, sheet: &Sheet, s: f64, piece: &Piece, at: DVec2) -> Option<DVec2> {
+        if sheet.slopes(at).1.length() > 1e-6 * sheet.scale.size {
+            return Some(at);
+        }
+        let into = if s == 0.0 { 1e-3 } else { -1e-3 };
+        let mut angles = [0.0; 3];
+        for (i, angle) in angles.iter_mut().enumerate() {
+            let p = self.point(s + into * (i + 1) as f64);
+            *angle = sheet.find(p, Some(piece.near), piece.far)?.0.y;
+        }
+        Some(DVec2::new(at.x, 3.0 * angles[0] - 3.0 * angles[1] + angles[2]))
+    }
+
+    /// What the integral around the face gains per `s`, on `piece` of the edge.
+    fn sums_at(&self, sheet: &Sheet, s: f64, piece: &Piece) -> Option<Sums> {
+        let (t0, t1) = self.curve.range_tuple();
+        let t = self.parameter(s);
+        let p = dv(self.curve.subs(t));
+        let along = dvec(self.curve.der(t)) * if self.forward { t1 - t0 } else { t0 - t1 };
+        let (at, off) = sheet.find(p, Some(piece.near), piece.far)?;
+        let (sx, sy) = sheet.slopes(at);
+        let gap = p - sheet.point(at);
+        // How the nearest point moves along, on a surface that bends under the gap.
+        let mut slopes = [sx.length_squared(), sx.dot(sy), sy.length_squared()];
+        if off > 1e-9 * sheet.scale.size {
+            for (slope, bend) in slopes.iter_mut().zip(sheet.bends(at)) {
+                *slope -= bend.dot(gap);
+            }
+        }
+        let step = solve(slopes, DVec2::new(sx.dot(along), sy.dot(along)))?;
+        let mut out = sheet.across(at).times(step.y * sheet.sense());
+        if off > 1e-9 * sheet.scale.size {
+            let normal = if sheet.swapped { sy.cross(sx) } else { sx.cross(sy) }.normalize_or_zero();
+            let under = sx * step.x + sy * step.y;
+            // The strip from the surface to the edge is linear across: two points are exact.
             for w in [0.5 - 0.5 / 3f64.sqrt(), 0.5 + 0.5 / 3f64.sqrt()] {
-                let p = a.lerp(b, w);
-                let n = (b - a).cross(a_s.lerp(b_s, w)) * sign;
-                if !n.is_finite() {
-                    continue;
-                }
-                let k = wx / PANELS as f64 * 0.5;
-                out.area += n.dot(outward) * k;
-                out.volume += p.dot(n) / 3.0 * k;
-                out.moment += p * p * n * 0.5 * k;
+                let n = gap.cross(under.lerp(along, w));
+                let q = p - gap * (1.0 - w) - sheet.scale.middle;
+                out.add(Sums { area: n.dot(normal), volume: q.dot(n) / 3.0, moment: q * q * n * 0.5 }, 0.5);
             }
+        }
+        Some(out)
+    }
+}
+
+/// The integral of `at` over `span`, by the Gauss rule on pieces halved until that changes little.
+fn integral(at: &dyn Fn(f64) -> Sums, span: (f64, f64), scale: &Scale) -> Sums {
+    fn rule(at: &dyn Fn(f64) -> Sums, (a, b): (f64, f64)) -> Sums {
+        let mut out = Sums::default();
+        for (part, weight) in GAUSS5 {
+            out.add(at(a + (b - a) * part), weight * (b - a));
+        }
+        out
+    }
+    let mut out = Sums::default();
+    let mut waiting = vec![(span, rule(at, span), MAX_HALVINGS)];
+    let mut work = 0;
+    while let Some(((a, b), whole, halvings)) = waiting.pop() {
+        work += 1;
+        let middle = 0.5 * (a + b);
+        let halves = [(a, middle), (middle, b)].map(|half| (half, rule(at, half)));
+        let mut both = halves[0].1;
+        both.add(halves[1].1, 1.0);
+        if halvings == 0 || work > MAX_WORK || !both.is_finite() || both.off(&whole, scale.size) <= scale.close {
+            out.add(both, 1.0);
+        } else {
+            waiting.extend(halves.map(|(half, sums)| (half, sums, halvings - 1)));
         }
     }
     out
+}
+
+/// The solution of the symmetric system `[a, b; b, c]`; `None` where it has none.
+fn solve([a, b, c]: [f64; 3], by: DVec2) -> Option<DVec2> {
+    let det = a * c - b * b;
+    let step = DVec2::new(c * by.x - b * by.y, a * by.y - b * by.x) / det;
+    step.is_finite().then_some(step)
+}
+
+/// The places inside `knots` where a spline goes over from one polynomial to the next, and whether
+/// it can turn or change its speed at once there.
+fn inner_knots(knots: &KnotVec, degree: usize) -> Vec<(f64, bool)> {
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return Vec::new();
+    };
+    let near = 1e-9 * (last - first);
+    let inner: Vec<f64> = knots.iter().copied().filter(|t| t - first > near && last - t > near).collect();
+    let same = inner.chunk_by(|a, b| b - a <= near);
+    same.map(|knot| (knot[0], knot.len() >= degree)).collect()
+}
+
+/// [`inner_knots`] of a curve.
+fn knots_of(curve: &Curve) -> Vec<(f64, bool)> {
+    match curve {
+        Curve::Line(_) => Vec::new(),
+        Curve::BSplineCurve(c) => inner_knots(c.knot_vec(), c.degree()),
+        Curve::NurbsCurve(c) => inner_knots(c.knot_vec(), c.degree()),
+        Curve::IntersectionCurve(c) => match c.leader() {
+            Leader::Polyline(line) => (1..line.len().saturating_sub(1)).map(|i| (i as f64, true)).collect(),
+            Leader::BSpline(c) => inner_knots(c.knot_vec(), c.degree()),
+        },
+    }
+}
+
+/// The places that part an edge into its first pieces: every one where it can turn or change its
+/// speed at once, and as many others as make about [`EDGE_PIECES`].
+fn first_stops(curve: &Curve) -> Vec<f64> {
+    let (t0, t1) = curve.range_tuple();
+    let knots = knots_of(curve);
+    let every = knots.len().div_ceil(EDGE_PIECES.1).max(1);
+    let kept = knots.iter().enumerate().filter(|(i, knot)| knot.1 || i % every == every - 1);
+    let mut stops: Vec<f64> = kept.map(|(_, knot)| knot.0).collect();
+    let parts = EDGE_PIECES.0.div_ceil(stops.len() + 1);
+    let ends: Vec<f64> = [t0].into_iter().chain(stops.iter().copied()).chain([t1]).collect();
+    for span in ends.windows(2) {
+        stops.extend((1..parts).map(|i| span[0] + (span[1] - span[0]) * i as f64 / parts as f64));
+    }
+    stops.sort_by(f64::total_cmp);
+    stops
+}
+
+/// Whether to integrate along v of a spline surface first, and the knots along that parameter:
+/// the one that takes fewer points.
+fn fewer_pieces(u: &KnotVec, v: &KnotVec, (u_degree, v_degree): (usize, usize)) -> (bool, Vec<f64>) {
+    let inner = |knots, degree| inner_knots(knots, degree).into_iter().map(|knot| knot.0).collect();
+    let (u, v): (Vec<f64>, Vec<f64>) = (inner(u, u_degree), inner(v, v_degree));
+    let swapped = (v.len() + 1) * (v_degree + 1) < (u.len() + 1) * (u_degree + 1);
+    (swapped, if swapped { v } else { u })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truck_modeling::BSplineSurface;
+
+    /// The formula of a surface goes on past its edges, and can come back to them: the profile
+    /// (u² - 1, u³ - u) of this one is at the same point for u = 1, its edge, and u = -1.
+    #[test]
+    fn places_stay_on_the_patch() {
+        let (low, high) = (-0.4, 1.0);
+        // The control points of the cubic from `low` to `high`.
+        let row = |[a, b, c]: [f64; 3]| {
+            let (x, y) = ((a * b + b * c + c * a) / 3.0 - 1.0, a * b * c - (a + b + c) / 3.0);
+            vec![Point3::new(x, y, 0.0), Point3::new(x, y, 3.0)]
+        };
+        let points = [[low; 3], [low, low, high], [low, high, high], [high; 3]].map(row).to_vec();
+        let knots = KnotVec::from([[low; 4], [high; 4]].concat());
+        let knots = (knots, KnotVec::bezier_knot(1));
+        let surface = Surface::BSplineSurface(BSplineSurface::new(knots, points));
+        let scale = Scale { middle: DVec3::ZERO, size: 3.0, close: 1e-10 };
+        let sheet = Sheet::new(&surface, &scale);
+        let p = DVec3::new(0.0, 0.0, 1.2);
+        for i in 0..=20 {
+            let (u, v) = (low + (high - low) * i as f64 / 20.0, 0.4);
+            let near = if sheet.swapped { DVec2::new(v, u) } else { DVec2::new(u, v) };
+            let (at, off) = sheet.find(p, Some(near), 1e-6).unwrap();
+            let (found, _) = sheet.uv(at);
+            assert!(off < 1e-9 && (found - 1.0).abs() < 1e-6, "from {u}: {found}, {off} off");
+        }
+    }
 }

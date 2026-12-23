@@ -161,6 +161,17 @@ pub(crate) fn fill(
     Some((inside, triangles_between(placed, sides)?))
 }
 
+/// The Delaunay triangles that join the points of a boundary drawn flat, with none inside.
+/// `None` where the boundary crosses or touches itself.
+pub(crate) fn join(boundary: &[Vector2], sides: &[[usize; 2]]) -> Option<Vec<[usize; 3]>> {
+    let placed = boundary
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Placed(i, Point2::new(p.x, p.y)))
+        .collect();
+    triangles_between(placed, sides)
+}
+
 /// Whether `p` is inside the boundary and more than `clear` from it, given those of its sides that
 /// come as near as that along x.
 fn is_inside(near: &[&[Point2<f64>; 2]], p: Point2<f64>, clear: f64) -> bool {

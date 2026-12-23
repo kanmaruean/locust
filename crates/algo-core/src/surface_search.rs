@@ -9,15 +9,27 @@
 //!
 //! The angle of a point around the axis needs no search. Turned back by it, the point lies in the
 //! plane of the profile, and only its place along the profile is left to find.
+//!
+//! On spline surfaces truck's searches do, except where a whole side of the surface is drawn
+//! together into one point, as at the top of a loft that ends in one. Near there they stop early
+//! or find nothing, so those surfaces are searched by [`settle`].
 
 use std::f64::consts::TAU;
 
+use truck_meshalgo::prelude::{MeshableShape, PolylineableCurve};
 use truck_modeling::{
-    BoundedCurve, Curve, D2, InnerSpace, Matrix4, MetricSpace, ParameterDivision2D, ParameterRange,
-    ParametricCurve, ParametricSurface, ParametricSurface3D, Point3, RevolutedCurve, SPHint2D,
-    SearchNearestParameter, SearchParameter, SquareMatrix, Surface, TOLERANCE, Tolerance,
-    Transform, Vector3,
+    BoundedCurve, Curve, D2, Homogeneous, InnerSpace, KnotVec, Matrix4, MetricSpace,
+    ParameterDivision2D, ParameterRange, ParametricCurve, ParametricSurface, ParametricSurface3D,
+    Point3, RevolutedCurve, SPHint2D, SearchNearestParameter, SearchParameter, SquareMatrix,
+    Surface, TOLERANCE, Tolerance, Transform, Vector3,
 };
+use truck_topology::Shell;
+
+use crate::brep::MeshedShell;
+
+/// How far past the rim of a spline surface a point may be, as a part of the surface. Its formula
+/// goes on there, and booleans close in on a point at the rim from either side.
+const PAST_RIM: f64 = 0.05;
 
 /// The parameters of `point` on `surface`, or `None` when it isn't on it.
 pub(crate) fn search_parameter(
@@ -27,7 +39,12 @@ pub(crate) fn search_parameter(
     trials: usize,
 ) -> Option<(f64, f64)> {
     let Surface::RevolutedCurve(turned) = surface else {
-        return surface.search_parameter(point, hint, trials);
+        return match Spline::of(surface).filter(Spline::comes_to_a_point) {
+            Some(spline) => spline
+                .nearest(surface, point, hint, PAST_RIM)
+                .filter(|&(u, v)| surface.subs(u, v).near(&point)),
+            None => surface.search_parameter(point, hint, trials),
+        };
     };
     // Truck takes the first of the hint for the place along the profile whichever way round the
     // parameters are.
@@ -66,7 +83,12 @@ pub(crate) fn search_nearest_parameter(
 ) -> Option<(f64, f64)> {
     let by_truck = |hint| surface.search_nearest_parameter(point, hint, trials);
     let Surface::RevolutedCurve(turned) = surface else {
-        return by_truck(hint);
+        return match Spline::of(surface) {
+            Some(spline) if spline.comes_to_a_point() => {
+                spline.nearest(surface, point, hint, PAST_RIM)
+            }
+            _ => by_truck(hint),
+        };
     };
     let ordered = |(a, b): (f64, f64)| if turned.orientation() { (a, b) } else { (b, a) };
     let transform = turned.transform();
@@ -92,6 +114,29 @@ pub(crate) fn search_nearest_parameter(
     by_truck(Some(found))
         .filter(|&better| off(better) < off(found))
         .or(Some(found))
+}
+
+/// The parameters of the point of a spline surface nearest to `point`, within its rim; `None` for
+/// any other surface. Slower than [`search_nearest_parameter`], which goes on past the rim and
+/// can end up far from it.
+pub(crate) fn nearest_within_rim(
+    surface: &Surface,
+    point: Point3,
+    hint: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let spline = Spline::of(surface)?;
+    // Edges mostly run along the rim, and near a tip only the rim tells where they are.
+    let at_rim = spline.nearest_on_rim(surface, point);
+    if at_rim.1 <= TOLERANCE {
+        return Some((at_rim.0[0], at_rim.0[1]));
+    }
+    let (u, v) = spline.nearest(surface, point, hint, 0.0)?;
+    let nearer = at_rim.1 < surface.subs(u, v).distance(point);
+    Some(if nearer {
+        (at_rim.0[0], at_rim.0[1])
+    } else {
+        (u, v)
+    })
 }
 
 /// The place along the profile and the angle of the point of `revolved` nearest to `point`;
@@ -135,6 +180,271 @@ fn nearest_on_revolved(
     (along.is_finite() && angle.is_finite()).then_some((along, angle))
 }
 
+/// What it takes to search a spline surface.
+struct Spline<'a> {
+    /// Its knots, along u and v.
+    knots: [&'a KnotVec; 2],
+    /// The sides drawn together into one point: which parameter ends there, where, and the point.
+    tips: Vec<(usize, f64, Point3)>,
+}
+
+impl<'a> Spline<'a> {
+    /// `None` for any other surface.
+    fn of(surface: &'a Surface) -> Option<Self> {
+        match surface {
+            Surface::BSplineSurface(b) => {
+                Self::new([b.uknot_vec(), b.vknot_vec()], b.control_points(), |&p| p)
+            }
+            Surface::NurbsSurface(n) => {
+                let knots = [n.uknot_vec(), n.vknot_vec()];
+                Self::new(knots, n.control_points(), |p| p.to_point())
+            }
+            _ => None,
+        }
+    }
+
+    fn new<P>(
+        knots: [&'a KnotVec; 2],
+        points: &[Vec<P>],
+        place: impl Fn(&P) -> Point3,
+    ) -> Option<Self> {
+        let (rows, columns) = (points.len(), points.first()?.len());
+        let at = |i: usize, j: usize| place(&points[i][j]);
+        let mut tips = Vec::new();
+        for (along, last, others) in [(0, rows - 1, columns), (1, columns - 1, rows)] {
+            let ends = [
+                (0, knots[along][0]),
+                (last, knots[along][knots[along].len() - 1]),
+            ];
+            for (k, end) in ends {
+                let on_side = |i: usize| if along == 0 { at(k, i) } else { at(i, k) };
+                let tip = on_side(0);
+                if (1..others).all(|i| on_side(i).distance2(tip) <= 1e-2 * TOLERANCE * TOLERANCE) {
+                    tips.push((along, end, tip));
+                }
+            }
+        }
+        Some(Self { knots, tips })
+    }
+
+    fn comes_to_a_point(&self) -> bool {
+        !self.tips.is_empty()
+    }
+
+    /// The place on the rim nearest to `point`, and how far off that is: from the nearest of some
+    /// places on each side, along that side.
+    fn nearest_on_rim(&self, surface: &Surface, point: Point3) -> ([f64; 2], f64) {
+        let rim = self.knots.map(|k| (k[0], k[k.len() - 1]));
+        let mut best = ([rim[0].0, rim[1].0], f64::INFINITY);
+        for along in 0..2 {
+            let places = places_along(self.knots[1 - along]);
+            for end in [rim[along].0, rim[along].1] {
+                let place = |&at: &f64| if along == 0 { [end, at] } else { [at, end] };
+                let off = |at: &[f64; 2]| surface.subs(at[0], at[1]).distance2(point);
+                let start = places
+                    .iter()
+                    .map(place)
+                    .min_by(|a, b| off(a).total_cmp(&off(b)));
+                let mut side = rim;
+                side[along] = (end, end);
+                let found = start.map(|at| settle(surface, point, at, side, [false; 2]));
+                best = found.filter(|found| found.1 < best.1).unwrap_or(best);
+            }
+        }
+        best
+    }
+
+    /// The parameters of the point of the surface nearest to `point`, looked for from the hint
+    /// first, and up to `past` (as a part of the surface) beyond its rim. At a tip, where one of
+    /// the parameters means nothing, that one is the hint's.
+    fn nearest(
+        &self,
+        surface: &Surface,
+        point: Point3,
+        hint: Option<(f64, f64)>,
+        past: f64,
+    ) -> Option<(f64, f64)> {
+        let rim = self.knots.map(|k| (k[0], k[k.len() - 1]));
+        let hint = hint.map(|(u, v)| [u.clamp(rim[0].0, rim[0].1), v.clamp(rim[1].0, rim[1].1)]);
+        let at_tip = self.tips.iter().find(|tip| tip.2.near(&point));
+        if let Some(&(along, end, _)) = at_tip {
+            let mut at = hint.unwrap_or(rim.map(|(from, to)| 0.5 * (from + to)));
+            at[along] = end;
+            return Some((at[0], at[1]));
+        }
+        let is_tip = |along: usize, at: f64| self.tips.iter().any(|t| (t.0, t.1) == (along, at));
+        let ranges = [0, 1].map(|along| {
+            let (from, to) = rim[along];
+            let more = |end: f64| {
+                if is_tip(along, end) {
+                    0.0
+                } else {
+                    past * (to - from)
+                }
+            };
+            (from - more(from), to + more(to))
+        });
+        let inside = |at: &[f64; 2]| (0..2).all(|i| ranges[i].0 < at[i] && at[i] < ranges[i].1);
+        // From a tip there is no telling which way to go.
+        let on_tip = |at: &[f64; 2]| (0..2).any(|along| is_tip(along, at[along]));
+        let open = [false; 2];
+        let near = hint
+            .filter(|at| !on_tip(at))
+            .map(|at| settle(surface, point, at, ranges, open));
+        // Where a surface almost folds over, a point at the rim has another nearest place inside.
+        if let Some((at, off)) = near
+            && (off <= TOLERANCE || (past > 0.0 && inside(&at)))
+        {
+            return Some((at[0], at[1]));
+        }
+        let places = self.knots.map(places_along);
+        let grid: Vec<([f64; 2], Point3)> = places[0]
+            .iter()
+            .flat_map(|&u| places[1].iter().map(move |&v| [u, v]))
+            .filter(|at| !on_tip(at))
+            .map(|at| (at, surface.subs(at[0], at[1])))
+            .collect();
+        let far = settle_from_nearest(surface, point, &grid, ranges, open, TOLERANCE);
+        [near, Some(far)]
+            .into_iter()
+            .flatten()
+            .filter(|found| found.1.is_finite())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|([u, v], _)| (u, v))
+    }
+}
+
+/// Places along a spline to look at: its knots, and a few between each and the next.
+pub(crate) fn places_along(knots: &KnotVec) -> Vec<f64> {
+    let mut ends: Vec<f64> = knots.iter().copied().collect();
+    let range = ends[ends.len() - 1] - ends[0];
+    ends.dedup_by(|a, b| *a - *b < 1e-9 * range);
+    let between = (32 / (ends.len() - 1).max(1)).max(3);
+    let mut places: Vec<f64> = ends
+        .windows(2)
+        .flat_map(|w| (0..between).map(move |k| w[0] + (w[1] - w[0]) * k as f64 / between as f64))
+        .collect();
+    places.push(knots[knots.len() - 1]);
+    places
+}
+
+/// Goes from the nearest of some places on a surface to the point nearest to `point`, and from
+/// farther ones too while that is more than `enough` off: a surface can come close to itself.
+/// Gives the parameters, and how far off the point is.
+pub(crate) fn settle_from_nearest<S>(
+    surface: &S,
+    point: Point3,
+    grid: &[([f64; 2], Point3)],
+    ranges: [(f64, f64); 2],
+    closed: [bool; 2],
+    enough: f64,
+) -> ([f64; 2], f64)
+where
+    S: ParametricSurface<Point = Point3, Vector = Vector3>,
+{
+    let mut starts: Vec<(f64, [f64; 2])> = grid
+        .iter()
+        .map(|&(at, on)| (on.distance2(point), at))
+        .collect();
+    let mut best = ([ranges[0].0, ranges[1].0], f64::INFINITY);
+    for _ in 0..8 {
+        let Some(&(_, start)) = starts.iter().min_by(|a, b| a.0.total_cmp(&b.0)) else {
+            break;
+        };
+        let found = settle(surface, point, start, ranges, closed);
+        if found.1 < best.1 {
+            best = found;
+        }
+        if best.1 <= enough {
+            break;
+        }
+        starts.retain(|(_, at)| {
+            (0..2).any(|i| {
+                let apart = (at[i] - start[i]).abs() / (ranges[i].1 - ranges[i].0);
+                (if closed[i] {
+                    apart.min(1.0 - apart)
+                } else {
+                    apart
+                }) > 0.08
+            })
+        });
+    }
+    best
+}
+
+/// Goes from a place on a surface to the point nearest to `point` by Newton's steps, each cut
+/// short until it leads nearer. The parameters stay in their ranges, or go on round where the
+/// surface is closed. Gives them, and how far off the point is.
+pub(crate) fn settle<S>(
+    surface: &S,
+    point: Point3,
+    mut at: [f64; 2],
+    ranges: [(f64, f64); 2],
+    closed: [bool; 2],
+) -> ([f64; 2], f64)
+where
+    S: ParametricSurface<Point = Point3, Vector = Vector3>,
+{
+    let kept = |i: usize, x: f64| {
+        let (from, to) = ranges[i];
+        if closed[i] {
+            from + (x - from).rem_euclid(to - from)
+        } else {
+            x.clamp(from, to)
+        }
+    };
+    let mut off = surface.subs(at[0], at[1]).distance(point);
+    for _ in 0..50 {
+        let [u, v] = at;
+        let away = point - surface.subs(u, v);
+        let ders = [surface.uder(u, v), surface.vder(u, v)];
+        let mut step = combination(ders[0], ders[1], away);
+        for i in 0..2 {
+            let (from, to) = ranges[i];
+            if !closed[i] && ((at[i] <= from && step[i] < 0.0) || (at[i] >= to && step[i] > 0.0)) {
+                // Along the end of the surface only.
+                let other = ders[1 - i];
+                step[i] = 0.0;
+                step[1 - i] = away.dot(other) / other.magnitude2().max(f64::MIN_POSITIVE);
+            }
+        }
+        let longest = (0..2)
+            .filter(|&i| step[i] != 0.0)
+            .map(|i| step[i].abs() / (0.1 * (ranges[i].1 - ranges[i].0)))
+            .fold(1.0, f64::max);
+        let next = (0..12).map(|k| 0.5f64.powi(k) / longest).find_map(|part| {
+            let next = [0, 1].map(|i| kept(i, at[i] + step[i] * part));
+            let off_there = surface.subs(next[0], next[1]).distance(point);
+            (off_there < off).then_some((next, off_there))
+        });
+        let Some((next, off_there)) = next else {
+            break;
+        };
+        let gained = off - off_there;
+        (at, off) = (next, off_there);
+        if gained <= 1e-3 * off && gained <= 1e-12 {
+            break;
+        }
+    }
+    (at, off)
+}
+
+/// The `a` and `b` that bring `a * x + b * y` nearest to `d`.
+pub(crate) fn combination(x: Vector3, y: Vector3, d: Vector3) -> [f64; 2] {
+    let (xx, xy, yy) = (x.magnitude2(), x.dot(y), y.magnitude2());
+    let (dx, dy) = (d.dot(x), d.dot(y));
+    let det = xx * yy - xy * xy;
+    if det > 1e-14 * xx * yy {
+        [(dx * yy - dy * xy) / det, (dy * xx - dx * xy) / det]
+    } else if xx > yy {
+        [dx / xx, 0.0]
+    } else if yy > 0.0 {
+        [0.0, dy / yy]
+    } else {
+        [0.0; 2]
+    }
+}
+
 /// Whether a transform only moves, turns, mirrors and scales evenly, so that the nearest point
 /// stays the nearest.
 fn keeps_shape(transform: &Matrix4) -> bool {
@@ -150,6 +460,25 @@ fn keeps_shape(transform: &Matrix4) -> bool {
     ]
     .iter()
     .all(|off| off.abs() <= 1e-9 * size)
+}
+
+/// truck's mesh of a shell. Where a spline surface comes to a point, truck's own search gives
+/// parameters far off the surface, and its mesher then divides all that lies between, so shells
+/// with such a face are meshed by the searches here.
+pub(crate) fn mesh_by_truck<C>(shell: &Shell<Point3, C, Surface>, tol: f64) -> MeshedShell
+where
+    C: PolylineableCurve,
+{
+    if shell
+        .face_iter()
+        .any(|f| Spline::of(&f.surface()).is_some_and(|spline| spline.comes_to_a_point()))
+    {
+        shell
+            .mapped(|p| *p, C::clone, |s| Searched(s.clone()))
+            .triangulation(tol)
+    } else {
+        shell.triangulation(tol)
+    }
 }
 
 /// A surface that truck's mesher searches by [`search_parameter`] and
@@ -433,5 +762,55 @@ mod tests {
         let (_, angle) =
             search_nearest_parameter(&cone, point, Some((0.5, TAU - 0.1)), 30).unwrap();
         assert!((angle - (TAU + 0.1)).abs() < 1e-9, "{angle}");
+    }
+
+    /// A bent sheet, one side of which is drawn together into one point.
+    fn sheet_with_a_tip() -> Surface {
+        let rows = [(0.0, 0.0), (6.0, 1.0), (9.0, 5.0), (7.0, 9.0)].map(|(r, z)| {
+            [0.0f64, 0.7, 1.4, 2.1]
+                .map(|a| Point3::new(r * a.cos() + 0.3 * z, r * a.sin(), z + 0.2 * r * a))
+                .to_vec()
+        });
+        let knots = || KnotVec::bezier_knot(3);
+        let sheet = truck_modeling::BSplineSurface::new((knots(), knots()), rows.to_vec());
+        Surface::BSplineSurface(sheet)
+    }
+
+    /// Near the tip truck's own search goes far off the surface, or finds nothing.
+    #[test]
+    fn points_near_the_tip_of_a_spline_surface_are_found_on_it() {
+        let sheet = sheet_with_a_tip();
+        assert!(Spline::of(&sheet).unwrap().comes_to_a_point());
+        for u in [1e-7, 1e-4, 0.01, 0.3, 1.0] {
+            for v in [0.0, 0.2, 0.55, 1.0] {
+                let point = sheet.subs(u, v);
+                for hint in [None, Some((0.0, 0.9)), Some((0.5, 0.5)), Some((1.0, 0.0))] {
+                    let (a, b) = search_parameter(&sheet, point, hint, 20).unwrap();
+                    assert!(sheet.subs(a, b).near(&point), "({u}, {v}) from {hint:?}");
+                    assert!(a >= 0.0 && (-0.05..=1.05).contains(&b), "({a}, {b})");
+                }
+            }
+        }
+        let tip = sheet.subs(0.0, 0.0);
+        assert_eq!(
+            search_parameter(&sheet, tip, Some((0.4, 0.8)), 20),
+            Some((0.0, 0.8))
+        );
+    }
+
+    /// Booleans close in on the rim from outside too, but a face ends there.
+    #[test]
+    fn points_past_the_rim_are_found_past_it_or_at_it() {
+        let sheet = sheet_with_a_tip();
+        let point = sheet.subs(1.01, 0.4);
+        let (u, v) = search_nearest_parameter(&sheet, point, Some((0.9, 0.5)), 20).unwrap();
+        assert!(
+            (u - 1.01).abs() < 1e-6 && (v - 0.4).abs() < 1e-6,
+            "({u}, {v})"
+        );
+        let (u, v) = nearest_within_rim(&sheet, point, Some((0.9, 0.5))).unwrap();
+        assert!(u == 1.0 && (v - 0.4).abs() < 0.05, "({u}, {v})");
+        let off = |v: f64| sheet.subs(1.0, v).distance(point);
+        assert!(off(v) <= off(v - 1e-3) && off(v) <= off(v + 1e-3));
     }
 }
