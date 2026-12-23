@@ -11,20 +11,31 @@
 //!
 //! Directions are taken on the surface unrolled: the angle about the axis across, the way along
 //! the profile up, mirrored if need be so that the face lies to the left of its boundary.
+//!
+//! Faces of closed spline surfaces are cut the same way. They have no axis, so their own
+//! parameters take the place of the angle and the profile (`spline.rs`): both are a [`Chart`].
 
 use std::f64::consts::TAU;
 
 use super::*;
 
+mod spline;
+
 /// Widest turn a face may make before it is cut.
 const MAX_FACE_TURN: f64 = 150.0 * std::f64::consts::PI / 180.0;
+const STUCK: &str = "a face that goes all the way round could not be cut into narrower ones";
 /// Pieces each edge is followed in, at least.
 const STEPS: usize = 96;
+/// Most that the turn changes from one place on an edge to the next. Between angles no farther
+/// apart than this, an edge may still run.
+const EDGE_TURN: f64 = 0.3;
 
 type Loop = Vec<CompressedEdgeIndex>;
 /// A loop's points on the surface unrolled, as (turn, rise).
 type Unrolled = Vec<(f64, f64)>;
 type Outcome<T> = std::result::Result<T, String>;
+/// A piece of a face: its surface and its loops, the outer one first.
+type Piece = (Surface, Vec<Loop>);
 
 /// The shell with every face simple and no wider than [`MAX_FACE_TURN`].
 pub(super) fn split_round_faces(mut ks: KernelShell) -> Outcome<KernelShell> {
@@ -33,11 +44,14 @@ pub(super) fn split_round_faces(mut ks: KernelShell) -> Outcome<KernelShell> {
         let Some(pieces) = split_face(&mut ks, f, tol)? else {
             continue;
         };
-        let mut pieces = pieces.into_iter().map(|boundaries| CompressedFace {
-            surface: ks.faces[f].surface.clone(),
-            boundaries,
-            orientation: ks.faces[f].orientation,
-        });
+        let orientation = ks.faces[f].orientation;
+        let mut pieces = pieces
+            .into_iter()
+            .map(|(surface, boundaries)| CompressedFace {
+                surface,
+                boundaries,
+                orientation,
+            });
         let first = pieces.next().ok_or("a face was cut into nothing")?;
         let rest: Vec<_> = pieces.collect();
         ks.faces[f] = first;
@@ -46,8 +60,9 @@ pub(super) fn split_round_faces(mut ks: KernelShell) -> Outcome<KernelShell> {
     Ok(ks)
 }
 
-/// The loops of each piece of face `f`, the outer one first, or `None` to leave the face alone.
-fn split_face(ks: &mut KernelShell, f: usize, tol: f64) -> Outcome<Option<Vec<Vec<Loop>>>> {
+/// The surface and the loops of each piece of face `f`, the outer loop first, or `None` to leave
+/// the face alone.
+fn split_face(ks: &mut KernelShell, f: usize, tol: f64) -> Outcome<Option<Vec<Piece>>> {
     let mut passes: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
     for e in ks.faces[f].boundaries.iter().flatten() {
         passes.entry(e.index).or_default().push(e.orientation);
@@ -57,104 +72,93 @@ fn split_face(ks: &mut KernelShell, f: usize, tol: f64) -> Outcome<Option<Vec<Ve
         .filter(|(_, ways)| ways.len() > 1)
         .map(|(&e, _)| e)
         .collect();
-    let Surface::RevolutedCurve(proc) = &ks.faces[f].surface else {
-        if seams.is_empty() && !crosses_closure(ks, f) {
-            return Ok(None);
-        }
-        return Err(
-            "a closed spline surface (one face around a full turn) is not supported yet".into(),
-        );
-    };
-    if seams
-        .iter()
-        .any(|e| !matches!(passes[e][..], [a, b] if a != b))
+    if let Surface::RevolutedCurve(turned) = &ks.faces[f].surface
+        && has_closed_profile(turned, tol)
+        && let Some(whole) = crate::step_revolution::whole_turn(turned)
     {
-        return Err("a seam is not passed once each way".into());
+        ks.faces[f].surface = Surface::NurbsSurface(whole);
     }
-    let round = Round::new(&ks.faces[f].surface, proc, tol)?;
-    let boundary: Loop = ks.faces[f]
-        .boundaries
-        .iter()
-        .flatten()
-        .filter(|e| passes[&e.index].len() == 1)
-        .copied()
-        .collect();
+    let surface = ks.faces[f].surface.clone();
+    let proc = match &surface {
+        Surface::RevolutedCurve(proc) => proc,
+        _ => return spline::split_face(ks, f, &passes, &seams, tol),
+    };
+    check_seams(&passes)?;
+    let round = Round::new(&surface, proc, tol)?;
+    let boundary = without_seams(&ks.faces[f], &passes);
     let lines = {
         let outline = Outline::new(ks, &round, &boundary);
-        let seam_middles: Vec<Point3> = seams
-            .iter()
-            .map(|&e| {
-                let (a, b) = ks.edges[e].curve.range_tuple();
-                ks.edges[e].curve.subs(0.5 * (a + b))
-            })
-            .collect();
+        let seam_middles = middles(ks, &seams);
         let across = outline.cuts(&Line::Meridian, &seam_middles)?;
-        let along = match round.profile {
-            Profile::Ring { .. } => outline.cuts(&Line::Parallel, &seam_middles)?,
-            Profile::Open { .. } => Vec::new(),
+        let along = match round.ends() {
+            None => outline.cuts(&Line::Parallel, &seam_middles)?,
+            Some(_) => Vec::new(),
         };
         [across, along].concat()
     };
     if lines.is_empty() && seams.is_empty() {
         return Ok(None);
     }
+    let pieces = cut_along(ks, f, &round, boundary, lines)?;
+    let on_surface = |(_, loops)| (surface.clone(), loops);
+    Ok(Some(pieces.into_iter().map(on_surface).collect()))
+}
+
+/// Whether a surface of revolution has a closed profile that is no circle, such as an ellipse, so
+/// that no angle tells the places along it apart. Its splines do that.
+fn has_closed_profile(turned: &Processor<RevolutedCurve<Curve>, Matrix4>, tol: f64) -> bool {
+    let profile = turned.entity().entity_curve();
+    profile.front().distance(profile.back()) < tol && whole_circle(profile, tol).is_none()
+}
+
+/// Fails unless every edge that a face passes more than once is passed once each way.
+fn check_seams(passes: &BTreeMap<usize, Vec<bool>>) -> Outcome<()> {
+    let sound = |ways: &Vec<bool>| matches!(ways[..], [_]) || matches!(ways[..], [a, b] if a != b);
+    match passes.values().all(sound) {
+        true => Ok(()),
+        false => Err("a seam is not passed once each way".into()),
+    }
+}
+
+/// The edges that a face passes once.
+fn without_seams(face: &CompressedFace<Surface>, passes: &BTreeMap<usize, Vec<bool>>) -> Loop {
+    let edges = face.boundaries.iter().flatten();
+    edges
+        .filter(|e| passes[&e.index].len() == 1)
+        .copied()
+        .collect()
+}
+
+/// The middle of each of some edges.
+fn middles(ks: &KernelShell, edges: &[usize]) -> Vec<Point3> {
+    edges
+        .iter()
+        .map(|&e| {
+            let (a, b) = ks.edges[e].curve.range_tuple();
+            ks.edges[e].curve.subs(0.5 * (a + b))
+        })
+        .collect()
+}
+
+/// Cut face `f`, bounded by `boundary`, along `lines`: the loops of each piece, the outer one
+/// first, and where that lies on the surface unrolled.
+fn cut_along(
+    ks: &mut KernelShell,
+    f: usize,
+    chart: &dyn Chart,
+    boundary: Loop,
+    lines: Vec<Path>,
+) -> Outcome<Vec<(Unrolled, Vec<Loop>)>> {
     ks.faces[f].boundaries = vec![boundary];
-    let cuts = add_cuts(ks, &round, lines)?;
+    let cuts = add_cuts(ks, chart, lines)?;
     let mut sides = std::mem::take(&mut ks.faces[f].boundaries[0]);
     for index in cuts {
         for orientation in [true, false] {
             sides.push(CompressedEdgeIndex { index, orientation });
         }
     }
-    let loops = trace_loops(ks, &round, &sides)?;
-    group_loops(ks, &round, loops).map(Some)
-}
-
-/// Whether the boundary of a face on a closed spline surface runs across the line where the
-/// surface's two ends meet.
-fn crosses_closure(ks: &KernelShell, f: usize) -> bool {
-    let surface = &ks.faces[f].surface;
-    let (Some((u0, u1)), Some((v0, v1))) = surface.try_range_tuple() else {
-        return false;
-    };
-    let points: Vec<Point3> = (0..=8)
-        .flat_map(|k| {
-            let part = f64::from(k) / 8.0;
-            let (u, v) = (u0 + (u1 - u0) * part, v0 + (v1 - v0) * part);
-            [(u0, v), (u1, v), (u, v0), (u, v1)].map(|(u, v)| surface.subs(u, v))
-        })
-        .collect();
-    let near = 1e-6 * size_of(&points).max(1.0);
-    let closed = |i: usize| points.chunks(4).all(|p| p[i].distance(p[i + 1]) < near);
-    let closed = [closed(0), closed(2)];
-    if closed == [false, false] {
-        return false;
-    }
-    ks.faces[f].boundaries.iter().any(|lp| {
-        let mut last = [None; 2];
-        // The first edge comes again at the end, to close the loop.
-        lp.iter().chain(lp.first()).any(|e| {
-            let curve = &ks.edges[e.index].curve;
-            let (t0, t1) = curve.range_tuple();
-            (0..24).any(|k| {
-                let part = f64::from(k) / 24.0;
-                let part = if e.orientation { part } else { 1.0 - part };
-                let p = curve.subs(t0 + (t1 - t0) * part);
-                let Some((u, v)) = surface.search_nearest_parameter(p, None, 100) else {
-                    return false;
-                };
-                let at = [(u - u0) / (u1 - u0), (v - v0) / (v1 - v0)];
-                (0..2).filter(|&i| closed[i]).any(|i| {
-                    // On the line itself a point is at both ends, and tells nothing.
-                    if !(0.01..=0.99).contains(&at[i]) {
-                        return false;
-                    }
-                    let before = last[i].replace(at[i]);
-                    before.is_some_and(|b: f64| (at[i] - b).abs() > 0.5)
-                })
-            })
-        })
-    })
+    let loops = trace_loops(ks, chart, &sides)?;
+    group_loops(ks, chart, loops)
 }
 
 fn ends(ks: &KernelShell, e: CompressedEdgeIndex) -> (usize, usize) {
@@ -170,6 +174,75 @@ fn angle_diff(a: f64, b: f64) -> f64 {
 
 fn angle_in(v: Vector3, x: Vector3, y: Vector3) -> f64 {
     v.dot(y).atan2(v.dot(x)).rem_euclid(TAU)
+}
+
+/// A face's surface unrolled: places on it are an angle all the way round it (`turn`) and a place
+/// across that (`rise`), which is an angle as well where the surface closes that way too.
+trait Chart {
+    /// The turn, in [0, 2π); none at an end of the rise where the surface comes to a point.
+    fn turn(&self, p: Point3) -> Option<f64>;
+    /// The rise, and how far the point is off the surface there.
+    fn rise(&self, p: Point3) -> (f64, f64);
+    /// The point at a turn and a rise.
+    fn point(&self, turn: f64, rise: f64) -> Point3;
+    /// The ends of the rise; none where it closes.
+    fn ends(&self) -> Option<&Ends>;
+    /// The length of a radian of each, at `p`.
+    fn arms(&self, p: Point3) -> (f64, f64);
+    /// A direction at `p` as seen with the surface unrolled.
+    fn unrolled(&self, p: Point3, d: Vector3) -> (f64, f64);
+    /// `to - v`, for a point `to` close to `v`, as seen with the surface unrolled.
+    fn step(&self, v: Point3, to: Point3) -> (f64, f64);
+    /// The curve along a line from one place to another, on through its start where it closes.
+    fn curve(&self, line: Line, from: f64, to: f64) -> Curve;
+    /// 1 when the surface's normal is (growing turn) x (growing rise), otherwise -1.
+    fn side(&self) -> f64;
+    /// Points closer than this are one, and closer to a point the surface comes to have no turn.
+    fn tol(&self) -> f64;
+
+    /// Whether the surface meets itself along a line, so that a face must be cut just there.
+    fn is_closure(&self, _: Line) -> bool {
+        false
+    }
+
+    /// The line, moved a little if there is a better place to cut nearby.
+    fn tidied(&self, line: Line) -> Line {
+        line
+    }
+
+    /// Which end of the rise a point that has no turn is at.
+    fn end_near(&self, p: Point3) -> usize {
+        self.ends().map_or(0, |ends| {
+            usize::from(ends.points[0].distance(p) > ends.points[1].distance(p))
+        })
+    }
+
+    /// The heading, unrolled, of the line at `turn` leaving a point that has no turn: there the
+    /// turn itself tells directions apart. They run the other way round at the rise's start.
+    fn heading_from_axis(&self, end: usize, turn: f64) -> f64 {
+        if end == 0 {
+            -self.side() * turn
+        } else {
+            self.side() * turn
+        }
+    }
+
+    /// The heading from `v` to a point close to it.
+    fn heading(&self, v: Point3, to: Point3) -> f64 {
+        if self.turn(v).is_none() {
+            return self.heading_from_axis(self.end_near(v), self.turn(to).unwrap_or(0.0));
+        }
+        let (across, along) = self.step(v, to);
+        along.atan2(across)
+    }
+}
+
+/// Where the rise of a surface starts and ends.
+struct Ends {
+    places: [f64; 2],
+    points: [Point3; 2],
+    /// Whether the surface comes to a point there: on the axis, if it has one.
+    on_axis: [bool; 2],
 }
 
 /// A face's surface of revolution: places on it are an angle about the axis (`turn`) and a place
@@ -188,10 +261,15 @@ struct Round {
 }
 
 enum Profile {
-    /// A curve, and whether its start and its end are on the axis.
-    Open { curve: Curve, on_axis: [bool; 2] },
+    Open {
+        curve: Curve,
+        ends: Ends,
+    },
     /// A whole circle clear of the axis.
-    Ring { center: Point3, radius: f64 },
+    Ring {
+        center: Point3,
+        radius: f64,
+    },
 }
 
 impl Round {
@@ -224,7 +302,12 @@ impl Round {
         }
         let x = radial(far).normalize();
         let y = axis.cross(x);
-        let on_axis = [t0, t1].map(|t| radial(curve.subs(t)).magnitude() < tol);
+        let points = [t0, t1].map(|t| curve.subs(t));
+        let ends = Ends {
+            places: [t0, t1],
+            points,
+            on_axis: points.map(|p| radial(p).magnitude() < tol),
+        };
         let ring = whole_circle(&curve, tol)
             .filter(|&(center, radius)| radial(center).magnitude() > radius + tol);
         let along = match ring {
@@ -238,7 +321,7 @@ impl Round {
         let side = surface.normal(u, v).dot(y.cross(along)).signum();
         let profile = match ring {
             Some((center, radius)) => Profile::Ring { center, radius },
-            None => Profile::Open { curve, on_axis },
+            None => Profile::Open { curve, ends },
         };
         Ok(Self {
             o,
@@ -256,39 +339,10 @@ impl Round {
         d - self.axis * d.dot(self.axis)
     }
 
-    /// The angle about the axis, in [0, 2π); none on the axis itself.
-    fn turn(&self, p: Point3) -> Option<f64> {
-        let r = self.radial(p);
-        (r.magnitude() >= self.tol).then(|| angle_in(r, self.x, self.y))
-    }
-
     /// `p` turned about the axis into the profile's half-plane.
     fn on_profile(&self, p: Point3) -> Point3 {
         let height = self.axis * (p - self.o).dot(self.axis);
         self.o + height + self.x * self.radial(p).magnitude()
-    }
-
-    /// The place along the profile, and how far the point is off the surface there.
-    fn rise(&self, p: Point3) -> (f64, f64) {
-        let p = self.on_profile(p);
-        match &self.profile {
-            Profile::Open { curve, .. } => nearest_in_range(curve, p),
-            Profile::Ring { center, radius } => {
-                let d = p - *center;
-                (
-                    angle_in(d, self.x, self.axis),
-                    (d.magnitude() - radius).abs(),
-                )
-            }
-        }
-    }
-
-    /// Which end of the profile a point on the axis is at.
-    fn end_near(&self, p: Point3) -> usize {
-        let Profile::Open { curve, .. } = &self.profile else {
-            return 0;
-        };
-        usize::from(curve.front().distance(p) > curve.back().distance(p))
     }
 
     /// The directions at `p` in which the turn and the rise grow.
@@ -305,29 +359,94 @@ impl Round {
         (self.axis.cross(out), along.normalize())
     }
 
-    /// A direction at `p` as seen with the surface unrolled.
+    /// The turn about the axis by an angle.
+    fn turned(&self, turn: f64) -> Matrix4 {
+        Matrix4::from_translation(self.o.to_vec())
+            * Matrix4::from_axis_angle(self.axis, truck_modeling::Rad(turn))
+            * Matrix4::from_translation(-self.o.to_vec())
+    }
+}
+
+impl Chart for Round {
+    fn turn(&self, p: Point3) -> Option<f64> {
+        let r = self.radial(p);
+        (r.magnitude() >= self.tol).then(|| angle_in(r, self.x, self.y))
+    }
+
+    fn rise(&self, p: Point3) -> (f64, f64) {
+        let p = self.on_profile(p);
+        match &self.profile {
+            Profile::Open { curve, .. } => nearest_in_range(curve, p),
+            Profile::Ring { center, radius } => {
+                let d = p - *center;
+                (
+                    angle_in(d, self.x, self.axis),
+                    (d.magnitude() - radius).abs(),
+                )
+            }
+        }
+    }
+
+    fn point(&self, turn: f64, rise: f64) -> Point3 {
+        let p = match &self.profile {
+            Profile::Open { curve, .. } => curve.subs(rise),
+            Profile::Ring { center, radius } => {
+                center + (self.x * rise.cos() + self.axis * rise.sin()) * *radius
+            }
+        };
+        self.turned(turn).transform_point(p)
+    }
+
+    fn ends(&self) -> Option<&Ends> {
+        match &self.profile {
+            Profile::Open { ends, .. } => Some(ends),
+            Profile::Ring { .. } => None,
+        }
+    }
+
+    fn arms(&self, p: Point3) -> (f64, f64) {
+        let around = self.radial(p).magnitude();
+        match self.profile {
+            Profile::Ring { radius, .. } => (around, radius),
+            Profile::Open { .. } => (around, around),
+        }
+    }
+
     fn unrolled(&self, p: Point3, d: Vector3) -> (f64, f64) {
         let (across, along) = self.grid(p);
         (self.side * d.dot(across), d.dot(along))
     }
 
-    /// The heading, unrolled, of the line at `turn` leaving a point on the axis: there the turn
-    /// itself tells directions apart. They run the other way round at the profile's start.
-    fn heading_from_axis(&self, end: usize, turn: f64) -> f64 {
-        if end == 0 {
-            -self.side * turn
-        } else {
-            self.side * turn
+    fn step(&self, v: Point3, to: Point3) -> (f64, f64) {
+        self.unrolled(v, to - v)
+    }
+
+    fn curve(&self, line: Line, from: f64, to: f64) -> Curve {
+        let to_or_round = if to > from { to } else { to + TAU };
+        match (line, &self.profile) {
+            (Line::Meridian(turn), Profile::Open { curve, .. }) => {
+                sub_curve(curve.transformed(self.turned(turn)), from, to)
+            }
+            (Line::Meridian(turn), Profile::Ring { center, radius }) => {
+                let (x, y) = (self.x * *radius, self.axis * *radius);
+                let arc = circle_arc(*center, x, y, from, to_or_round);
+                Curve::NurbsCurve(arc.transformed(self.turned(turn)))
+            }
+            (Line::Parallel(rise), _) => {
+                let p = self.point(0.0, rise);
+                let r = self.radial(p).magnitude();
+                let (x, y) = (self.x * r, self.y * r);
+                Curve::NurbsCurve(circle_arc(p - x, x, y, from, to_or_round))
+            }
         }
     }
 
-    /// The heading from `v` to a point close to it.
-    fn heading(&self, v: Point3, to: Point3) -> f64 {
-        if self.turn(v).is_none() {
-            return self.heading_from_axis(self.end_near(v), self.turn(to).unwrap_or(0.0));
-        }
-        let (across, along) = self.unrolled(v, to - v);
-        along.atan2(across)
+    fn side(&self) -> f64 {
+        self.side
+    }
+
+    fn tol(&self) -> f64 {
+        self.tol
     }
 }
 
@@ -382,66 +501,42 @@ enum Line {
 }
 
 impl Line {
-    /// How far off the line a point is, as an angle.
-    fn off(&self, round: &Round, p: Point3) -> Option<f64> {
+    /// The angle it is at.
+    fn at(&self) -> f64 {
         match *self {
-            Line::Meridian(turn) => Some(angle_diff(round.turn(p)?, turn)),
-            Line::Parallel(rise) => Some(angle_diff(round.rise(p).0, rise)),
+            Line::Meridian(at) | Line::Parallel(at) => at,
+        }
+    }
+
+    /// How far off the line a point is, as an angle.
+    fn off(&self, chart: &dyn Chart, p: Point3) -> Option<f64> {
+        match *self {
+            Line::Meridian(turn) => Some(angle_diff(chart.turn(p)?, turn)),
+            Line::Parallel(rise) => Some(angle_diff(chart.rise(p).0, rise)),
         }
     }
 
     /// The radius that angle is measured at.
-    fn arm(&self, round: &Round, p: Point3) -> f64 {
-        match (self, &round.profile) {
-            (Line::Parallel(_), Profile::Ring { radius, .. }) => *radius,
-            _ => round.radial(p).magnitude(),
+    fn arm(&self, chart: &dyn Chart, p: Point3) -> f64 {
+        match self {
+            Line::Meridian(_) => chart.arms(p).0,
+            Line::Parallel(_) => chart.arms(p).1,
         }
     }
 
     /// Where along the line a point on it is.
-    fn place(&self, round: &Round, p: Point3) -> f64 {
+    fn place(&self, chart: &dyn Chart, p: Point3) -> f64 {
         match self {
-            Line::Meridian(_) => round.rise(p).0,
-            Line::Parallel(_) => round.turn(p).unwrap_or(0.0),
+            Line::Meridian(_) => chart.rise(p).0,
+            Line::Parallel(_) => chart.turn(p).unwrap_or(0.0),
         }
     }
 
     /// The line's own direction, unrolled.
-    fn forward(&self, round: &Round) -> (f64, f64) {
+    fn forward(&self, chart: &dyn Chart) -> (f64, f64) {
         match self {
             Line::Meridian(_) => (0.0, 1.0),
-            Line::Parallel(_) => (round.side, 0.0),
-        }
-    }
-
-    /// The line's curve from one place to another, on through its start where it closes.
-    fn curve(&self, round: &Round, from: f64, to: f64) -> Curve {
-        let turned = |turn: f64| {
-            Matrix4::from_translation(round.o.to_vec())
-                * Matrix4::from_axis_angle(round.axis, truck_modeling::Rad(turn))
-                * Matrix4::from_translation(-round.o.to_vec())
-        };
-        let to_or_round = if to > from { to } else { to + TAU };
-        match (*self, &round.profile) {
-            (Line::Meridian(turn), Profile::Open { curve, .. }) => {
-                sub_curve(curve.transformed(turned(turn)), from, to)
-            }
-            (Line::Meridian(turn), Profile::Ring { center, radius }) => {
-                let (x, y) = (round.x * *radius, round.axis * *radius);
-                let arc = circle_arc(*center, x, y, from, to_or_round);
-                Curve::NurbsCurve(arc.transformed(turned(turn)))
-            }
-            (Line::Parallel(rise), profile) => {
-                let p = match profile {
-                    Profile::Open { curve, .. } => curve.subs(rise),
-                    Profile::Ring { center, radius } => {
-                        center + (round.x * rise.cos() + round.axis * rise.sin()) * *radius
-                    }
-                };
-                let r = round.radial(p).magnitude();
-                let (x, y) = (round.x * r, round.y * r);
-                Curve::NurbsCurve(circle_arc(p - x, x, y, from, to_or_round))
-            }
+            Line::Parallel(_) => (chart.side(), 0.0),
         }
     }
 }
@@ -461,7 +556,7 @@ struct Stop {
 enum At {
     Vertex(usize),
     Edge(usize),
-    /// The profile's start (0) or end (1), on the axis inside the face.
+    /// The rise's start (0) or end (1), where the surface comes to a point inside the face.
     Pole(usize),
     /// The crossing of a meridian and a parallel, by their numbers.
     Lines(usize, usize),
@@ -488,7 +583,7 @@ struct Side {
 
 /// Points along an edge, close enough together that the turn changes little from one to the
 /// next, however near the edge passes to the axis.
-fn follow_edge(curve: &Curve, round: &Round) -> Vec<(f64, Point3)> {
+fn follow_edge(curve: &Curve, chart: &dyn Chart) -> Vec<(f64, Point3)> {
     let (t0, t1) = curve.range_tuple();
     let mut points = vec![(t0, curve.subs(t0))];
     for k in 1..=STEPS {
@@ -497,8 +592,8 @@ fn follow_edge(curve: &Curve, round: &Round) -> Vec<(f64, Point3)> {
         let mut ahead = vec![(to, curve.subs(to))];
         while let Some(&(t, p)) = ahead.last() {
             let (last, q) = points[points.len() - 1];
-            let far = match (round.turn(q), round.turn(p)) {
-                (Some(a), Some(b)) => angle_diff(a, b).abs() > 0.3,
+            let far = match (chart.turn(q), chart.turn(p)) {
+                (Some(a), Some(b)) => angle_diff(a, b).abs() > EDGE_TURN,
                 _ => false,
             };
             if far && ahead.len() < 40 {
@@ -516,7 +611,7 @@ fn follow_edge(curve: &Curve, round: &Round) -> Vec<(f64, Point3)> {
 /// The face's boundary without its seams.
 struct Outline<'a> {
     ks: &'a KernelShell,
-    round: &'a Round,
+    chart: &'a dyn Chart,
     sides: Vec<Side>,
     /// The headings of the edges at each corner, and whether the boundary leaves along them.
     corners: BTreeMap<usize, Vec<(f64, bool)>>,
@@ -525,12 +620,12 @@ struct Outline<'a> {
 }
 
 impl<'a> Outline<'a> {
-    fn new(ks: &'a KernelShell, round: &'a Round, boundary: &[CompressedEdgeIndex]) -> Self {
+    fn new(ks: &'a KernelShell, chart: &'a dyn Chart, boundary: &[CompressedEdgeIndex]) -> Self {
         let sides: Vec<Side> = boundary
             .iter()
             .map(|&edge| {
-                let points = follow_edge(&ks.edges[edge.index].curve, round);
-                let turns = points.iter().map(|&(_, p)| round.turn(p)).collect();
+                let points = follow_edge(&ks.edges[edge.index].curve, chart);
+                let turns = points.iter().map(|&(_, p)| chart.turn(p)).collect();
                 Side {
                     edge,
                     points,
@@ -542,11 +637,11 @@ impl<'a> Outline<'a> {
             .iter()
             .flat_map(|s| s.points.iter().map(|&(_, p)| p))
             .collect();
-        let near = (size_of(&points) * 1e-3).max(10.0 * round.tol);
-        let corners = headings_at_corners(ks, round, boundary);
+        let near = (size_of(&points) * 1e-3).max(10.0 * chart.tol());
+        let corners = headings_at_corners(ks, chart, boundary);
         Self {
             ks,
-            round,
+            chart,
             sides,
             corners,
             near,
@@ -571,8 +666,22 @@ impl<'a> Outline<'a> {
     /// Follow a line across the face. `None` when what it meets makes no sense: it runs along the
     /// boundary, say, or touches it too finely to tell.
     fn follow(&self, line: Line) -> Option<Path> {
-        let round = self.round;
-        let ahead = line.forward(round);
+        let chart = self.chart;
+        let ahead = line.forward(chart);
+        // Any other line that an edge runs along can be moved off it.
+        let along = if chart.is_closure(line) {
+            self.edges_along(line)
+        } else {
+            BTreeSet::new()
+        };
+        let runs_on = |v: usize, gap: f64| {
+            let ends_at = |&e: &usize| {
+                let (a, b) = self.ks.edges[e].vertices;
+                a == v || b == v
+            };
+            gap < 0.05 && along.iter().any(ends_at)
+        };
+        let reach = if chart.is_closure(line) { 10.0 } else { 1.0 } * chart.tol();
         let mut stops: Vec<Stop> = Vec::new();
         let mut clearance = 1.0f64;
         for (&v, star) in &self.corners {
@@ -584,34 +693,44 @@ impl<'a> Outline<'a> {
                 before,
                 after,
             };
-            if let (Line::Meridian(turn), None) = (line, round.turn(point)) {
-                let end = round.end_near(point);
-                let (inside, gap) = Self::looks_inside(star, round.heading_from_axis(end, turn));
+            if let (Line::Meridian(turn), None) = (line, chart.turn(point)) {
+                let end = chart.end_near(point);
+                let (inside, gap) = Self::looks_inside(star, chart.heading_from_axis(end, turn));
                 clearance = clearance.min(gap / 0.1);
                 stops.push(stop(
-                    line.place(round, point),
+                    line.place(chart, point),
                     inside && end == 1,
                     inside && end == 0,
                 ));
                 continue;
             }
-            let off = line.off(round, point)?;
-            if off.abs() < 0.5 && off.abs() * line.arm(round, point) < round.tol {
+            let off = line.off(chart, point)?;
+            if off.abs() < 0.5 && off.abs() * line.arm(chart, point) < reach {
                 let heading = ahead.1.atan2(ahead.0);
-                let (after, gap) = Self::looks_inside(star, heading);
-                let (before, back_gap) = Self::looks_inside(star, heading + std::f64::consts::PI);
-                clearance = clearance.min(gap.min(back_gap) / 0.1);
-                stops.push(stop(line.place(round, point), before, after));
+                let mut look = |heading: f64| {
+                    let (inside, gap) = Self::looks_inside(star, heading);
+                    // Along an edge the face is to one side of the line, not on both.
+                    if runs_on(v, gap) {
+                        return false;
+                    }
+                    clearance = clearance.min(gap / 0.1);
+                    inside
+                };
+                let (after, before) = (look(heading), look(heading + std::f64::consts::PI));
+                stops.push(stop(line.place(chart, point), before, after));
             }
         }
         for side in &self.sides {
+            if along.contains(&side.edge.index) {
+                continue;
+            }
             let curve = &self.ks.edges[side.edge.index].curve;
             let offs: Vec<Option<f64>> = match line {
                 Line::Meridian(turn) => {
                     let off = |t: &Option<f64>| t.map(|t| angle_diff(t, turn));
                     side.turns.iter().map(off).collect()
                 }
-                Line::Parallel(_) => side.points.iter().map(|p| line.off(round, p.1)).collect(),
+                Line::Parallel(_) => side.points.iter().map(|p| line.off(chart, p.1)).collect(),
             };
             for k in 0..offs.len() - 1 {
                 let (Some(a), Some(b)) = (offs[k], offs[k + 1]) else {
@@ -623,7 +742,7 @@ impl<'a> Outline<'a> {
                 let (mut lo, mut hi) = (side.points[k].0, side.points[k + 1].0);
                 for _ in 0..60 {
                     let mid = 0.5 * (lo + hi);
-                    if (line.off(round, curve.subs(mid))? < 0.0) == (a < 0.0) {
+                    if (line.off(chart, curve.subs(mid))? < 0.0) == (a < 0.0) {
                         lo = mid;
                     } else {
                         hi = mid;
@@ -636,27 +755,28 @@ impl<'a> Outline<'a> {
                     .map(|v| self.ks.vertices[v].distance(point))
                     .into_iter()
                     .fold(f64::INFINITY, f64::min);
-                if to_corner < 10.0 * round.tol {
+                if to_corner < 10.0 * chart.tol() {
                     // The corner itself is on the line, and speaks for the edges that end there.
                     let counted = stops.iter().any(|s| {
-                        matches!(s.at, At::Vertex(_)) && s.point.distance(point) < 10.0 * round.tol
+                        matches!(s.at, At::Vertex(_))
+                            && s.point.distance(point) < 10.0 * chart.tol()
                     });
                     if counted {
                         continue;
                     }
                     return None;
                 }
-                if round.rise(point).1 > 10.0 * round.tol {
+                if chart.rise(point).1 > 10.0 * chart.tol() {
                     return None;
                 }
-                let (dx, dy) = round.unrolled(point, curve.der(t));
+                let (dx, dy) = chart.unrolled(point, curve.der(t));
                 let way = if side.edge.orientation { 1.0 } else { -1.0 };
                 // The face is to the left of its boundary.
                 let into = way * (ahead.1 * dx - ahead.0 * dy) / dx.hypot(dy);
                 clearance = clearance.min(into.abs() / 0.2).min(to_corner / self.near);
                 stops.push(Stop {
                     at: At::Edge(side.edge.index),
-                    place: line.place(round, point),
+                    place: line.place(chart, point),
                     point,
                     before: into < 0.0,
                     after: into > 0.0,
@@ -665,25 +785,24 @@ impl<'a> Outline<'a> {
         }
         stops.retain(|s| s.before || s.after);
         stops.sort_by(|a, b| a.place.total_cmp(&b.place));
-        let everywhere = stops.is_empty() && self.inside_all_along(line)?;
-        let open = match (line, &round.profile) {
-            (Line::Meridian(_), Profile::Open { curve, on_axis }) => Some((curve, on_axis)),
-            _ => None,
+        let everywhere = along.is_empty() && stops.is_empty() && self.inside_all_along(line)?;
+        let open = match line {
+            Line::Meridian(_) => chart.ends(),
+            Line::Parallel(_) => None,
         };
-        if let Some((curve, on_axis)) = open {
-            let (t0, t1) = curve.range_tuple();
-            let pole = |end: usize, place: f64| Stop {
+        if let Some(ends) = open {
+            let pole = |end: usize| Stop {
                 at: At::Pole(end),
-                place,
-                point: curve.subs(place),
+                place: ends.places[end],
+                point: ends.points[end],
                 before: end == 1,
                 after: end == 0,
             };
             if stops.first().map_or(everywhere, |s| s.before) {
-                on_axis[0].then(|| stops.insert(0, pole(0, t0)))?;
+                ends.on_axis[0].then(|| stops.insert(0, pole(0)))?;
             }
             if stops.last().is_some_and(|s| s.after) {
-                on_axis[1].then(|| stops.push(pole(1, t1)))?;
+                ends.on_axis[1].then(|| stops.push(pole(1)))?;
             }
         } else if let [first, .., last] | [first @ last] = stops.as_slice()
             && last.after != first.before
@@ -699,23 +818,36 @@ impl<'a> Outline<'a> {
         })
     }
 
+    /// The edges of the boundary that lie on a line from end to end.
+    fn edges_along(&self, line: Line) -> BTreeSet<usize> {
+        let on_line = |&(_, p): &(f64, Point3)| {
+            line.off(self.chart, p)
+                .is_none_or(|off| off.abs() * line.arm(self.chart, p) < 10.0 * self.chart.tol())
+        };
+        self.sides
+            .iter()
+            .filter(|side| side.points.iter().all(on_line))
+            .map(|side| side.edge.index)
+            .collect()
+    }
+
     /// Whether a line that never meets the boundary is inside the face: whether the boundary
     /// first met on the way sideways from it is met from inside.
     fn inside_all_along(&self, line: Line) -> Option<bool> {
         if self.sides.is_empty() {
             return Some(true);
         }
-        let round = self.round;
-        let ring = matches!(round.profile, Profile::Ring { .. });
+        let chart = self.chart;
+        let ring = chart.ends().is_none();
         // Each side's points as (sideways from the line, along it), the second unwrapped.
         let along_wraps = ring || matches!(line, Line::Parallel(_));
         let follow = |side: &Side| -> Vec<(f64, f64)> {
             let mut out: Vec<(f64, f64)> = Vec::new();
             for &(_, p) in &side.points {
-                let Some(off) = line.off(round, p) else {
+                let Some(off) = line.off(chart, p) else {
                     continue;
                 };
-                let mut place = line.place(round, p);
+                let mut place = line.place(chart, p);
                 if let (true, Some(&(_, last))) = (along_wraps, out.last()) {
                     place = last + angle_diff(place, last);
                 }
@@ -755,7 +887,7 @@ impl<'a> Outline<'a> {
                 if nearest.is_none_or(|(d, _)| met < d) {
                     // Going sideways the way the turn (or the rise) grows, the face is behind
                     // when the boundary passes with it on the left.
-                    let passes = way * (b - a) * round.side;
+                    let passes = way * (b - a) * chart.side();
                     let behind = match line {
                         Line::Meridian(_) => passes > 0.0,
                         Line::Parallel(_) => passes < 0.0,
@@ -767,67 +899,83 @@ impl<'a> Outline<'a> {
         nearest.map(|(_, behind)| behind)
     }
 
-    /// The lines of one kind that cut the face into pieces no wider than [`MAX_FACE_TURN`], none
-    /// when it is narrow enough.
-    fn cuts(&self, kind: &dyn Fn(f64) -> Line, seams: &[Point3]) -> Outcome<Vec<Path>> {
-        let round = self.round;
-        let around = matches!(kind(0.0), Line::Meridian(_));
-        let angle = |p: Point3| {
-            if around {
-                round.turn(p)
-            } else {
-                Some(round.rise(p).0)
+    /// The first line of one kind, out of those at some angles, that crosses the boundary cleanly,
+    /// or the one that comes nearest to it.
+    fn clearest(
+        &self,
+        kind: &dyn Fn(f64) -> Line,
+        tries: &mut dyn Iterator<Item = f64>,
+    ) -> Option<(f64, Path)> {
+        let mut best: Option<(f64, Path)> = None;
+        for a in tries {
+            let line = self.chart.tidied(kind(a.rem_euclid(TAU)));
+            let Some(path) = self.follow(line) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(_, b)| path.clearance > b.clearance)
+            {
+                let done = path.clearance >= 1.0;
+                best = Some((a + angle_diff(line.at(), a), path));
+                if done {
+                    break;
+                }
             }
-        };
-        let mut angles: Vec<f64> = if around {
-            self.sides
-                .iter()
-                .flat_map(|s| s.turns.iter().flatten().copied())
-                .collect()
-        } else {
-            let points = self.sides.iter().flat_map(|s| s.points.iter());
-            points.filter_map(|&(_, p)| angle(p)).collect()
-        };
-        let (gap, gap_start) = widest_gap(&mut angles).unwrap_or((TAU, 0.0));
-        // Does the face go on through the widest gap between its edges? On a profile with an end
-        // clear of the axis, only a gap between two steps along an edge can hide that.
-        let may_go_on = gap < 0.2
+        }
+        best
+    }
+
+    /// The angles, across lines of one kind, of points along the boundary.
+    fn angles(&self, kind: &dyn Fn(f64) -> Line) -> Vec<f64> {
+        if let Line::Meridian(_) = kind(0.0) {
+            let turns = self.sides.iter().flat_map(|s| s.turns.iter());
+            return turns.flatten().copied().collect();
+        }
+        let points = self.sides.iter().flat_map(|s| s.points.iter());
+        points.map(|&(_, p)| self.chart.rise(p).0).collect()
+    }
+
+    /// Whether the face goes on through the widest gap between the angles of its edges. Where the
+    /// rise has an end that is no point, only a gap between two steps along an edge can hide that.
+    fn goes_on_through(
+        &self,
+        kind: &dyn Fn(f64) -> Line,
+        gap: f64,
+        gap_start: f64,
+        seams: &[Point3],
+    ) -> Outcome<bool> {
+        let may_go_on = gap <= EDGE_TURN
             || !seams.is_empty()
             || self.sides.is_empty()
-            || match round.profile {
-                Profile::Open { on_axis, .. } => on_axis == [true, true],
-                Profile::Ring { .. } => true,
-            };
-        let whole = may_go_on
+            || self
+                .chart
+                .ends()
+                .is_none_or(|ends| ends.on_axis == [true, true]);
+        Ok(may_go_on
             && [0.5, 0.3, 0.7, 0.4, 0.6]
                 .into_iter()
                 .find_map(|part| self.follow(kind(gap_start + gap * part)))
                 .ok_or("a face's boundary makes no sense where the face should close")?
-                .is_in_the_face();
-        let limit = MAX_FACE_TURN;
-        if !whole && (TAU - gap <= limit || !around) {
+                .is_in_the_face())
+    }
+
+    /// The lines of one kind that cut the face into pieces no wider than [`MAX_FACE_TURN`], none
+    /// when it is narrow enough.
+    fn cuts(&self, kind: &dyn Fn(f64) -> Line, seams: &[Point3]) -> Outcome<Vec<Path>> {
+        let around = matches!(kind(0.0), Line::Meridian(_));
+        let angle = |p: Point3| {
+            if around {
+                self.chart.turn(p)
+            } else {
+                Some(self.chart.rise(p).0)
+            }
+        };
+        let (gap, gap_start) = widest_gap(&mut self.angles(kind)).unwrap_or((TAU, 0.0));
+        let whole = self.goes_on_through(kind, gap, gap_start, seams)?;
+        if !whole && (TAU - gap <= MAX_FACE_TURN || !around) {
             return Ok(Vec::new());
         }
-        let best = |tries: &mut dyn Iterator<Item = f64>| -> Option<(f64, Path)> {
-            let mut best: Option<(f64, Path)> = None;
-            for a in tries {
-                let Some(path) = self.follow(kind(a.rem_euclid(TAU))) else {
-                    continue;
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, b)| path.clearance > b.clearance)
-                {
-                    let done = path.clearance >= 1.0;
-                    best = Some((a, path));
-                    if done {
-                        break;
-                    }
-                }
-            }
-            best
-        };
-        let stuck = "a face that goes round its axis could not be cut into narrower ones";
         let mut paths = Vec::new();
         let (mut at, mut left) = (gap_start + gap, TAU - gap);
         if whole {
@@ -835,10 +983,25 @@ impl<'a> Outline<'a> {
             let own = seams.iter().filter_map(|&p| angle(p));
             let base = own.clone().next().unwrap_or(gap_start + 0.5 * gap);
             let mut tries = own.chain((1..36).map(|k| base + f64::from(k) * TAU / 36.0));
-            let (a, path) = best(&mut tries).ok_or(stuck)?;
+            let (a, path) = self.clearest(kind, &mut tries).ok_or(STUCK)?;
             paths.push(path);
             (at, left) = (a, TAU);
         }
+        let more = self.divided(kind, at, left, MAX_FACE_TURN)?;
+        paths.extend(more.into_iter().map(|(_, path)| path));
+        Ok(paths)
+    }
+
+    /// The lines of one kind that divide the angles from `at` on, over `left`, into parts no wider
+    /// than `limit`, each with its angle.
+    fn divided(
+        &self,
+        kind: &dyn Fn(f64) -> Line,
+        mut at: f64,
+        mut left: f64,
+        limit: f64,
+    ) -> Outcome<Vec<(f64, Path)>> {
+        let mut paths = Vec::new();
         while left > limit {
             let ideal = left / (left / limit - 1e-9).ceil();
             let mut tries = (0..15)
@@ -846,8 +1009,8 @@ impl<'a> Outline<'a> {
                 .map(|k| ideal + k * TAU / 90.0)
                 .filter(|step| *step <= limit)
                 .map(|step| at + step);
-            let (a, path) = best(&mut tries).ok_or(stuck)?;
-            paths.push(path);
+            let (a, path) = self.clearest(kind, &mut tries).ok_or(STUCK)?;
+            paths.push((a, path));
             left -= a - at;
             at = a;
         }
@@ -862,32 +1025,31 @@ impl Path {
 }
 
 /// Where a meridian and a parallel cross.
-fn crossing_point(round: &Round, meridian: Line, parallel: Line) -> Option<Point3> {
-    let (Line::Meridian(turn), Line::Parallel(rise)) = (meridian, parallel) else {
-        return None;
-    };
-    let Profile::Ring { center, radius } = round.profile else {
-        return None;
-    };
-    let p = center + (round.x * rise.cos() + round.axis * rise.sin()) * radius;
-    let r = round.radial(p).magnitude();
-    let out = round.x * turn.cos() + round.y * turn.sin();
-    Some(p - round.x * r + out * r)
+fn crossing_point(chart: &dyn Chart, meridian: Line, parallel: Line) -> Option<Point3> {
+    match (meridian, parallel) {
+        (Line::Meridian(turn), Line::Parallel(rise)) => Some(chart.point(turn, rise)),
+        _ => None,
+    }
 }
 
 /// Make edges of the parts of each line inside the face, splitting the boundary's edges where
 /// they end. Returns the new edges.
-fn add_cuts(ks: &mut KernelShell, round: &Round, paths: Vec<Path>) -> Outcome<Vec<usize>> {
+fn add_cuts(ks: &mut KernelShell, chart: &dyn Chart, paths: Vec<Path>) -> Outcome<Vec<usize>> {
     let mut paths = paths;
     let lines: Vec<Line> = paths.iter().map(|p| p.line).collect();
     for (i, path) in paths.iter_mut().enumerate() {
         for (j, &other) in lines.iter().enumerate() {
             let (at, point) = match path.line {
-                Line::Meridian(_) => (At::Lines(i, j), crossing_point(round, path.line, other)),
-                Line::Parallel(_) => (At::Lines(j, i), crossing_point(round, other, path.line)),
+                Line::Meridian(_) => (At::Lines(i, j), crossing_point(chart, path.line, other)),
+                Line::Parallel(_) => (At::Lines(j, i), crossing_point(chart, other, path.line)),
             };
             let Some(point) = point else { continue };
-            let place = path.line.place(round, point);
+            let is_here = |s: &Stop| s.point.distance(point) < 10.0 * chart.tol();
+            if path.stops.iter().any(is_here) {
+                // The line ends just where the other one passes.
+                continue;
+            }
+            let place = path.line.place(chart, point);
             let next = path.stops.partition_point(|s| s.place < place);
             let inside = match path.stops.len() {
                 0 => path.inside,
@@ -929,6 +1091,14 @@ fn add_cuts(ks: &mut KernelShell, round: &Round, paths: Vec<Path>) -> Outcome<Ve
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .expect("an edge has a part");
+                // Another line may have split the edge just here.
+                let edge = &ks.edges[part];
+                let (front, back) = (edge.curve.front(), edge.curve.back());
+                for (end, v) in [(front, edge.vertices.0), (back, edge.vertices.1)] {
+                    if end.distance(stop.point) < chart.tol() {
+                        return v;
+                    }
+                }
                 let v = split_edge(ks, part, t);
                 parts.push(ks.edges.len() - 1);
                 v
@@ -947,7 +1117,7 @@ fn add_cuts(ks: &mut KernelShell, round: &Round, paths: Vec<Path>) -> Outcome<Ve
             let (from, to) = (path.stops[k].place, path.stops[next].place);
             ks.edges.push(CompressedEdge {
                 vertices: (ids[k], ids[next]),
-                curve: path.line.curve(round, from, to),
+                curve: chart.curve(path.line, from, to),
             });
             cuts.push(ks.edges.len() - 1);
         }
@@ -1000,7 +1170,7 @@ fn split_edge(ks: &mut KernelShell, e: usize, t: f64) -> usize {
 /// are taken a little way along the edges, where edges that touch at the corner have parted.
 fn headings_at_corners(
     ks: &KernelShell,
-    round: &Round,
+    chart: &dyn Chart,
     sides: &[CompressedEdgeIndex],
 ) -> BTreeMap<usize, Vec<(f64, bool)>> {
     let mut at: BTreeMap<usize, Vec<(CompressedEdgeIndex, bool)>> = BTreeMap::new();
@@ -1043,7 +1213,7 @@ fn headings_at_corners(
                         hi = mid;
                     }
                 }
-                (round.heading(corner, point(s, hi)), s.1)
+                (chart.heading(corner, point(s, hi)), s.1)
             });
             (v, headings.collect())
         })
@@ -1054,10 +1224,10 @@ fn headings_at_corners(
 /// every cut: at a corner, on along the first edge clockwise from the way back.
 fn trace_loops(
     ks: &KernelShell,
-    round: &Round,
+    chart: &dyn Chart,
     sides: &[CompressedEdgeIndex],
 ) -> Outcome<Vec<Loop>> {
-    let headings = headings_at_corners(ks, round, sides);
+    let headings = headings_at_corners(ks, chart, sides);
     // In the same order as the headings at each corner.
     let mut at: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
     for (k, &e) in sides.iter().enumerate() {
@@ -1098,9 +1268,14 @@ fn trace_loops(
 }
 
 /// The loops sorted into faces, by where they lie on the surface unrolled: each loop that runs
-/// round its inside starts a face, and the others are holes in the face they lie in.
-fn group_loops(ks: &KernelShell, round: &Round, loops: Vec<Loop>) -> Outcome<Vec<Vec<Loop>>> {
-    let ring = matches!(round.profile, Profile::Ring { .. });
+/// round its inside starts a face, and the others are holes in the face they lie in. Each face
+/// comes with the outline of its first loop.
+fn group_loops(
+    ks: &KernelShell,
+    chart: &dyn Chart,
+    loops: Vec<Loop>,
+) -> Outcome<Vec<(Unrolled, Vec<Loop>)>> {
+    let ring = chart.ends().is_none();
     let unroll = |lp: &Loop| -> Outcome<Unrolled> {
         let mut points: Vec<(Option<f64>, f64)> = Vec::new();
         for e in lp {
@@ -1110,7 +1285,7 @@ fn group_loops(ks: &KernelShell, round: &Round, loops: Vec<Loop>) -> Outcome<Vec
                 let part = f64::from(k) / 12.0;
                 let part = if e.orientation { part } else { 1.0 - part };
                 let p = c.subs(t0 + (t1 - t0) * part);
-                points.push((round.turn(p), round.rise(p).0));
+                points.push((chart.turn(p), chart.rise(p).0));
             }
         }
         let first = points.iter().position(|p| p.0.is_some());
@@ -1145,7 +1320,7 @@ fn group_loops(ks: &KernelShell, round: &Round, loops: Vec<Loop>) -> Outcome<Vec
                     - (w[1].0 - outline[0].0) * (w[0].1 - outline[0].1)
             })
             .sum();
-        if area * round.side > 0.0 {
+        if area * chart.side() > 0.0 {
             faces.push((outline, vec![lp]));
         } else {
             holes.push((outline[0], lp));
@@ -1172,5 +1347,5 @@ fn group_loops(ks: &KernelShell, round: &Round, loops: Vec<Loop>) -> Outcome<Vec
             .ok_or("a hole lies in none of a face's pieces")?;
         face.push(hole);
     }
-    Ok(faces.into_iter().map(|(_, loops)| loops).collect())
+    Ok(faces)
 }

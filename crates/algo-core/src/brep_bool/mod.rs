@@ -11,7 +11,7 @@ mod sphere_cylinder;
 
 use std::collections::{HashMap, HashSet};
 use truck_meshalgo::prelude::{
-    IncludingPointInDomain, MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape,
+    IncludingPointInDomain, MeshedShape, PolygonMesh, RobustMeshableShape,
 };
 use truck_modeling::{
     BoundedCurve, Curve, InnerSpace, Matrix4, ParameterDivision1D, ParametricCurve,
@@ -23,7 +23,7 @@ use truck_topology::{EdgeID, Face, Shell};
 
 use crate::brep::{MeshedShell, mesh_faces, mesh_shell, weld_meshed_shells};
 use crate::error::{CoreError, Result};
-use crate::surface_search::search_nearest_parameter;
+use crate::surface_search::{mesh_by_truck, search_nearest_parameter};
 
 use coplanar::CoplanarInfo;
 use divide::{
@@ -210,10 +210,12 @@ impl BBox3 {
             .any(|f| !matches!(f.surface(), Surface::Plane(_)));
         if has_curved_surface {
             let mesh_tol = (diag * 0.05).clamp(1e-5, 1.0);
-            let poly = solid.triangulation(mesh_tol).to_polygon();
-            for &p in poly.positions() {
-                if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
-                    bbox.expand_point(p);
+            for shell in solid.boundaries() {
+                let poly = mesh_by_truck(shell, mesh_tol).to_polygon();
+                for &p in poly.positions() {
+                    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                        bbox.expand_point(p);
+                    }
                 }
             }
             bbox.expand_pad(mesh_tol);
@@ -267,8 +269,8 @@ fn best_interior_probe_point(comp: &Shell<Point3, Curve, Surface>, tol: f64) -> 
 
     // A face narrower than the probe tolerance could mesh as the rest of its surface, and the
     // sample point then lie nowhere near it.
-    let meshed = comp.triangulation(probe_tol);
-    crate::thin_face::mesh_thin_faces(comp, &meshed);
+    let meshed = mesh_by_truck(comp, probe_tol);
+    crate::thin_face::mesh_thin_faces(comp, &meshed, probe_tol);
     if let Some((_, pt)) = find_best_tri(&meshed) {
         return Some(pt);
     }
