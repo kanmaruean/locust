@@ -563,6 +563,34 @@ mod tests {
     }
 
     #[test]
+    fn balls_mesh_within_the_tolerance() {
+        let ball = Brep::sphere(DVec3::ZERO, 5.0).unwrap();
+        let block = |at: [f64; 3], size: [f64; 3], axis: [f64; 3], angle: f64| {
+            Some(Tool { at: at.into(), size: size.into(), axis: axis.into(), angle })
+        };
+        // Whole, a corner bitten out, sliced beside a pole, and a slot across at a slant.
+        for tool in [
+            None,
+            block([4.0, 3.0, 4.0], [6.0, 6.0, 6.0], [0.0, 0.0, 1.0], 0.0),
+            block([0.0, 0.0, 9.0], [20.0, 20.0, 9.0], [1.0, 0.3, 0.0], 8.0),
+            block([0.0, 1.0, 5.0], [20.0, 2.0, 7.0], [1.0, 2.0, 0.5], 35.0),
+        ] {
+            let solid = tool.as_ref().map_or(ball.clone(), |t| ball.difference(&t.brep(), 0.01).unwrap());
+            for tol in [0.05, 0.01, 0.002] {
+                let mesh = solid.to_mesh(tol).unwrap();
+                let off = stray(&mesh, |p| {
+                    let cut = tool.as_ref().map_or(f64::NEG_INFINITY, |t| -t.off(p));
+                    (p.length() - 5.0).max(cut)
+                });
+                let case = format!("cut at {:?}, tolerance {tol}: {off}", tool.as_ref().map(|t| t.at));
+                // Truck can put a point on the ball this far past a cut's edge.
+                assert!(off <= 1.2 * tol, "{case}");
+                assert!(mesh.stats().is_watertight, "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn a_cone_mesh_does_not_fold_over_a_cut() {
         // Cuts through these sides leave notches below the tip. Joining boundary points there by
         // their place in (u, v), or to a tip taken for on every ruling, covers the notch.
