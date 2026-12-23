@@ -334,6 +334,25 @@ fn shows_and_exports_drawings() {
 }
 
 #[test]
+fn shows_and_exports_building_frames() {
+    let (_dir, state) = state_with(GRAPH, "building");
+    let graph = json!({ "nodes": [
+        { "id": "post", "op": "line", "inputs": { "start": [0, 0, 0], "end": [0, 0, 3] } },
+        { "id": "f", "op": "building_frame", "inputs": { "section": "box 100x100x5" } },
+        { "id": "ball\n", "op": "sphere" }
+    ], "wires": [{ "from": "post.curve", "to": "f.elements" }], "outputs": ["f.building", "ball\n.mesh"] });
+    let r = handle(&state, post("/api/eval", json!({ "graph": graph, "preview": [] })));
+    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert!(body["layers"][0]["mesh"]["indices"].as_array().is_some_and(|i| !i.is_empty()), "{body}");
+    let r = handle(&state, post("/api/export?format=ifc", json!({ "graph": graph })));
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(String::from_utf8_lossy(&r.body).starts_with("ISO-10303-21"));
+    let note = &r.extra_headers.iter().find(|(k, _)| k == "X-Locust-Export-Note").unwrap().1;
+    assert!(note.ends_with("left out: ball?.mesh"), "{note}");
+    assert_eq!(handle(&state, post("/api/export?format=ifc", json!({ "graph": graph_json() }))).status, 422);
+}
+
+#[test]
 fn exports_geometry() {
     let (_dir, state) = state_with(GRAPH, "export");
     let r = handle(&state, post("/api/export?format=glb", json!({ "graph": graph_json() })));

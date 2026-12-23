@@ -465,8 +465,8 @@ function updateDirty() {
 // them on the nodes; in Model view the Inputs card over the 3D view shows the same rows.
 // ---------------------------------------------------------------------------------------------
 
-const GEOMETRY_TYPES = new Set(['point', 'plane', 'curve', 'mesh', 'brep', 'drawing', 'any']);
-const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep', 'drawing']);
+const GEOMETRY_TYPES = new Set(['point', 'plane', 'curve', 'mesh', 'brep', 'drawing', 'building', 'any']);
+const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep', 'drawing', 'building']);
 
 // A node's outputs that can be drawn, by their path in the graph.
 function geometryOutputs(node) {
@@ -1924,6 +1924,8 @@ async function exportAs(format) {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     reportStepMode(res.headers);
+    const note = res.headers.get('X-Locust-Export-Note');
+    if (note) showBanner(`Exported ${name}. Note: ${note}`, [['OK', () => {}]]);
   } catch (e) {
     showBanner(`Export failed: ${e.message}`, [['OK', () => {}]]);
   } finally {

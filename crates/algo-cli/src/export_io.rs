@@ -4,6 +4,7 @@ use std::path::Path;
 
 use algo_core::drawing::{Drawing, render_drawing_png, write_dxf, write_svg};
 use algo_core::export::{write_glb, write_mesh_step_faceted, write_obj, write_stl_binary};
+use algo_core::ifc::write_ifc;
 use algo_core::{RenderOptions, render_mesh_png, write_step};
 use algo_graph::EvalOutput;
 
@@ -15,6 +16,7 @@ pub enum ExportKind {
     Step,
     Dxf,
     Svg,
+    Ifc,
 }
 
 impl ExportKind {
@@ -34,8 +36,9 @@ impl ExportKind {
             Some("step" | "stp") => Ok(Self::Step),
             Some("dxf") => Ok(Self::Dxf),
             Some("svg") => Ok(Self::Svg),
+            Some("ifc") => Ok(Self::Ifc),
             other => Err(format!(
-                "unsupported or missing export format {:?}; use obj, stl, glb, step, dxf, or svg",
+                "unsupported or missing export format {:?}; use obj, stl, glb, step, ifc, dxf, or svg",
                 other
             )),
         }
@@ -148,20 +151,42 @@ pub fn export_eval_output_bytes(
     Ok((bytes, mode))
 }
 
-/// The geometry one export writes: a drawing for DXF and SVG, exact solids for STEP when there
-/// are any, otherwise one mesh.
+/// What an IFC file leaves out: the graph's other solids and meshes, if any (a `building_frame`'s
+/// own mesh doesn't count).
+pub fn ifc_left_out(eval_output: &EvalOutput) -> Option<String> {
+    use algo_core::Value;
+    let node = |end: &str| end.split('.').next().unwrap_or(end).to_string();
+    let holds = |f: fn(&Value) -> bool| {
+        eval_output.outputs.iter().filter(move |(_, tree)| tree.iter_items().any(f)).map(|(end, _)| end.clone())
+    };
+    let frames: Vec<String> = holds(|v| matches!(v, Value::Building(_))).map(|end| node(&end)).collect();
+    let left: Vec<String> =
+        holds(|v| matches!(v, Value::Mesh(_) | Value::Brep(_))).filter(|end| !frames.contains(&node(end))).collect();
+    (!left.is_empty()).then(|| {
+        format!("an IFC file holds only the members of building_frame nodes; left out: {}", left.join(", "))
+    })
+}
+
+/// The geometry one export writes: a drawing for DXF and SVG, members for IFC, exact solids for
+/// STEP when there are any, otherwise one mesh.
 /// A STEP export of a graph that outputs both solids and meshes is refused, since the exact
 /// file can hold only the solids and the meshes would be left out without a word.
 enum ExportGeometry<'a> {
     Breps(Vec<&'a algo_core::Brep>),
     Mesh(algo_core::Mesh),
     Drawing(Drawing),
+    /// With the graph's name, for the project.
+    Building(algo_core::Building, String),
 }
 
 impl<'a> ExportGeometry<'a> {
     fn collect(eval_output: &'a EvalOutput, kind: ExportKind, step: StepRequirement) -> Result<Self, String> {
         if matches!(kind, ExportKind::Dxf | ExportKind::Svg) {
             return eval_output.collect_drawing().map(Self::Drawing);
+        }
+        if kind == ExportKind::Ifc {
+            let project = eval_output.graph_name.clone().unwrap_or_default();
+            return eval_output.collect_building().map(|b| Self::Building(b, project));
         }
         if kind == ExportKind::Step
             && let Ok(breps) = eval_output.collect_breps()
@@ -204,7 +229,10 @@ impl<'a> ExportGeometry<'a> {
             }
             (Self::Drawing(d), ExportKind::Svg) => write_svg(d, writer).map_err(fail).map(|_| None),
             (Self::Drawing(d), _) => write_dxf(d, writer).map_err(fail).map(|_| None),
-            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg) => unreachable!("DXF and SVG take drawings"),
+            (Self::Building(b, project), _) => write_ifc(b, project, writer).map_err(fail).map(|_| None),
+            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg | ExportKind::Ifc) => {
+                unreachable!("DXF and SVG take drawings, IFC a building")
+            }
             (Self::Mesh(mesh), ExportKind::Step) => {
                 write_mesh_step_faceted(mesh, writer).map_err(fail)?;
                 Ok(Some(StepWritten { mode: "faceted_brep", faces: mesh.faces().len() }))
@@ -331,6 +359,32 @@ mod tests {
         let solid = eval(&MIXED.replace(r#", "mesh.mesh""#, ""));
         let err = export_eval_output_bytes(&solid, ExportKind::Dxf, StepRequirement::Auto).unwrap_err();
         assert!(err.contains("drawing_view"), "{err}");
+    }
+
+    #[test]
+    fn building_frames_export_to_ifc() {
+        let graph = r#"{
+          "name": "Shed",
+          "nodes": [
+            { "id": "post", "op": "line", "inputs": { "start": [0, 0, 0], "end": [0, 0, 3] } },
+            { "id": "slab", "op": "brep_box", "inputs": { "size_x": 2.0, "size_y": 2.0, "size_z": 0.2 } },
+            { "id": "f", "op": "building_frame", "inputs": { "section": "box 100x100x5" } }
+          ],
+          "wires": [{ "from": "post.curve", "to": "f.elements" }],
+          "outputs": ["f.building", "f.mesh"]
+        }"#;
+        let kind = ExportKind::from_str_or_ext(Path::new("shed.ifc"), None).unwrap();
+        let out = eval(graph);
+        let (bytes, step) = export_eval_output_bytes(&out, kind, StepRequirement::Auto).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(step, None);
+        assert!(text.contains("FILE_SCHEMA(('IFC4'));") && text.contains("=IFCCOLUMN(") && text.contains("'Shed'"));
+        assert_eq!(ifc_left_out(&out), None, "the frame's own mesh is not missing from the file");
+        let with_slab = eval(&graph.replace("\"f.mesh\"", "\"slab.brep\""));
+        assert!(ifc_left_out(&with_slab).unwrap().ends_with("left out: slab.brep"));
+
+        let err = export_eval_output_bytes(&eval(MIXED), kind, StepRequirement::Auto).unwrap_err();
+        assert!(err.contains("building_frame"), "{err}");
     }
 
     #[test]

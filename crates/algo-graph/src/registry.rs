@@ -162,7 +162,7 @@ pub fn json_to_single_value(json: &JsonValue, expected: ValueType) -> std::resul
                 Err(format!("cannot interpret JSON literal {json} as value"))
             }
         }
-        ValueType::Curve | ValueType::Mesh | ValueType::Brep | ValueType::Drawing => Err(format!(
+        ValueType::Curve | ValueType::Mesh | ValueType::Brep | ValueType::Drawing | ValueType::Building => Err(format!(
             "cannot construct a literal {expected} inline; wire it from another node"
         )),
     }

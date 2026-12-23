@@ -1623,7 +1623,11 @@ fn close_slits_along_seams(
     let [store, other_store] = stores;
     let [shell, other] = shells;
     let on_tol = tol.max(TOLERANCE * 10.0);
+    // The surfaces of `other`, each recognized at most once: that takes a fit through dozens of
+    // points, and every face here asks about the same few.
+    let mut analytic = vec![None; other.len()];
     for (face_index, face) in shell.face_iter().enumerate() {
+        let is_plane = matches!(face.surface(), Surface::Plane(_));
         let flat = PlanarFace2D::from_face(face, tol);
         loop {
             let tips = slit_tips(&store[face_index]);
@@ -1667,16 +1671,16 @@ fn close_slits_along_seams(
                             // Only a flat face against a cylinder or a sphere.
                             let joins = (tips.contains(front) && corners.contains(back))
                                 || (tips.contains(back) && corners.contains(front))
-                                || (matches!(face.surface(), Surface::Plane(_))
+                                || (is_plane
+                                    && corners.contains(front)
+                                    && corners.contains(back)
                                     && matches!(
-                                        recognize_surface(&other_face.surface()),
+                                        face_analytic(&mut analytic[other_index], other_face),
                                         Some(
                                             AnalyticSurface::Cylinder { .. }
                                                 | AnalyticSurface::Sphere { .. }
                                         )
                                     )
-                                    && corners.contains(front)
-                                    && corners.contains(back)
                                     && crosses_face(edge));
                             if !joins || front == back || held.contains(&edge.id()) {
                                 return None;
@@ -1830,4 +1834,34 @@ fn seam_status(
         (false, true) => (status, status),
         (false, false) => (status.not(), status),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::DVec3;
+
+    use super::super::analytic::RECOGNIZED;
+    use super::*;
+    use crate::Brep;
+
+    /// Looking for the seams that close a cut fits a surface to each face of the two solids at
+    /// most once. It did so again for every edge of every face, so merging a truss of 21 pieces
+    /// spent most of its time there.
+    #[test]
+    fn seam_search_recognizes_each_face_at_most_once() {
+        let block = Brep::box_centered(DVec3::ZERO, DVec3::splat(4.0)).unwrap();
+        let rod = Brep::cylinder(DVec3::new(0.0, 0.0, -3.0), 1.0, 6.0).unwrap();
+        let drilled = block.difference(&rod, 0.01).unwrap();
+        // Two solids with no corner in common, and one against itself, sharing every corner.
+        for (what, a, b) in [("block and rod", &block, &rod), ("itself", &drilled, &drilled)] {
+            let shells = [&a.solid().boundaries()[0], &b.solid().boundaries()[0]];
+            let [mut store, mut other_store] =
+                shells.map(|s| s.face_iter().collect::<LoopsStore<Point3, Curve>>());
+            let before = RECOGNIZED.with(|n| n.get());
+            close_slits_along_seams([&mut store, &mut other_store], shells, 0.01);
+            let fits = RECOGNIZED.with(|n| n.get()) - before;
+            let faces = shells[0].len() + shells[1].len();
+            assert!(fits <= faces, "{what}: {fits} fits for {faces} faces");
+        }
+    }
 }

@@ -4,6 +4,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::brep::Brep;
+use crate::building::Building;
 use crate::drawing::Drawing;
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
@@ -25,6 +26,8 @@ pub enum ValueType {
     Brep,
     /// Flat geometry on named layers, for DXF and SVG export.
     Drawing,
+    /// Beams, columns and braces with their sections and materials, for IFC export.
+    Building,
     /// A UTF-8 string, e.g. a script's source code or its printed log.
     Text,
     Any,
@@ -53,6 +56,7 @@ impl fmt::Display for ValueType {
             ValueType::Mesh => "mesh",
             ValueType::Brep => "brep",
             ValueType::Drawing => "drawing",
+            ValueType::Building => "building",
             ValueType::Text => "text",
             ValueType::Any => "any",
         };
@@ -73,6 +77,7 @@ pub enum Value {
     Mesh(Mesh),
     Brep(Brep),
     Drawing(Drawing),
+    Building(Building),
     Text(String),
 }
 
@@ -89,6 +94,7 @@ impl Value {
             Value::Mesh(_) => ValueType::Mesh,
             Value::Brep(_) => ValueType::Brep,
             Value::Drawing(_) => ValueType::Drawing,
+            Value::Building(_) => ValueType::Building,
             Value::Text(_) => ValueType::Text,
         }
     }
@@ -189,6 +195,16 @@ impl Value {
             Value::Drawing(d) => Ok(d),
             other => Err(CoreError::TypeMismatch {
                 expected: "drawing".into(),
+                actual: other.value_type().to_string(),
+            }),
+        }
+    }
+
+    pub fn as_building(&self) -> Result<&Building> {
+        match self {
+            Value::Building(b) => Ok(b),
+            other => Err(CoreError::TypeMismatch {
+                expected: "building".into(),
                 actual: other.value_type().to_string(),
             }),
         }
