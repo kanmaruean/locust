@@ -466,7 +466,7 @@ function updateDirty() {
 // ---------------------------------------------------------------------------------------------
 
 const GEOMETRY_TYPES = new Set(['point', 'plane', 'curve', 'mesh', 'brep', 'drawing', 'building', 'any']);
-const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep', 'drawing', 'building']);
+const WIRE_ONLY_TYPES = new Set(['curve', 'mesh', 'brep', 'drawing', 'building', 'load_case']);
 
 // A node's outputs that can be drawn, by their path in the graph.
 function geometryOutputs(node) {

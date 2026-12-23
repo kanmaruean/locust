@@ -8,6 +8,7 @@ use crate::building::Building;
 use crate::drawing::Drawing;
 use crate::error::{CoreError, Result};
 use crate::geometry::{Mesh, Polyline};
+use crate::load_case::LoadCase;
 use crate::plane::Plane;
 
 /// Static port/value type used for graph validation and catalog introspection.
@@ -28,6 +29,8 @@ pub enum ValueType {
     Drawing,
     /// Beams, columns, braces, walls and slabs with their materials, for IFC export.
     Building,
+    /// A named set of loads for a structural analysis.
+    LoadCase,
     /// A UTF-8 string, e.g. a script's source code or its printed log.
     Text,
     Any,
@@ -57,6 +60,7 @@ impl fmt::Display for ValueType {
             ValueType::Brep => "brep",
             ValueType::Drawing => "drawing",
             ValueType::Building => "building",
+            ValueType::LoadCase => "load_case",
             ValueType::Text => "text",
             ValueType::Any => "any",
         };
@@ -78,6 +82,7 @@ pub enum Value {
     Brep(Brep),
     Drawing(Drawing),
     Building(Building),
+    LoadCase(LoadCase),
     Text(String),
 }
 
@@ -95,6 +100,7 @@ impl Value {
             Value::Brep(_) => ValueType::Brep,
             Value::Drawing(_) => ValueType::Drawing,
             Value::Building(_) => ValueType::Building,
+            Value::LoadCase(_) => ValueType::LoadCase,
             Value::Text(_) => ValueType::Text,
         }
     }
@@ -205,6 +211,16 @@ impl Value {
             Value::Building(b) => Ok(b),
             other => Err(CoreError::TypeMismatch {
                 expected: "building".into(),
+                actual: other.value_type().to_string(),
+            }),
+        }
+    }
+
+    pub fn as_load_case(&self) -> Result<&LoadCase> {
+        match self {
+            Value::LoadCase(c) => Ok(c),
+            other => Err(CoreError::TypeMismatch {
+                expected: "load_case".into(),
                 actual: other.value_type().to_string(),
             }),
         }

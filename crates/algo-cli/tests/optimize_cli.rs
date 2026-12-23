@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name)
@@ -78,6 +78,45 @@ fn optimize_sizes_the_portal_frame() {
     let best = report["best"]["objective"].as_f64().unwrap();
     let initial = report["initial"]["objective"].as_f64().unwrap();
     assert!(best < initial, "best {best} vs initial {initial}");
+}
+
+#[test]
+fn optimize_sizes_a_frame_for_every_load_combination() {
+    let graph = example("frame_load_combinations.json");
+    // One size for all six columns; the starting 150 mm is well under the limit.
+    let targets: Vec<Value> = ["width_mm", "height_mm"]
+        .iter()
+        .flat_map(|port| (0..6).map(move |i| json!({ "input": format!("sections.{port}"), "pointer": format!("/{i}") })))
+        .collect();
+    let spec = json!({
+        "genes": [{ "name": "column_mm", "targets": targets, "min": 100, "max": 250, "step": 10 }],
+        "objective": { "output": "fe.mass_kg", "goal": "minimize" },
+        "constraints": [{ "output": "fe.max_utilization", "max": 1.0 }],
+        "solver": { "population": 8, "generations": 8, "seed": 1 }
+    });
+    let spec_path = tmp("optimize_cli_combinations_spec.json");
+    fs::write(&spec_path, spec.to_string()).unwrap();
+    let out = locust(&["optimize", graph.to_str().unwrap(), "--spec", spec_path.to_str().unwrap(), "--json"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report = &stdout_json(&out)["report"];
+    let best = report["best"]["genes"][0]["value"].as_f64().unwrap();
+    assert!((100.0..=150.0).contains(&best), "{best}");
+    // The next size down fails under some combination.
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&graph).unwrap()).unwrap();
+    let utilization = |doc: &mut Value, size: f64| {
+        let sections = doc["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["id"] == "sections").unwrap();
+        for i in 0..6 {
+            sections["inputs"]["width_mm"][i] = json!(size);
+            sections["inputs"]["height_mm"][i] = json!(size);
+        }
+        let path = tmp("optimize_cli_combinations.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        let out = stdout_json(&locust(&["eval", path.to_str().unwrap(), "--json"]));
+        let outputs = out["report"]["outputs"].as_array().unwrap();
+        outputs.iter().find(|o| o["endpoint"] == "fe.max_utilization").unwrap()["values"][0].as_f64().unwrap()
+    };
+    assert!(utilization(&mut doc, best) <= 1.0);
+    assert!(utilization(&mut doc, best - 10.0) > 1.0);
 }
 
 #[test]

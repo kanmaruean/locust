@@ -20,6 +20,7 @@ pub mod geometry;
 pub mod ifc;
 pub mod import;
 pub mod lattice;
+pub mod load_case;
 pub mod multipipe;
 pub mod panel;
 pub mod plane;
@@ -51,7 +52,10 @@ pub use curve_offset::{Corners, offset_curve};
 pub use drawing::Drawing;
 pub use energy::{EnergyResult, ZoneSpec, simulate_zone, thermal_mass_class};
 pub use error::{CoreError, Result};
-pub use frame::{FrameInput, FrameLoad, FrameMember, FrameResult, FrameSection, FrameSupport, Station, analyze_frame, member_axes};
+pub use frame::{
+    FrameEnvelope, FrameInput, FrameLoad, FrameLoadSet, FrameMember, FrameResult, FrameSection, FrameSupport, Station,
+    analyze_frame, analyze_frame_sets, member_axes,
+};
 pub use fea::{
     TrussInput, TrussResult, TrussSection, analyze_truss, member_mesh, utilization_color,
 };
@@ -60,6 +64,7 @@ pub use lattice::{
     CellType, Solid, StrutLattice, TpmsSpec, TpmsType, TrimMode, lattice_mesh, populate_solid, tpms_lattice,
     unit_cell_lattice, voronoi_lattice,
 };
+pub use load_case::{CasePointLoad, Combination, LoadCase};
 pub use multipipe::{
     SpaceTrussFrame, SpaceTrussSpec, color_mesh_by_curves, multipipe, multipipe_radii,
     space_truss_dish,

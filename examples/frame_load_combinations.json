@@ -1,0 +1,803 @@
+{
+  "version": "0.1",
+  "name": "frame_load_combinations",
+  "description": "The two-storey steel frame of `steel_frame_building` (metres, 2 x 1 bays of 6 m by 5 m, storeys 3.5 m) under five load cases: dead (steel, floors and roof), live on the floor, live on the roof, and wind along x and along y, each a `load_case` node without factors, chained into `load_cases` of `frame_analysis`. `combinations` adds them up with factors, and every result is the worst over all of them: `fe.governing_combination` names the combination behind each member's utilization, and `fe.combination_reactions_kn` has the base reactions of each one. Displacements come from `service_combinations`, which have no load factors above 1. The factors follow the pattern of the basic strength combinations in ASCE 7-10, section 2.3.2, as an illustration; the loads are made up, the service combinations are an example, and wind blows one way only. Take loads, factors and limits from the code that applies to your building: Locust adds up what you write and does not check a design code. Set `show_combination` to a name such as `4 y` to see the bent shape and moments of that one alone.",
+  "nodes": [
+    {
+      "id": "columns",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            5,
+            0
+          ],
+          [
+            6,
+            0,
+            0
+          ],
+          [
+            6,
+            5,
+            0
+          ],
+          [
+            12,
+            0,
+            0
+          ],
+          [
+            12,
+            5,
+            0
+          ]
+        ],
+        "end": [
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            0,
+            5,
+            7
+          ],
+          [
+            6,
+            0,
+            7
+          ],
+          [
+            6,
+            5,
+            7
+          ],
+          [
+            12,
+            0,
+            7
+          ],
+          [
+            12,
+            5,
+            7
+          ]
+        ]
+      }
+    },
+    {
+      "id": "beams",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            0,
+            5,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            0,
+            5,
+            7
+          ],
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            6,
+            0,
+            3.5
+          ],
+          [
+            12,
+            0,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            6,
+            0,
+            7
+          ],
+          [
+            12,
+            0,
+            7
+          ]
+        ],
+        "end": [
+          [
+            12,
+            0,
+            3.5
+          ],
+          [
+            12,
+            5,
+            3.5
+          ],
+          [
+            12,
+            0,
+            7
+          ],
+          [
+            12,
+            5,
+            7
+          ],
+          [
+            0,
+            5,
+            3.5
+          ],
+          [
+            6,
+            5,
+            3.5
+          ],
+          [
+            12,
+            5,
+            3.5
+          ],
+          [
+            0,
+            5,
+            7
+          ],
+          [
+            6,
+            5,
+            7
+          ],
+          [
+            12,
+            5,
+            7
+          ]
+        ]
+      }
+    },
+    {
+      "id": "members",
+      "op": "merge_lists"
+    },
+    {
+      "id": "sections",
+      "op": "frame_section",
+      "inputs": {
+        "shape": [
+          "box",
+          "box",
+          "box",
+          "box",
+          "box",
+          "box",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam",
+          "i_beam"
+        ],
+        "width_mm": [
+          150,
+          150,
+          150,
+          150,
+          150,
+          150,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120,
+          120
+        ],
+        "height_mm": [
+          150,
+          150,
+          150,
+          150,
+          150,
+          150,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240,
+          240
+        ],
+        "thickness_mm": [
+          6,
+          6,
+          6,
+          6,
+          6,
+          6,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2,
+          6.2
+        ],
+        "flange_mm": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8,
+          9.8
+        ]
+      }
+    },
+    {
+      "id": "dead",
+      "op": "load_case",
+      "inputs": {
+        "name": "dead",
+        "self_weight": true,
+        "line_loads_kn_m": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -4
+          ],
+          [
+            0,
+            0,
+            -4
+          ],
+          [
+            0,
+            0,
+            -2
+          ],
+          [
+            0,
+            0,
+            -2
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            -3
+          ],
+          [
+            0,
+            0,
+            -3
+          ],
+          [
+            0,
+            0,
+            -3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "live",
+      "op": "load_case",
+      "inputs": {
+        "name": "live",
+        "line_loads_kn_m": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            -6
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -9
+          ],
+          [
+            0,
+            0,
+            -9
+          ],
+          [
+            0,
+            0,
+            -9
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "roof_live",
+      "op": "load_case",
+      "inputs": {
+        "name": "roof live",
+        "line_loads_kn_m": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -2
+          ],
+          [
+            0,
+            0,
+            -2
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            -3
+          ],
+          [
+            0,
+            0,
+            -3
+          ],
+          [
+            0,
+            0,
+            -3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "wind_x",
+      "op": "load_case",
+      "inputs": {
+        "name": "wind x",
+        "load_points": [
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            0,
+            5,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            0,
+            5,
+            7
+          ]
+        ],
+        "loads_kn": [
+          [
+            14,
+            0,
+            0
+          ],
+          [
+            14,
+            0,
+            0
+          ],
+          [
+            7,
+            0,
+            0
+          ],
+          [
+            7,
+            0,
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "wind_y",
+      "op": "load_case",
+      "inputs": {
+        "name": "wind y",
+        "load_points": [
+          [
+            0,
+            0,
+            3.5
+          ],
+          [
+            6,
+            0,
+            3.5
+          ],
+          [
+            12,
+            0,
+            3.5
+          ],
+          [
+            0,
+            0,
+            7
+          ],
+          [
+            6,
+            0,
+            7
+          ],
+          [
+            12,
+            0,
+            7
+          ]
+        ],
+        "loads_kn": [
+          [
+            0,
+            14,
+            0
+          ],
+          [
+            0,
+            28,
+            0
+          ],
+          [
+            0,
+            14,
+            0
+          ],
+          [
+            0,
+            7,
+            0
+          ],
+          [
+            0,
+            14,
+            0
+          ],
+          [
+            0,
+            7,
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "fe",
+      "op": "frame_analysis",
+      "inputs": {
+        "supports": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            5,
+            0
+          ],
+          [
+            6,
+            0,
+            0
+          ],
+          [
+            6,
+            5,
+            0
+          ],
+          [
+            12,
+            0,
+            0
+          ],
+          [
+            12,
+            5,
+            0
+          ]
+        ],
+        "yield_mpa": 355,
+        "combinations": [
+          "1: 1.4 dead",
+          "2: 1.2 dead + 1.6 live + 0.5 roof live",
+          "3: 1.2 dead + 1.6 roof live + live",
+          "4 x: 1.2 dead + wind x + live + 0.5 roof live",
+          "4 y: 1.2 dead + wind y + live + 0.5 roof live",
+          "6 x: 0.9 dead + wind x",
+          "6 y: 0.9 dead + wind y"
+        ],
+        "service_combinations": [
+          "S1: dead + live + roof live",
+          "S2 x: dead + 0.5 live + 0.6 wind x",
+          "S2 y: dead + 0.5 live + 0.6 wind y"
+        ]
+      }
+    }
+  ],
+  "wires": [
+    {
+      "from": "columns.curve",
+      "to": "members.a"
+    },
+    {
+      "from": "beams.curve",
+      "to": "members.b"
+    },
+    {
+      "from": "members.list",
+      "to": "fe.elements"
+    },
+    {
+      "from": "sections.area_mm2",
+      "to": "fe.area_mm2"
+    },
+    {
+      "from": "sections.iy_mm4",
+      "to": "fe.iy_mm4"
+    },
+    {
+      "from": "sections.iz_mm4",
+      "to": "fe.iz_mm4"
+    },
+    {
+      "from": "sections.j_mm4",
+      "to": "fe.j_mm4"
+    },
+    {
+      "from": "sections.wy_mm3",
+      "to": "fe.wy_mm3"
+    },
+    {
+      "from": "sections.wz_mm3",
+      "to": "fe.wz_mm3"
+    },
+    {
+      "from": "dead.cases",
+      "to": "live.cases"
+    },
+    {
+      "from": "live.cases",
+      "to": "roof_live.cases"
+    },
+    {
+      "from": "roof_live.cases",
+      "to": "wind_x.cases"
+    },
+    {
+      "from": "wind_x.cases",
+      "to": "wind_y.cases"
+    },
+    {
+      "from": "wind_y.cases",
+      "to": "fe.load_cases"
+    }
+  ],
+  "outputs": [
+    "fe.mesh",
+    "fe.deformed",
+    "fe.moment_diagram",
+    "fe.max_utilization",
+    "fe.max_displacement_mm",
+    "fe.max_moment_knm",
+    "fe.mass_kg",
+    "fe.governing_combination",
+    "fe.displacement_combination",
+    "fe.combination_names",
+    "fe.combination_utilization",
+    "fe.combination_displacement_mm",
+    "fe.combination_reactions_kn"
+  ]
+}

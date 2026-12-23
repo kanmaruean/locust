@@ -561,6 +561,7 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 .t-brep { --tc: #e5c560; }
 .t-drawing { --tc: #c9a58a; }
 .t-building { --tc: #8fb7a3; }
+.t-load_case { --tc: #d07f8e; }
 .t-any { --tc: #8b949e; }
 
 .gwire .line { fill: none; stroke: var(--tc); stroke-width: 2; opacity: 0.72; }

@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 171-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 172-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -25,6 +25,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **Everyday Geometry**: `mirror`, `orient` (from plane to plane) and `polar_array` for points, curves, meshes and exact solids alike; planes as their own wire type (`plane`, `plane_3pt`, or typed as `"XY"`); circular arcs by angle, three points or start direction (`arc`, `arc_3pt`, `arc_tangent`); `offset_curve` with sharp or round corners, trimmed where it would cross itself; and vector maths (`vector_between`, `vector_unit`, `vector_cross`, `vector_angle`, ...).
 - **Reusable Groups**: save a set of nodes as one node and use it as often as you like. Select nodes in `locust preview` and press Ctrl+G; open a group to edit the nodes inside, and every use of it follows. Groups can hold loops and other groups, their inputs work as sliders and optimizer genes, and saved ones can be added to any graph. The definitions travel in the graph file, so a graph never depends on anything outside it.
 - **Structural Analysis**: `truss_analysis` runs a linear-elastic direct-stiffness analysis of pin-jointed 3D trusses: supports, point loads and self-weight, per-member sections and materials, Euler buckling check, and outputs of axial forces, stresses, utilization, displacements, reactions, the deformed shape and a utilization-coloured mesh. `frame_analysis` does the same for frames with rigid joints: every member is a 3D beam (six degrees of freedom per node) carrying axial force, shear, torsion and bending about both axes, with fixed or pinned supports, hinges at member ends, point forces and moments, line loads along members and self-weight; it outputs moments, shears and torsion per member, displacements and rotations, reactions and their moments, the bent shape, moment diagrams and the utilization-coloured mesh. `frame_section` gives the area, bending and torsion properties of tubes, round bars, rectangles, box sections and I-beams to wire into it.
+- **Load Combinations**: give a frame its dead, live, wind and other loads as named `load_case` nodes, write combinations as text (`1.2 dead + 1.6 live`), and one `frame_analysis` returns the worst result for each member and the name of the combination that caused it, with separate service combinations for deflection and the reactions of every combination. The factors are yours to take from your design code; Locust has none built in.
 - **BIM Export**: `building_frame` turns the same centre lines and sections into columns, beams and braces on storeys, `building_walls` turns lines into walls with doors and windows cut out, and `building_slabs` turns outlines into floors and roofs with stair openings; `--out building.ifc` writes them together as **IFC4**, the format BIM programs share. Walls join at corners and stop at the walls they meet, and openings stay openings that the BIM program cuts and can move. Each member keeps its section as a real profile (not a mesh), its material, length, area, volume and weight, and an id that stays the same when the design changes, so a frame checked with `frame_analysis` or sized with `locust optimize` goes on to BIM as the same frame.
 - **Form-Finding**: `form_find` relaxes curves and meshes with springs, cables, bending, joint angles, flat panels, pressure, target volumes, collisions, obstacles, anchors and loads into funicular shells, hanging nets, bending-active forms, flat-panel glass vaults, air cushions and draped cloth; `mesh_plane` and `mesh_boundary_points` set up a starting grid and its anchors, and the relaxed `edges` wire straight into `truss_analysis`.
 - **Climate & Energy Analysis**: read EPW weather files (`weather_data`) or make a clear-sky weather year for any site (`weather_clear_sky`); `sun_position` and `sun_path` diagrams; `solar_radiation` (yearly or seasonal kWh/m² on every face from a cumulative sky, with shadows from context) and `sun_hours` (direct sun hours per face) with legend-coloured meshes; and `energy_balance`, a quick hourly heating and cooling model of a zone (ISO 13790 5R1C) with window solar gains shaded by context. All pure Rust, no EnergyPlus needed; pass a weather file in with `--text NODE.PORT=site.epw`.
@@ -51,7 +52,7 @@ If you know Grasshopper and its plugins, this table shows which Locust features 
 | Seeded random tools (`random_numbers`, `random_points`, `jitter_points`, `populate_mesh`, `shuffle_list`) | Grasshopper's built-in random and populate components |
 | `loop_start` / `loop_end` | Anemone loops |
 | Node groups (`group:NAME`) and saved groups | Clusters and user objects |
-| `truss_analysis` (pin-jointed trusses), `frame_analysis` (beams with rigid joints), `frame_section` | Karamba3D |
+| `truss_analysis` (pin-jointed trusses), `frame_analysis` (beams with rigid joints), `load_case`, `frame_section` | Karamba3D |
 | `form_find` | Kangaroo |
 | `surface_grid`, `surface_panels`, `place_in_cells` | Divide Surface, LunchBox panels and Surface Morph |
 | `weather_data`, `sun_path`, `solar_radiation`, `sun_hours`, `energy_balance` | Ladybug and Honeybee |
@@ -81,7 +82,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 171 operators as JSON
+# Discover all 172 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -176,7 +177,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, parts lists and nested cutting sheets, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 171 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 172 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -205,6 +206,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `portal_frame_sizing.json` — Portal frame with pinned bases sized for minimum weight with `locust optimize` (`frame_section` tube and box sizes as genes, utilization, span/250 deflection and wall slenderness limits)
   - `braced_frame_ifc.json` — Braced two-storey steel frame checked by `frame_analysis` and written as columns, beams and braces with `building_frame` (→ `.ifc`)
   - `small_building_ifc.json` — Two-storey building with a steel frame, slabs with a stair opening, mitred brick walls with a door and windows, and partitions, put together with `building_join` (→ `.ifc`)
+  - `frame_load_combinations.json` — The steel building frame under dead, live, roof and wind load cases, combined with factors in one `frame_analysis` (worst result and governing combination per member)
   - `truss_tower_sizing.json` — The braced tower sized for minimum weight with `locust optimize` (tube diameter and wall as genes)
   - `truss_tower_tradeoff.json` — The same tower with mass and top displacement as two objectives: the Pareto front of safe designs
   - `climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor, shaded by four blocks, with a sun path (`solar_radiation`, `sun_hours`, `sun_path`)
