@@ -551,7 +551,15 @@ fn verify_analytic_surface(cand: AnalyticSurface, samples: &[(DVec3, DVec3)], sc
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many surfaces this thread has recognized: what a search costs, whatever the machine.
+    pub(crate) static RECOGNIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn recognize_surface(surface: &Surface) -> Option<AnalyticSurface> {
+    #[cfg(test)]
+    RECOGNIZED.with(|n| n.set(n.get() + 1));
     if let Surface::Plane(plane) = surface {
         let origin = to_dvec3(plane.origin());
         let normal = to_dvec3_vec(plane.normal()).try_normalize()?;
