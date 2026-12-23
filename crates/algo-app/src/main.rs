@@ -1,6 +1,9 @@
 //! Locust as a desktop app: the same page and server as `locust preview`, each graph in a window
 //! of its own, with menus, file dialogs and a warning before unsaved edits are lost.
 
+// On Windows, no console window behind the app. Debug builds keep it for their messages.
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod app;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

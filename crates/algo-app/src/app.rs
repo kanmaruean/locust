@@ -32,9 +32,10 @@ const SAVE: &str = "Save";
 const DONT_SAVE: &str = "Don't Save";
 const GUIDE: &str = "https://github.com/kanmaruean/locust#readme";
 /// Web pages offer Reload in their context menu, which would drop unsaved edits. Text fields keep
-/// theirs for copy and paste.
+/// theirs for copy and paste, and so does the terminal, a page inside the page that gets this
+/// script too on Windows.
 const NO_RELOAD: &str = "addEventListener('contextmenu', (e) => { \
-    if (!(e.target instanceof Element && e.target.closest('input, textarea'))) e.preventDefault(); });";
+    if (!(e.target instanceof Element && e.target.closest('input, textarea, .xterm'))) e.preventDefault(); });";
 
 pub enum AppEvent {
     Menu(String),
@@ -747,6 +748,14 @@ pub fn item(id: &str, title: &str, keys: Option<&str>) -> MenuItem {
 }
 
 fn message_box(window: &Window, title: &str, text: &str) -> AsyncMessageDialog {
+    // Windows shows the title in the narrow title bar, where a question is easy to miss and gets
+    // cut off.
+    let whole = format!("{title}\n\n{text}");
+    let (title, text) = if cfg!(windows) {
+        ("Locust", whole.as_str())
+    } else {
+        (title, text)
+    };
     AsyncMessageDialog::new()
         .set_parent(window)
         .set_title(title)
@@ -763,7 +772,7 @@ fn web_view(
     let from = own.clone();
     platform::view_builder()
         .with_background_color((0x1d, 0x20, 0x24, 0xff))
-        .with_navigation_handler(move |url| page::may_open(&url, &own))
+        .with_navigation_handler(move |url| page::may_load(&url, &own))
         .with_ipc_handler(move |message| {
             if page::may_open(&message.uri().to_string(), &from) {
                 let _ = proxy.send_event(AppEvent::Page(window, message.into_body()));

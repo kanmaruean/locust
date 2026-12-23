@@ -2,6 +2,7 @@
 //! server with its page, and the exports, text inputs and saved groups it builds on.
 
 pub mod export_io;
+pub mod paths;
 pub mod preview;
 pub mod saved_groups;
 pub mod text_inputs;

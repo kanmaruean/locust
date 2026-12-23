@@ -96,10 +96,11 @@ const PAGE_SHORTCUTS: [(&str, &str); 9] = [
 
 /// Runs in the page before its own scripts: Ctrl with one of the keys above does what the menu
 /// item does. The terminal is a page of its own inside this one, so its keys never get here.
+/// WebView2 runs the script in that page too, which has to leave the keys alone.
 pub fn shortcut_script() -> String {
     let keys: std::collections::BTreeMap<_, _> = PAGE_SHORTCUTS.into_iter().collect();
     format!(
-        "{{ const keys = {}; addEventListener('keydown', (e) => {{ \
+        "if (self === top) {{ const keys = {}; addEventListener('keydown', (e) => {{ \
          const id = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && keys[e.key.toLowerCase()]; \
          if (id) {{ e.preventDefault(); e.stopPropagation(); window.ipc.postMessage(JSON.stringify({{ kind: 'menu', id }})); }} \
          }}, true); }}",
@@ -115,6 +116,14 @@ pub fn may_open(url: &str, own: &str) -> bool {
         || at
             .strip_prefix(own)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// May a web view load this address? WebView2 gives a page that comes as text (the start page, whose
+/// own address is `about:blank`) a `data:` address while it loads. Only the app can open one: the
+/// browser stops a page that tries to go to a `data:` address.
+pub fn may_load(url: &str, own: &str) -> bool {
+    may_open(url, own)
+        || (cfg!(windows) && own == "about:blank" && url.starts_with("data:text/html"))
 }
 
 #[cfg(test)]
@@ -209,5 +218,13 @@ mod tests {
         ] {
             assert!(!may_open(url, own), "{url}");
         }
+    }
+
+    #[test]
+    fn only_the_start_page_loads_from_text() {
+        let text = "data:text/html;charset=utf-8;base64,PGI+";
+        assert_eq!(may_load(text, "about:blank"), cfg!(windows));
+        assert!(!may_load(text, "http://127.0.0.1:7878/"));
+        assert!(!may_open(text, "about:blank"));
     }
 }
