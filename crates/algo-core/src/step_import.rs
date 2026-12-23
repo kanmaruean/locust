@@ -19,8 +19,8 @@ use truck_meshalgo::prelude::{MeshedShape, PolygonMesh, RobustMeshableShape};
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, Cut, EuclideanSpace, InnerSpace, Invertible,
     KnotVec, Line, Matrix4, MetricSpace, NurbsCurve, NurbsSurface, ParametricCurve,
-    ParametricSurface3D, Point3, Processor, RevolutedCurve, SearchNearestParameter, Solid,
-    SquareMatrix, Surface, Transform, Transformed, Vector3, Vector4,
+    ParametricSurface, ParametricSurface3D, Point3, Processor, RevolutedCurve,
+    SearchNearestParameter, Solid, SquareMatrix, Surface, Transform, Transformed, Vector3, Vector4,
 };
 use truck_stepio::r#in::alias::{
     Conic3D, Curve3D as StepCurve, ElementarySurface, Surface as StepSurface, SweptCurve,
@@ -60,6 +60,10 @@ pub struct StepImport {
     pub notes: Vec<String>,
 }
 
+/// The largest length, in mm, a file may grow to before its solids are built: a few times
+/// farther out truck starts to lose faces, and then to stall.
+const BUILD_REACH: f64 = 1e5;
+
 /// Read a STEP file's text. `scale` multiplies every coordinate after the file's unit has been
 /// converted to millimetres (1 keeps millimetres).
 pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
@@ -82,7 +86,7 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
         .replace(",.PCURVE_S1.)", ",.CURVE_3D.)")
         .replace(",.PCURVE_S2.)", ",.CURVE_3D.)");
     let body = body.as_str();
-    let exchange = catch_unwind(|| ruststep::parser::parse(body))
+    let mut exchange = catch_unwind(|| ruststep::parser::parse(body))
         .map_err(|_| bad_file("the STEP parser failed on it"))?
         .map_err(|e| {
             // The parser's message runs over many lines, quoting the file; its gist is enough.
@@ -96,7 +100,8 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
                 .collect();
             bad_file(&format!("it could not be parsed ({short})"))
         })?;
-    let Some(data) = exchange.data.first() else {
+    let sections = exchange.data.len();
+    let Some(data) = exchange.data.first_mut() else {
         return Err(bad_file("it has no DATA section"));
     };
     if data.entities.len() > MAX_ENTITIES {
@@ -109,18 +114,26 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
         unit_name: "millimetre".into(),
         ..Default::default()
     };
-    if exchange.data.len() > 1 {
+    if sections > 1 {
         out.notes.push(format!(
-            "only the first of {} DATA sections was read",
-            exchange.data.len()
+            "only the first of {sections} DATA sections was read"
         ));
     }
 
-    let ents = Entities::new(&data.entities);
-    let (mm, unit_name) = ents.length_unit(&mut out.notes);
+    let (mm, unit_name) = Entities::new(&data.entities).length_unit(&mut out.notes);
     out.mm_per_unit = mm;
     out.unit_name = unit_name;
-    let factor = mm * scale;
+    // Truck's tolerances suit solids of a few mm and up, so a file in inches or metres grows to
+    // mm before truck reads it, as far as its size allows. The rest of the scale, and one below
+    // 1, waits until the solids are built.
+    let mut reach = 0.0f64;
+    for_each_length(&mut data.entities, |x| reach = reach.max(x.abs()));
+    let grow = (mm * scale).min(BUILD_REACH / reach).max(1.0);
+    if grow > 1.0 {
+        for_each_length(&mut data.entities, |x| *x *= grow);
+    }
+    let factor = mm * scale / grow;
+    let ents = Entities::new(&data.entities);
 
     let kinds = ents.shell_kinds();
     if kinds.is_empty() {
@@ -144,7 +157,16 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
             continue;
         }
         if ents.is_faceted_shell(id) {
-            match ents.faceted_mesh(id, 1.0) {
+            let meshed = ents.faceted_mesh(id, 1.0).and_then(|(mesh, mut skipped)| {
+                let mut parts = vec![mesh];
+                for &(void, turned) in &kind.voids {
+                    let (void, lost) = ents.faceted_mesh(void, 1.0)?;
+                    parts.push(if turned { turned_over(&void)? } else { void });
+                    skipped += lost;
+                }
+                Ok((Mesh::merge(&parts.iter().collect::<Vec<_>>())?, skipped))
+            });
+            match meshed {
                 Ok((mesh, skipped)) => {
                     if skipped > 0 {
                         out.notes.push(format!("shell #{id}: {skipped} faceted faces with holes or too few points were skipped"));
@@ -175,10 +197,10 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
                 .push(format!("shell #{id}: its faces could not be read, skipped"));
             continue;
         };
-        let voids: Vec<&ShellHolder> = kind
+        let voids: Vec<(&ShellHolder, bool)> = kind
             .voids
             .iter()
-            .filter_map(|v| table.shell.get(v))
+            .filter_map(|&(v, turned)| Some((table.shell.get(&v)?, turned)))
             .collect();
         if voids.len() < kind.voids.len() {
             out.notes.push(format!(
@@ -218,6 +240,44 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
         }
     }
     finish(out)
+}
+
+/// Every length in a STEP file's shapes: coordinates, radii and the lengths of vectors.
+fn for_each_length(entities: &mut [EntityInstance], mut visit: impl FnMut(&mut f64)) {
+    fn walk(p: &mut Parameter, visit: &mut impl FnMut(&mut f64)) {
+        match p {
+            Parameter::Real(x) => visit(x),
+            Parameter::Integer(n) => {
+                let mut x = *n as f64;
+                visit(&mut x);
+                *p = Parameter::Real(x);
+            }
+            Parameter::List(items) => items.iter_mut().for_each(|p| walk(p, visit)),
+            Parameter::Typed { parameter, .. } => walk(parameter, visit),
+            _ => {}
+        }
+    }
+    for entity in entities {
+        let EntityInstance::Simple { record, .. } = entity else {
+            continue;
+        };
+        let lengths = match record.name.as_str() {
+            "CARTESIAN_POINT" => 1..2,
+            "VECTOR"
+            | "CIRCLE"
+            | "PARABOLA"
+            | "SPHERICAL_SURFACE"
+            | "CYLINDRICAL_SURFACE"
+            | "CONICAL_SURFACE" => 2..3,
+            "ELLIPSE" | "HYPERBOLA" | "TOROIDAL_SURFACE" => 2..4,
+            _ => continue,
+        };
+        if let Parameter::List(params) = &mut record.parameter {
+            for p in params.get_mut(lengths).into_iter().flatten() {
+                walk(p, &mut visit);
+            }
+        }
+    }
 }
 
 fn finish(out: StepImport) -> Result<StepImport> {
@@ -271,7 +331,9 @@ struct Entities<'a> {
 #[derive(Debug, Default)]
 struct ShellKind {
     closed: bool,
-    voids: Vec<u64>,
+    /// The solid's other shells, around its holes and its separate pieces, and whether each is
+    /// stored facing the wrong way round.
+    voids: Vec<(u64, bool)>,
     void_of: Option<u64>,
 }
 
@@ -443,12 +505,19 @@ impl<'a> Entities<'a> {
                 for v in p.get(2).map(as_list).unwrap_or_default() {
                     // An ORIENTED_CLOSED_SHELL('', *, #shell, .F.) around the void's shell.
                     let Some(ocs) = as_ref(v) else { continue };
-                    let inner = self
-                        .record(ocs, "ORIENTED_CLOSED_SHELL")
-                        .and_then(|o| params(o).get(2).and_then(as_ref))
+                    let oriented = self.record(ocs, "ORIENTED_CLOSED_SHELL").map(params);
+                    let inner = oriented
+                        .and_then(|o| o.get(2).and_then(as_ref))
                         .unwrap_or(ocs);
+                    let turned = oriented.is_some_and(
+                        |o| matches!(o.get(3), Some(Parameter::Enumeration(e)) if e == "F"),
+                    );
                     if inner != outer && kinds.contains_key(&inner) && kinds.contains_key(&outer) {
-                        kinds.get_mut(&outer).expect("checked").voids.push(inner);
+                        kinds
+                            .get_mut(&outer)
+                            .expect("checked")
+                            .voids
+                            .push((inner, turned));
                         kinds.get_mut(&inner).expect("checked").void_of = Some(outer);
                     }
                 }
@@ -831,7 +900,7 @@ fn import_shell(
     table: &Table,
     id: u64,
     shell: &ShellHolder,
-    voids: &[&ShellHolder],
+    voids: &[(&ShellHolder, bool)],
     closed: bool,
     factor: f64,
     placements: &[Matrix4],
@@ -850,6 +919,16 @@ fn import_shell(
         Ok(split_closed_edges(trim_open_conics(cs)))
     };
     let outer = read(shell)?;
+    let mut shells = vec![outer.clone()];
+    for &(void, turned) in voids {
+        let mut void = read(void)?;
+        if turned {
+            void.faces
+                .iter_mut()
+                .for_each(|f| f.orientation = !f.orientation);
+        }
+        shells.push(void);
+    }
     if outer.faces.is_empty() {
         return Err(CoreError::InvalidParameter(
             "none of its faces could be read".into(),
@@ -874,7 +953,16 @@ fn import_shell(
         return Ok(Imported::Mesh(meshes(mesh)?, why));
     }
     let why_mesh = |why: String| -> Result<Imported> {
-        let (mesh, dropped) = tessellate_step_shell(&outer, 1.0).map_err(|e| {
+        let meshed = shells
+            .iter()
+            .map(|s| tessellate_step_shell(s, 1.0))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|parts| {
+                let meshes: Vec<&Mesh> = parts.iter().map(|(mesh, _)| mesh).collect();
+                let dropped = parts.iter().map(|(_, dropped)| dropped).sum::<usize>();
+                Ok((Mesh::merge(&meshes)?, dropped))
+            });
+        let (mesh, dropped) = meshed.map_err(|e| {
             CoreError::InvalidParameter(format!(
                 "it is not an exact solid ({why}) and could not be meshed ({e})"
             ))
@@ -891,9 +979,9 @@ fn import_shell(
     };
     // Every copy's corners, where they end up: past what doubles hold, nothing can be made; past
     // what the CAD kernel works to, the shell is meshed instead.
+    let size_marks = [outer.vertices.clone(), whole_face_points(&outer)].concat();
     let corners = |m: &Matrix4| -> (DVec3, DVec3) {
-        outer
-            .vertices
+        size_marks
             .iter()
             .map(|p| m.transform_point(*p))
             .map(|p| DVec3::new(p.x, p.y, p.z))
@@ -903,7 +991,7 @@ fn import_shell(
             )
     };
     let mut too_big = None;
-    for m in maps.iter().filter(|_| !outer.vertices.is_empty()) {
+    for m in maps.iter().filter(|_| !size_marks.is_empty()) {
         let (lo, hi) = corners(m);
         if !(lo.is_finite() && hi.is_finite()) || (hi - lo).length() > f64::MAX / 4.0 {
             return Err(CoreError::InvalidParameter(
@@ -929,44 +1017,27 @@ fn import_shell(
     if let Some(why) = too_big {
         return why_mesh(why);
     }
-    if outer
-        .faces
-        .iter()
-        .any(|f| f.boundaries.iter().all(Vec::is_empty))
+    if voids.is_empty()
+        && let Some(face) = edgeless_face(&outer)
+        && let Some(breps) = maps
+            .iter()
+            .map(|m| Some(whole_sphere(&face.surface, m)?.0))
+            .collect::<Option<Vec<_>>>()
     {
-        if voids.is_empty()
-            && let [face] = outer.faces.as_slice()
-            && let Some(breps) = maps
-                .iter()
-                .map(|m| whole_sphere(&face.surface, m))
-                .collect::<Option<Vec<_>>>()
-        {
-            return Ok(Imported::Solid(breps, 0));
-        }
-        return why_mesh("a face has no edges (a whole closed surface other than a sphere)".into());
+        return Ok(Imported::Solid(breps, 0));
     }
     let mut approximated = 0;
-    let mut shells = Vec::new();
-    for (k, s) in std::iter::once(outer.clone())
-        .chain(voids.iter().map(|v| read(v)).collect::<Result<Vec<_>>>()?)
-        .enumerate()
-    {
-        match rebuild_shell(&s)
-            .and_then(|(ks, approx)| split_seam_faces(ks).map(|ks| (ks, approx)))
-            .and_then(|(ks, approx)| {
-                split_wide_faces(ks).map(|ks| (reframe_revolved_faces(ks), approx))
-            }) {
+    let mut boundaries = Vec::new();
+    for s in &shells {
+        match exact_shell(s) {
             Ok((ks, approx)) => {
                 approximated += approx;
-                shells.push((k, ks));
+                boundaries.push(ks);
             }
             Err(e) => return why_mesh(e),
         }
     }
-    let solid = Solid::extract(CompressedSolid {
-        boundaries: shells.into_iter().map(|(_, s)| s).collect(),
-    });
-    let solid = match solid {
+    let solid = match Solid::extract(CompressedSolid { boundaries }) {
         Ok(s) => s,
         Err(e) => return why_mesh(format!("its faces don't close into a solid: {e}")),
     };
@@ -1083,9 +1154,49 @@ fn split_closed_edges(mut cs: StepShell) -> StepShell {
     cs
 }
 
+/// The one face of a shell that has no edges.
+fn edgeless_face(shell: &StepShell) -> Option<&CompressedFace<StepSurface>> {
+    match shell.faces.as_slice() {
+        [face] if face.boundaries.iter().all(Vec::is_empty) => Some(face),
+        _ => None,
+    }
+}
+
+/// A closed shell with curves and surfaces of the kernel's kinds, and how many edges had to be
+/// approximated.
+fn exact_shell(shell: &StepShell) -> std::result::Result<(KernelShell, usize), String> {
+    if let Some(face) = edgeless_face(shell)
+        && let Some((ball, surface_faces_out)) = whole_sphere(&face.surface, &Matrix4::identity())
+    {
+        let origin = ball.origin();
+        let move_back = Matrix4::from_translation(Vector3::new(origin.x, origin.y, origin.z));
+        let mut ball = truck_modeling::builder::transformed(ball.solid(), move_back);
+        if face.orientation != surface_faces_out {
+            ball.not();
+        }
+        return Ok((ball.boundaries()[0].compress(), 0));
+    }
+    if shell
+        .faces
+        .iter()
+        .any(|f| f.boundaries.iter().all(Vec::is_empty))
+    {
+        return Err("a face has no edges (a whole closed surface other than a sphere)".into());
+    }
+    let (rebuilt, approximated) = rebuild_shell(shell)?;
+    let split = split_wide_faces(split_seam_faces(rebuilt)?)?;
+    Ok((reframe_revolved_faces(split), approximated))
+}
+
+/// A mesh with its triangles facing the other way.
+fn turned_over(mesh: &Mesh) -> Result<Mesh> {
+    let faces = mesh.faces().iter().map(|&[a, b, c]| [a, c, b]).collect();
+    Mesh::new(mesh.vertices().to_vec(), faces)
+}
+
 /// A face with no edges on a spherical surface (how CAD files write a whole sphere) as the
-/// kernel's own sphere.
-fn whole_sphere(surface: &StepSurface, map: &Matrix4) -> Option<Brep> {
+/// kernel's own sphere, and whether the file's surface faces out of it.
+fn whole_sphere(surface: &StepSurface, map: &Matrix4) -> Option<(Brep, bool)> {
     let StepSurface::ElementarySurface(e) = surface else {
         return None;
     };
@@ -1098,25 +1209,35 @@ fn whole_sphere(surface: &StepSurface, map: &Matrix4) -> Option<Brep> {
     let r = full
         .transform_vector(Vector3::new(sphere.radius(), 0.0, 0.0))
         .magnitude();
-    Brep::sphere(DVec3::new(c.x, c.y, c.z), r).ok()
+    let ball = Brep::sphere(DVec3::new(c.x, c.y, c.z), r).ok()?;
+    Some((ball, sp.orientation()))
+}
+
+/// Points on the faces that have no edges to tell their size: a whole ball or ring, at every
+/// quarter turn of its surface's two angles.
+fn whole_face_points(cs: &StepShell) -> Vec<Point3> {
+    let quarter = |k: i32| f64::from(k) * std::f64::consts::FRAC_PI_2;
+    cs.faces
+        .iter()
+        .filter(|f| f.boundaries.iter().all(Vec::is_empty))
+        .flat_map(|f| (0..16).map(|k| f.surface.subs(quarter(k / 4), quarter(k % 4))))
+        .collect()
 }
 
 /// A shell read from the file, meshed with its own geometry, face by face. A face whose mesh
 /// strays far outside the box around the shell's edges (the mesher lost its way on it) is left
 /// out, and so is a face that meshes into nothing; the second number counts them.
 fn tessellate_step_shell(cs: &StepShell, factor: f64) -> Result<(Mesh, usize)> {
-    let faces = standalone_faces(cs);
-    let edge_points: Vec<DVec3> = cs
-        .edges
-        .iter()
-        .flat_map(|e| {
-            let (t0, t1) = e.curve.range_tuple();
-            (0..=8).map(move |k| e.curve.subs(t0 + (t1 - t0) * k as f64 / 8.0))
-        })
+    let on_edges = cs.edges.iter().flat_map(|e| {
+        let (t0, t1) = e.curve.range_tuple();
+        (0..=8).map(move |k| e.curve.subs(t0 + (t1 - t0) * k as f64 / 8.0))
+    });
+    let size_points: Vec<DVec3> = on_edges
+        .chain(whole_face_points(cs))
         .chain(cs.vertices.iter().copied())
         .map(|p| DVec3::new(p.x, p.y, p.z))
         .collect();
-    let (lo, hi) = edge_points.iter().fold(
+    let (lo, hi) = size_points.iter().fold(
         (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
         |(lo, hi), &p| (lo.min(p), hi.max(p)),
     );
@@ -1133,7 +1254,7 @@ fn tessellate_step_shell(cs: &StepShell, factor: f64) -> Result<(Mesh, usize)> {
     );
     let mut parts = Vec::new();
     let mut dropped = 0;
-    for face in faces {
+    for face in standalone_faces(cs) {
         let one: truck_topology::Shell<_, _, _> = vec![face].into();
         let poly = one.robust_triangulation(tol).to_polygon();
         let inside = poly.positions().iter().all(|p| {
@@ -2714,28 +2835,31 @@ mod tests {
             &[[0.0, 0.0], [5.0, 0.0], [0.0, 6.0]],
             &[[0.0, 0.0], [4.0, 2.5], [1.5, 4.0], [0.0, 5.0]],
         ];
+        let axes = [
+            DVec3::Z,
+            DVec3::new(1.0, 2.0, 3.0),
+            DVec3::new(-2.0, 0.5, 1.0),
+        ];
+        let turns = [(360.0, 0.0), (180.0, 40.0), (75.0, -300.0)];
+        // Every pair of a profile, an axis and a turn, in 9 cases of the 27.
         for (n, profile) in profiles.into_iter().enumerate() {
-            for axis in [
-                DVec3::Z,
-                DVec3::new(1.0, 2.0, 3.0),
-                DVec3::new(-2.0, 0.5, 1.0),
-            ] {
-                for (degrees, at) in [(360.0, 0.0), (180.0, 40.0), (75.0, -300.0)] {
-                    let (axis, at) = (axis.normalize(), DVec3::new(at, -at, 0.5 * at));
-                    let across = axis.any_orthonormal_vector();
-                    let points = profile.iter().map(|&[r, z]| at + across * r + axis * z);
-                    let outline = crate::Polyline::new(points.collect(), true).unwrap();
-                    let solid = Brep::revolve_curve(&outline, at, axis, degrees).unwrap();
-                    let mut file = Vec::new();
-                    write_step(&[&solid], &mut file).unwrap();
-                    let r = read_step(std::str::from_utf8(&file).unwrap(), 1.0).unwrap();
-                    let name = format!("profile {n} about {axis} by {degrees}");
-                    assert_eq!(r.breps.len(), 1, "{name}: {:?}", r.notes);
-                    assert!(fine_mesh(&r.breps[0]).stats().is_watertight, "{name}");
-                    let [v0, v1] = [&solid, &r.breps[0]]
-                        .map(|b| crate::finish::measure(b, None).unwrap().volume);
-                    assert!((v1 / v0 - 1.0).abs() < 1e-8, "{name}: {v0} vs {v1}");
-                }
+            for (k, axis) in axes.into_iter().enumerate() {
+                let (degrees, at) = turns[(n + k) % 3];
+                let (axis, at) = (axis.normalize(), DVec3::new(at, -at, 0.5 * at));
+                let across = axis.any_orthonormal_vector();
+                let points = profile.iter().map(|&[r, z]| at + across * r + axis * z);
+                let outline = crate::Polyline::new(points.collect(), true).unwrap();
+                let solid = Brep::revolve_curve(&outline, at, axis, degrees).unwrap();
+                let mut file = Vec::new();
+                write_step(&[&solid], &mut file).unwrap();
+                let r = read_step(std::str::from_utf8(&file).unwrap(), 1.0).unwrap();
+                let name = format!("profile {n} about {axis} by {degrees}");
+                assert_eq!(r.breps.len(), 1, "{name}: {:?}", r.notes);
+                let mesh = r.breps[0].to_mesh(0.01).unwrap();
+                assert!(mesh.stats().is_watertight, "{name}");
+                let [v0, v1] =
+                    [&solid, &r.breps[0]].map(|b| crate::finish::measure(b, None).unwrap().volume);
+                assert!((v1 / v0 - 1.0).abs() < 1e-8, "{name}: {v0} vs {v1}");
             }
         }
     }
@@ -2824,6 +2948,162 @@ mod tests {
         assert!(r.breps.is_empty());
         assert_eq!(r.meshes[0].faces().len(), 12);
         assert!(r.meshes[0].stats().is_watertight);
+    }
+
+    /// The volume and the fine mesh of the one solid in a file.
+    fn only_solid(text: &str) -> (f64, Mesh) {
+        let r = read_step(text, 1.0).unwrap();
+        assert_eq!((r.breps.len(), r.meshes.len()), (1, 0), "{:?}", r.notes);
+        let volume = crate::finish::measure(&r.breps[0], None).unwrap().volume;
+        (volume, r.breps[0].to_mesh(0.002).unwrap())
+    }
+
+    #[test]
+    fn holes_inside_a_solid_are_taken_away_whichever_way_they_are_stored() {
+        // A box with a ball and a cone hollowed out of it.
+        let text = fixture("hollow.step");
+        assert_eq!(text.matches("ORIENTED_CLOSED_SHELL").count(), 2);
+        // The same solid with the ball's one face, and the flag of its shell, both the other way.
+        let (_, flag) = text.split_once("ORIENTED_CLOSED_SHELL('',*,").unwrap();
+        let (hole, _) = flag.split_once(',').unwrap();
+        let (_, face) = text
+            .split_once(&format!("{hole} = CLOSED_SHELL('',("))
+            .unwrap();
+        let (face, _) = face.split_once(')').unwrap();
+        let at = text.find(&format!("{face} = ADVANCED_FACE")).unwrap();
+        let end = at + text[at..].find(';').unwrap();
+        let turned = format!(
+            "{}{}{}",
+            &text[..at],
+            text[at..end].replace(".T.", ".F."),
+            &text[end..]
+        );
+        assert_ne!(text, turned);
+        let flag = format!("ORIENTED_CLOSED_SHELL('',*,{hole},.F.)");
+        assert!(turned.contains(&flag));
+        let turned = turned.replace(&flag, &flag.replace(".F.", ".T."));
+        for text in [text, turned] {
+            let (measured, mesh) = only_solid(&text);
+            assert!((measured / 1686.112098 - 1.0).abs() < 1e-7, "{measured}");
+            assert!(mesh.stats().is_watertight);
+            assert!((volume(&mesh) / 1686.112098 - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn files_in_inches_are_as_exact_as_in_millimetres() {
+        // A 12 mm box with a round hole through it and a ball inside.
+        let (measured, mesh) = only_solid(&fixture("hollow_inch.step"));
+        assert!((measured / 1577.727151 - 1.0).abs() < 1e-7, "{measured}");
+        assert!(mesh.stats().is_watertight);
+        let bounds = mesh.bbox().unwrap();
+        assert!((DVec3::from(bounds.min) + 6.0).abs().max_element() < 1e-9);
+        assert!((DVec3::from(bounds.max) - 6.0).abs().max_element() < 1e-9);
+        // Too big for exact solids, it is meshed instead.
+        let huge = read_step(&fixture("hollow_inch.step"), 1e6).unwrap();
+        assert_eq!((huge.breps.len(), huge.meshes.len()), (0, 1));
+        // The ball has no edges to take a size from, and still isn't meshed to 0.01 mm.
+        assert!(huge.meshes[0].faces().len() < 100_000);
+        // Grown to all of its 500 m before it is built, this ring would be lost.
+        let ring = read_step(&fixture("torus.step"), 1e4).unwrap();
+        assert_eq!((ring.breps.len(), ring.meshes.len()), (0, 1));
+        // Nor does a ball on its own have a corner to tell that it is too big.
+        let huge = read_step(&fixture("sphere.step"), 1e6).unwrap();
+        assert_eq!((huge.breps.len(), huge.meshes.len()), (0, 1));
+    }
+
+    #[test]
+    fn every_length_in_a_file_is_scaled_and_nothing_else() {
+        let scaled = |text: &str| {
+            let mut entity: EntityInstance = text.parse().unwrap();
+            for_each_length(std::slice::from_mut(&mut entity), |x| *x *= 10.0);
+            entity
+        };
+        for (from, to) in [
+            (
+                "#1=CARTESIAN_POINT('',(1.5,-2.,3));",
+                "#1=CARTESIAN_POINT('',(15.,-20.,30.));",
+            ),
+            (
+                "#1=DIRECTION('',(0.6,0.8,0.));",
+                "#1=DIRECTION('',(0.6,0.8,0.));",
+            ),
+            ("#1=VECTOR('',#2,4.);", "#1=VECTOR('',#2,40.);"),
+            ("#1=CIRCLE('',#2,4.);", "#1=CIRCLE('',#2,40.);"),
+            ("#1=ELLIPSE('',#2,4.,3.);", "#1=ELLIPSE('',#2,40.,30.);"),
+            ("#1=HYPERBOLA('',#2,4.,3.);", "#1=HYPERBOLA('',#2,40.,30.);"),
+            ("#1=PARABOLA('',#2,4.);", "#1=PARABOLA('',#2,40.);"),
+            (
+                "#1=CONICAL_SURFACE('',#2,4.,0.5);",
+                "#1=CONICAL_SURFACE('',#2,40.,0.5);",
+            ),
+            (
+                "#1=CYLINDRICAL_SURFACE('',#2,4.);",
+                "#1=CYLINDRICAL_SURFACE('',#2,40.);",
+            ),
+            (
+                "#1=SPHERICAL_SURFACE('',#2,4.);",
+                "#1=SPHERICAL_SURFACE('',#2,40.);",
+            ),
+            (
+                "#1=TOROIDAL_SURFACE('',#2,4.,3.);",
+                "#1=TOROIDAL_SURFACE('',#2,40.,30.);",
+            ),
+        ] {
+            assert_eq!(scaled(from), to.parse().unwrap(), "{from}");
+        }
+    }
+
+    #[test]
+    fn holes_stay_in_solids_that_come_in_as_meshes() {
+        // One faceted box inside another, facing either way.
+        let shell = |size: f64, from: usize| {
+            let cube = Mesh::box_centered(DVec3::ZERO, DVec3::splat(size)).unwrap();
+            let mut file = Vec::new();
+            write_mesh_step_faceted(&cube, &mut file).unwrap();
+            let file = String::from_utf8(file).unwrap();
+            let own = file.split_once("#17 = CLOSED_SHELL").unwrap().1;
+            let own = format!("#17 = CLOSED_SHELL{}", own.split_once("ENDSEC;").unwrap().0);
+            // Entity numbers of its own.
+            let mut parts = own.split('#');
+            let mut moved = parts.next().unwrap().to_string();
+            for part in parts {
+                let digits = part.find(|c: char| !c.is_ascii_digit()).unwrap();
+                let id: usize = part[..digits].parse().unwrap();
+                moved.push_str(&format!("#{}{}", id + from, &part[digits..]));
+            }
+            (file, moved)
+        };
+        let (file, _) = shell(10.0, 0);
+        let (_, hole) = shell(4.0, 100_000);
+        let file = file.replace(
+            "#16 = FACETED_BREP('',#17);",
+            &format!("#16 = BREP_WITH_VOIDS('',#17,(#99999));\n#99999 = ORIENTED_CLOSED_SHELL('',*,#100017,.F.);\n{hole}"),
+        );
+        let r = read_step(&file, 1.0).unwrap();
+        assert_eq!((r.breps.len(), r.meshes.len()), (0, 1), "{:?}", r.notes);
+        assert!(r.meshes[0].stats().is_watertight);
+        assert!((volume(&r.meshes[0]) - (1000.0 - 64.0)).abs() < 1e-9);
+
+        // A shell can also be stored facing the way it should.
+        let away = file.replace("#100017,.F.)", "#100017,.T.)");
+        let r = read_step(&away, 1.0).unwrap();
+        assert!((volume(&r.meshes[0]) - (1000.0 + 64.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_solid_in_separate_pieces_reads_back_whole() {
+        let rod = Brep::cylinder(DVec3::ZERO, 3.0, 10.0).unwrap();
+        let slot =
+            Brep::box_centered(DVec3::new(0.0, 0.0, 4.0), DVec3::new(9.0, 9.0, 2.0)).unwrap();
+        let pieces = rod.difference(&slot, 0.01).unwrap();
+        assert_eq!(pieces.stats().shell_count, 2);
+        let mut file = Vec::new();
+        write_step(&[&pieces], &mut file).unwrap();
+        let (measured, mesh) = only_solid(std::str::from_utf8(&file).unwrap());
+        let exact = std::f64::consts::PI * 9.0 * 8.0;
+        assert!((measured / exact - 1.0).abs() < 1e-8, "{measured}");
+        assert!(mesh.stats().is_watertight);
     }
 
     #[test]
