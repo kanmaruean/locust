@@ -264,6 +264,26 @@ fn unsaved_edits_hold_up_closing_and_shutting_down() {
     run.wait_for_end();
 }
 
+#[test]
+#[ignore = "opens windows"]
+fn new_asks_for_a_file() {
+    let mut run = Run::start("new", &["graph.json"]);
+    run.wait_for_page();
+    let window = run.wait("a window", |run| run.window("graph.json"));
+    // The first item of the first menu.
+    // SAFETY: a wrong handle only makes these fail.
+    let new = unsafe { GetMenuItemID(GetSubMenu(bar(window).0, 0), 0) };
+    post(window, WM_COMMAND, new as usize);
+    let dialog = run.wait("a dialog for the new graph", |run| run.window("New Graph"));
+    run.wait("a cancelled dialog", |run| {
+        // It ignores this while it still opens.
+        post(dialog, WM_COMMAND, IDCANCEL as usize);
+        run.dialog().is_none().then_some(())
+    });
+    post(window, WM_CLOSE, 0);
+    run.wait_for_end();
+}
+
 /// Twice, since a browser asks before a page downloads a second file on its own.
 #[test]
 #[ignore = "opens windows"]
