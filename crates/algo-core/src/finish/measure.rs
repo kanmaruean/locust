@@ -6,14 +6,16 @@
 //! boundary (the divergence theorem). A boundary side of the parameter mesh is straight in the
 //! surface's parameters and not along the trimming curve it stands for, so the strip between the
 //! two is integrated as well. Flat faces bounded by straight edges come out exact and curved
-//! ones converge quickly as the tolerance shrinks.
+//! ones converge quickly as the tolerance shrinks. A mesh that doesn't run along each of its
+//! face's edges once is not a mesh of the face, and is made again finer.
 
 use glam::{DVec2, DVec3};
 use truck_meshalgo::prelude::PolygonMesh;
 use std::collections::HashMap;
 
 use truck_modeling::{
-    BoundedCurve, Curve, ParametricCurve, ParametricSurface, Point3, SearchParameter, Surface,
+    BoundedCurve, Curve, EdgeID, Face, ParametricCurve, ParametricSurface, Point3, SearchParameter, Shell,
+    Surface,
 };
 
 use crate::brep::{Brep, triangulate_shell_robust, vertex_bounds};
@@ -59,6 +61,20 @@ const GAUSS5: [(f64, f64); 5] = [
     (0.953_089_922_969_332, 0.118_463_442_528_094_5),
 ];
 
+/// Finer tolerances tried, as fractions of the asked one, for a face whose mesh misses some of
+/// its edges.
+const FACE_TOLERANCES: [f64; 4] = [0.5, 0.2, 0.05, 0.01];
+
+/// An edge of a face.
+struct Trim {
+    curve: Curve,
+    /// A box around it, to find quickly the edges that a boundary side can lie on.
+    bounds: (DVec3, DVec3),
+    length: f64,
+    /// How often the face runs along it: twice for a seam.
+    uses: f64,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Sums {
     area: f64,
@@ -100,19 +116,20 @@ pub fn measure(brep: &Brep, tolerance: Option<f64>) -> Result<MassProps> {
                     "could not mesh face {fi} of the solid to measure it"
                 ))
             })?;
-            // Each edge curve with a box around it, to find the one a boundary side lies on.
-            let curves: Vec<(Curve, (DVec3, DVec3))> = face
-                .edge_iter()
-                .map(|e| {
-                    let c = e.curve();
-                    let pts = super::model::curve_points(&c, 17);
-                    let lo = pts.iter().fold(DVec3::splat(f64::INFINITY), |a, &p| a.min(p));
-                    let hi = pts.iter().fold(DVec3::splat(f64::NEG_INFINITY), |a, &p| a.max(p));
-                    let m = DVec3::splat((hi - lo).length() * 0.05 + 1e-6 * (1.0 + diag));
-                    (c, (lo - m, hi + m))
-                })
-                .collect();
-            let s = face_sums(&face.surface(), &poly, mf.orientation(), &curves, diag, tol);
+            let trims = trims_of(face, diag);
+            let surface = face.surface();
+            let (mut s, mut missed) = face_sums(&surface, &poly, mf.orientation(), &trims, diag, tol);
+            for finer in FACE_TOLERANCES.map(|fraction| tol * fraction) {
+                if missed <= 1e-4 * diag || finer < Brep::MIN_TESSELLATION_TOL {
+                    break;
+                }
+                let alone = triangulate_shell_robust(&Shell::from(vec![face.clone()]), finer);
+                let Some(poly) = alone[0].surface() else { continue };
+                let (again, misses) = face_sums(&surface, &poly, mf.orientation(), &trims, diag, finer);
+                if misses < missed {
+                    (s, missed) = (again, misses);
+                }
+            }
             total.area += s.area;
             total.volume += s.volume;
             total.moment += s.moment;
@@ -131,14 +148,36 @@ pub fn measure(brep: &Brep, tolerance: Option<f64>) -> Result<MassProps> {
     })
 }
 
+/// The edges of `face`, each once.
+fn trims_of(face: &Face, size: f64) -> Vec<Trim> {
+    let mut found: Vec<(EdgeID, Trim)> = Vec::new();
+    for e in face.edge_iter() {
+        if let Some((_, trim)) = found.iter_mut().find(|(id, _)| *id == e.id()) {
+            trim.uses += 1.0;
+            continue;
+        }
+        let curve = e.curve();
+        let pts = super::model::curve_points(&curve, 17);
+        let lo = pts.iter().fold(DVec3::splat(f64::INFINITY), |a, &p| a.min(p));
+        let hi = pts.iter().fold(DVec3::splat(f64::NEG_INFINITY), |a, &p| a.max(p));
+        let m = DVec3::splat((hi - lo).length() * 0.05 + 1e-6 * (1.0 + size));
+        let length = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        found.push((e.id(), Trim { curve, bounds: (lo - m, hi + m), length, uses: 1.0 }));
+    }
+    found.into_iter().map(|(_, trim)| trim).collect()
+}
+
+/// The sums over a face, and the length of its edges that the mesh's boundary misses or runs
+/// along too often. Where a face is narrower than the tolerance the chords of its two sides
+/// cross, and truck leaves out the corners there or fills in beyond them.
 fn face_sums(
     surface: &Surface,
     poly: &PolygonMesh,
     oriented: bool,
-    curves: &[(Curve, (DVec3, DVec3))],
+    trims: &[Trim],
     size: f64,
     tol: f64,
-) -> Sums {
+) -> (Sums, f64) {
     let pos: Vec<DVec3> = poly.positions().iter().map(|p| DVec3::new(p.x, p.y, p.z)).collect();
     let uv: Vec<DVec2> = poly.uv_coords().iter().map(|p| DVec2::new(p.x, p.y)).collect();
     let mut tris: Vec<[truck_meshalgo::prelude::StandardVertex; 3]> = poly.tri_faces().to_vec();
@@ -174,6 +213,7 @@ fn face_sums(
     // The mesh keeps the surface's own sense; the face's orientation turns it outward.
     let sign = if (sign_votes < 0.0) == oriented { -1.0 } else { 1.0 };
     let mut out = Sums::default();
+    let mut covered = vec![0.0; trims.len()];
     let mut seg_count: HashMap<(usize, usize), usize> = HashMap::new();
     let mut face_turn = 0.0;
     for (t, uvs) in tris.iter().zip(&exact) {
@@ -200,8 +240,15 @@ fn face_sums(
                         continue;
                     }
                     let (pa, pb) = (pos[t[i].pos], pos[t[j].pos]);
-                    if let Some((c, ta, tb)) = trimming_curve(surface, curves, (pa, pb), size, tol) {
-                        let s = sliver(surface, sign, (q[i], q[j]), c, (ta, tb));
+                    if let Some((k, ta, tb)) = trimming_curve(trims, (pa, pb), size, tol) {
+                        let curve = &trims[k].curve;
+                        let (t0, t1) = curve.range_tuple();
+                        covered[k] += (tb - ta).abs() / (t1 - t0);
+                        // A straight edge of a plane leaves no sliver.
+                        if matches!((curve, surface), (Curve::Line(_), Surface::Plane(_))) {
+                            continue;
+                        }
+                        let s = sliver(surface, sign, (q[i], q[j]), curve, (ta, tb));
                         out.area += s.area * own.signum();
                         out.volume += s.volume * own.signum();
                         out.moment += s.moment * own.signum();
@@ -222,7 +269,8 @@ fn face_sums(
             }
         }
     }
-    out
+    let missed = trims.iter().zip(covered).map(|(trim, n)| (n - trim.uses).abs() * trim.length).sum();
+    (out, missed)
 }
 
 /// Adds the exact surface over the parameter triangle `q`, split in four (at most `splits` times
@@ -267,36 +315,31 @@ fn turn(q: &[DVec2; 3]) -> f64 {
     (q[1] - q[0]).perp_dot(q[2] - q[0])
 }
 
-/// The edge curve that one boundary side of the mesh follows, with its parameters at the side's
-/// ends `p.0` and `p.1`; `None` where the side lies on no edge curve (or on a straight edge of a
-/// `Plane`, which leaves no sliver).
+/// Which edge one boundary side of the mesh follows, with its curve's parameters at the side's
+/// ends `p.0` and `p.1`; `None` where the side lies on no edge.
 ///
 /// Both ends can lie on several edges (a chord and its arc meet at both ends): the side follows
 /// the curve that stays closest to it, and none that strays further than the mesh would let it.
-fn trimming_curve<'a>(
-    surface: &Surface,
-    curves: &'a [(Curve, (DVec3, DVec3))],
-    p: (DVec3, DVec3),
-    size: f64,
-    tol: f64,
-) -> Option<(&'a Curve, f64, f64)> {
+fn trimming_curve(trims: &[Trim], p: (DVec3, DVec3), size: f64, tol: f64) -> Option<(usize, f64, f64)> {
     // Truck's search answers with a point up to 1e-6 off.
     let near = 2e-6 + 1e-7 * size;
     let side = p.1 - p.0;
-    let mut best: Option<(f64, (&Curve, f64, f64))> = None;
-    for (c, (lo, hi)) in curves {
+    let mut best: Option<(f64, (usize, f64, f64))> = None;
+    for (k, Trim { curve: c, bounds: (lo, hi), .. }) in trims.iter().enumerate() {
         let inside = |q: DVec3| q.cmpge(*lo).all() && q.cmple(*hi).all();
         if !inside(p.0) || !inside(p.1) {
             continue;
         }
         let at = |t: f64| dv(c.subs(t));
+        let (r0, r1) = c.range_tuple();
+        // A curve runs on past its ends: along the next edge, where a circle is split in two.
         let find = |q: DVec3| {
             c.search_parameter(Point3::new(q.x, q.y, q.z), None, 30)
+                .map(|t| t.clamp(r0, r1))
                 .filter(|&t| at(t).distance(q) <= near)
         };
         let (Some(ta), Some(tb)) = (find(p.0), find(p.1)) else { continue };
         // The seam of a closed curve is found at either end of its range.
-        let (r0, r1) = c.range_tuple();
         let closed = at(r0).distance(at(r1)) <= near;
         let ends = |t: f64| {
             let seam = closed && (at(t).distance(at(r0)) <= near);
@@ -316,14 +359,12 @@ fn trimming_curve<'a>(
                     .into_iter()
                     .fold(0.0, f64::max);
                 if stray <= 4.0 * tol + near && best.is_none_or(|(least, _)| stray < least) {
-                    best = Some((stray, (c, a, b)));
+                    best = Some((stray, (k, a, b)));
                 }
             }
         }
     }
-    let (_, found) = best?;
-    let straight = matches!(found.0, Curve::Line(_)) && matches!(surface, Surface::Plane(_));
-    (!straight).then_some(found)
+    best.map(|(_, found)| found)
 }
 
 /// The part of the face between a boundary side of the mesh, straight in parameter space from

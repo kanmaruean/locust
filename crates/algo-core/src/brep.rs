@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use truck_meshalgo::prelude::{MeshableShape, MeshedShape, PolygonMesh, RobustMeshableShape};
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, EuclideanSpace, Face, InnerSpace, Invertible, KnotVec,
-    Leader, Line, Matrix4, ParametricCurve, Point3, PolylineCurve, Processor, Rad, RevolutedCurve, Shell, Solid,
-    SquareMatrix, Surface, Transformed, Vector3, Wire, builder,
+    Leader, Line, Matrix4, ParametricCurve, ParametricSurface, ParametricSurface3D, Plane, Point3, PolylineCurve,
+    Processor, Rad, RevolutedCurve, Shell, Solid, SquareMatrix, Surface, Transformed, Vector3, Wire, builder,
 };
 use truck_stepio::out::{StepHeaderDescriptor, StepModels};
 use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell, CompressedSolid};
@@ -694,12 +694,12 @@ impl Brep {
             let face = builder::try_attach_plane(&[wire]).map_err(|e| {
                 CoreError::InvalidParameter(format!("brep_revolve profile must be planar: {e}"))
             })?;
-            let solid = ensure_outward_solid(builder::rsweep(
+            let solid = ensure_outward_solid(with_flat_ends(builder::rsweep(
                 &face,
                 to_pt3(origin),
                 to_vec3(norm_axis),
                 rad,
-            ));
+            )));
             return Self::placed(solid, frame, "brep revolve");
         };
         // Each end must lie on the axis, where it sweeps into a pole. `rsweep` would leave a
@@ -728,7 +728,7 @@ impl Brep {
                 "open profile did not form a closed solid (only its ends may touch the axis): {e}"
             ))
         })?;
-        Self::placed(ensure_outward_solid(solid), frame, "brep revolve")
+        Self::placed(ensure_outward_solid(with_flat_ends(solid)), frame, "brep revolve")
     }
 
     /// Loft an ordered sequence of closed planar curves (matching point counts) into a ruled B-Rep solid.
@@ -1091,6 +1091,17 @@ pub(crate) fn mesh_shell(shell: &Shell, tolerance: f64) -> MeshedShell {
     meshed
 }
 
+/// [`mesh_faces`] for a mesh that leaves the kernel: curved faces such as a ball's are brought
+/// within the tolerance too. That takes longer and leaves the faces' boundaries as they are, so
+/// booleans, which mesh their solids to find crossings and see that results close, do without.
+fn mesh_faces_closely(solid: &Solid, tolerance: f64) -> Vec<MeshedShell> {
+    let meshed = mesh_faces(solid, tolerance);
+    for (shell, mesh) in solid.boundaries().iter().zip(&meshed) {
+        crate::ruled_face::mesh_curved_faces(shell, mesh, tolerance);
+    }
+    meshed
+}
+
 /// A solid's mesh with, for each triangle, the face it came from (numbered through the shells in
 /// order; `None` for a triangle added to close a gap), and each edge as the mesh divides it. In
 /// the solid's own coordinates.
@@ -1106,7 +1117,7 @@ pub(crate) struct FacedMesh {
 pub(crate) fn tessellate_solid_faces(solid: &Solid, tolerance: f64) -> Result<FacedMesh> {
     type Welded = (Vec<MeshedShell>, Vec<DVec3>, Vec<[u32; 3]>);
     let mesh_at = |tol: f64| -> Result<Welded> {
-        let meshed = mesh_faces(solid, tol);
+        let meshed = mesh_faces_closely(solid, tol);
         let (vertices, faces) = weld_meshed_shells(solid, &meshed)?;
         Ok((meshed, vertices, faces))
     };
@@ -1219,7 +1230,8 @@ pub(crate) fn tessellate_solid_closed(
         Mesh::new(vertices.clone(), faces.clone()).map(|mesh| mesh.stats())
     };
     let closes = |mesh: &_| stats(mesh).is_ok_and(|s| s.is_watertight);
-    let first = tessellate_solid(solid, tolerance)?;
+    let mesh_at = |tol: f64| weld_meshed_shells(solid, &mesh_faces_closely(solid, tol));
+    let first = mesh_at(tolerance)?;
     if closes(&first) {
         return Ok(first);
     }
@@ -1231,7 +1243,7 @@ pub(crate) fn tessellate_solid_closed(
         if finer_tolerance < Brep::MIN_TESSELLATION_TOL {
             break;
         }
-        if let Ok(finer) = tessellate_solid(solid, finer_tolerance)
+        if let Ok(finer) = mesh_at(finer_tolerance)
             && closes(&finer)
         {
             return Ok(finer);
@@ -2000,6 +2012,47 @@ fn reconcile_manifold_winding(faces: &mut [[u32; 3]]) {
             }
         }
     }
+}
+
+/// `surface`, or the plane it lies in when it is a straight line turned square to its axis: the
+/// flat end of a turned solid. The plane faces the same way.
+///
+/// As a turned surface a flat end has a pole in its middle, and a cut that passes near it bends
+/// sharply in the surface's parameters. OpenCascade misreads such faces, and here they came out of
+/// booleans and measuring wrong too.
+pub(crate) fn flat_turn_as_plane(surface: &Surface) -> Surface {
+    let Surface::RevolutedCurve(turned) = surface else {
+        return surface.clone();
+    };
+    let (line, axis) = (turned.entity().entity_curve(), turned.entity().axis().normalize());
+    let (t0, t1) = line.range_tuple();
+    let start = line.subs(t0);
+    let chord = line.subs(t1) - start;
+    let tol = 1e-9 * (1.0 + chord.magnitude());
+    let flat = [0.25, 0.5, 0.75, 1.0].iter().all(|&s| {
+        let off = line.subs(t0 + (t1 - t0) * s) - start;
+        off.dot(axis).abs() <= tol && (off - chord * s).magnitude() <= tol
+    });
+    if !flat || chord.magnitude() <= tol {
+        return surface.clone();
+    }
+    // An inverted surface has its parameters the other way round.
+    let on_line = |t: f64| if turned.orientation() { (t, 0.0) } else { (0.0, t) };
+    let point = |t: f64| surface.subs(on_line(t).0, on_line(t).1);
+    let middle = on_line((t0 + t1) * 0.5);
+    let normal = surface.normal(middle.0, middle.1);
+    // A line through the axis has no normal there.
+    let sound = normal.magnitude2() > 0.5;
+    if !sound {
+        return surface.clone();
+    }
+    let (at, along) = (point(t0), (point(t1) - point(t0)).normalize());
+    Surface::Plane(Plane::new(at, at + along, at + normal.cross(along)))
+}
+
+/// `solid` with its flat turned faces on planes: see [`flat_turn_as_plane`].
+fn with_flat_ends(solid: Solid) -> Solid {
+    solid.mapped(|p| *p, Curve::clone, flat_turn_as_plane)
 }
 
 /// Invert a closed B-Rep solid if its coarse tessellation has negative signed volume,
@@ -3484,14 +3537,23 @@ mod tests {
                 let v: Vec<f64> = inner.split(", ").map(|x| x.parse().unwrap()).collect();
                 DVec3::new(v[0], v[1], v[2])
             };
-            let mut revolved = 0;
+            let mut outward = 0;
             for body in records.values().filter(|b| b.starts_with("FACE_SURFACE(")) {
                 let face_args: Vec<&str> = body.rsplit(", ").collect();
                 let (same_sense, surface) = (face_args[0].trim_end_matches(')'), face_args[1]);
-                if !records[surface].starts_with("SURFACE_OF_REVOLUTION(") {
+                let surface_args = args(surface);
+                if records[surface].starts_with("PLANE(") {
+                    let placement = args(&surface_args[1]);
+                    let normal = numbers(&placement[2]) * if same_sense == ".F." { -1.0 } else { 1.0 };
+                    let out = normal.dot(numbers(&placement[1]) - centre);
+                    // The ends of a part turn run through the axis, and so through the centre.
+                    if out.abs() > 1e-9 {
+                        assert!(out > 0.0, "{angle}: face {body} faces inward");
+                        outward += 1;
+                    }
                     continue;
                 }
-                let surface_args = args(surface);
+                assert!(records[surface].starts_with("SURFACE_OF_REVOLUTION("), "{}", records[surface]);
                 let (line, axis) = (args(&surface_args[1]), args(&surface_args[2]));
                 let vector = args(&line[2]);
                 let start = numbers(&line[1]);
@@ -3503,9 +3565,9 @@ mod tests {
                     normal = -normal;
                 }
                 assert!(normal.dot(middle - centre) > 0.0, "{angle}: face {body} faces inward");
-                revolved += 1;
+                outward += 1;
             }
-            assert!(revolved >= 3, "{angle}: {revolved} revolved faces");
+            assert!(outward >= 3, "{angle}: {outward} faces");
         }
     }
 
@@ -3766,6 +3828,65 @@ mod tests {
         let raw_text = String::from_utf8(raw_step).unwrap();
         assert!(!raw_text.contains("INTERSECTION_CURVE"));
         assert_step_ids_consistent(&raw_text);
+    }
+
+    /// Written as lines turned about the axis, flat ends have a pole in the middle, and OpenCascade
+    /// misreads them once they are cut.
+    #[test]
+    fn step_puts_the_flat_ends_of_turned_solids_on_planes() {
+        let profile = |pts: &[(f64, f64)]| {
+            Polyline::new(pts.iter().map(|&(r, z)| DVec3::new(r, 0.0, z)).collect(), true).unwrap()
+        };
+        let washer = profile(&[(2.0, 0.0), (5.0, 0.0), (4.0, 3.0), (2.0, 3.0)]);
+        let cone = profile(&[(0.0, 0.0), (5.0, 0.0), (2.0, 3.0), (0.0, 3.0)]);
+        // (profile, degrees, its flat sides, its other sides, the ends of a part turn)
+        for (curve, angle, flat, round, caps) in
+            [(&washer, 360.0, 2, 2, 0), (&washer, -120.0, 2, 2, 2), (&cone, 360.0, 2, 1, 0), (&cone, 90.0, 2, 1, 2)]
+        {
+            for axis in [DVec3::Z, -DVec3::Z] {
+                let solid = Brep::revolve_curve(curve, DVec3::ZERO, axis, angle).unwrap();
+                let mut step = Vec::new();
+                write_step(&[&solid], &mut step).unwrap();
+                let step = String::from_utf8(step).unwrap();
+                let count = |entity: &str| step.matches(&format!("= {entity}(")).count();
+                // Each side of the profile sweeps the same number of faces.
+                let pieces = count("SURFACE_OF_REVOLUTION") / round;
+                assert!(pieces > 0, "{angle} about {axis}");
+                assert_eq!(count("SURFACE_OF_REVOLUTION"), pieces * round, "{angle} about {axis}");
+                assert_eq!(count("PLANE"), pieces * flat + caps, "{angle} about {axis}");
+                assert!(solid.to_mesh(0.01).unwrap().stats().is_watertight, "{angle} about {axis}");
+            }
+        }
+    }
+
+    /// Cut across its flat end, near the pole, a turned solid came out with gaps and no error.
+    #[test]
+    fn booleans_across_the_flat_ends_of_turned_solids_close() {
+        let turned = |pts: &[(f64, f64)], axis: [f64; 3], angle: f64, to: [f64; 3]| {
+            let pts = pts.iter().map(|&(r, z)| DVec3::new(r, 0.0, z)).collect();
+            Brep::revolve_curve(&Polyline::new(pts, true).unwrap(), DVec3::ZERO, DVec3::Z, 360.0)
+                .unwrap()
+                .rotate_axis(DVec3::ZERO, axis.into(), angle)
+                .unwrap()
+                .translate(to.into())
+                .unwrap()
+        };
+        let cone = turned(&[(0.0, -3.3), (3.7, -3.3), (0.6, 3.3), (0.0, 3.3)], [0.1, 0.9, -0.9], 73.2, [-0.9, 0.5, 1.5]);
+        let ring = turned(&[(2.6, -0.6), (3.9, -0.6), (3.5, 0.6), (2.6, 0.6)], [-1.4, 0.8, -1.5], 144.0, [-0.3, 1.4, 1.1]);
+        // By hand: frustums, the ring's less its hole.
+        let frustum = |a: f64, b: f64, h: f64| std::f64::consts::PI * h * (a * a + a * b + b * b) / 3.0;
+        let cone_volume = frustum(3.7, 0.6, 6.6);
+        let ring_volume = frustum(3.9, 3.5, 1.2) - std::f64::consts::PI * 2.6 * 2.6 * 1.2;
+        let volume = |b: &Brep| {
+            let mesh = b.to_mesh(0.002).unwrap();
+            assert!(mesh.stats().is_watertight, "{:?}", mesh.stats());
+            crate::finish::measure(b, None).unwrap().volume
+        };
+        let both = volume(&cone.intersection(&ring, 0.01).unwrap());
+        let cut = volume(&cone.difference(&ring, 0.01).unwrap());
+        let joined = volume(&cone.union(&ring, 0.01).unwrap());
+        assert!((cut + both - cone_volume).abs() < 1e-5 * cone_volume, "{cut} + {both} vs {cone_volume}");
+        assert!((joined + both - cone_volume - ring_volume).abs() < 1e-5 * cone_volume, "{joined} + {both}");
     }
 
     #[test]

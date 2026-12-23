@@ -67,6 +67,7 @@ dependencies = [
  "ruststep",
  "serde",
  "serde_json",
+ "spade",
  "thiserror 2.0.21",
  "truck-geometry",
  "truck-meshalgo",
