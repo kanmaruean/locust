@@ -4,15 +4,20 @@
 //! kernel's may be stretched or mirrored after turning. Turned and stretched along its own axis
 //! (or evenly) it is still a surface of revolution, of the stretched profile; stretched any other
 //! way its circles become ellipses, which only a rational B-spline surface holds exactly.
+//!
+//! A turned arc that makes part of a ball is written as the `SPHERICAL_SURFACE` it is.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::fmt;
 
+use truck_geometry::prelude::Sphere;
 use truck_modeling::{
     BSplineCurve, BSplineSurface, BoundedCurve, Curve, EuclideanSpace, InnerSpace, Invertible, KnotVec, Matrix4,
-    NurbsCurve, NurbsSurface, ParametricCurve, Point3, Processor, Rad, RevolutedCurve, Surface,
+    NurbsCurve, NurbsSurface, ParametricCurve, ParametricSurface3D, Point3, Processor, Rad, RevolutedCurve, Surface,
     Transform, Transformed, Vector3, Vector4,
 };
-use truck_topology::compress::CompressedShell;
+use truck_stepio::out::{DisplayByStep, StepLength, StepSurface};
+use truck_topology::compress::{CompressedFace, CompressedShell};
 
 use crate::error::{CoreError, Result};
 
@@ -41,11 +46,7 @@ pub(crate) fn unstretched(mut shell: CompressedShell<Point3, Curve, Surface>) ->
                 Surface::RevolutedCurve(out)
             }
             Stretch::Across => {
-                let points = shell.faces[f].boundaries.iter().flatten().flat_map(|e| {
-                    let curve = &shell.edges[e.index].curve;
-                    let (t0, t1) = curve.range_tuple();
-                    (0..=EDGE_SAMPLES).map(move |k| curve.subs(t0 + (t1 - t0) * k as f64 / EDGE_SAMPLES as f64))
-                });
+                let points = shell.faces[f].boundaries.iter().flatten().flat_map(|e| edge_points(&shell.edges[e.index].curve));
                 let mut out = Surface::NurbsSurface(patch(rev.entity_curve(), origin, axis, &transform, points)?);
                 if !turned.orientation() {
                     out.invert();
@@ -56,6 +57,145 @@ pub(crate) fn unstretched(mut shell: CompressedShell<Point3, Curve, Surface>) ->
         shell.faces[f].surface = surface;
     }
     Ok(shell)
+}
+
+/// A face's surface as it is written to a STEP file: the kernel's own, or a true sphere, which the
+/// kernel has only as a turned arc.
+#[derive(Clone, Debug)]
+pub(crate) enum WrittenSurface {
+    Kernel(Surface),
+    Ball(Processor<Sphere, Matrix4>),
+}
+
+impl DisplayByStep for WrittenSurface {
+    fn fmt(&self, idx: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kernel(surface) => DisplayByStep::fmt(surface, idx, f),
+            Self::Ball(sphere) => DisplayByStep::fmt(sphere, idx, f),
+        }
+    }
+}
+
+impl StepLength for WrittenSurface {
+    fn step_length(&self) -> usize {
+        match self {
+            Self::Kernel(surface) => surface.step_length(),
+            Self::Ball(sphere) => sphere.step_length(),
+        }
+    }
+}
+
+impl StepSurface for WrittenSurface {}
+
+/// The same shell with every turned arc that makes part of a ball put on a `SPHERICAL_SURFACE`.
+///
+/// Readers know a sphere from its centre and radius. From a turned arc they have to work it out,
+/// and SolidCraft, whose SMLib kernel does, then found the arc's B-spline parameters at odds with
+/// the sphere's and refused to model with any ball until it was repaired.
+///
+/// Takes a shell whose faces already have the sense STEP reads a `SURFACE_OF_REVOLUTION` with,
+/// and turns over those where the sphere's own normal, away from its centre, is the other way.
+pub(crate) fn balls_as_spheres(
+    shell: CompressedShell<Point3, Curve, Surface>,
+) -> CompressedShell<Point3, Curve, WrittenSurface> {
+    let CompressedShell { vertices, edges, faces } = shell;
+    let faces = faces
+        .into_iter()
+        .map(|mut face| {
+            let points = face.boundaries.iter().flatten().flat_map(|e| edge_points(&edges[e.index].curve));
+            let surface = match ball(&face.surface, points) {
+                Some((sphere, turned_over)) => {
+                    if turned_over {
+                        turn_over(&mut face);
+                    }
+                    WrittenSurface::Ball(sphere)
+                }
+                None => WrittenSurface::Kernel(face.surface),
+            };
+            CompressedFace { boundaries: face.boundaries, orientation: face.orientation, surface }
+        })
+        .collect();
+    CompressedShell { vertices, edges, faces }
+}
+
+/// Turns a face over and walks its loops the other way: the same face, on a surface that faces
+/// the other way.
+pub(crate) fn turn_over<S>(face: &mut CompressedFace<S>) {
+    face.orientation = !face.orientation;
+    for boundary in &mut face.boundaries {
+        boundary.reverse();
+        for edge in boundary.iter_mut() {
+            edge.orientation = !edge.orientation;
+        }
+    }
+}
+
+/// Points along an edge, close enough together to tell how far round its axis a face reaches.
+fn edge_points(curve: &Curve) -> impl Iterator<Item = Point3> + '_ {
+    let (t0, t1) = curve.range_tuple();
+    (0..=EDGE_SAMPLES).map(move |k| curve.subs(t0 + (t1 - t0) * k as f64 / EDGE_SAMPLES as f64))
+}
+
+/// The sphere that a turned arc is part of, about the same axis and with its seam (the meridian
+/// where its angles start over) in the middle of the widest gap that `points` on the face leave
+/// round the axis; and whether the sphere faces the other way from the `SURFACE_OF_REVOLUTION`
+/// the surface would be written as. `None` for any other surface.
+fn ball(surface: &Surface, points: impl Iterator<Item = Point3>) -> Option<(Processor<Sphere, Matrix4>, bool)> {
+    let Surface::RevolutedCurve(turned) = surface else {
+        return None;
+    };
+    let (rev, transform) = (turned.entity(), *turned.transform());
+    let axis = rev.axis().normalize();
+    // Any other stretch is gone from the shell, see [`unstretched`].
+    if !matches!(shape_after(&transform, axis), Stretch::Even) {
+        return None;
+    }
+    let profile = as_nurbs(rev.entity_curve())?.transformed(transform);
+    let origin = transform.transform_point(rev.origin());
+    let axis = transform.transform_vector(axis).normalize();
+    let place = |p: Point3| {
+        let along = (p - origin).dot(axis);
+        (along, (p - origin - axis * along).magnitude())
+    };
+
+    // The point of the axis as far from the profile's lowest point as from its highest is the
+    // centre, if every other point is that far from it too. A rational quadratic that meets a
+    // circle more than four times within one span is the circle.
+    let knots = profile.knot_vec();
+    let parameters: Vec<f64> = (1..knots.len())
+        .filter(|&i| knots[i] > knots[i - 1])
+        .flat_map(|i| (0..=8).map(move |k| (i, k)))
+        .map(|(i, k)| knots[i - 1] + (knots[i] - knots[i - 1]) * k as f64 / 8.0)
+        .collect();
+    let places: Vec<(f64, f64)> = parameters.iter().map(|&t| place(profile.subs(t))).collect();
+    let low = places.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let high = places.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let rise = high.0 - low.0;
+    let middle = 0.5 * (low.0 + high.0) + 0.5 * (high.1 - low.1) * (high.1 + low.1) / rise;
+    let radius = (low.0 - middle).hypot(low.1);
+    let on_ball = |&(along, out): &(f64, f64)| ((along - middle).hypot(out) - radius).abs() <= 1e-9 * rise;
+    if !(radius.is_finite() && radius > 0.0 && places.iter().all(on_ball)) {
+        return None;
+    }
+    let centre = origin + axis * middle;
+
+    // STEP turns the other way round from truck, so its normal is the opposite of truck's here.
+    let widest = (0..places.len()).max_by(|&a, &b| places[a].1.total_cmp(&places[b].1))?;
+    let from_centre = profile.subs(parameters[widest]) - centre;
+    let revolved = RevolutedCurve::by_revolution(Curve::NurbsCurve(profile), origin, axis);
+    let turned_over = revolved.normal(parameters[widest], 0.0).dot(from_centre) > 0.0;
+
+    let x = square_to(axis);
+    let y = axis.cross(x);
+    let mut angles: Vec<f64> = points
+        .map(|p| ((p - centre).dot(x), (p - centre).dot(y)))
+        .filter(|(x, y)| x.hypot(*y) > 1e-6 * radius)
+        .map(|(x, y)| y.atan2(x).rem_euclid(TAU))
+        .collect();
+    let seam = widest_gap(&mut angles).map_or(0.0, |(gap, start)| start + 0.5 * gap);
+    let x = x * seam.cos() + y * seam.sin();
+    let place = Matrix4::from_cols(x.extend(0.0), axis.cross(x).extend(0.0), axis.extend(0.0), centre.to_homogeneous());
+    Some((Processor::new(Sphere::new(Point3::origin(), radius)).transformed(place), turned_over))
 }
 
 /// What a transform makes of the circles around an axis.
@@ -299,9 +439,14 @@ mod tests {
     #[test]
     fn only_uneven_stretches_change_what_is_written() {
         let ball = Brep::sphere(DVec3::ZERO, 3.0).unwrap();
-        for factor in [DVec3::ONE, DVec3::splat(1e-3), DVec3::splat(200.0), DVec3::new(1.0, 1.0, 2.0)] {
+        for (factor, written) in [
+            (DVec3::ONE, "SPHERICAL_SURFACE"),
+            (DVec3::splat(1e-3), "SPHERICAL_SURFACE"),
+            (DVec3::splat(200.0), "SPHERICAL_SURFACE"),
+            (DVec3::new(1.0, 1.0, 2.0), "SURFACE_OF_REVOLUTION"),
+        ] {
             let text = step_text(&ball.scale_about(DVec3::ZERO, factor).unwrap());
-            assert_eq!(text.matches("SURFACE_OF_REVOLUTION").count(), 3, "{factor}");
+            assert_eq!(text.matches(written).count(), 3, "{factor}");
         }
         // A plain solid's surfaces are not touched, whichever way it is turned.
         let leaning = ball.rotate_axis(DVec3::ONE, DVec3::new(1.0, 2.0, 3.0), 33.0).unwrap();
@@ -311,6 +456,95 @@ mod tests {
                 assert_eq!(a.transform(), b.transform());
             }
         }
+    }
+
+    /// The `same_sense` of every face on a sphere in a STEP file, sorted.
+    fn sphere_senses(text: &str) -> Vec<&str> {
+        let ids: Vec<&str> = text.lines().filter_map(|l| l.split_once(" = SPHERICAL_SURFACE(")).map(|(id, _)| id).collect();
+        let mut senses: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(" = FACE_SURFACE("))
+            .filter_map(|l| l.trim_end_matches(");").rsplit_once(", "))
+            .filter(|(face, _)| ids.contains(&face.rsplit(", ").next().unwrap()))
+            .map(|(_, sense)| sense)
+            .collect();
+        senses.sort_unstable();
+        senses
+    }
+
+    #[test]
+    fn balls_are_written_as_spheres_and_read_back() {
+        let ball = Brep::sphere(DVec3::new(0.5, 0.5, 2.0), 2.0).unwrap();
+        let block = Brep::box_centered(DVec3::ZERO, DVec3::new(8.0, 6.0, 4.0)).unwrap();
+        let slope = Plane::new(DVec3::new(-3.0, 1.0, 2.0), DVec3::new(1.0, 2.0, -0.5), None).unwrap();
+        // A sphere's own normal points away from its centre: out of a ball, and into the block
+        // where the block has a dent.
+        for (name, solid, sense) in [
+            ("ball", ball.clone(), ".T."),
+            ("dent", block.difference(&ball, 0.01).unwrap(), ".F."),
+            ("knob", block.union(&ball, 0.01).unwrap(), ".T."),
+            ("cap", ball.difference(&block, 0.01).unwrap(), ".T."),
+        ] {
+            let leaning = solid.rotate_axis(DVec3::ONE, DVec3::new(1.0, 2.0, 3.0), 33.0).unwrap();
+            let mirrored = solid.scale_about(DVec3::X, DVec3::splat(7.5)).unwrap().moved(&RigidMove::mirror(&slope)).unwrap();
+            for (how, solid) in [("as built", solid), ("leaning", leaning), ("larger, mirrored", mirrored)] {
+                let text = step_text(&solid);
+                let senses = sphere_senses(&text);
+                assert!(!senses.is_empty() && senses.iter().all(|s| *s == sense), "{name} {how}: {senses:?}");
+                assert!(!text.contains("SURFACE_OF_REVOLUTION"), "{name} {how}");
+                let read = read_step(&text, 1.0).unwrap();
+                assert_eq!((read.breps.len(), read.meshes.len()), (1, 0), "{name} {how}: {:?}", read.notes);
+                let (was, now) = (measure(&solid, None).unwrap(), measure(&read.breps[0], None).unwrap());
+                // The reader turns a sphere's poles away from the face, so its measure follows the
+                // face's edges at other places than the original's.
+                assert!((was.volume - now.volume).abs() < 1e-5 * was.volume, "{name} {how}: {} vs {}", was.volume, now.volume);
+                let size = was.volume.cbrt();
+                assert!(was.centroid.distance(now.centroid) < 1e-5 * size, "{name} {how}: {} vs {}", was.centroid, now.centroid);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sphere_has_its_seam_off_the_face() {
+        let leaning = Brep::sphere(DVec3::new(0.5, 1.0, 2.0), 2.0).unwrap().rotate_axis(DVec3::ONE, DVec3::X, 25.0).unwrap();
+        let shell = leaning.solid().compress().boundaries.remove(0);
+        let mut balls = 0;
+        for face in &shell.faces {
+            let points = || face.boundaries.iter().flatten().flat_map(|e| edge_points(&shell.edges[e.index].curve));
+            let Some((sphere, _)) = ball(&face.surface, points()) else {
+                continue;
+            };
+            balls += 1;
+            let place = sphere.transform();
+            assert!((sphere.entity().radius() - 2.0).abs() < 1e-12);
+            // Each face takes a third of the turn, so its edges are 60 degrees from the seam.
+            let back = place.inverse_transform().unwrap();
+            for p in points().map(|p| back.transform_point(p)) {
+                assert!((p.to_vec().magnitude() - 2.0).abs() < 1e-9);
+                assert!(p.x.hypot(p.y) < 0.05 || p.y.atan2(p.x).abs() > PI / 3.0 - 1e-6, "{p:?}");
+            }
+        }
+        assert_eq!(balls, 3);
+    }
+
+    #[test]
+    fn only_arcs_about_a_point_on_the_axis_make_balls() {
+        let turned = |points: Vec<Vector4>, knots: Vec<f64>| {
+            let profile = NurbsCurve::new(BSplineCurve::new(KnotVec::from(knots), points));
+            Surface::RevolutedCurve(Processor::new(RevolutedCurve::by_revolution(Curve::NurbsCurve(profile), Point3::origin(), Vector3::unit_z())))
+        };
+        // A quarter circle in the xz plane about (off, 0, 0), with the middle point's weight.
+        let quarter = |off: f64, w: f64| {
+            let points = vec![Vector4::new(off + 1.0, 0.0, 0.0, 1.0), Vector4::new((off + 1.0) * w, 0.0, w, w), Vector4::new(off, 0.0, 1.0, 1.0)];
+            turned(points, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        };
+        let is_ball = |surface: &Surface| ball(surface, std::iter::empty()).is_some();
+        let arc = 0.5f64.sqrt();
+        assert!(is_ball(&quarter(0.0, arc)));
+        assert!(!is_ball(&quarter(3.0, arc)), "part of a ring");
+        assert!(!is_ball(&quarter(0.0, arc + 1e-6)), "nearly a circle");
+        assert!(!is_ball(&turned(vec![Vector4::new(2.0, 0.0, 0.0, 1.0), Vector4::new(1.0, 0.0, 3.0, 1.0)], vec![0.0, 0.0, 1.0, 1.0])), "a cone");
+        assert!(!is_ball(&turned(vec![Vector4::new(2.0, 0.0, 1.0, 1.0), Vector4::new(1.0, 0.0, 1.0, 1.0)], vec![0.0, 0.0, 1.0, 1.0])), "a disc");
     }
 
     #[test]

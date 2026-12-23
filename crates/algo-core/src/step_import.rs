@@ -2676,11 +2676,9 @@ mod tests {
             assert!(m1.stats().is_watertight);
             let (v0, v1) = (volume(&m0), volume(&m1));
             assert!((v0 - v1).abs() < 1e-3 * v0, "volume {v0} vs {v1}");
-            let (c0, c1) = (m0.bbox().unwrap().center(), m1.bbox().unwrap().center());
-            assert!(
-                (DVec3::from(c0) - DVec3::from(c1)).length() < 1e-6,
-                "{c0:?} vs {c1:?}"
-            );
+            // Not the middles of the meshes: a ball read back has its mesh points elsewhere.
+            let [c0, c1] = [&brep, &r.breps[0]].map(|b| crate::finish::measure(b, None).unwrap().centroid);
+            assert!(c0.distance(c1) < 1e-6, "{c0} vs {c1}");
         }
 
         let mesh = Mesh::box_centered(DVec3::ZERO, DVec3::splat(2.0)).unwrap();

@@ -18,7 +18,7 @@ use crate::error::{CoreError, Result};
 use crate::export::STEP_SCHEMA;
 use crate::geometry::{Mesh, Polyline};
 use crate::plane::RigidMove;
-use crate::step_revolution::unstretched;
+use crate::step_revolution::{balls_as_spheres, turn_over, unstretched};
 use crate::surface_search::Searched;
 
 pub(crate) fn to_pt3(v: DVec3) -> Point3 {
@@ -2425,13 +2425,7 @@ fn unreflected(surface: &Surface) -> Surface {
 fn revolutions_in_step_sense(mut shell: StepShell) -> StepShell {
     for face in &mut shell.faces {
         if matches!(&face.surface, Surface::RevolutedCurve(surface) if surface.orientation()) {
-            face.orientation = !face.orientation;
-            for boundary in &mut face.boundaries {
-                boundary.reverse();
-                for edge in boundary.iter_mut() {
-                    edge.orientation = !edge.orientation;
-                }
-            }
+            turn_over(face);
         }
     }
     shell
@@ -2580,7 +2574,10 @@ pub fn write_step<W: Write>(breps: &[&Brep], writer: &mut W) -> Result<()> {
 
     let compressed: Vec<_> = breps
         .iter()
-        .map(|b| canonical_solid(&intersection_leaders_as_curves(&b.solid), b.origin))
+        .map(|b| {
+            let solid = canonical_solid(&intersection_leaders_as_curves(&b.solid), b.origin)?;
+            Ok(CompressedSolid { boundaries: solid.boundaries.into_iter().map(balls_as_spheres).collect() })
+        })
         .collect::<Result<_>>()?;
     let models: StepModels<_, _, _> = compressed.iter().collect();
     // Not `to_string`, which panics on geometry that truck-stepio refuses to write.
