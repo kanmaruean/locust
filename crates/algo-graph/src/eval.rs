@@ -341,6 +341,18 @@ impl EvalOutput {
         Building::merge(parts, 1.0).map_err(|e| e.to_string())
     }
 
+    /// The tables among the outputs, for a CSV file: every text of more than one line, such as
+    /// `parts_list.table`. Several follow each other with an empty line between.
+    pub fn collect_table(&self) -> std::result::Result<String, String> {
+        let texts = self.outputs.iter().flat_map(|(_, tree)| tree.iter_items()).filter_map(|v| v.as_text().ok());
+        let tables: Vec<String> =
+            texts.map(str::trim_end).filter(|t| t.contains('\n')).map(|t| format!("{t}\n")).collect();
+        if tables.is_empty() {
+            return Err("the graph outputs no table; output the `table` of a parts_list or cutting_sheets node".into());
+        }
+        Ok(tables.join("\n"))
+    }
+
     /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from resolved outputs
     /// and merge them into a single exportable mesh. Buildings show only when there is nothing
     /// else, since their node gives its mesh separately.

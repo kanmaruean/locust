@@ -67,7 +67,8 @@ enum Commands {
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
         /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf or .svg for drawings and curves;
-        /// .ifc for buildings from `building_frame`, `building_walls` and `building_slabs`).
+        /// .ifc for buildings from `building_frame`, `building_walls` and `building_slabs`; .csv for the tables of
+        /// `parts_list` and `cutting_sheets`).
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Explicit export format (defaults to inferring from --out extension).
@@ -258,6 +259,7 @@ enum ExportFormat {
     Dxf,
     Svg,
     Ifc,
+    Csv,
 }
 
 impl ExportFormat {
@@ -270,6 +272,7 @@ impl ExportFormat {
             ExportFormat::Dxf => "dxf",
             ExportFormat::Svg => "svg",
             ExportFormat::Ifc => "ifc",
+            ExportFormat::Csv => "csv",
         }
     }
 }

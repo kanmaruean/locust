@@ -17,6 +17,8 @@ pub enum ExportKind {
     Dxf,
     Svg,
     Ifc,
+    /// Tables: parts lists and panel lists.
+    Csv,
 }
 
 impl ExportKind {
@@ -37,8 +39,9 @@ impl ExportKind {
             Some("dxf") => Ok(Self::Dxf),
             Some("svg") => Ok(Self::Svg),
             Some("ifc") => Ok(Self::Ifc),
+            Some("csv") => Ok(Self::Csv),
             other => Err(format!(
-                "unsupported or missing export format {:?}; use obj, stl, glb, step, ifc, dxf, or svg",
+                "unsupported or missing export format {:?}; use obj, stl, glb, step, ifc, dxf, svg, or csv",
                 other
             )),
         }
@@ -179,6 +182,7 @@ enum ExportGeometry<'a> {
     Drawing(Drawing),
     /// With the graph's name, for the project.
     Building(algo_core::Building, String),
+    Table(String),
 }
 
 impl<'a> ExportGeometry<'a> {
@@ -189,6 +193,9 @@ impl<'a> ExportGeometry<'a> {
         if kind == ExportKind::Ifc {
             let project = eval_output.graph_name.clone().unwrap_or_default();
             return eval_output.collect_building().map(|b| Self::Building(b, project));
+        }
+        if kind == ExportKind::Csv {
+            return eval_output.collect_table().map(Self::Table);
         }
         if kind == ExportKind::Step
             && let Ok(breps) = eval_output.collect_breps()
@@ -232,8 +239,13 @@ impl<'a> ExportGeometry<'a> {
             (Self::Drawing(d), ExportKind::Svg) => write_svg(d, writer).map_err(fail).map(|_| None),
             (Self::Drawing(d), _) => write_dxf(d, writer).map_err(fail).map(|_| None),
             (Self::Building(b, project), _) => write_ifc(b, project, writer).map_err(fail).map(|_| None),
-            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg | ExportKind::Ifc) => {
-                unreachable!("DXF and SVG take drawings, IFC a building")
+            (Self::Table(t), _) => {
+                // Spreadsheets take a file with other letters for UTF-8 only when it starts with this mark.
+                let mark = if t.is_ascii() { "" } else { "\u{feff}" };
+                write!(writer, "{mark}{t}").map_err(|e| format!("export failed: {e}")).map(|_| None)
+            }
+            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg | ExportKind::Ifc | ExportKind::Csv) => {
+                unreachable!("DXF and SVG take drawings, IFC a building, CSV a table")
             }
             (Self::Mesh(mesh), ExportKind::Step) => {
                 write_mesh_step_faceted(mesh, writer).map_err(fail)?;
@@ -299,6 +311,31 @@ mod tests {
         let err = export_eval_output(&eval(far), &path, ExportKind::Stl, StepRequirement::Auto).unwrap_err();
         assert!(err.contains("STL stores 32-bit coordinates"), "{err}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn csv_holds_the_tables() {
+        let frame = |name: &str| {
+            let graph = r#"{
+              "version": "0.1",
+              "nodes": [
+                { "id": "l", "op": "line", "inputs": { "start": [0.0, 0.0, 0.0], "end": [0.0, 0.0, 3.0] } },
+                { "id": "f", "op": "building_frame", "inputs": { "section": "circle 20", "names": ["NAME"] } },
+                { "id": "p", "op": "parts_list" }
+              ],
+              "wires": [{ "from": "l.curve", "to": "f.elements" }, { "from": "f.building", "to": "p.building" }],
+              "outputs": ["p.marks", "p.table"]
+            }"#;
+            eval(&graph.replace("NAME", name))
+        };
+        let csv = |name: &str| export_eval_output_bytes(&frame(name), ExportKind::Csv, StepRequirement::Auto).unwrap().0;
+        let plain = String::from_utf8(csv("Post")).unwrap();
+        assert!(plain.starts_with("mark,quantity,") && plain.ends_with(",Post\n") && plain.lines().count() == 2, "{plain}");
+        // Spreadsheets need the mark at the start to read other letters.
+        let thai = csv("เสา");
+        assert!(thai.starts_with(b"\xEF\xBB\xBFmark,") && String::from_utf8(thai).unwrap().contains("เสา"));
+        let err = export_eval_output_bytes(&eval(MIXED), ExportKind::Csv, StepRequirement::Auto).unwrap_err();
+        assert!(err.contains("no table"), "{err}");
     }
 
     #[test]
