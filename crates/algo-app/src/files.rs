@@ -34,12 +34,24 @@ pub fn temp_folder() -> io::Result<PathBuf> {
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let folder = std::env::temp_dir().join(format!("locust-export-{}-{n}", std::process::id()));
-        match fs::create_dir(&folder) {
+        match create_private(&folder) {
             // Left by an app that was killed and had the same process number.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             made => return made.map(|()| folder),
         }
     }
+}
+
+/// Make a folder that only this user can look into: on Linux, the temporary folder is everyone's.
+#[cfg(target_os = "linux")]
+fn create_private(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(folder)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_private(folder: &Path) -> io::Result<()> {
+    fs::create_dir(folder)
 }
 
 /// Remove an export's temporary file and its folder.
@@ -78,6 +90,12 @@ mod tests {
     fn exports_are_copied_and_cleared_away() {
         let (one, two) = (temp_folder().unwrap(), temp_folder().unwrap());
         assert_ne!(one, two);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&one).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         let (from, to) = (one.join("export"), two.join("model.glb"));
         fs::write(&from, "new").unwrap();
         fs::write(&to, "older and longer").unwrap();

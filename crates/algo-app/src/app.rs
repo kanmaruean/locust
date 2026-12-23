@@ -316,11 +316,6 @@ impl App {
         let view = web_view(&self.proxy, id, preview.state.url())
             .with_url(preview.address())
             .with_initialization_script(NO_RELOAD)
-            .with_initialization_script(if platform::PAGE_SHORTCUTS {
-                page::shortcut_script()
-            } else {
-                String::new()
-            })
             .with_download_started_handler(move |url, to| {
                 let Ok(folder) = files::temp_folder() else {
                     return false;
@@ -570,15 +565,17 @@ impl App {
             return;
         };
         doc.asking = false;
-        match answer {
-            MessageDialogResult::Custom(button) if button == SAVE => {
-                doc.closing = true;
-                let _ = doc
-                    .view
-                    .evaluate_script(&page::script(page::SAVE_AND_CLOSE));
-            }
-            MessageDialogResult::Custom(button) if button == DONT_SAVE => self.remove(window),
-            _ => self.quitting = false,
+        // GTK answers with the kind of button, the other systems with its text.
+        let pressed = |text: &str| matches!(answer, MessageDialogResult::Custom(b) if b == text);
+        if pressed(SAVE) || *answer == MessageDialogResult::Yes {
+            doc.closing = true;
+            let _ = doc
+                .view
+                .evaluate_script(&page::script(page::SAVE_AND_CLOSE));
+        } else if pressed(DONT_SAVE) || *answer == MessageDialogResult::No {
+            self.remove(window);
+        } else {
+            self.quitting = false;
         }
     }
 
@@ -756,8 +753,11 @@ fn web_view(
 ) -> WebViewBuilder<'static> {
     let proxy = proxy.clone();
     let from = own.clone();
-    platform::view_builder()
-        .with_background_color((0x1d, 0x20, 0x24, 0xff))
+    let mut view = platform::view_builder();
+    if platform::PAGE_SHORTCUTS {
+        view = view.with_initialization_script(page::shortcut_script());
+    }
+    view.with_background_color((0x1d, 0x20, 0x24, 0xff))
         .with_navigation_handler(move |url| page::may_open(&url, &own))
         .with_ipc_handler(move |message| {
             if page::may_open(&message.uri().to_string(), &from) {

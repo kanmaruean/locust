@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Locust
+GenericName=Parametric 3D Design
+Comment=Design 3D models with node graphs
+Exec=locust-app %F
+Icon=locust-app
+Terminal=false
+Categories=Graphics;3DGraphics;Engineering;
+Keywords=CAD;parametric;mesh;STEP;
+MimeType=application/json;
+StartupWMClass=locust-app
