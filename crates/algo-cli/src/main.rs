@@ -649,11 +649,19 @@ fn main() -> ExitCode {
                     }
                     if let Some(b) = &out_sum.building_stats {
                         let list = |items: Vec<String>| items.join(", ");
+                        let count = |parts: &[(&str, usize)]| {
+                            let some = parts.iter().filter(|(_, n)| *n > 0);
+                            list(some.map(|(k, n)| format!("{n} {k}{}", if *n == 1 { "" } else { "s" })).collect())
+                        };
                         let plates = [("wall", b.walls), ("slab", b.slabs), ("opening", b.openings)];
-                        let parts = b.members.iter().map(|(k, n)| (*k, *n)).chain(plates).filter(|(_, n)| *n > 0);
+                        let parts: Vec<_> = b.members.iter().map(|(k, n)| (*k, *n)).chain(plates).collect();
+                        let fillings = match count(&[("door", b.doors), ("window", b.windows)]) {
+                            none if none.is_empty() => none,
+                            some => format!(" ({some})"),
+                        };
                         println!(
-                            "    building: {}{}",
-                            list(parts.map(|(k, n)| format!("{n} {k}{}", if n == 1 { "" } else { "s" })).collect()),
+                            "    building: {}{fillings}{}",
+                            count(&parts),
                             b.mass_kg.map(|kg| format!("; {kg:.0} kg")).unwrap_or_default()
                         );
                         if !b.sections.is_empty() {

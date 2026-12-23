@@ -1,3 +1,5 @@
+use algo_core::MaterialKind;
+use algo_core::building::{DoorLeaves, Filling, FillingKind, OpensTo, WindowPanes};
 use serde_json::{Value as Json, json};
 
 use crate::{EvalOutput, GraphDoc, default_registry, evaluate};
@@ -71,9 +73,56 @@ fn the_example_is_the_building_that_was_checked() {
     let stats = &report["outputs"][0]["building_stats"];
     assert_eq!(stats["members"], json!({ "column": 6, "beam": 10, "brace": 0 }));
     assert_eq!([&stats["walls"], &stats["slabs"], &stats["openings"]], [11, 3, 16]);
+    assert_eq!([&stats["doors"], &stats["windows"]], [4, 11]);
     assert_eq!(stats["storeys"][1], json!({ "name": "First floor", "elevation_m": 3.2, "members": 5, "walls": 5, "slabs": 1 }));
     assert_eq!(out.collect_building().unwrap().wall_bodies().unwrap().1.len(), 14);
     assert!(out.collect_merged_mesh().unwrap().stats().is_watertight);
+}
+
+#[test]
+fn openings_get_the_doors_and_windows_asked_for() {
+    let points = json!([[1000, 0, 0], [3000, 0, 900], [5000, 1000, 0], [5000, 3000, 900], [1000, 4000, 0]]);
+    let walls = |more: Json| {
+        let mut inputs = json!({ "opening_points": points, "opening_height_mm": 1500, "opening_names": ["", "W", "", "", ""] });
+        inputs.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        try_run(house(inputs, json!({}))).unwrap()
+    };
+    let placed = |out: &EvalOutput| -> Vec<Option<Filling>> {
+        out.collect_building().unwrap().walls.iter().flat_map(|w| &w.openings).map(|o| o.filling).collect()
+    };
+    let bare = walls(json!({}));
+    assert_eq!(placed(&bare), [None; 5]);
+
+    // By where they start: doors at the wall's foot, windows above it.
+    let auto = walls(json!({ "opening_kind": "auto", "frame_material": "steel" }));
+    let steel = |kind| Some(Filling { kind, frame: MaterialKind::Steel });
+    let door = |leaves, opens_to| FillingKind::Door { leaves, opens_to };
+    let (left, window) = (door(DoorLeaves::HingedLeft, OpensTo::Left), |panes| FillingKind::Window { panes });
+    let one = window(WindowPanes::One);
+    assert_eq!(placed(&auto), [left, one, left, one, left].map(steel));
+
+    let each = walls(json!({
+        "opening_kind": ["door_right", "window_3_panes", "opening", "window_2_panes", "door_double"],
+        "door_opens_to": ["right", "left", "left", "left", "left"],
+        "frame_material": ["wood", "aluminium", "wood", "other", "wood"]
+    }));
+    let with = |kind, frame| Some(Filling { kind, frame });
+    assert_eq!(placed(&each), [
+        with(door(DoorLeaves::HingedRight, OpensTo::Right), MaterialKind::Wood),
+        with(window(WindowPanes::Three), MaterialKind::Aluminium),
+        None,
+        with(window(WindowPanes::Two), MaterialKind::Other),
+        with(door(DoorLeaves::Double, OpensTo::Left), MaterialKind::Wood),
+    ]);
+
+    // Weights and areas stay the wall's own, and the mesh gets the doors and windows.
+    for end in ["w.areas_m2", "w.volumes_m3", "all.mass_kg"] {
+        assert_eq!(numbers(&bare, end), numbers(&each, end));
+    }
+    let mesh = each.collect_merged_mesh().unwrap();
+    assert!(mesh.stats().is_watertight);
+    assert!(mesh.face_colors().unwrap().contains(&MaterialKind::Glass.color()));
+    assert!(!bare.collect_merged_mesh().unwrap().face_colors().unwrap().contains(&MaterialKind::Glass.color()));
 }
 
 #[test]
@@ -94,7 +143,12 @@ fn wrong_inputs_say_what_to_change() {
         (json!({ "height": 0 }), json!({}), "wall 0: the height must be at least 1 mm"),
         (json!({ "opening_points": [[0, 0, 0], [1000, 1000, 0]] }), json!({}), "opening_points 1: (1000.000, 1000.000, 0.000) is on no wall"),
         (json!({ "opening_points": [[1000, 0, 0]], "opening_names": ["A", "B"] }), json!({}), "one per point"),
-        (json!({ "material_kind": "straw" }), json!({}), "brick or other, got 'straw'"),
+        (json!({ "opening_points": [[1000, 0, 0]], "opening_kind": "hatch" }), json!({}),
+            "opening_kind must be one of opening, auto, door, door_left, door_right, door_double, window, window_2_panes, window_3_panes, got 'hatch'"),
+        (json!({ "opening_points": [[1000, 0, 0]], "door_opens_to": "in" }), json!({}), "door_opens_to must be left or right, got 'in'"),
+        (json!({ "opening_points": [[1000, 0, 0]], "frame_material": "oak" }), json!({}), "frame_material must be steel, aluminium, wood, concrete, brick, glass or other, got 'oak'"),
+        (json!({ "opening_points": [[1000, 0, 0]], "opening_kind": ["door", "door"] }), json!({}), "opening_kind has 2 values for 1 items"),
+        (json!({ "material_kind": "straw" }), json!({}), "brick, glass or other, got 'straw'"),
         (json!({}), json!({ "outline_at": "side" }), "top, middle or bottom"),
         (json!({}), json!({ "kind": "wall" }), "auto, floor, roof, base or landing"),
         (json!({}), json!({ "thickness_mm": 0 }), "thickness must be at least 1 mm"),

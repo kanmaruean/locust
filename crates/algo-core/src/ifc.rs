@@ -5,7 +5,8 @@
 //! section and material, and an extruded solid of the section's own shape, so programs can list
 //! and schedule members instead of showing loose surfaces. Walls and slabs are `IfcWall` and
 //! `IfcSlab` with a material layer, and their openings `IfcOpeningElement`s that the reading
-//! program cuts out of them (`walls_slabs.rs`). The member's object axes are local z
+//! program cuts out of them (`walls_slabs.rs`). What stands in an opening is an `IfcDoor` or
+//! `IfcWindow` that fills it (`fillings.rs`). The member's object axes are local z
 //! along the member, local x across the section's width and local y up its depth, as IFC expects of
 //! profiles swept along a member.
 //!
@@ -13,6 +14,7 @@
 //! are (project and building name, and each member's `key`), so the same building always gives the
 //! same bytes, and an edited one keeps the ids of the members that are still there.
 
+mod fillings;
 mod walls_slabs;
 
 use std::collections::BTreeMap;
@@ -21,7 +23,7 @@ use std::io::Write;
 
 use glam::DVec3;
 
-use crate::building::{Building, Material, MemberKind, Storey};
+use crate::building::{Building, Material, MaterialKind, MemberKind, Storey};
 use crate::error::{CoreError, Result};
 use crate::section::SectionShape;
 
@@ -30,6 +32,9 @@ const MAX_LABEL: usize = 255;
 
 /// Mid-depth centre: where Locust's centre lines run through a section.
 const CARDINAL_CENTRE: u8 = 5;
+
+/// How far glass is seen through, from 0 to 1.
+const GLASS_TRANSPARENCY: f64 = 0.6;
 
 /// Write `building` as an IFC4 file. `project` names the project when the building does not.
 pub fn write_ifc<W: Write>(building: &Building, project: &str, writer: &mut W) -> Result<()> {
@@ -84,17 +89,28 @@ struct File {
 #[derive(Default)]
 struct Materials<'a> {
     list: Vec<(&'a Material, Id, Id)>,
+    /// Those known only by their family.
+    families: BTreeMap<MaterialKind, (Id, Id)>,
 }
 
 impl<'a> Materials<'a> {
     /// A material's place in the list, its number and its colour's, writing it when it is new.
     fn of(&mut self, f: &mut File, m: &'a Material) -> (usize, Id, Id) {
         let i = self.list.iter().position(|(have, ..)| *have == m).unwrap_or_else(|| {
-            let (id, style) = f.material(m);
+            let (id, style) = f.material(&m.name, m.kind, [Some(m.density_kg_m3), m.e_modulus_pa, m.yield_pa]);
             self.list.push((m, id, style));
             self.list.len() - 1
         });
         (i, self.list[i].1, self.list[i].2)
+    }
+
+    /// The number and colour of the plain material of a family: one that goes by its name
+    /// already, or a new one.
+    fn family(&mut self, f: &mut File, kind: MaterialKind) -> (Id, Id) {
+        if let Some(&(_, id, style)) = self.list.iter().find(|(m, ..)| m.kind == kind && m.name == kind.title()) {
+            return (id, style);
+        }
+        *self.families.entry(kind).or_insert_with(|| f.material(&kind.title(), kind, [kind.usual_density(), None, None]))
     }
 }
 
@@ -324,8 +340,9 @@ impl File {
         for (&(kind, ref section, material), t) in &types {
             self.member_type(t, &format!("{kind}\u{1f}{section}\u{1f}{}\u{1f}{material}", t.material));
         }
-        self.walls(b, &shared, &mut materials, &mut storeys, &on_storey.walls)?;
+        let filled = self.walls(b, &shared, &mut materials, &mut storeys, &on_storey.walls)?;
         self.slabs(b, &shared, &mut materials, &mut storeys, &on_storey.slabs)?;
+        self.fillings(&filled, &shared, &mut materials, &mut storeys);
         for (i, level) in storeys.iter().enumerate() {
             if !level.parts.is_empty() {
                 let id = self.guid("storey members", &i.to_string());
@@ -355,26 +372,30 @@ impl File {
         self.add("IFCRELDEFINESBYPROPERTIES", format_args!("'{id}',$,$,$,(#{element}),#{set}"));
     }
 
-    /// A material with what is known of it, and the colour its members are shown in.
-    fn material(&mut self, m: &Material) -> (Id, Id) {
-        let category = m.kind.as_str();
-        let id = self.add("IFCMATERIAL", format_args!("{},$,'{category}'", text(&m.name)));
+    /// A material with what is known of it (density, Young's modulus and yield stress), and the
+    /// colour its parts are shown in.
+    fn material(&mut self, name: &str, kind: MaterialKind, [density, e_modulus, yield_stress]: [Option<f64>; 3]) -> (Id, Id) {
+        let category = kind.as_str();
+        let id = self.add("IFCMATERIAL", format_args!("{},$,'{category}'", text(name)));
         let set = |f: &mut Self, name: &str, props: &[(&str, &str, f64)]| {
             let props: Vec<Id> =
                 props.iter().map(|(name, measure, v)| f.property(name, &format!("{measure}({})", real(*v)))).collect();
             f.add("IFCMATERIALPROPERTIES", format_args!("'{name}',$,({}),#{id}", refs(&props)));
         };
-        set(self, "Pset_MaterialCommon", &[("MassDensity", "IFCMASSDENSITYMEASURE", m.density_kg_m3)]);
-        if let Some(e) = m.e_modulus_pa {
+        if let Some(density) = density {
+            set(self, "Pset_MaterialCommon", &[("MassDensity", "IFCMASSDENSITYMEASURE", density)]);
+        }
+        if let Some(e) = e_modulus {
             set(self, "Pset_MaterialMechanical", &[("YoungModulus", "IFCMODULUSOFELASTICITYMEASURE", e)]);
         }
-        if let Some(fy) = m.yield_pa {
+        if let Some(fy) = yield_stress {
             set(self, "Pset_MaterialSteel", &[("YieldStress", "IFCPRESSUREMEASURE", fy)]);
         }
-        let [r, g, b] = m.kind.color().map(|c| real(rounded(f64::from(c) / 255.0, 1e4)));
+        let [r, g, b] = kind.color().map(|c| real(rounded(f64::from(c) / 255.0, 1e4)));
         let color = self.add("IFCCOLOURRGB", format_args!("$,{r},{g},{b}"));
-        let shading = self.add("IFCSURFACESTYLERENDERING", format_args!("#{color},0.,$,$,$,$,$,$,.NOTDEFINED."));
-        let style = self.add("IFCSURFACESTYLE", format_args!("{},.BOTH.,(#{shading})", text(&m.name)));
+        let clear = real(if kind == MaterialKind::Glass { GLASS_TRANSPARENCY } else { 0.0 });
+        let shading = self.add("IFCSURFACESTYLERENDERING", format_args!("#{color},{clear},$,$,$,$,$,$,.NOTDEFINED."));
+        let style = self.add("IFCSURFACESTYLE", format_args!("{},.BOTH.,(#{shading})", text(name)));
         (id, style)
     }
 
@@ -526,7 +547,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::building::{BuildingMember, MaterialKind};
+    use crate::building::{BuildingMember, Filling, OpeningKind, OpensTo, WallOpening};
 
     fn member(key: &str, kind: MemberKind, a: [f64; 3], b: [f64; 3], shape: &str) -> BuildingMember {
         BuildingMember {
@@ -665,7 +686,7 @@ mod tests {
     }
     /// Two walls at a corner, one with a window, on a slab with a hole.
     fn shell() -> Building {
-        use crate::building::{Slab, SlabFace, SlabKind, SlabOpening, Wall, WallOpening, WallSide};
+        use crate::building::{Slab, SlabFace, SlabKind, SlabOpening, Wall, WallSide};
         let material = |name: &str, kind| Material { name: name.into(), kind, density_kg_m3: 2000.0, e_modulus_pa: None, yield_pa: None };
         let wall = |key: &str, a: [f64; 3], b: [f64; 3], openings| Wall {
             ends: [a.into(), b.into()],
@@ -679,7 +700,7 @@ mod tests {
             name: None,
             key: key.into(),
         };
-        let window = WallOpening { at: 2.0, sill: 0.9, width_mm: 1200.0, height_mm: 1300.0, name: Some("W1".into()), key: "0".into() };
+        let window = WallOpening { at: 2.0, sill: 0.9, width_mm: 1200.0, height_mm: 1300.0, filling: None, name: Some("W1".into()), key: "0".into() };
         let ring = |x: f64, y: f64, w: f64| [[x, y, 0.0], [x + w, y, 0.0], [x + w, y + w, 0.0], [x, y + w, 0.0]].map(DVec3::from).to_vec();
         Building {
             unit_m: 1.0,
@@ -735,11 +756,95 @@ mod tests {
 
     #[test]
     fn a_moved_window_keeps_its_id() {
-        let of = |f: &str| lines(f, "IFCOPENINGELEMENT").iter().map(|l| l.split('\'').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+        let of = |f: &str| {
+            let ids = ["IFCOPENINGELEMENT", "IFCWINDOW"].into_iter().flat_map(|e| lines(f, e));
+            ids.map(|l| l.split('\'').nth(1).unwrap().to_string()).collect::<Vec<_>>()
+        };
         let mut b = shell();
+        b.walls[0].openings[0].filling = fill("window", OpensTo::Left);
         let before = of(&ifc(&b));
+        assert_eq!(before.len(), 3);
         b.walls[0].openings[0].at = 3.0;
         b.walls[0].openings[0].width_mm = 800.0;
         assert_eq!(of(&ifc(&b)), before);
+    }
+
+    fn fill(word: &str, opens_to: OpensTo) -> Option<Filling> {
+        OpeningKind::from_name(word).unwrap().filling(false, opens_to, MaterialKind::Wood)
+    }
+
+    /// The numbers of a placement's or axes' point and directions, in order.
+    fn numbers(file: &str, id: &str) -> Vec<Vec<f64>> {
+        let points = args(file, id).split(',').map(|id| args(file, id).trim_matches(['(', ')']));
+        points.map(|p| p.split(',').map(|v| v.parse().unwrap()).collect()).collect()
+    }
+
+    #[test]
+    fn doors_and_windows_fill_their_openings() {
+        let mut b = shell();
+        b.walls[0].openings[0].filling = fill("window_2_panes", OpensTo::Left);
+        let door = |at: f64, key: &str, opens_to| WallOpening {
+            at,
+            sill: 0.0,
+            width_mm: 900.0,
+            height_mm: 2100.0,
+            filling: fill("door_right", opens_to),
+            name: None,
+            key: key.into(),
+        };
+        b.walls[0].openings.push(door(4.0, "1", OpensTo::Left));
+        b.walls[1].openings.push(door(2.0, "2", OpensTo::Right));
+        let f = ifc(&b);
+        let count = |e: &str| lines(&f, e).len();
+        assert_eq!(["IFCDOOR", "IFCWINDOW", "IFCRELFILLSELEMENT", "IFCDOORTYPE", "IFCWINDOWTYPE"].map(count), [2, 1, 3, 1, 1]);
+        // The size is the opening's, the name too when it has one. Hinges on the right stay on the
+        // right when the door opens to the other side.
+        for (class, name, end) in [
+            ("IFCWINDOW", "'W1'", ",'W1',1300.,1200.,.WINDOW.,.DOUBLE_PANEL_VERTICAL.,$);"),
+            ("IFCDOOR", "'Door 1'", ",'D1',2100.,900.,.DOOR.,.SINGLE_SWING_RIGHT.,$);"),
+        ] {
+            assert!(lines(&f, class)[0].contains(name) && lines(&f, class)[0].ends_with(end), "{}", lines(&f, class)[0]);
+        }
+        assert!(lines(&f, "IFCDOOR")[1].contains(",'D2',2100.,900.,.DOOR.,.SINGLE_SWING_RIGHT.,"));
+        // Each is placed in the opening it fills and stands on the wall's storey. In an opening's
+        // axes z runs to the wall's right face, which is where the second door's y points.
+        let on_storey = args(&f, lines(&f, "IFCRELCONTAINEDINSPATIALSTRUCTURE")[0].split('=').next().unwrap());
+        for (rel, class, n, corner, x) in [
+            (0, "IFCWINDOW", 0, [-600.0, -650.0, 250.0], [1.0, 0.0, 0.0]),
+            (1, "IFCDOOR", 0, [-450.0, -1050.0, 250.0], [1.0, 0.0, 0.0]),
+            (2, "IFCDOOR", 1, [450.0, -1050.0, 50.0], [-1.0, 0.0, 0.0]),
+        ] {
+            let fills: Vec<&str> = args(&f, lines(&f, "IFCRELFILLSELEMENT")[rel].split('=').next().unwrap()).split(',').skip(4).collect();
+            assert!(lines(&f, class)[n].starts_with(&format!("{}=", fills[1])));
+            assert!(on_storey.contains(&format!("{},", fills[1])) || on_storey.contains(&format!("{})", fills[1])));
+            let place = |id: &str| args(&f, id).split(',').nth(5).unwrap();
+            let (parent, axes) = args(&f, place(fills[1])).split_once(',').unwrap();
+            assert_eq!(parent, place(fills[0]));
+            assert_eq!(numbers(&f, axes), [corner, [0.0, 1.0, 0.0], x], "{class}");
+        }
+        // Frame and panes of the window: 70 mm of frame with two holes, 20 mm of glass.
+        let swept = |mm: &str| lines(&f, "IFCEXTRUDEDAREASOLID").iter().filter(|l| l.ends_with(&format!(",{mm}.);"))).count();
+        assert_eq!([swept("70"), swept("20"), swept("100"), swept("40")], [1, 2, 2, 2]);
+        assert_eq!(count("IFCARBITRARYPROFILEDEFWITHVOIDS"), 1);
+        for (class, want) in [
+            ("Window", ["'Width',$,$,1200.", "'Height',$,$,1300.", "'Perimeter',$,$,5000.", "'Area',$,$,1.56"]),
+            ("Door", ["'Width',$,$,900.", "'Height',$,$,2100.", "'Perimeter',$,$,6000.", "'Area',$,$,1.89"]),
+        ] {
+            let set = lines(&f, "IFCELEMENTQUANTITY").into_iter().find(|l| l.contains(&format!("'Qto_{class}BaseQuantities'"))).unwrap();
+            let list = set[set.rfind('(').unwrap() + 1..set.len() - 3].split(',');
+            let got: Vec<&str> = list.map(|id| args(&f, id).strip_suffix(",$").unwrap()).collect();
+            assert_eq!(got, want);
+        }
+        // Only glass is see-through.
+        assert_eq!(lines(&f, "IFCSURFACESTYLERENDERING").iter().filter(|l| !l.contains(",0.,$,")).count(), 1);
+        assert!(lines(&f, "IFCMATERIALCONSTITUENTSET").iter().any(|l| l.contains("'Window with 2 panes 1200 x 1300 mm - Wood'")));
+        assert_eq!(ids(&f).iter().collect::<BTreeSet<_>>().len(), ids(&f).len());
+        // The walls and openings are written as they were without the doors and windows.
+        let mut empty = b.clone();
+        empty.walls.iter_mut().flat_map(|w| &mut w.openings).for_each(|o| o.filling = None);
+        let empty = ifc(&empty);
+        for class in ["IFCOPENINGELEMENT", "IFCWALL", "IFCSLAB", "IFCRELVOIDSELEMENT"] {
+            assert_eq!(lines(&f, class), lines(&empty, class));
+        }
     }
 }
