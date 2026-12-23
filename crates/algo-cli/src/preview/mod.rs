@@ -53,6 +53,7 @@ const INDEX_HTML: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
 const GRAPH_JS: &str = include_str!("ui/graph.js");
 const GROUPS_JS: &str = include_str!("ui/groups.js");
+const PULL_JS: &str = include_str!("ui/pull.js");
 const STYLE_CSS: &str = include_str!("ui/style.css");
 const TERMINAL_HTML: &str = include_str!("ui/terminal.html");
 const TERMINAL_JS: &str = include_str!("ui/terminal.js");
@@ -330,6 +331,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         ("GET", "/app.js") => Response::new(200, js, APP_JS),
         ("GET", "/graph.js") => Response::new(200, js, GRAPH_JS),
         ("GET", "/groups.js") => Response::new(200, js, GROUPS_JS),
+        ("GET", "/pull.js") => Response::new(200, js, PULL_JS),
         ("GET", "/style.css") => Response::new(200, css, STYLE_CSS),
         ("GET", "/terminal.html") => terminal_page(),
         ("GET", "/terminal.js") => Response::new(200, js, TERMINAL_JS),
@@ -372,7 +374,7 @@ pub fn handle(state: &PreviewState, req: Request) -> Response {
         }
         (
             _,
-            "/" | "/index.html" | "/app.js" | "/graph.js" | "/groups.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
+            "/" | "/index.html" | "/app.js" | "/graph.js" | "/groups.js" | "/pull.js" | "/style.css" | "/terminal.html" | "/terminal.js" | "/vendor/xterm.js"
             | "/vendor/xterm.css" | "/vendor/addon-fit.js" | "/api/ping" | "/api/state" | "/api/stamp"
             | "/api/updates" | "/api/groups" | "/api/term/list" | "/api/term/read",
         ) => Response::error(405, "method not allowed"),

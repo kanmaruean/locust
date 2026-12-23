@@ -113,6 +113,7 @@ textarea.invalid, input.invalid { border-color: var(--error); }
 /* Viewer */
 #view { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; background: linear-gradient(#cfd5dc, #eef0f2); }
 #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+#gl.over-point { cursor: pointer; }
 #gl.dragging { cursor: grabbing; }
 .view-tools {
   position: absolute;
@@ -154,6 +155,18 @@ textarea.invalid, input.invalid { border-color: var(--error); }
   left: 8px;
   color: #59616a;
   font-size: 11px;
+  pointer-events: none;
+}
+.view-help.warn { padding: 5px 9px; border-radius: 4px; background: rgba(36, 40, 45, 0.9); color: var(--warn); font-size: 12px; }
+#pull.on { border-color: var(--accent); color: var(--accent); }
+.pull-label {
+  position: absolute;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(36, 40, 45, 0.9);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  white-space: pre;
   pointer-events: none;
 }
 #view.stale #gl { opacity: 0.55; }

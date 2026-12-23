@@ -552,6 +552,7 @@ fn the_api_needs_the_token_and_the_pages_do_not() {
         "/app.js",
         "/graph.js",
         "/groups.js",
+        "/pull.js",
         "/style.css",
         "/terminal.html",
         "/terminal.js",
