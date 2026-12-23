@@ -151,23 +151,25 @@ pub fn export_eval_output_bytes(
     Ok((bytes, mode))
 }
 
-/// What an IFC file leaves out: the graph's other solids and meshes, if any (a `building_frame`'s
-/// own mesh doesn't count).
+/// What an IFC file leaves out: the graph's other solids and meshes, if any (the meshes of nodes
+/// that make a building don't count).
 pub fn ifc_left_out(eval_output: &EvalOutput) -> Option<String> {
     use algo_core::Value;
     let node = |end: &str| end.split('.').next().unwrap_or(end).to_string();
     let holds = |f: fn(&Value) -> bool| {
         eval_output.outputs.iter().filter(move |(_, tree)| tree.iter_items().any(f)).map(|(end, _)| end.clone())
     };
-    let frames: Vec<String> = holds(|v| matches!(v, Value::Building(_))).map(|end| node(&end)).collect();
+    let builds = |id: &str| {
+        eval_output.values.iter().any(|((n, _), tree)| n == id && tree.iter_items().any(|v| matches!(v, Value::Building(_))))
+    };
     let left: Vec<String> =
-        holds(|v| matches!(v, Value::Mesh(_) | Value::Brep(_))).filter(|end| !frames.contains(&node(end))).collect();
+        holds(|v| matches!(v, Value::Mesh(_) | Value::Brep(_))).filter(|end| !builds(&node(end))).collect();
     (!left.is_empty()).then(|| {
-        format!("an IFC file holds only the members of building_frame nodes; left out: {}", left.join(", "))
+        format!("an IFC file holds only the parts of building_ nodes; left out: {}", left.join(", "))
     })
 }
 
-/// The geometry one export writes: a drawing for DXF and SVG, members for IFC, exact solids for
+/// The geometry one export writes: a drawing for DXF and SVG, a building for IFC, exact solids for
 /// STEP when there are any, otherwise one mesh.
 /// A STEP export of a graph that outputs both solids and meshes is refused, since the exact
 /// file can hold only the solids and the meshes would be left out without a word.

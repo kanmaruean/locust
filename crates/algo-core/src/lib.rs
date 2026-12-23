@@ -40,7 +40,10 @@ pub use climate::{
     clear_sky_weather, color_meshes, direct_sun_hours, incident_radiation, legend_color, sun_position, sun_vectors,
     test_faces,
 };
-pub use building::{Building, BuildingMember, Material, MaterialKind, MemberKind, Storey};
+pub use building::{
+    Building, BuildingMember, Material, MaterialKind, MemberKind, Slab, SlabFace, SlabKind, SlabOpening, Storey, Wall,
+    WallOpening, WallSide,
+};
 pub use csg::CsgOp;
 pub use curve_offset::{Corners, offset_curve};
 pub use drawing::Drawing;

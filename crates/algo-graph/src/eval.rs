@@ -51,7 +51,7 @@ pub struct OutputSummary {
     /// Size, scale and layers of the output's drawings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drawing_stats: Option<Vec<DrawingStats>>,
-    /// Members and storeys of the output's buildings, taken together.
+    /// Members, walls, slabs and storeys of the output's buildings, taken together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub building_stats: Option<BuildingStats>,
     /// `[min, max]` over the output's numbers, when it has any (e.g. member forces).
@@ -97,8 +97,13 @@ pub struct BuildingStats {
     pub members: BTreeMap<&'static str, usize>,
     /// Each section with its number of members, by the name an IFC file gives it.
     pub sections: BTreeMap<String, usize>,
+    pub walls: usize,
+    pub slabs: usize,
+    /// Doors, windows and holes in the walls and slabs.
+    pub openings: usize,
     pub storeys: Vec<StoreyStats>,
-    pub mass_kg: f64,
+    /// Missing when the parts don't go together (an opening in a corner two nodes' walls make).
+    pub mass_kg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,6 +111,8 @@ pub struct StoreyStats {
     pub name: String,
     pub elevation_m: f64,
     pub members: usize,
+    pub walls: usize,
+    pub slabs: usize,
 }
 
 impl BuildingStats {
@@ -117,16 +124,29 @@ impl BuildingStats {
             *sections.entry(m.shape.designation()).or_insert(0) += 1;
         }
         let levels = b.levels();
-        let mut on_level = vec![0; levels.len()];
-        for i in b.storey_of(&levels) {
-            on_level[i] += 1;
-        }
+        let on = b.on_storey(&levels);
+        let count = |parts: &[usize], i: usize| parts.iter().filter(|&&p| p == i).count();
         let storeys = levels
             .into_iter()
-            .zip(on_level)
-            .map(|(l, members)| StoreyStats { name: l.name, elevation_m: l.elevation * b.unit_m, members })
+            .enumerate()
+            .map(|(i, l)| StoreyStats {
+                name: l.name,
+                elevation_m: l.elevation * b.unit_m,
+                members: count(&on.members, i),
+                walls: count(&on.walls, i),
+                slabs: count(&on.slabs, i),
+            })
             .collect();
-        Self { members, sections, storeys, mass_kg: b.mass_kg() }
+        let parts = b.members.len() + b.walls.len() + b.slabs.len();
+        Self {
+            members,
+            sections,
+            walls: b.walls.len(),
+            slabs: b.slabs.len(),
+            openings: b.part_count() - parts,
+            storeys,
+            mass_kg: b.mass_kg().ok(),
+        }
     }
 }
 
@@ -198,7 +218,7 @@ impl OutputSummary {
             drawing_stats: Some(drawings).filter(|d| !d.is_empty()),
             building_stats: Some(buildings)
                 .filter(|b| !b.is_empty())
-                .and_then(|b| Building::merge(b).ok())
+                .and_then(|b| Building::merge(b, 1.0).ok())
                 .map(|b| BuildingStats::of(&b)),
             number_range,
             values: values.filter(|v| !v.is_empty()),
@@ -299,7 +319,7 @@ impl EvalOutput {
         Ok(out)
     }
 
-    /// One building of every member the outputs hold, for an IFC file. A member's key becomes the
+    /// One building of every part the outputs hold, for an IFC file. A part's key becomes the
     /// output it came through, the branch and place there, and its place in the node's list, so
     /// it stays the same while the graph's numbers change.
     pub fn collect_building(&self) -> std::result::Result<Building, String> {
@@ -309,18 +329,16 @@ impl EvalOutput {
                 for (i, v) in items.iter().enumerate() {
                     if let Value::Building(b) = v {
                         let mut part = b.clone();
-                        for m in &mut part.members {
-                            m.key = format!("{end}/{path}/{i}/{}", m.key);
-                        }
+                        part.prefix_keys(&format!("{end}/{path}/{i}/"));
                         parts.push(part);
                     }
                 }
             }
         }
         if parts.is_empty() {
-            return Err("the graph outputs no building members; wire the centre lines and sections into a building_frame node and output its building".into());
+            return Err("the graph outputs no building; make its parts with building_frame, building_walls or building_slabs and output their building".into());
         }
-        Building::merge(parts).map_err(|e| e.to_string())
+        Building::merge(parts, 1.0).map_err(|e| e.to_string())
     }
 
     /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from resolved outputs

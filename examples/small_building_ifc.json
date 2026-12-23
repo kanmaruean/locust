@@ -1,0 +1,284 @@
+{
+  "version": "0.1",
+  "name": "small_building_ifc",
+  "description": "Two-storey building (metres) for BIM programs: export it with `--out building.ifc` and it opens with its steel frame, slabs, walls and openings on three named storeys. 8 x 6 m grid, storeys 3.2 m. Brick outer walls stand outside the outline (`side: right` of a counter-clockwise line) with mitred corners, a door and windows; the partitions stop at the faces of the walls they meet. The floor has a stair opening. `building_join` puts frame, slabs and walls together, names the project and the storeys, and gives one mesh with every opening cut.",
+  "nodes": [
+    {
+      "id": "columns",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [0.0, 0.0, 0.0],
+          [0.0, 6.0, 0.0],
+          [4.0, 0.0, 0.0],
+          [4.0, 6.0, 0.0],
+          [8.0, 0.0, 0.0],
+          [8.0, 6.0, 0.0]
+        ],
+        "end": [
+          [0.0, 0.0, 6.28],
+          [0.0, 6.0, 6.28],
+          [4.0, 0.0, 6.28],
+          [4.0, 6.0, 6.28],
+          [8.0, 0.0, 6.28],
+          [8.0, 6.0, 6.28]
+        ]
+      }
+    },
+    {
+      "id": "beams",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [0, 0.0, 2.88],
+          [0, 6.0, 2.88],
+          [0.0, 0, 2.88],
+          [4.0, 0, 2.88],
+          [8.0, 0, 2.88],
+          [0, 0.0, 6.28],
+          [0, 6.0, 6.28],
+          [0.0, 0, 6.28],
+          [4.0, 0, 6.28],
+          [8.0, 0, 6.28]
+        ],
+        "end": [
+          [8.0, 0.0, 2.88],
+          [8.0, 6.0, 2.88],
+          [0.0, 6.0, 2.88],
+          [4.0, 6.0, 2.88],
+          [8.0, 6.0, 2.88],
+          [8.0, 0.0, 6.28],
+          [8.0, 6.0, 6.28],
+          [0.0, 6.0, 6.28],
+          [4.0, 6.0, 6.28],
+          [8.0, 6.0, 6.28]
+        ]
+      }
+    },
+    {
+      "id": "column_frame",
+      "op": "building_frame",
+      "inputs": {
+        "section": "box 150x150x8",
+        "material": "S355"
+      }
+    },
+    {
+      "id": "beam_frame",
+      "op": "building_frame",
+      "inputs": {
+        "section": "i_beam 120x240x6.2x9.8",
+        "material": "S355"
+      }
+    },
+    {
+      "id": "outline_ground",
+      "op": "polyline",
+      "inputs": {
+        "points": [
+          [-0.1, -0.1, 0.0],
+          [8.1, -0.1, 0.0],
+          [8.1, 6.1, 0.0],
+          [-0.1, 6.1, 0.0]
+        ],
+        "closed": true
+      }
+    },
+    {
+      "id": "outline_base",
+      "op": "polyline",
+      "inputs": {
+        "points": [
+          [-0.4, -0.4, 0.0],
+          [8.4, -0.4, 0.0],
+          [8.4, 6.3999999999999995, 0.0],
+          [-0.4, 6.3999999999999995, 0.0]
+        ],
+        "closed": true
+      }
+    },
+    {
+      "id": "outline_first",
+      "op": "polyline",
+      "inputs": {
+        "points": [
+          [-0.1, -0.1, 3.2],
+          [8.1, -0.1, 3.2],
+          [8.1, 6.1, 3.2],
+          [-0.1, 6.1, 3.2]
+        ],
+        "closed": true
+      }
+    },
+    {
+      "id": "outline_roof",
+      "op": "polyline",
+      "inputs": {
+        "points": [
+          [-0.7999999999999999, -0.7999999999999999, 6.6000000000000005],
+          [8.799999999999999, -0.7999999999999999, 6.6000000000000005],
+          [8.799999999999999, 6.8, 6.6000000000000005],
+          [-0.7999999999999999, 6.8, 6.6000000000000005]
+        ],
+        "closed": true
+      }
+    },
+    {
+      "id": "floors",
+      "op": "merge_lists"
+    },
+    {
+      "id": "slab_floors",
+      "op": "merge_lists"
+    },
+    {
+      "id": "outlines",
+      "op": "merge_lists"
+    },
+    {
+      "id": "stair",
+      "op": "polyline",
+      "inputs": {
+        "points": [
+          [0.6, 3.0, 3.2],
+          [1.7, 3.0, 3.2],
+          [1.7, 5.6, 3.2],
+          [0.6, 5.6, 3.2]
+        ],
+        "closed": true
+      }
+    },
+    {
+      "id": "slabs",
+      "op": "building_slabs",
+      "inputs": {
+        "kind": ["base", "floor", "roof"],
+        "thickness_mm": [250, 200, 200],
+        "names": ["Ground slab", "First floor slab", "Roof slab"],
+        "opening_names": [
+          "Stair"
+        ],
+        "material": "C30/37",
+        "external": [
+          true,
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "id": "outer_walls",
+      "op": "building_walls",
+      "inputs": {
+        "height": [3.2, 3.2],
+        "thickness_mm": 300,
+        "side": "right",
+        "material_kind": "brick",
+        "material": "Brick",
+        "external": true,
+        "names": ["Outer wall 0", "Outer wall 1"],
+        "opening_points": [
+          [6.0, -0.1, 0.0],
+          [2.0, -0.1, 0.9],
+          [6.0, 6.1, 0.9],
+          [-0.1, 3.0, 0.9],
+          [8.1, 1.5, 0.9],
+          [8.1, 4.5, 0.9],
+          [6.0, -0.1, 4.1000000000000005],
+          [2.0, -0.1, 4.1000000000000005],
+          [6.0, 6.1, 4.1000000000000005],
+          [-0.1, 3.0, 4.1000000000000005],
+          [8.1, 1.5, 4.1000000000000005],
+          [8.1, 4.5, 4.1000000000000005]
+        ],
+        "opening_width_mm": [1000, 1500, 1500, 1500, 1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500],
+        "opening_height_mm": [2100, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300],
+        "opening_names": ["Front door", "Window 0.1", "Window 0.2", "Window 0.3", "Window 0.4", "Window 0.5", "Window 1.0", "Window 1.1", "Window 1.2", "Window 1.3", "Window 1.4", "Window 1.5"]
+      }
+    },
+    {
+      "id": "partition_lines",
+      "op": "line",
+      "inputs": {
+        "start": [
+          [5.0, -0.1, 0.0],
+          [5.0, 3.4, 0.0],
+          [3.0, -0.1, 3.2]
+        ],
+        "end": [
+          [5.0, 6.1, 0.0],
+          [8.1, 3.4, 0.0],
+          [3.0, 6.1, 3.2]
+        ]
+      }
+    },
+    {
+      "id": "partitions",
+      "op": "building_walls",
+      "inputs": {
+        "height": [3.0, 3.0, 3.2],
+        "thickness_mm": 100,
+        "material_kind": "brick",
+        "material": "Lightweight block",
+        "density_kg_m3": 800,
+        "load_bearing": false,
+        "opening_points": [
+          [5.0, 2.0, 0.0],
+          [6.5, 3.4, 0.0],
+          [3.0, 2.0, 3.2]
+        ],
+        "opening_names": ["Door 0.1", "Door 0.2", "Door 1.1"]
+      }
+    },
+    {
+      "id": "frame_parts",
+      "op": "merge_lists"
+    },
+    {
+      "id": "wall_parts",
+      "op": "merge_lists"
+    },
+    {
+      "id": "shell_parts",
+      "op": "merge_lists"
+    },
+    {
+      "id": "parts",
+      "op": "merge_lists"
+    },
+    {
+      "id": "building",
+      "op": "building_join",
+      "inputs": {
+        "storey_levels": [0.0, 3.2, 6.4],
+        "storey_names": ["Ground floor", "First floor", "Roof"],
+        "project_name": "Small building example",
+        "building_name": "House"
+      }
+    }
+  ],
+  "wires": [
+    { "from": "columns.curve", "to": "column_frame.elements" },
+    { "from": "beams.curve", "to": "beam_frame.elements" },
+    { "from": "outline_ground.curve", "to": "floors.a" },
+    { "from": "outline_first.curve", "to": "floors.b" },
+    { "from": "outline_base.curve", "to": "slab_floors.a" },
+    { "from": "outline_first.curve", "to": "slab_floors.b" },
+    { "from": "slab_floors.list", "to": "outlines.a" },
+    { "from": "outline_roof.curve", "to": "outlines.b" },
+    { "from": "outlines.list", "to": "slabs.outlines" },
+    { "from": "stair.curve", "to": "slabs.openings" },
+    { "from": "floors.list", "to": "outer_walls.lines" },
+    { "from": "partition_lines.curve", "to": "partitions.lines" },
+    { "from": "column_frame.building", "to": "frame_parts.a" },
+    { "from": "beam_frame.building", "to": "frame_parts.b" },
+    { "from": "outer_walls.building", "to": "wall_parts.a" },
+    { "from": "partitions.building", "to": "wall_parts.b" },
+    { "from": "slabs.building", "to": "shell_parts.a" },
+    { "from": "wall_parts.list", "to": "shell_parts.b" },
+    { "from": "frame_parts.list", "to": "parts.a" },
+    { "from": "shell_parts.list", "to": "parts.b" },
+    { "from": "parts.list", "to": "building.parts" }
+  ],
+  "outputs": ["building.building", "building.mesh", "building.mass_kg", "slabs.areas_m2", "outer_walls.areas_m2"]
+}

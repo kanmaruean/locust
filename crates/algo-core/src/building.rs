@@ -1,9 +1,12 @@
 //! Buildings as BIM programs see them: beams, columns and braces with their sections and
-//! materials, on storeys. [`write_ifc`](crate::ifc::write_ifc) saves one as an IFC file.
+//! materials, walls and slabs with their openings, on storeys. [`write_ifc`](crate::ifc::write_ifc) saves one as an IFC file.
 //!
 //! A [`Building`] keeps what the designer gave. What a file needs beyond that (which storey each
-//! member stands on, names for the unnamed ones) is worked out when it is written, so frames from
-//! several nodes can be put together first.
+//! part stands on, how walls join, names for the unnamed ones) is worked out when it is written,
+//! so parts from several nodes can be put together first.
+
+mod slab;
+mod wall;
 
 use std::f64::consts::TAU;
 use std::fmt;
@@ -14,6 +17,9 @@ use crate::error::{CoreError, Result};
 use crate::frame::member_axes;
 use crate::geometry::Mesh;
 use crate::section::SectionShape;
+
+pub use slab::{ROOF_MIN_SLOPE_DEG, Slab, SlabBody, SlabFace, SlabKind, SlabOpening};
+pub use wall::{JoinAt, Wall, WallBody, WallJoin, WallOpening, WallSide};
 
 /// Members at least this steep are columns when nobody says otherwise.
 pub const COLUMN_MIN_SLOPE_DEG: f64 = 75.0;
@@ -36,6 +42,18 @@ const SAME_LEVEL_M: f64 = 1e-3;
 
 fn invalid(msg: impl Into<String>) -> CoreError {
     CoreError::InvalidParameter(msg.into())
+}
+
+/// An error in one part of a building, saying which.
+fn part_error(what: &str, i: usize, name: Option<&str>, e: CoreError) -> CoreError {
+    let reason = match e {
+        CoreError::InvalidParameter(reason) => reason,
+        other => other.to_string(),
+    };
+    invalid(match name {
+        Some(name) => format!("{what} '{name}': {reason}"),
+        None => format!("{what} {i}: {reason}"),
+    })
 }
 
 /// What a member is called in a BIM program.
@@ -86,11 +104,12 @@ pub enum MaterialKind {
     Aluminium,
     Wood,
     Concrete,
+    Brick,
     Other,
 }
 
 impl MaterialKind {
-    pub const ALL: [Self; 5] = [Self::Steel, Self::Aluminium, Self::Wood, Self::Concrete, Self::Other];
+    pub const ALL: [Self; 6] = [Self::Steel, Self::Aluminium, Self::Wood, Self::Concrete, Self::Brick, Self::Other];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -98,6 +117,7 @@ impl MaterialKind {
             Self::Aluminium => "aluminium",
             Self::Wood => "wood",
             Self::Concrete => "concrete",
+            Self::Brick => "brick",
             Self::Other => "other",
         }
     }
@@ -113,6 +133,7 @@ impl MaterialKind {
             Self::Aluminium => Some(2700.0),
             Self::Wood => Some(420.0),
             Self::Concrete => Some(2400.0),
+            Self::Brick => Some(1800.0),
             Self::Other => None,
         }
     }
@@ -123,6 +144,7 @@ impl MaterialKind {
             Self::Aluminium => [190, 196, 202],
             Self::Wood => [196, 152, 96],
             Self::Concrete => [168, 166, 160],
+            Self::Brick => [178, 112, 88],
             Self::Other => [160, 160, 170],
         }
     }
@@ -184,7 +206,7 @@ pub struct Storey {
     pub elevation: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Building {
     /// Empty when not given.
     pub project: String,
@@ -192,9 +214,20 @@ pub struct Building {
     pub name: String,
     /// Metres per unit of every length here.
     pub unit_m: f64,
-    /// The levels given; empty to find them from the beams.
+    /// The levels given; empty to find them from the slabs and beams.
     pub storeys: Vec<Storey>,
     pub members: Vec<BuildingMember>,
+    pub walls: Vec<Wall>,
+    pub slabs: Vec<Slab>,
+}
+
+/// The storey each part belongs to, by its place in the levels, in the order of the building's
+/// lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnStorey {
+    pub members: Vec<usize>,
+    pub walls: Vec<usize>,
+    pub slabs: Vec<usize>,
 }
 
 impl Building {
@@ -203,8 +236,8 @@ impl Building {
         if !(self.unit_m.is_finite() && self.unit_m > 0.0) {
             return Err(invalid(format!("a building's unit must be > 0 metres, got {}", self.unit_m)));
         }
-        if self.members.is_empty() {
-            return Err(invalid("a building needs at least one member"));
+        if self.part_count() == 0 {
+            return Err(invalid("a building needs at least one member, wall or slab"));
         }
         for (i, m) in self.members.iter().enumerate() {
             if !m.ends.iter().all(|p| p.is_finite()) || !m.up.is_finite() {
@@ -213,8 +246,9 @@ impl Building {
             if m.length() * self.unit_m < MIN_LENGTH_M {
                 return Err(invalid(format!("member {i} is shorter than 1 mm; check the line and `model_unit_m`")));
             }
-            let positive = |v: f64| v.is_finite() && v > 0.0;
-            let mat = &m.material;
+        }
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        for mat in self.materials() {
             if !positive(mat.density_kg_m3) || ![mat.e_modulus_pa, mat.yield_pa].into_iter().flatten().all(positive) {
                 return Err(invalid(format!("the density, stiffness and strength of material '{}' must be > 0", mat.name)));
             }
@@ -225,11 +259,54 @@ impl Building {
         Ok(())
     }
 
+    /// Members, walls, slabs and openings taken together.
+    pub fn part_count(&self) -> usize {
+        self.members.len()
+            + self.walls.iter().map(|w| 1 + w.openings.len()).sum::<usize>()
+            + self.slabs.iter().map(|s| 1 + s.openings.len()).sum::<usize>()
+    }
+
+    fn materials(&self) -> impl Iterator<Item = &Material> {
+        let (members, walls) = (self.members.iter().map(|m| &m.material), self.walls.iter().map(|w| &w.material));
+        members.chain(walls).chain(self.slabs.iter().map(|s| &s.material))
+    }
+
+    /// Put `prefix` before every part's key.
+    pub fn prefix_keys(&mut self, prefix: &str) {
+        let members = self.members.iter_mut().map(|m| &mut m.key);
+        let walls = self.walls.iter_mut().flat_map(|w| std::iter::once(&mut w.key).chain(w.openings.iter_mut().map(|o| &mut o.key)));
+        let slabs = self.slabs.iter_mut().flat_map(|s| std::iter::once(&mut s.key).chain(s.openings.iter_mut().map(|o| &mut o.key)));
+        for key in members.chain(walls).chain(slabs) {
+            key.insert_str(0, prefix);
+        }
+    }
+
     /// The same building measured in metres.
-    pub fn in_metres(mut self) -> Self {
-        let k = std::mem::replace(&mut self.unit_m, 1.0);
+    pub fn in_metres(self) -> Self {
+        self.in_unit(1.0)
+    }
+
+    /// The same building measured in another unit.
+    pub fn in_unit(mut self, unit_m: f64) -> Self {
+        let k = std::mem::replace(&mut self.unit_m, unit_m) / unit_m;
+        if k == 1.0 {
+            return self;
+        }
         for m in &mut self.members {
             m.ends = m.ends.map(|p| p * k);
+        }
+        for w in &mut self.walls {
+            w.ends = w.ends.map(|p| p * k);
+            w.height *= k;
+            for o in &mut w.openings {
+                o.at *= k;
+                o.sill *= k;
+            }
+        }
+        for s in &mut self.slabs {
+            for p in s.outline.iter_mut().chain(s.openings.iter_mut().flat_map(|o| &mut o.outline)) {
+                *p *= k;
+            }
         }
         for s in &mut self.storeys {
             s.elevation *= k;
@@ -237,84 +314,125 @@ impl Building {
         self
     }
 
-    /// Several parts as one building, in metres. Names come from the first part that has them;
+    /// Several parts as one building, measured in `unit_m`. Names come from the first part that has them;
     /// the parts' levels are put together. Parts that name different projects or buildings are
     /// refused, since one file holds one of each.
-    pub fn merge(parts: Vec<Building>) -> Result<Building> {
-        let mut out = Building { project: String::new(), name: String::new(), unit_m: 1.0, storeys: Vec::new(), members: Vec::new() };
+    pub fn merge(parts: Vec<Building>, unit_m: f64) -> Result<Building> {
+        let mut out = Building { unit_m, ..Default::default() };
         for part in parts {
-            let part = part.in_metres();
+            let part = part.in_unit(unit_m);
             for (what, have, new) in [("project", &mut out.project, part.project), ("building", &mut out.name, part.name)] {
                 if have.is_empty() {
                     *have = new;
                 } else if !new.is_empty() && *have != new {
                     return Err(invalid(format!(
-                        "one file holds one {what}, but the frames name two: '{have}' and '{new}'; use one name or export them on their own"
+                        "one file holds one {what}, but its parts name two: '{have}' and '{new}'; use one name or export them on their own"
                     )));
                 }
             }
             for s in part.storeys {
-                if !out.storeys.iter().any(|o| (o.elevation - s.elevation).abs() < SAME_LEVEL_M) {
+                if !out.storeys.iter().any(|o| (o.elevation - s.elevation).abs() * unit_m < SAME_LEVEL_M) {
                     out.storeys.push(s);
                 }
             }
             out.members.extend(part.members);
+            out.walls.extend(part.walls);
+            out.slabs.extend(part.slabs);
         }
         out.storeys.sort_by(|a, b| a.elevation.total_cmp(&b.elevation));
         Ok(out)
     }
 
     /// The building's levels from the bottom up: the ones given, or, when there are none, the
-    /// lowest point and every height of level beams at least 2 m above the level before.
+    /// tops of level slabs at least 2 m apart, then the lowest point and every height of level
+    /// beams, each at least 2 m from the levels already found. With neither slabs nor beams the
+    /// feet of the walls count as the beams would.
     pub fn levels(&self) -> Vec<Storey> {
         if !self.storeys.is_empty() {
             let mut levels = self.storeys.clone();
             levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation));
             return levels;
         }
-        let base = self.members.iter().flat_map(|m| m.ends).map(|p| p.z).fold(f64::INFINITY, f64::min);
-        let mut heights: Vec<f64> = self
+        let tops: Vec<(bool, f64, SlabKind)> = self
+            .slabs
+            .iter()
+            .map(|s| {
+                let (level, top) = s.top(self.unit_m);
+                (level, top, s.kind)
+            })
+            .collect();
+        let mut floors: Vec<f64> =
+            tops.iter().filter(|t| t.0 && t.2 != SlabKind::Landing).map(|t| t.1).collect();
+        floors.sort_by(f64::total_cmp);
+        let mut beams: Vec<f64> = self
             .members
             .iter()
             .filter(|m| m.kind == MemberKind::Beam && (m.ends[0].z - m.ends[1].z).abs() <= 0.01 * m.length())
             .map(|m| 0.5 * (m.ends[0].z + m.ends[1].z))
             .collect();
-        heights.sort_by(f64::total_cmp);
-        let mut found = vec![base];
-        for z in heights {
-            if (z - found[found.len() - 1]) * self.unit_m >= MIN_STOREY_M - 1e-9 {
+        if floors.is_empty() && beams.is_empty() {
+            beams.extend(self.walls.iter().map(|w| w.ends[0].z));
+        }
+        beams.sort_by(f64::total_cmp);
+        let feet = self.members.iter().flat_map(|m| m.ends).chain(self.walls.iter().flat_map(|w| w.ends)).map(|p| p.z);
+        let base = feet.chain(tops.iter().map(|t| t.1)).fold(f64::INFINITY, f64::min);
+        let mut found: Vec<f64> = Vec::new();
+        for z in floors.into_iter().chain([base]).chain(beams) {
+            if found.iter().all(|f| (z - f).abs() * self.unit_m >= MIN_STOREY_M - 1e-9) {
                 found.push(z);
             }
         }
+        found.sort_by(f64::total_cmp);
         found.into_iter().enumerate().map(|(i, elevation)| Storey { name: format!("Level {i}"), elevation }).collect()
     }
 
-    /// Which of `levels` (bottom up) each member belongs to: the highest one that is not above
-    /// its foot (for a beam, its middle), give or take the half metre a beam hangs under a floor.
-    pub fn storey_of(&self, levels: &[Storey]) -> Vec<usize> {
-        self.members
-            .iter()
-            .map(|m| {
-                let [a, b] = m.ends.map(|p| p.z);
-                let at = if m.kind == MemberKind::Beam { 0.5 * (a + b) } else { a.min(b) };
-                let reach = at + UNDER_LEVEL_M / self.unit_m;
-                levels.iter().rposition(|l| l.elevation <= reach).unwrap_or(0)
-            })
-            .collect()
+    /// Which of `levels` (bottom up) each part belongs to: the highest one that is not above its
+    /// foot (for a beam its middle, for a slab the lowest edge of its top), give or take the half
+    /// metre a beam hangs under a floor.
+    pub fn on_storey(&self, levels: &[Storey]) -> OnStorey {
+        let level = |at: f64| {
+            let reach = at + UNDER_LEVEL_M / self.unit_m;
+            levels.iter().rposition(|l| l.elevation <= reach).unwrap_or(0)
+        };
+        let member = |m: &BuildingMember| {
+            let [a, b] = m.ends.map(|p| p.z);
+            level(if m.kind == MemberKind::Beam { 0.5 * (a + b) } else { a.min(b) })
+        };
+        OnStorey {
+            members: self.members.iter().map(member).collect(),
+            walls: self.walls.iter().map(|w| level(w.ends[0].z)).collect(),
+            slabs: self.slabs.iter().map(|s| level(s.top(self.unit_m).1)).collect(),
+        }
     }
 
-    /// Total mass in kg.
-    pub fn mass_kg(&self) -> f64 {
-        self.members
-            .iter()
-            .map(|m| m.length() * self.unit_m * m.shape.properties()[0] * 1e-6 * m.material.density_kg_m3)
-            .sum()
+    /// Total mass in kg, openings left out.
+    pub fn mass_kg(&self) -> Result<f64> {
+        let members = self.members.iter().map(|m| m.length() * self.unit_m * m.shape.properties()[0] * 1e-6 * m.material.density_kg_m3);
+        let bodies = self.wall_bodies()?.0;
+        let walls = bodies.iter().zip(&self.walls).map(|(b, w)| b.side_areas()[1] * b.thickness() * w.material.density_kg_m3);
+        let bodies = self.slab_bodies()?;
+        let slabs = bodies.iter().zip(&self.slabs).map(|(b, s)| b.areas()[1] * b.thickness * s.material.density_kg_m3);
+        Ok(members.chain(walls).chain(slabs).sum())
     }
 
-    /// The members with their real sections, coloured by material, each a closed mesh.
+    /// The members with their real sections, the walls and slabs with their openings cut,
+    /// coloured by material, each a closed mesh.
     pub fn to_mesh(&self) -> Result<Mesh> {
         self.check()?;
         let (mut vertices, mut faces, mut colors) = (Vec::new(), Vec::new(), Vec::new());
+        let mut plates = Vec::new();
+        for (body, w) in self.wall_bodies()?.0.iter().zip(&self.walls) {
+            plates.push((wall::placed_mesh(w, body, self.unit_m), &w.material));
+        }
+        for (body, slab) in self.slab_bodies()?.iter().zip(&self.slabs) {
+            plates.push((slab::placed_mesh(body, self.unit_m)?, &slab.material));
+        }
+        for ((points, triangles), material) in plates {
+            let base = vertices.len() as u32;
+            vertices.extend(points);
+            colors.extend(std::iter::repeat_n(material.kind.color(), triangles.len()));
+            faces.extend(triangles.into_iter().map(|t| t.map(|i| base + i)));
+        }
         for m in &self.members {
             let [_, y, z] = m.axes();
             let (outline, caps) = cross_section(&m.shape);
@@ -445,7 +563,7 @@ mod tests {
     }
 
     fn building(members: Vec<BuildingMember>) -> Building {
-        Building { project: String::new(), name: String::new(), unit_m: 1.0, storeys: Vec::new(), members }
+        Building { unit_m: 1.0, members, ..Default::default() }
     }
 
     #[test]
@@ -457,7 +575,7 @@ mod tests {
                 let stats = mesh.stats();
                 assert!(stats.is_watertight, "{shape}");
                 let volume = mesh_volume(&mesh);
-                let exact = b.mass_kg() / 7850.0;
+                let exact = b.mass_kg().unwrap() / 7850.0;
                 // A 24-sided round has 1.1% less area than the circle.
                 assert!(volume > 0.988 * exact && volume < exact * (1.0 + 1e-9), "{shape}: {volume} for {exact}");
             }
@@ -478,7 +596,7 @@ mod tests {
         for (got, want) in size.iter().zip([6000.0, 120.0, 240.0]) {
             assert!((got - want).abs() < 1e-9, "{size:?}");
         }
-        assert!((b.mass_kg() - (2.0 * 1200.0 + 220.0 * 6.0) * 1e-6 * 6.0 * 7850.0).abs() < 1e-9);
+        assert!((b.mass_kg().unwrap() - (2.0 * 1200.0 + 220.0 * 6.0) * 1e-6 * 6.0 * 7850.0).abs() < 1e-9);
     }
 
     #[test]
@@ -503,12 +621,12 @@ mod tests {
         ]);
         let levels = b.levels();
         assert_eq!(levels.iter().map(|l| l.elevation).collect::<Vec<_>>(), [-0.2, 3.5, 7.0]);
-        assert_eq!(b.storey_of(&levels), [0, 1, 0, 2, 2, 1]);
+        assert_eq!(b.on_storey(&levels).members, [0, 1, 0, 2, 2, 1]);
         // Floors given as finished levels: a beam 200 mm below the floor belongs to it.
         b.storeys = [(3.7, "First"), (0.0, "Ground"), (7.3, "Roof")].map(|(elevation, n)| Storey { name: n.into(), elevation }).to_vec();
         let levels = b.levels();
         assert_eq!(levels[0].name, "Ground");
-        assert_eq!(b.storey_of(&levels), [0, 1, 0, 2, 2, 1]);
+        assert_eq!(b.on_storey(&levels).members, [0, 1, 0, 2, 2, 1]);
     }
 
     #[test]
@@ -519,13 +637,13 @@ mod tests {
         mm.storeys = vec![Storey { name: "Top".into(), elevation: 3000.0 }];
         let mut m = building(vec![member([0.0; 3], [4.0, 0.0, 0.0], "circle 20")]);
         m.storeys = vec![Storey { name: "Same".into(), elevation: 3.0 }, Storey { name: "Base".into(), elevation: 0.0 }];
-        let all = Building::merge(vec![mm.clone(), m]).unwrap();
+        let all = Building::merge(vec![mm.clone(), m], 1.0).unwrap();
         assert_eq!((all.project.as_str(), all.unit_m, all.members.len()), ("Hall", 1.0, 2));
         assert_eq!(all.members[0].ends[1], DVec3::new(0.0, 0.0, 3.0));
         assert_eq!(all.storeys.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Base", "Top"]);
         let mut other = mm.clone();
         other.project = "Tower".into();
-        assert!(Building::merge(vec![mm, other]).unwrap_err().to_string().contains("'Hall' and 'Tower'"));
+        assert!(Building::merge(vec![mm, other], 1.0).unwrap_err().to_string().contains("'Hall' and 'Tower'"));
     }
 
     #[test]
