@@ -151,17 +151,15 @@ fn text_that_does_not_fit_moves_clear_of_the_rest() {
 }
 
 #[test]
-fn elevations_take_the_models_points_and_slanted_views_are_refused() {
+fn elevations_take_the_models_points() {
     let block = || Brep::box_centered(DVec3::new(0.0, 500.0, 20.0), DVec3::new(30.0, 10.0, 40.0)).unwrap();
     // Seen from the back, x runs the other way and heights are the model's z.
     let mut d = seen(block(), "back");
     d.add_linear(&linear(&[[-15.0, 505.0, 0.0], [0.0, 505.0, 12.5], [15.0, 495.0, 40.0]], Along::Vertical)).unwrap();
     assert_eq!(drawn(&d).iter().map(|x| x.size).collect::<Vec<_>>(), [12.5, 27.5]);
     let mut d = seen(block(), "iso");
-    for spec in [linear(&[], Along::Horizontal), linear(&[[0.0; 3], [30.0, 0.0, 0.0]], Along::Aligned)] {
-        let err = d.add_linear(&spec).unwrap_err().to_string();
-        assert!(err.contains("foreshortened"), "{err}");
-    }
+    let err = d.add_linear(&linear(&[], Along::Horizontal)).unwrap_err().to_string();
+    assert!(err.contains("foreshortened"), "{err}");
     d.add_note(DVec3::ZERO, "BLOCK", Some(DVec2::splat(10.0)), 2.5).unwrap();
 }
 
@@ -186,17 +184,15 @@ fn slanted_views_give_true_sizes_or_none() {
     let refused = |r: Result<Vec<f64>>| assert!(r.as_ref().is_err_and(|e| e.to_string().contains("foreshortened")), "{r:?}");
     let (corner, length, height) = ([0.0; 3], [100.0, 0.0, 0.0], [0.0, 0.0, 40.0]);
 
-    // Seen across its corner, the block shows true heights and nothing else.
+    // Seen across its corner, the block shows true heights and no true widths.
     let across = [1.0, 1.0, 0.0];
     refused(sizes(block(across, false), &[corner, length], Along::Horizontal));
-    refused(sizes(block(across, false), &[corner, length], Along::Aligned));
     refused(sizes(block(across, false), &[], Along::Horizontal));
     shows(sizes(block(across, false), &[corner, height], Along::Vertical), &[40.0]);
     shows(sizes(block(across, false), &[], Along::Vertical), &[40.0]);
     // A rod leaning away is as high as it looks, but longer.
     let rod = [corner, [30.0, 30.0, 40.0]];
     shows(sizes(block(across, false), &rod, Along::Vertical), &[40.0]);
-    refused(sizes(block(across, false), &rod, Along::Aligned));
 
     // Looking down at it, only what runs across is true.
     let down = [0.0, 1.0, -1.0];
@@ -212,6 +208,13 @@ fn slanted_views_give_true_sizes_or_none() {
     shows(sizes(block(square, true), &wall, Along::Horizontal), &[50.0, 50.0]);
     shows(sizes(block(square, true), &[corner, [70.711, 70.711, 0.0]], Along::Aligned), &[100.0]);
     refused(sizes(block(square, true), &[corner, [28.284, 113.137, 0.0]], Along::Horizontal));
+    // So its overall width is true as well, alone or under a drawing of something smaller.
+    shows(sizes(block(square, true), &[], Along::Horizontal), &[100.0]);
+    let frame = block(square, true).frame.unwrap();
+    let mark = Polyline::new(vec![DVec3::ZERO, DVec3::new(10.0, 0.0, 10.0)], false).unwrap();
+    let mark = curves_drawing(&[&mark], &frame, Layer::new("MARK", 1, Linetype::Continuous, 13));
+    let both = sheet(&[&mark, &block(square, true)], Arrange::Overlay, 0.0, &[], 1.0, None).unwrap();
+    shows(sizes(both, &[], Along::Horizontal), &[100.0]);
 
     // An angle is true when the view shows it as it is.
     let angle = |d: &mut Drawing, from: [f64; 3], to: [f64; 3]| d.add_angle([DVec3::ZERO, from.into(), to.into()], 15.0, "", STYLE);
@@ -221,6 +224,122 @@ fn slanted_views_give_true_sizes_or_none() {
     near(shown.min(2.0 * PI - shown), 0.5 * PI, 1e-9);
     assert!(angle(&mut d, length, [100.0, 0.0, 40.0]).unwrap_err().to_string().contains("foreshortened"));
     angle(&mut block(square, true), [70.711, 70.711, 0.0], [70.711, 70.711, 40.0]).unwrap();
+}
+
+#[test]
+fn aligned_sizes_are_true_on_slanted_views() {
+    let iso = || seen(Brep::box_centered(DVec3::splat(50.0), DVec3::splat(100.0)).unwrap(), "iso");
+    let mut d = iso();
+    for to in [[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 100.0], [100.0, 100.0, 100.0 * 2f64.sqrt()], [40.0, 0.0, 30.0]] {
+        d.add_linear(&linear(&[[0.0; 3], to], Along::Aligned)).unwrap();
+    }
+    // Drawn as short as the view shows them, and saying how long they are.
+    let dims = drawn(&d);
+    let long = |x: &annotate::Drawn| if let Measure::Linear { a, b, .. } = x.measure { a.distance(b) } else { panic!() };
+    for (x, (size, shown)) in dims.iter().zip([(100.0, 100.0 * (2.0f64 / 3.0).sqrt()); 3]) {
+        near(x.size, size, 1e-6);
+        near(long(x), shown, 1e-9);
+        assert_eq!(texts(&x.parts), ["100"]);
+    }
+    assert_eq!(dims[3..].iter().map(|x| texts(&x.parts)[0].clone()).collect::<Vec<_>>(), ["200", "50"]);
+
+    // CAD programs measure the drawing and multiply by the style's factor. New dimensions start
+    // without one.
+    let text = dxf(&d);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let pairs: Vec<(&str, &str)> = lines.chunks(2).map(|p| (p[0], p[1])).collect();
+    let mut factors = std::collections::BTreeMap::new();
+    let mut name = "";
+    for p in pairs.iter().skip_while(|p| **p != ("100", "AcDbDimStyleTableRecord")) {
+        match p.0 {
+            "2" => name = p.1,
+            "144" => _ = factors.insert(name, p.1.parse::<f64>().unwrap()),
+            "0" if p.1 == "ENDTAB" => break,
+            _ => {}
+        }
+    }
+    let first = pairs.iter().position(|p| *p == ("9", "$DIMSTYLE")).unwrap();
+    assert!(!factors.contains_key(pairs[first + 1].1));
+    let mut measured = Vec::new();
+    for (i, _) in pairs.iter().enumerate().filter(|(_, p)| **p == ("0", "DIMENSION")) {
+        let of = |code: &str| pairs[i..].iter().find(|p| p.0 == code).unwrap().1;
+        measured.push(of("42").parse::<f64>().unwrap() * factors.get(of("3")).unwrap_or(&1.0));
+        assert_ne!(pairs[i..].iter().find(|p| ["1", "3"].contains(&p.0)).unwrap().0, "1", "the size is measured, not typed");
+    }
+    assert_eq!(measured.len(), 5);
+    measured.iter().zip([100.0, 100.0, 100.0, 200.0, 50.0]).for_each(|(a, b)| near(*a, b, 1e-6));
+
+    // Points along one line share it. A point beside the line has no place on it.
+    let chain = |mid: [f64; 3]| {
+        let mut d = iso();
+        let spec = LinearSpec { sizes: Sizes::Both, ..linear(&[[0.0; 3], mid, [100.0, 0.0, 0.0]], Along::Aligned) };
+        d.add_linear(&spec).map(|()| drawn(&d).iter().map(|x| x.size.round()).collect::<Vec<_>>())
+    };
+    assert_eq!(chain([30.0, 0.0, 0.0]).unwrap(), [30.0, 70.0, 100.0]);
+    assert!(chain([30.0, 20.0, 0.0]).unwrap_err().to_string().contains("one line"));
+    // A line straight at the viewer shows as a spot.
+    assert!(iso().add_linear(&linear(&[[0.0; 3], [50.0, -50.0, 50.0]], Along::Aligned)).unwrap_err().to_string().contains("one spot"));
+    // Put on a sheet and drawn bigger, it says the same.
+    let Shape::Dimension(dim) = &d.entities.iter().find(|e| matches!(e.shape, Shape::Dimension(_))).unwrap().shape else { panic!() };
+    assert_eq!(texts(&dim.scaled(3.0).drawn(1.0)[0].parts), ["100"]);
+}
+
+#[test]
+fn overall_sizes_on_slanted_views_need_square_ends() {
+    let look = ViewFrame::looking(DVec3::new(-1.0, 1.0, 0.0)).unwrap();
+    let across = |solid: Brep, frame: ViewFrame| {
+        let spec = ViewSpec { frame, hidden: false, crease_deg: 30.0, prefixes: vec![] };
+        let mut d = view_drawing(&[Source::new(&Value::Brep(solid), 0.0).unwrap()], &spec).unwrap();
+        d.add_linear(&linear(&[], Along::Horizontal)).map(|()| drawn(&d)[0].size)
+    };
+    // A column is as wide from every side.
+    let column = || Brep::cylinder(DVec3::new(5.0, 7.0, 0.0), 15.0, 40.0).unwrap();
+    near(across(column(), look).unwrap(), 30.0, 1e-6);
+    near(across(column(), ViewFrame::named("iso").unwrap()).unwrap(), 30.0, 1e-6);
+    // A block across its corner is not, and neither is a pipe lying at a slant.
+    let block = Brep::box_centered(DVec3::ZERO, DVec3::new(100.0, 60.0, 40.0)).unwrap();
+    assert!(across(block.clone(), look).is_err());
+    let pipe = Brep::cylinder(DVec3::ZERO, 5.0, 80.0).unwrap().rotate_axis(DVec3::ZERO, DVec3::Y, 90.0).unwrap();
+    assert!(across(pipe, look).is_err());
+
+    // Two columns are as far apart as they look only when they are equally deep.
+    let two = |turn: f64| {
+        let far = column().translate(DVec3::X * 100.0).unwrap();
+        column().union(&far, 0.05).unwrap().rotate_axis(DVec3::ZERO, DVec3::Z, turn).unwrap()
+    };
+    let down = ViewFrame::looking(DVec3::new(-1.0, 1.0, -1.0)).unwrap();
+    for frame in [look, down] {
+        near(across(two(45.0), frame).unwrap(), 130.0, 1e-6);
+        assert!(across(two(0.0), frame).is_err());
+        assert!(across(two(20.0), frame).is_err());
+    }
+    let raised = Brep::cylinder(DVec3::new(105.0, 107.0, 25.0), 15.0, 10.0).unwrap();
+    near(across(column().union(&raised, 0.05).unwrap(), ViewFrame::looking(DVec3::new(-1.0, 1.0, -1.0)).unwrap()).unwrap(), 100.0 * 2f64.sqrt() + 30.0, 1e-6);
+    let ball = Brep::sphere(DVec3::new(5.0, 7.0, 0.0), 15.0).unwrap();
+    near(across(ball, down).unwrap(), 30.0, 1e-6);
+
+    // Drawings laid over each other keep the depths of what they show.
+    let ring = |at: DVec3| {
+        let far = Brep::cylinder(at, 15.0, 40.0).unwrap();
+        let spec = ViewSpec { frame: look, hidden: false, crease_deg: 30.0, prefixes: vec![] };
+        view_drawing(&[Source::new(&Value::Brep(far), 0.0).unwrap()], &spec).unwrap()
+    };
+    let over = |other: DVec3| {
+        let mut d = sheet(&[&ring(DVec3::ZERO), &ring(other)], Arrange::Overlay, 0.0, &[], 1.0, None).unwrap();
+        d.add_linear(&linear(&[], Along::Horizontal)).map(|()| drawn(&d)[0].size)
+    };
+    near(over(DVec3::new(100.0, 100.0, 0.0)).unwrap(), 100.0 * 2f64.sqrt() + 30.0, 1e-6);
+    assert!(over(DVec3::new(100.0, 0.0, 0.0)).is_err());
+
+    // A cut face lies in the drawing, so its own width is true; what stands behind it is not.
+    let cut = |beyond: bool| {
+        let view = ViewSpec { frame: look, hidden: false, crease_deg: 30.0, prefixes: vec![] };
+        let spec = SectionSpec { view, origin: DVec3::ZERO, beyond, depth: 0.0, hatch: false };
+        let mut d = section_drawing(&[Source::new(&Value::Brep(block.clone()), 0.0).unwrap()], &spec).unwrap();
+        d.add_linear(&linear(&[], Along::Horizontal)).map(|()| drawn(&d)[0].size)
+    };
+    near(cut(false).unwrap(), 60.0 * 2f64.sqrt(), 1e-6);
+    assert!(cut(true).is_err());
 }
 
 #[test]

@@ -16,7 +16,7 @@ use super::merge::{Piece, Rank};
 use super::source::{Source, extent, settle};
 use super::view::{
     Blinds, Caps, Chord, Exact, ViewFrame, ViewSpec, check_crease, drawing_size, edge_pieces, feature_chords,
-    finish, fit_circle, is_straight, prefix_of, prefixed,
+    finish, fit_circle, is_straight, prefix_of, prefixed, square_ends,
 };
 use super::{Drawing, Layer, Linetype, Path, Shape, arc_points, arc_steps, bad, unit};
 use crate::error::{CoreError, Result};
@@ -514,6 +514,13 @@ pub fn section_drawing(sources: &[Source], spec: &SectionSpec) -> Result<Drawing
     }
 
     let mut pieces: Vec<(Rank, Piece)> = cuts.iter().flatten().flat_map(|l| cover(&l.path)).collect();
+    // What is cut lies in the cutting plane.
+    let mut edges: Vec<(DVec3, DVec3, bool)> = cuts
+        .iter()
+        .flatten()
+        .flat_map(|l| l.raw.windows(2).map(|w| (w[0], w[1])).chain(l.path.closed.then(|| (l.raw[l.raw.len() - 1], l.raw[0]))))
+        .map(|(a, b)| (a.extend(plane.height), b.extend(plane.height), false))
+        .collect();
     if spec.beyond {
         let drop = |mut p: DVec3| {
             p.z -= plane.height;
@@ -536,6 +543,8 @@ pub fn section_drawing(sources: &[Source], spec: &SectionSpec) -> Result<Drawing
             .flat_map(|(i, s)| feature_chords(s, i, frame, spec.view.crease_deg, size))
             .filter_map(|c| clip(Chord { a: drop(c.a), b: drop(c.b), ..c }, spec.depth, slack))
             .collect();
+        let back = DVec3::Z * plane.height;
+        edges.extend(chords.iter().map(|c| (c.a + back, c.b + back, c.round.is_some())));
         let caps = Caps::new(
             cuts.iter()
                 .map(|loops| loops.iter().filter(|l| l.path.closed).map(|l| l.raw.clone()).collect())
@@ -543,6 +552,7 @@ pub fn section_drawing(sources: &[Source], spec: &SectionSpec) -> Result<Drawing
         );
         pieces.extend(edge_pieces(&mut drawing, &chords, &Blinds::new(&triangles, size), Some(&caps), &spec.view, size));
     }
+    drawing.square_ends = square_ends(&edges);
     finish(&mut drawing, pieces, size);
     if drawing.entities.is_empty() {
         let (lo, hi) = extent(sources).expect("checked above");

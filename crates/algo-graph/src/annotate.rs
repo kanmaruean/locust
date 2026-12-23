@@ -65,7 +65,7 @@ impl NodeOp for DrawingDimensionsNode {
             inputs: vec![
                 drawing_port(),
                 optional_port("points", ValueType::Point, ParamAccess::List, "Points of the model to measure between, in any order; those above one another count once. Leave unwired for the overall size"),
-                port("along", ValueType::Text, ParamAccess::Item, Some(json!("horizontal")), "`horizontal` or `vertical` on the drawing, or `aligned` with the line from the first point to the last"),
+                port("along", ValueType::Text, ParamAccess::Item, Some(json!("horizontal")), "`horizontal` or `vertical` on the drawing, or `aligned` with the line from the first point to the last, which gives true lengths on isometric and slanted views too"),
                 port("sizes", ValueType::Text, ParamAccess::Item, Some(json!("chain")), "`chain` between neighbouring points, `total` from first to last, or `both`"),
                 port("side", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "Where the dimension line stands: `below`, `above`, `left`, `right`; `auto` is below, left for vertical sizes, and above for aligned ones"),
                 port("offset_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Paper distance from the edge of the drawing (from the points, for `aligned`) to the first dimension line; 0 picks the next free row"),

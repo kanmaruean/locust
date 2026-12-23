@@ -9,6 +9,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use glam::{DVec2, DVec3};
 
 use super::text::{line_width, text_size};
+use super::view::along_axis;
 use super::{Align, Drawing, Layer, Linetype, Shape, VAlign, ViewFrame, bad, bulge_arc};
 use crate::error::{CoreError, Result};
 
@@ -76,6 +77,8 @@ pub enum Dimension {
         /// The dimension line passes `out` paper millimetres from this point.
         line: DVec2,
         out: DVec2,
+        /// Real size over size on the drawing: more than 1 for lengths a slanted view shows short.
+        times: f64,
         /// Text in place of each size, `<>` standing for the size itself; missing or empty: the size.
         texts: Vec<String>,
         style: DimStyle,
@@ -152,6 +155,11 @@ impl Dimension {
         }
     }
 
+    /// Real size over size on the drawing.
+    pub(crate) fn times(&self) -> f64 {
+        if let Self::Linear { times, .. } = self { *times } else { 1.0 }
+    }
+
     pub(crate) fn moved(&self, by: DVec2) -> Self {
         let mut d = self.clone();
         match &mut d {
@@ -169,11 +177,11 @@ impl Dimension {
     pub(crate) fn scaled(&self, k: f64) -> Self {
         let mut d = self.clone();
         match &mut d {
-            Self::Linear { stations, dir, line, texts, style, .. } => {
+            Self::Linear { stations, dir, line, times, texts, style, .. } => {
                 *texts = stations
                     .windows(2)
                     .enumerate()
-                    .map(|(i, w)| label(texts.get(i).map_or("", |t| t), &size_text((w[1] - w[0]).dot(*dir).abs(), style.decimals)))
+                    .map(|(i, w)| label(texts.get(i).map_or("", |t| t), &size_text((w[1] - w[0]).dot(*dir).abs() * *times, style.decimals)))
                     .collect();
                 stations.iter_mut().for_each(|p| *p *= k);
                 *line *= k;
@@ -192,8 +200,8 @@ impl Dimension {
     /// The dimensions at a plot scale (real millimetres per paper millimetre).
     pub(crate) fn drawn(&self, scale: f64) -> Vec<Drawn> {
         match self {
-            Self::Linear { stations, dir, line, out, texts, style } => {
-                linear(stations, *dir, *line + *out * scale, texts, *style, scale)
+            Self::Linear { stations, dir, line, out, times, texts, style } => {
+                linear(stations, *dir, *line + *out * scale, *times, texts, *style, scale)
             }
             Self::Round { center, radius, diameter, toward, clear, out, text, style } => {
                 let u = DVec2::from_angle(*toward);
@@ -237,7 +245,15 @@ fn round_text(radius: f64, diameter: bool, style: DimStyle) -> String {
 }
 
 /// A chain of dimensions with their line through `through`.
-fn linear(stations: &[DVec2], dir: DVec2, through: DVec2, texts: &[String], style: DimStyle, scale: f64) -> Vec<Drawn> {
+fn linear(
+    stations: &[DVec2],
+    dir: DVec2,
+    through: DVec2,
+    times: f64,
+    texts: &[String],
+    style: DimStyle,
+    scale: f64,
+) -> Vec<Drawn> {
     let up = dir.perp();
     let foot = |p: DVec2| p + up * (through - p).dot(up);
     let h = style.text_height * scale;
@@ -246,7 +262,7 @@ fn linear(stations: &[DVec2], dir: DVec2, through: DVec2, texts: &[String], styl
     let along = |p: DVec2| p.dot(dir);
     let sizes: Vec<f64> = stations.windows(2).map(|w| (w[1] - w[0]).dot(dir).abs()).collect();
     let written: Vec<String> = (0..n)
-        .map(|i| label(texts.get(i).map_or("", |t| t), &size_text(sizes[i], style.decimals)))
+        .map(|i| label(texts.get(i).map_or("", |t| t), &size_text(sizes[i] * times, style.decimals)))
         .collect();
     let widths: Vec<f64> = written.iter().map(|t| line_width(t) * h).collect();
     let spans: Vec<(f64, f64)> =
@@ -328,7 +344,7 @@ fn linear(stations: &[DVec2], dir: DVec2, through: DVec2, texts: &[String], styl
             parts.push(turned_text(text_at, style.text_height, written[i].clone(), dir.to_angle()));
             Drawn {
                 measure: Measure::Linear { a, b, line: q, angle: dir.to_angle() },
-                size: sizes[i],
+                size: sizes[i] * times,
                 text: texts.get(i).map(|t| t.trim().to_string()).unwrap_or_default(),
                 text_at,
                 moved: !fits[i],
@@ -460,14 +476,12 @@ fn dimension_layer(d: &mut Drawing) -> usize {
     d.layer(Layer::new("DIMENSIONS", 4, Linetype::Continuous, 18))
 }
 
-fn along_axis(v: DVec3) -> bool {
-    v.to_array().iter().filter(|x| x.abs() < 1e-6).count() == 2
+fn one_spot() -> CoreError {
+    bad("`aligned` measures from the first point to the last, and here they fall on one spot of the drawing")
 }
 
-fn foreshortened(what: &str) -> CoreError {
-    bad(format!(
-        "{what} would come out foreshortened on this slanted view; measure points equally far from the viewer, or a plan, elevation or section"
-    ))
+fn foreshortened(what: &str, instead: &str) -> CoreError {
+    bad(format!("{what} would come out foreshortened on this slanted view; {instead}"))
 }
 
 impl Drawing {
@@ -507,9 +521,7 @@ impl Drawing {
                 let (Some(a), Some(b)) = (stations.first(), stations.last()) else {
                     return Err(bad("`aligned` measures along a line through points: wire at least two to `points`"));
                 };
-                let way = (*b - *a).truncate().try_normalize().ok_or_else(|| {
-                    bad("`aligned` measures from the first point to the last, and here they fall on one spot of the drawing")
-                })?;
+                let way = (*b - *a).truncate().try_normalize().ok_or_else(one_spot)?;
                 readable(way)
             }
         };
@@ -530,10 +542,20 @@ impl Drawing {
         // tilted straight down. Other sizes are only true between points equally far away.
         let skewed = self.slanted().is_some_and(|f| spec.along == Along::Aligned || !along_axis(f.lift(dir, 0.0)));
         if stations.is_empty() {
-            if skewed {
-                return Err(foreshortened("the overall size"));
+            let ends = self.extremes(dir, out)?;
+            let square = &self.square_ends[usize::from(spec.along == Along::Vertical)];
+            let near = 1e-5 * (hi - lo).length();
+            let [from, to] = [0, 1].map(|i| {
+                let place = ends[i].dot(dir);
+                square.iter().filter(|s| s.is_at(place, near)).collect::<Vec<_>>()
+            });
+            if skewed && !from.iter().any(|a| to.iter().any(|b| a.level_with(b, near))) {
+                return Err(foreshortened(
+                    "the overall size",
+                    "give `points` with `along: \"aligned\"` for true lengths, or dimension a plan, elevation or section",
+                ));
             }
-            stations = self.extremes(dir, out)?.into_iter().map(|p| p.extend(0.0)).collect();
+            stations = ends.into_iter().map(|p| p.extend(0.0)).collect();
         }
         if !stations.iter().all(|p| p.is_finite()) {
             return Err(CoreError::NonFiniteCoordinate { context: "dimension points" });
@@ -563,8 +585,26 @@ impl Drawing {
         }
         // Points typed to a few decimals are not quite equally far away.
         let short = |w: &[DVec3]| along(w[1] - w[0]) < (1.0 - 1e-6) * along(w[1] - w[0]).hypot(w[1].z - w[0].z);
+        let mut times = 1.0;
         if skewed && kept.windows(2).any(short) {
-            return Err(foreshortened("these sizes"));
+            if spec.along != Along::Aligned {
+                return Err(foreshortened(
+                    "these sizes",
+                    "`along: \"aligned\"` gives the true length between points, or measure points equally far from the viewer",
+                ));
+            }
+            let from = kept[0];
+            let run = kept[kept.len() - 1] - from;
+            times = run.length() / along(run);
+            if times > 1e3 {
+                return Err(one_spot());
+            }
+            // Beside the line, a point's place on the drawing is not its place along the line.
+            if kept.iter().any(|&p| (p - from).cross(run.normalize()).length() > 1e-4 * run.length()) {
+                return Err(bad("`aligned` on a slanted view needs points on one line in space; dimension the others by themselves"));
+            }
+            // Dimensions of parallel lines share a style in CAD, so rounding must not part them.
+            times = (times * 1e9).round() / 1e9;
         }
         let kept: Vec<DVec2> = kept.into_iter().map(DVec3::truncate).collect();
         let total = vec![kept[0], kept[kept.len() - 1]];
@@ -596,7 +636,7 @@ impl Drawing {
         let mut texts = spec.texts.iter().map(|t| t.trim().to_string());
         for stations in rows {
             let texts: Vec<String> = texts.by_ref().take(stations.len() - 1).collect();
-            let shape = Dimension::Linear { stations, dir, line, out: out * stand, texts, style: spec.style };
+            let shape = Dimension::Linear { stations, dir, line, out: out * stand, times, texts, style: spec.style };
             self.push(layer, Shape::Dimension(shape));
             stand += step;
         }
@@ -803,7 +843,7 @@ impl Drawing {
             return Err(bad("`from` and `to` lie in one direction from `vertex` on the drawing: there is no angle between them"));
         }
         if self.slanted().is_some() && (sweep.min(TAU - sweep) - real).abs() > 1e-6 {
-            return Err(foreshortened("this angle"));
+            return Err(foreshortened("this angle", "dimension it on a view square to it"));
         }
         let layer = dimension_layer(self);
         let style = DimStyle { ends: Ends::Arrow, ..style };
