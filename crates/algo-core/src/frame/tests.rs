@@ -572,3 +572,121 @@ fn supports_braces_and_corners_still_end_the_buckling_length() {
     let r = buckling_ratios(&inp, h);
     assert!(close(r[0], 0.25, 1e-9), "{r:?}");
 }
+
+/// A two-storey braced frame with hinged braces, a sloping member and a load inside a beam.
+fn storeys() -> FrameInput {
+    let p = |x: f64, z: f64| DVec3::new(x, 0.0, z);
+    let mut brace = member(p(0.0, 0.0), p(6.0, 3.5));
+    brace.release = [true, true];
+    let mut inp = frame(vec![
+        member(p(0.0, 0.0), p(0.0, 7.0)),
+        member(p(6.0, 0.0), p(6.0, 7.0)),
+        member(p(0.0, 3.5), p(6.0, 3.5)),
+        member(p(0.0, 7.0), p(6.0, 7.0)),
+        member(p(6.0, 3.5), DVec3::new(8.0, 1.5, 4.0)),
+        brace,
+    ]);
+    inp.supports = vec![fixed(p(0.0, 0.0)), fixed(p(6.0, 0.0))];
+    inp
+}
+
+#[test]
+fn load_sets_match_one_analysis_each() {
+    let mut inp = storeys();
+    let down = DVec3::new(0.0, 0.0, -8_000.0);
+    let sets = [
+        FrameLoadSet {
+            name: "gravity".into(),
+            loads: vec![load(DVec3::new(2.0, 0.0, 7.0), DVec3::new(0.0, 0.0, -20_000.0))],
+            line_loads_n_m: vec![DVec3::ZERO, DVec3::ZERO, down, down, DVec3::ZERO, DVec3::ZERO],
+            self_weight: 1.35,
+        },
+        FrameLoadSet {
+            name: "wind".into(),
+            loads: vec![FrameLoad {
+                point: DVec3::new(0.0, 0.0, 7.0),
+                force_n: DVec3::new(15_000.0, 2_000.0, 0.0),
+                moment_nm: DVec3::new(0.0, 500.0, 0.0),
+            }],
+            line_loads_n_m: Vec::new(),
+            self_weight: 0.9,
+        },
+    ];
+    let together = analyze_frame_sets(&inp, &sets).unwrap();
+    for (set, r) in sets.iter().zip(&together) {
+        // The same loads put on the frame itself, with the other set's load point there too.
+        inp.loads.clone_from(&set.loads);
+        inp.loads.extend(sets.iter().flat_map(|s| &s.loads).map(|l| load(l.point, DVec3::ZERO)));
+        for (i, m) in inp.members.iter_mut().enumerate() {
+            let own = SEC.density_kg_m3 * SEC.area_m2 * GRAVITY_M_S2 * set.self_weight;
+            m.line_load_n_m = set.line_loads_n_m.get(i).copied().unwrap_or_default() - DVec3::Z * own;
+        }
+        let alone = analyze_frame(&inp).unwrap();
+        assert_eq!(r.members.len(), alone.members.len());
+        for mi in 0..r.members.len() {
+            let i = (0..alone.members.len())
+                .find(|&i| alone.nodes[alone.members[i][0]] == r.nodes[r.members[mi][0]] && alone.nodes[alone.members[i][1]] == r.nodes[r.members[mi][1]])
+                .unwrap();
+            assert!(close(r.utilization[mi], alone.utilization[i], 1e-9), "{mi}");
+            assert!((r.moment_y_nm[mi] - alone.moment_y_nm[i]).abs() < 1e-5);
+            assert!((r.axial_n[mi] - alone.axial_n[i]).abs() < 1e-5);
+        }
+        for (a, b) in r.reactions_n.iter().zip(&alone.reactions_n) {
+            assert!(a.distance(*b) < 1e-5);
+        }
+        assert!(close(r.max_displacement_m(), alone.max_displacement_m(), 1e-9));
+    }
+}
+
+#[test]
+fn own_loads_act_with_every_set() {
+    let tip = DVec3::new(3.0, 0.0, 0.0);
+    let mut inp = frame(vec![member(DVec3::ZERO, tip)]);
+    inp.supports.push(fixed(DVec3::ZERO));
+    inp.loads.push(load(tip, DVec3::new(0.0, 0.0, -1_000.0)));
+    let set = |f: f64| FrameLoadSet { loads: vec![load(tip, DVec3::new(0.0, 0.0, f))], ..Default::default() };
+    let r = analyze_frame_sets(&inp, &[set(0.0), set(-2_000.0), set(4_000.0)]).unwrap();
+    let m: Vec<f64> = r.iter().map(|r| r.moment_y_nm[0]).collect();
+    // The largest in magnitude: +3, +9 and -9 kN·m.
+    assert!(close(m[0], 3_000.0, 1e-9) && close(m[1], 9_000.0, 1e-9) && close(m[2], -9_000.0, 1e-9), "{m:?}");
+}
+
+#[test]
+fn envelope_takes_each_value_from_its_worst_result() {
+    // A cantilever column: heavy axial load, side load, and the same side load the other way.
+    let top = DVec3::new(0.0, 0.0, 4.0);
+    let mut inp = frame(vec![member(DVec3::ZERO, top)]);
+    inp.supports.push(fixed(DVec3::ZERO));
+    let set = |f: DVec3| FrameLoadSet { loads: vec![load(top, f)], ..Default::default() };
+    let sets = [set(DVec3::new(0.0, 0.0, -90_000.0)), set(DVec3::new(9_000.0, 0.0, 30_000.0)), set(DVec3::new(-9_000.0, 0.0, 30_000.0))];
+    let results = analyze_frame_sets(&inp, &sets).unwrap();
+    let all: Vec<&FrameResult> = results.iter().collect();
+    let worst = FrameEnvelope::of(&all);
+    assert!(close(worst.axial_n[0], -90_000.0, 1e-9));
+    assert!(close(worst.moment_y_nm[0].abs(), 36_000.0, 1e-9) && close(worst.max_moment_nm, 36_000.0, 1e-9));
+    // Bending gives 180 + 6 MPa of 355; compression 90 kN over the Euler load of 648 kN. Both
+    // wind directions are equally bad, so the first one is named.
+    assert_eq!((worst.governing[0], worst.most_displaced), (1, 1));
+    assert!(close(worst.utilization[0], 186.0 / 355.0, 1e-9), "{}", worst.utilization[0]);
+    assert!(close(worst.max_displacement_m, results[1].max_displacement_m(), 1e-12));
+    assert!(close(worst.reactions_n[0].length(), 90_000.0, 1e-9));
+    assert!(close(worst.reaction_moments_nm[0].length(), 36_000.0, 1e-9));
+    // One result is its own envelope.
+    let one = FrameEnvelope::of(&all[..1]);
+    assert_eq!((&one.axial_n, &one.utilization), (&results[0].axial_n, &results[0].utilization));
+}
+
+#[test]
+fn errors_name_the_load_set() {
+    let mut inp = frame(vec![member(DVec3::ZERO, DVec3::X)]);
+    inp.supports.push(fixed(DVec3::ZERO));
+    let set = |name: &str, p: DVec3| FrameLoadSet { name: name.into(), loads: vec![load(p, -DVec3::Z)], ..Default::default() };
+    let err = analyze_frame_sets(&inp, &[set("ULS 1", DVec3::X), set("ULS 2", DVec3::Y)]).unwrap_err().to_string();
+    assert!(err.contains("load combination 'ULS 2': load 0") && err.contains("not on any member"), "{err}");
+    // A bar hinged at both ends, held at one: only the set that pushes it sideways fails.
+    inp.members[0].release = [true, true];
+    let push = |name: &str, f: DVec3| FrameLoadSet { name: name.into(), loads: vec![load(DVec3::X, f)], ..Default::default() };
+    assert!(analyze_frame_sets(&inp, &[push("pull", DVec3::X)]).is_ok());
+    let err = analyze_frame_sets(&inp, &[push("pull", DVec3::X), push("lift", DVec3::Z)]).unwrap_err().to_string();
+    assert!(err.contains("load combination 'lift': the frame is a mechanism"), "{err}");
+}

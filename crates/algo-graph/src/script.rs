@@ -19,7 +19,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use algo_core::{Brep, Building, CoreError, DataPath, DataTree, Drawing, Mesh, Plane, Polyline, Value, ValueType, zip_longest};
+use algo_core::{
+    Brep, Building, CoreError, DataPath, DataTree, Drawing, LoadCase, Mesh, Plane, Polyline, Value, ValueType, zip_longest,
+};
 use glam::DVec3;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Position, Scope};
 use serde_json::json;
@@ -527,6 +529,10 @@ struct ScriptDrawing(Rc<Drawing>);
 #[derive(Debug, Clone)]
 struct ScriptBuilding(Rc<Building>);
 
+/// Scripts can pass a load case on, but not look inside it.
+#[derive(Debug, Clone)]
+struct ScriptLoadCase(Rc<LoadCase>);
+
 fn value_to_dynamic(value: &Value) -> Dynamic {
     match value {
         Value::Number(n) => Dynamic::from_float(*n),
@@ -540,6 +546,7 @@ fn value_to_dynamic(value: &Value) -> Dynamic {
         Value::Brep(b) => Dynamic::from(ScriptBrep(Rc::new(b.clone()))),
         Value::Drawing(d) => Dynamic::from(ScriptDrawing(Rc::new(d.clone()))),
         Value::Building(b) => Dynamic::from(ScriptBuilding(Rc::new(b.clone()))),
+        Value::LoadCase(c) => Dynamic::from(ScriptLoadCase(Rc::new(c.clone()))),
         Value::Text(t) => Dynamic::from(ImmutableString::from(t.as_str())),
     }
 }
@@ -651,6 +658,10 @@ fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Resul
     if value.is::<ScriptBuilding>() {
         let building = unshare(value.cast::<ScriptBuilding>().0, |b| b.part_count(), copied)?;
         return Ok(Value::Building(building));
+    }
+    if value.is::<ScriptLoadCase>() {
+        let size = |c: &LoadCase| c.point_loads.len() + c.line_loads_kn_m.len();
+        return Ok(Value::LoadCase(unshare(value.cast::<ScriptLoadCase>().0, size, copied)?));
     }
     if value.is::<ScriptBrep>() {
         let size = |b: &Brep| {

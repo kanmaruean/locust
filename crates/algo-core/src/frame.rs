@@ -15,6 +15,10 @@
 //! factorisation on a reverse Cuthill-McKee node order, then recover end forces, internal forces
 //! and deflections along each member, utilisation and support reactions.
 //!
+//! Several load sets (load combinations) share one stiffness matrix: [`analyze_frame_sets`]
+//! factorises it once and solves for each set, and a [`FrameEnvelope`] picks the worst of the
+//! results member by member.
+//!
 //! **Member axes**: local x runs from the start to the end of the member; local z is the
 //! direction of the member's `up` vector made square to x (so for a horizontal beam with the
 //! default up `+Z`, z points up and vertical loads bend it about y, the strong axis of a section
@@ -35,6 +39,10 @@ use glam::DVec3;
 
 use crate::error::{CoreError, Result};
 use crate::fea::{GRAVITY_M_S2, NodeIndex};
+
+mod envelope;
+
+pub use envelope::FrameEnvelope;
 
 /// Largest number of stored entries in the factorised stiffness matrix (about 200 MB).
 pub const MAX_PROFILE_ENTRIES: usize = 25_000_000;
@@ -114,6 +122,18 @@ pub struct FrameInput {
     pub split_at_nodes: bool,
 }
 
+/// Loads that act together with the ones in a [`FrameInput`], e.g. one load combination.
+#[derive(Debug, Clone, Default)]
+pub struct FrameLoadSet {
+    /// Named in errors about these loads.
+    pub name: String,
+    pub loads: Vec<FrameLoad>,
+    /// Uniform load on each member in global axes, in N per metre: empty, or one per member.
+    pub line_loads_n_m: Vec<DVec3>,
+    /// The members' own weight in -Z times this factor.
+    pub self_weight: f64,
+}
+
 /// Internal forces at one point along a member, in the member's own axes.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Station {
@@ -182,6 +202,18 @@ impl FrameResult {
 
     pub fn max_utilization(&self) -> f64 {
         self.utilization.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// Largest resultant bending moment anywhere along the members, in N·m.
+    pub fn max_moment_nm(&self) -> f64 {
+        self.stations.iter().flatten().map(|st| st.my.hypot(st.mz)).fold(0.0, f64::max)
+    }
+}
+
+impl FrameLoadSet {
+    /// The start of an error message about this set.
+    fn label(&self) -> String {
+        if self.name.is_empty() { String::new() } else { format!("load combination '{}': ", self.name) }
     }
 }
 
@@ -292,25 +324,33 @@ fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
     x
 }
 
-/// A member's stiffness and loads in its own axes, with released end DOFs condensed out.
+/// The rows and columns of `k` that belong to the released DOFs.
+fn released_block(k: &Mat12, released: &[usize]) -> Vec<Vec<f64>> {
+    released.iter().map(|&i| released.iter().map(|&j| k[i][j]).collect()).collect()
+}
+
+/// A member's stiffness in its own axes, with released end DOFs condensed out.
 struct MemberModel {
     len: f64,
     axes: [DVec3; 3],
-    w_local: DVec3,
-    /// Full (uncondensed) stiffness and equivalent loads, for recovering end forces.
+    /// Full (uncondensed) stiffness, for recovering end forces.
     k_full: Mat12,
-    p_full: [f64; 12],
-    /// Condensed stiffness and loads (zero on released rows and columns).
+    /// Condensed stiffness (zero on released rows and columns).
     k_cond: Mat12,
-    p_cond: [f64; 12],
     released: Vec<usize>,
 }
 
+/// The line load on a member in its own axes, and its work-equivalent end loads: all of them, and
+/// with the released end DOFs condensed out (zero there).
+struct MemberLoad {
+    w_local: DVec3,
+    p_full: [f64; 12],
+    p_cond: [f64; 12],
+}
+
 impl MemberModel {
-    fn new(len: f64, axes: [DVec3; 3], section: &FrameSection, w_global: DVec3, release: [bool; 2]) -> Self {
-        let w_local = DVec3::new(axes[0].dot(w_global), axes[1].dot(w_global), axes[2].dot(w_global));
+    fn new(len: f64, axes: [DVec3; 3], section: &FrameSection, release: [bool; 2]) -> Self {
         let k_full = local_stiffness(section, len);
-        let p_full = equivalent_loads(w_local, len);
         let mut released = Vec::new();
         if release[0] {
             released.extend([4, 5]);
@@ -323,13 +363,12 @@ impl MemberModel {
             released.push(9);
             released.sort_unstable();
         }
-        let (mut k_cond, mut p_cond) = (k_full, p_full);
+        let mut k_cond = k_full;
         if !released.is_empty() {
             let kept: Vec<usize> = (0..12).filter(|i| !released.contains(i)).collect();
             let m = released.len();
-            let krr: Vec<Vec<f64>> = released.iter().map(|&i| released.iter().map(|&j| k_full[i][j]).collect()).collect();
-            // Columns of Krr⁻¹ Krk for each kept DOF, and Krr⁻¹ pr.
-            let krr_inv_p = solve_dense(krr.clone(), released.iter().map(|&i| p_full[i]).collect());
+            let krr = released_block(&k_full, &released);
+            // Columns of Krr⁻¹ Krk for each kept DOF.
             let mut krr_inv_krk = vec![vec![0.0; 12]; m];
             for &c in &kept {
                 let col = solve_dense(krr.clone(), released.iter().map(|&i| k_full[i][c]).collect());
@@ -338,13 +377,7 @@ impl MemberModel {
                 }
             }
             k_cond = [[0.0; 12]; 12];
-            p_cond = [0.0; 12];
             for &i in &kept {
-                let mut p = p_full[i];
-                for (r, &ri) in released.iter().enumerate() {
-                    p -= k_full[i][ri] * krr_inv_p[r];
-                }
-                p_cond[i] = p;
                 for &j in &kept {
                     let mut v = k_full[i][j];
                     for (r, &ri) in released.iter().enumerate() {
@@ -354,7 +387,28 @@ impl MemberModel {
                 }
             }
         }
-        Self { len, axes, w_local, k_full, p_full, k_cond, p_cond, released }
+        Self { len, axes, k_full, k_cond, released }
+    }
+
+    /// The uniform load `w_global` (N per metre) on this member.
+    fn load(&self, w_global: DVec3) -> MemberLoad {
+        let w_local = DVec3::from_array(self.axes.map(|axis| axis.dot(w_global)));
+        let p_full = equivalent_loads(w_local, self.len);
+        let mut p_cond = p_full;
+        let rel = &self.released;
+        if !rel.is_empty() {
+            let krr_inv_p = solve_dense(released_block(&self.k_full, rel), rel.iter().map(|&i| p_full[i]).collect());
+            for i in 0..12 {
+                if rel.contains(&i) {
+                    p_cond[i] = 0.0;
+                } else {
+                    for (r, &ri) in rel.iter().enumerate() {
+                        p_cond[i] -= self.k_full[i][ri] * krr_inv_p[r];
+                    }
+                }
+            }
+        }
+        MemberLoad { w_local, p_full, p_cond }
     }
 
     /// Global 12 x 12 condensed stiffness: Tᵀ k T, block by block.
@@ -381,10 +435,10 @@ impl MemberModel {
     }
 
     /// Global equivalent loads (condensed).
-    fn global_loads(&self) -> [f64; 12] {
+    fn global_loads(&self, load: &MemberLoad) -> [f64; 12] {
         let mut out = [0.0; 12];
         for blk in 0..4 {
-            let v = DVec3::from_slice(&self.p_cond[3 * blk..3 * blk + 3]);
+            let v = DVec3::from_slice(&load.p_cond[3 * blk..3 * blk + 3]);
             let g = self.axes[0] * v.x + self.axes[1] * v.y + self.axes[2] * v.z;
             out[3 * blk..3 * blk + 3].copy_from_slice(&g.to_array());
         }
@@ -392,7 +446,7 @@ impl MemberModel {
     }
 
     /// Local end displacements (with the released rotations solved) and end forces on the member.
-    fn end_forces(&self, d_global: &[f64; 12]) -> ([f64; 12], [f64; 12]) {
+    fn end_forces(&self, load: &MemberLoad, d_global: &[f64; 12]) -> ([f64; 12], [f64; 12]) {
         let mut d = [0.0; 12];
         for blk in 0..4 {
             let g = DVec3::from_slice(&d_global[3 * blk..3 * blk + 3]);
@@ -405,10 +459,10 @@ impl MemberModel {
                 d[i] = 0.0;
             }
             let rel = &self.released;
-            let krr: Vec<Vec<f64>> = rel.iter().map(|&i| rel.iter().map(|&j| self.k_full[i][j]).collect()).collect();
+            let krr = released_block(&self.k_full, rel);
             let rhs: Vec<f64> = rel
                 .iter()
-                .map(|&i| self.p_full[i] - (0..12).map(|j| self.k_full[i][j] * d[j]).sum::<f64>())
+                .map(|&i| load.p_full[i] - (0..12).map(|j| self.k_full[i][j] * d[j]).sum::<f64>())
                 .collect();
             for (&i, v) in rel.iter().zip(solve_dense(krr, rhs)) {
                 d[i] = v;
@@ -416,7 +470,7 @@ impl MemberModel {
         }
         let mut f = [0.0; 12];
         for i in 0..12 {
-            f[i] = (0..12).map(|j| self.k_full[i][j] * d[j]).sum::<f64>() - self.p_full[i];
+            f[i] = (0..12).map(|j| self.k_full[i][j] * d[j]).sum::<f64>() - load.p_full[i];
         }
         for &i in &self.released {
             f[i] = 0.0;
@@ -424,8 +478,8 @@ impl MemberModel {
         (d, f)
     }
 
-    fn station(&self, f: &[f64; 12], x: f64) -> Station {
-        let w = self.w_local;
+    fn station(load: &MemberLoad, f: &[f64; 12], x: f64) -> Station {
+        let w = load.w_local;
         let (f1, m1) = (DVec3::from_slice(&f[0..3]), DVec3::from_slice(&f[3..6]));
         Station {
             x_m: x,
@@ -440,7 +494,7 @@ impl MemberModel {
 
     /// Displacement at `x` in local axes from the local end displacements `d`, including the
     /// fixed-end deflection under the line load.
-    fn local_displacement(&self, s: &FrameSection, d: &[f64; 12], x: f64) -> DVec3 {
+    fn local_displacement(&self, load: &MemberLoad, s: &FrameSection, d: &[f64; 12], x: f64) -> DVec3 {
         let l = self.len;
         let xi = x / l;
         let (h1, h2, h3, h4) = (
@@ -449,7 +503,7 @@ impl MemberModel {
             3.0 * xi * xi - 2.0 * xi * xi * xi,
             l * (xi * xi * xi - xi * xi),
         );
-        let w = self.w_local;
+        let w = load.w_local;
         let e = s.e_modulus_pa;
         let bubble = x * x * (l - x) * (l - x) / 24.0;
         let u = d[0] * (1.0 - xi) + d[6] * xi + w.x * x * (l - x) / (2.0 * e * s.area_m2);
@@ -511,7 +565,7 @@ fn symmetric_eigen6(mut a: [[f64; 6]; 6]) -> ([f64; 6], [[f64; 6]; 6]) {
 
 const DOF_NAMES: [&str; 6] = ["x", "y", "z", "rotation about x", "rotation about y", "rotation about z"];
 
-fn mechanism_at(node: DVec3, dir: &[f64; 6]) -> CoreError {
+fn mechanism_at(set: &str, node: DVec3, dir: &[f64; 6]) -> CoreError {
     let t = DVec3::new(dir[0], dir[1], dir[2]);
     let r = DVec3::new(dir[3], dir[4], dir[5]);
     let what = if t.length() >= r.length() {
@@ -522,7 +576,7 @@ fn mechanism_at(node: DVec3, dir: &[f64; 6]) -> CoreError {
         format!("turn about [{:.3}, {:.3}, {:.3}]", r.x, r.y, r.z)
     };
     invalid(format!(
-        "the frame is a mechanism: node {node} can {what} without bending or stretching any member; add a member or a support there, or remove a release"
+        "{set}the frame is a mechanism: node {node} can {what} without bending or stretching any member; add a member or a support there, or remove a release"
     ))
 }
 
@@ -619,6 +673,14 @@ fn buckling_lengths(
 
 /// Run a linear-elastic analysis of a 3D frame with rigid joints.
 pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
+    Ok(analyze_frame_sets(input, &[FrameLoadSet::default()])?.swap_remove(0))
+}
+
+/// Run [`analyze_frame`] once per load set, each time with the loads of `input` and of the set.
+///
+/// The load points of every set split the members they lie on, so nodes and members are the same
+/// in every result.
+pub fn analyze_frame_sets(input: &FrameInput, sets: &[FrameLoadSet]) -> Result<Vec<FrameResult>> {
     if input.members.is_empty() {
         return Err(invalid("frame analysis needs at least one member"));
     }
@@ -654,6 +716,15 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
             return Err(CoreError::NonFiniteCoordinate { context: "frame line load" });
         }
     }
+    for set in sets {
+        let n = set.line_loads_n_m.len();
+        if n != 0 && n != input.members.len() {
+            return Err(invalid(format!("{}{n} line loads for {} members", set.label(), input.members.len())));
+        }
+        if !set.self_weight.is_finite() || set.line_loads_n_m.iter().any(|w| !w.is_finite()) {
+            return Err(CoreError::NonFiniteCoordinate { context: "frame line load" });
+        }
+    }
 
     // 1. Merge end points into nodes.
     let mut index = NodeIndex::new(tol);
@@ -673,7 +744,8 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     // 2. Support and load points inside a member become nodes too. Supports go first, so nodes
     // from `holding_nodes` on only carry a load and don't hold the member against buckling.
     let mut holding_nodes = end_nodes;
-    let extra = input.supports.iter().map(|s| s.point).chain(input.loads.iter().map(|l| l.point));
+    let load_points = input.loads.iter().chain(sets.iter().flat_map(|s| &s.loads)).map(|l| l.point);
+    let extra = input.supports.iter().map(|s| s.point).chain(load_points);
     for (i, p) in extra.enumerate() {
         if !p.is_finite() {
             return Err(CoreError::NonFiniteCoordinate { context: "frame support or load point" });
@@ -787,43 +859,62 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
     let end_node_pairs: Vec<[usize; 2]> = member_source.iter().map(|&si| raw[si]).collect();
     let buckling_len = buckling_lengths(&nodes[..end_nodes], &members, &end_node_pairs, &support_nodes, &span_of, span_len);
 
-    // 6. Point loads (unscaled, for reactions) and member models.
-    let mut nodal_force = vec![0.0f64; n_dof];
-    for (li, l) in input.loads.iter().enumerate() {
-        if !l.force_n.is_finite() || !l.moment_nm.is_finite() {
-            return Err(CoreError::NonFiniteCoordinate { context: "frame load vector" });
-        }
-        let node = index.find(l.point).ok_or_else(|| {
-            invalid(format!(
-                "load {li} at {} is not on any member within the tolerance ({tol} m)",
-                l.point
-            ))
-        })?;
-        for a in 0..3 {
-            nodal_force[6 * node + a] += l.force_n[a];
-            nodal_force[6 * node + 3 + a] += l.moment_nm[a];
-        }
-    }
-    let mut models = Vec::with_capacity(members.len());
-    let mut force = nodal_force.clone();
-    for (mi, &[a, b]) in members.iter().enumerate() {
-        let src = &input.members[member_source[mi]];
-        let s = &src.section;
-        let mut w = src.line_load_n_m;
-        if input.self_weight {
-            w.z -= s.density_kg_m3 * s.area_m2 * GRAVITY_M_S2;
-        }
-        let axes = member_axes(nodes[a], nodes[b], src.up);
-        let model = MemberModel::new(nodes[a].distance(nodes[b]), axes, s, w, member_release[mi]);
-        let p = model.global_loads();
-        for (k, &node) in [a, b].iter().enumerate() {
-            for d in 0..6 {
-                force[6 * node + d] += p[6 * k + d];
+    // 6. Member models, and the loads of each set on them and on the nodes.
+    let models: Vec<MemberModel> = members
+        .iter()
+        .enumerate()
+        .map(|(mi, &[a, b])| {
+            let src = &input.members[member_source[mi]];
+            let axes = member_axes(nodes[a], nodes[b], src.up);
+            MemberModel::new(nodes[a].distance(nodes[b]), axes, &src.section, member_release[mi])
+        })
+        .collect();
+    let applied = sets
+        .iter()
+        .map(|set| {
+            // Point loads, unscaled for the reactions.
+            let mut nodal = vec![0.0f64; n_dof];
+            for (li, l) in input.loads.iter().chain(&set.loads).enumerate() {
+                if !l.force_n.is_finite() || !l.moment_nm.is_finite() {
+                    return Err(CoreError::NonFiniteCoordinate { context: "frame load vector" });
+                }
+                let node = index.find(l.point).ok_or_else(|| {
+                    invalid(format!(
+                        "{}load {li} at {} is not on any member within the tolerance ({tol} m)",
+                        set.label(),
+                        l.point
+                    ))
+                })?;
+                for a in 0..3 {
+                    nodal[6 * node + a] += l.force_n[a];
+                    nodal[6 * node + 3 + a] += l.moment_nm[a];
+                }
             }
-        }
-        models.push(model);
-    }
-    let force_s: Vec<f64> = (0..n_dof).map(|g| force[g] * scale(g)).collect();
+            let own_weight = if input.self_weight { 1.0 + set.self_weight } else { set.self_weight };
+            let mut force = nodal.clone();
+            let mut on_members = Vec::with_capacity(members.len());
+            for (mi, &[a, b]) in members.iter().enumerate() {
+                let src = &input.members[member_source[mi]];
+                let mut w = src.line_load_n_m;
+                if let Some(extra) = set.line_loads_n_m.get(member_source[mi]) {
+                    w += *extra;
+                }
+                if own_weight != 0.0 {
+                    w.z -= src.section.density_kg_m3 * src.section.area_m2 * GRAVITY_M_S2 * own_weight;
+                }
+                let load = models[mi].load(w);
+                let p = models[mi].global_loads(&load);
+                for (k, &node) in [a, b].iter().enumerate() {
+                    for d in 0..6 {
+                        force[6 * node + d] += p[6 * k + d];
+                    }
+                }
+                on_members.push(load);
+            }
+            let scaled = (0..n_dof).map(|g| force[g] * scale(g)).collect();
+            Ok(AppliedLoads { nodal, on_members, scaled })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // 7. Scaled global member matrices and node blocks.
     let member_kg: Vec<Mat12> = models
@@ -866,17 +957,19 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
             }
         }
         let (vals, vecs) = symmetric_eigen6(block);
-        let load = &force_s[6 * node..6 * node + 6];
-        let load_len = load.iter().map(|x| x * x).sum::<f64>().sqrt();
         for (val, dir) in vals.into_iter().zip(vecs) {
             if val > 1e-12 * max_diag {
                 continue;
             }
             let norm = dir.iter().map(|x| x * x).sum::<f64>().sqrt();
             let dir = dir.map(|x| x / norm);
-            let along: f64 = (0..6).map(|i| load[i] * dir[i]).sum();
-            if along.abs() > 1e-9 * load_len {
-                return Err(mechanism_at(nodes[node], &dir));
+            for (set, loads) in sets.iter().zip(&applied) {
+                let load = &loads.scaled[6 * node..6 * node + 6];
+                let load_len = load.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let along: f64 = (0..6).map(|i| load[i] * dir[i]).sum();
+                if along.abs() > 1e-9 * load_len {
+                    return Err(mechanism_at(&set.label(), nodes[node], &dir));
+                }
             }
             if let Some(a) = (0..6).find(|&a| dir[a].abs() > 1.0 - 1e-12) {
                 restrained[6 * node + a] = true;
@@ -955,7 +1048,7 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
         }
     }
 
-    // 10. Profile Cholesky factorisation and solve.
+    // 10. Profile Cholesky factorisation.
     for i in 0..nf {
         for j in first[i]..=i {
             let k0 = first[i].max(first[j]);
@@ -979,132 +1072,171 @@ pub fn analyze_frame(input: &FrameInput) -> Result<FrameResult> {
             }
         }
     }
-    let mut x: Vec<f64> = free.iter().map(|&g| force_s[g]).collect();
-    for i in 0..nf {
-        let mut v = x[i];
-        for c in first[i]..i {
-            v -= sky[at(i, c)] * x[c];
-        }
-        x[i] = v / sky[at(i, i)];
-    }
-    for i in (0..nf).rev() {
-        x[i] /= sky[at(i, i)];
-        let xi = x[i];
-        for c in first[i]..i {
-            x[c] -= sky[at(i, c)] * xi;
-        }
-    }
-    let mut u = vec![0.0f64; n_dof];
-    for (r, &g) in free.iter().enumerate() {
-        u[g] = x[r] * scale(g);
-    }
-    let displacements: Vec<DVec3> = (0..n_nodes).map(|n| DVec3::from_slice(&u[6 * n..6 * n + 3])).collect();
-    let rotations: Vec<DVec3> = (0..n_nodes).map(|n| DVec3::from_slice(&u[6 * n + 3..6 * n + 6])).collect();
 
-    // 11. End forces, internal forces and deflections along each member, utilisation.
-    let mut node_force = vec![0.0f64; n_dof];
-    let mut result = FrameResult {
-        nodes: Vec::new(),
-        members: Vec::new(),
-        member_source: Vec::new(),
-        axes: models.iter().map(|m| m.axes).collect(),
-        displacements,
-        rotations,
-        stations: Vec::with_capacity(members.len()),
-        station_displacements: Vec::with_capacity(members.len()),
-        axial_n: Vec::new(),
-        shear_y_n: Vec::new(),
-        shear_z_n: Vec::new(),
-        torsion_nm: Vec::new(),
-        moment_y_nm: Vec::new(),
-        moment_z_nm: Vec::new(),
-        stress_pa: Vec::new(),
-        utilization: Vec::new(),
-        reactions_n: Vec::new(),
-        reaction_moments_nm: Vec::new(),
+    // 11. Solve for each load set and work out the results.
+    let split = SplitFrame {
+        input,
+        nodes,
+        members,
+        member_source,
+        models,
+        buckling_len,
+        support_nodes,
         auto_restrained_dofs: auto_restrained,
     };
-    for (mi, &[a, b]) in members.iter().enumerate() {
-        let model = &models[mi];
-        let s = &input.members[member_source[mi]].section;
-        let mut dg = [0.0; 12];
-        dg[..6].copy_from_slice(&u[6 * a..6 * a + 6]);
-        dg[6..].copy_from_slice(&u[6 * b..6 * b + 6]);
-        let (d, f) = model.end_forces(&dg);
-        // Forces on the nodes from this member, for the reactions.
-        for (k, &node) in [a, b].iter().enumerate() {
-            for blk in 0..2 {
-                let v = DVec3::from_slice(&f[6 * k + 3 * blk..6 * k + 3 * blk + 3]);
-                let g = model.axes[0] * v.x + model.axes[1] * v.y + model.axes[2] * v.z;
-                for c in 0..3 {
-                    node_force[6 * node + 3 * blk + c] += g[c];
-                }
+    let mut results = Vec::with_capacity(sets.len());
+    for loads in &applied {
+        let mut x: Vec<f64> = free.iter().map(|&g| loads.scaled[g]).collect();
+        for i in 0..nf {
+            let mut v = x[i];
+            for c in first[i]..i {
+                v -= sky[at(i, c)] * x[c];
+            }
+            x[i] = v / sky[at(i, i)];
+        }
+        for i in (0..nf).rev() {
+            x[i] /= sky[at(i, i)];
+            let xi = x[i];
+            for c in first[i]..i {
+                x[c] -= sky[at(i, c)] * xi;
             }
         }
-        let l = model.len;
-        let mut xs: Vec<f64> = (0..FRAME_STATIONS).map(|i| l * i as f64 / (FRAME_STATIONS - 1) as f64).collect();
-        let w = model.w_local;
-        // Where shear is zero under a line load, the moment peaks.
-        for (fv, wv) in [(f[2], w.z), (f[1], w.y)] {
-            if wv != 0.0 {
-                let xp = -fv / wv;
-                if xp > 1e-9 * l && xp < l * (1.0 - 1e-9) {
-                    xs.push(xp);
-                }
-            }
+        let mut u = vec![0.0f64; n_dof];
+        for (r, &g) in free.iter().enumerate() {
+            u[g] = x[r] * scale(g);
         }
-        xs.sort_by(f64::total_cmp);
-        xs.dedup_by(|p, q| (*p - *q).abs() <= 1e-12 * l);
-        let stations: Vec<Station> = xs.iter().map(|&x| model.station(&f, x)).collect();
-        let disp: Vec<DVec3> = xs
-            .iter()
-            .map(|&x| {
-                let dl = model.local_displacement(s, &d, x);
-                model.axes[0] * dl.x + model.axes[1] * dl.y + model.axes[2] * dl.z
-            })
-            .collect();
-        let largest = |get: fn(&Station) -> f64| {
-            stations.iter().map(get).fold(0.0f64, |m, v| if v.abs() > m.abs() { v } else { m })
+        results.push(split.result(loads, &u));
+    }
+    Ok(results)
+}
+
+/// The loads of one set, ready for the solver.
+struct AppliedLoads {
+    /// Point loads and moments per DOF.
+    nodal: Vec<f64>,
+    on_members: Vec<MemberLoad>,
+    /// Every load per DOF, member loads included, scaled like the unknowns.
+    scaled: Vec<f64>,
+}
+
+/// A frame split at its nodes, for working out results from displacements.
+struct SplitFrame<'a> {
+    input: &'a FrameInput,
+    nodes: Vec<DVec3>,
+    members: Vec<[usize; 2]>,
+    member_source: Vec<usize>,
+    models: Vec<MemberModel>,
+    buckling_len: Vec<f64>,
+    support_nodes: Vec<usize>,
+    auto_restrained_dofs: usize,
+}
+
+impl SplitFrame<'_> {
+    /// End forces, internal forces and deflections along each member, utilisation and reactions
+    /// for the displacements `u`.
+    fn result(&self, loads: &AppliedLoads, u: &[f64]) -> FrameResult {
+        let displacements: Vec<DVec3> = (0..self.nodes.len()).map(|n| DVec3::from_slice(&u[6 * n..6 * n + 3])).collect();
+        let rotations: Vec<DVec3> = (0..self.nodes.len()).map(|n| DVec3::from_slice(&u[6 * n + 3..6 * n + 6])).collect();
+        let mut node_force = vec![0.0f64; u.len()];
+        let mut result = FrameResult {
+            nodes: self.nodes.clone(),
+            members: self.members.clone(),
+            member_source: self.member_source.clone(),
+            axes: self.models.iter().map(|m| m.axes).collect(),
+            displacements,
+            rotations,
+            stations: Vec::with_capacity(self.members.len()),
+            station_displacements: Vec::with_capacity(self.members.len()),
+            axial_n: Vec::new(),
+            shear_y_n: Vec::new(),
+            shear_z_n: Vec::new(),
+            torsion_nm: Vec::new(),
+            moment_y_nm: Vec::new(),
+            moment_z_nm: Vec::new(),
+            stress_pa: Vec::new(),
+            utilization: Vec::new(),
+            reactions_n: Vec::new(),
+            reaction_moments_nm: Vec::new(),
+            auto_restrained_dofs: self.auto_restrained_dofs,
         };
-        let stress = stations
-            .iter()
-            .map(|st| st.n.abs() / s.area_m2 + st.my.abs() / s.wy_m3 + st.mz.abs() / s.wz_m3)
-            .fold(0.0, f64::max);
-        let mut util = stress / s.yield_pa;
-        let min_n = stations.iter().map(|st| st.n).fold(0.0, f64::min);
-        if min_n < 0.0 {
-            let n_cr = PI * PI * s.e_modulus_pa * s.iy_m4.min(s.iz_m4) / buckling_len[mi].powi(2);
-            util = util.max(-min_n / n_cr);
-        }
-        result.axial_n.push(largest(|st| st.n));
-        result.shear_y_n.push(largest(|st| st.vy));
-        result.shear_z_n.push(largest(|st| st.vz));
-        result.torsion_nm.push(largest(|st| st.t));
-        result.moment_y_nm.push(largest(|st| st.my));
-        result.moment_z_nm.push(largest(|st| st.mz));
-        result.stress_pa.push(stress);
-        result.utilization.push(util);
-        result.stations.push(stations);
-        result.station_displacements.push(disp);
-    }
-
-    // 12. Reactions balance the member end forces and the point loads at each support node.
-    for (&node, support) in support_nodes.iter().zip(&input.supports) {
-        let mut r = [0.0; 6];
-        for (c, rc) in r.iter_mut().enumerate() {
-            if support.fixed[c] {
-                let g = 6 * node + c;
-                *rc = node_force[g] - nodal_force[g];
+        for (mi, &[a, b]) in self.members.iter().enumerate() {
+            let (model, load) = (&self.models[mi], &loads.on_members[mi]);
+            let s = &self.input.members[self.member_source[mi]].section;
+            let mut dg = [0.0; 12];
+            dg[..6].copy_from_slice(&u[6 * a..6 * a + 6]);
+            dg[6..].copy_from_slice(&u[6 * b..6 * b + 6]);
+            let (d, f) = model.end_forces(load, &dg);
+            // Forces on the nodes from this member, for the reactions.
+            for (k, &node) in [a, b].iter().enumerate() {
+                for blk in 0..2 {
+                    let v = DVec3::from_slice(&f[6 * k + 3 * blk..6 * k + 3 * blk + 3]);
+                    let g = model.axes[0] * v.x + model.axes[1] * v.y + model.axes[2] * v.z;
+                    for c in 0..3 {
+                        node_force[6 * node + 3 * blk + c] += g[c];
+                    }
+                }
             }
+            let l = model.len;
+            let mut xs: Vec<f64> = (0..FRAME_STATIONS).map(|i| l * i as f64 / (FRAME_STATIONS - 1) as f64).collect();
+            let w = load.w_local;
+            // Where shear is zero under a line load, the moment peaks.
+            for (fv, wv) in [(f[2], w.z), (f[1], w.y)] {
+                if wv != 0.0 {
+                    let xp = -fv / wv;
+                    if xp > 1e-9 * l && xp < l * (1.0 - 1e-9) {
+                        xs.push(xp);
+                    }
+                }
+            }
+            xs.sort_by(f64::total_cmp);
+            xs.dedup_by(|p, q| (*p - *q).abs() <= 1e-12 * l);
+            let stations: Vec<Station> = xs.iter().map(|&x| MemberModel::station(load, &f, x)).collect();
+            let disp: Vec<DVec3> = xs
+                .iter()
+                .map(|&x| {
+                    let dl = model.local_displacement(load, s, &d, x);
+                    model.axes[0] * dl.x + model.axes[1] * dl.y + model.axes[2] * dl.z
+                })
+                .collect();
+            let largest = |get: fn(&Station) -> f64| {
+                stations.iter().map(get).fold(0.0f64, |m, v| if v.abs() > m.abs() { v } else { m })
+            };
+            let stress = stations
+                .iter()
+                .map(|st| st.n.abs() / s.area_m2 + st.my.abs() / s.wy_m3 + st.mz.abs() / s.wz_m3)
+                .fold(0.0, f64::max);
+            let mut util = stress / s.yield_pa;
+            let min_n = stations.iter().map(|st| st.n).fold(0.0, f64::min);
+            if min_n < 0.0 {
+                let n_cr = PI * PI * s.e_modulus_pa * s.iy_m4.min(s.iz_m4) / self.buckling_len[mi].powi(2);
+                util = util.max(-min_n / n_cr);
+            }
+            result.axial_n.push(largest(|st| st.n));
+            result.shear_y_n.push(largest(|st| st.vy));
+            result.shear_z_n.push(largest(|st| st.vz));
+            result.torsion_nm.push(largest(|st| st.t));
+            result.moment_y_nm.push(largest(|st| st.my));
+            result.moment_z_nm.push(largest(|st| st.mz));
+            result.stress_pa.push(stress);
+            result.utilization.push(util);
+            result.stations.push(stations);
+            result.station_displacements.push(disp);
         }
-        result.reactions_n.push(DVec3::new(r[0], r[1], r[2]));
-        result.reaction_moments_nm.push(DVec3::new(r[3], r[4], r[5]));
-    }
 
-    result.nodes = nodes;
-    result.members = members;
-    result.member_source = member_source;
-    Ok(result)
+        // Reactions balance the member end forces and the point loads at each support node.
+        for (&node, support) in self.support_nodes.iter().zip(&self.input.supports) {
+            let mut r = [0.0; 6];
+            for (c, rc) in r.iter_mut().enumerate() {
+                if support.fixed[c] {
+                    let g = 6 * node + c;
+                    *rc = node_force[g] - loads.nodal[g];
+                }
+            }
+            result.reactions_n.push(DVec3::new(r[0], r[1], r[2]));
+            result.reaction_moments_nm.push(DVec3::new(r[3], r[4], r[5]));
+        }
+        result
+    }
 }
 
 #[cfg(test)]

@@ -194,6 +194,7 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(TrussAnalysisNode);
     reg.register(crate::frame::FrameAnalysisNode);
     reg.register(crate::frame::FrameSectionNode);
+    reg.register(crate::frame::LoadCaseNode);
     reg.register(crate::building::BuildingFrameNode);
     reg.register(crate::walls_slabs::BuildingWallsNode);
     reg.register(crate::walls_slabs::BuildingSlabsNode);
