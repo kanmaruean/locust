@@ -118,6 +118,24 @@ impl Sprite {
         pixels
     }
 
+    /// One picture of a Windows `.ico` file: a bitmap with its rows from the bottom up, then a
+    /// mask of the pixels to leave out, which the alpha already says.
+    fn ico_picture(&self, size: usize) -> Vec<u8> {
+        let mut picture = Vec::new();
+        for n in [40, size as u32, 2 * size as u32] {
+            picture.extend(n.to_le_bytes());
+        }
+        picture.extend([1, 0, 32, 0]); // one plane, 32 bits a pixel
+        picture.extend([0; 24]); // not compressed
+        for row in self.render(size).chunks_exact(size * 4).rev() {
+            for [r, g, b, a] in row.as_chunks().0 {
+                picture.extend([b, g, r, a]);
+            }
+        }
+        picture.resize(picture.len() + size.div_ceil(32) * 4 * size, 0);
+        picture
+    }
+
     /// The icon as an SVG picture. Without its tile, the picture is cut to the drawing.
     pub fn svg(&self, tile: bool) -> String {
         let mut svg = String::new();
@@ -197,6 +215,25 @@ impl Sprite {
     }
 }
 
+/// The app's icon as a Windows `.ico` file, in every size where the cells stay whole.
+pub fn ico() -> Vec<u8> {
+    let sizes = [16, 32, 64, 128, 256];
+    let mut file = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+    let mut pictures = Vec::new();
+    for size in sizes {
+        let sprite = if size < 32 { &LEAP_SMALL } else { &LEAP };
+        let picture = sprite.ico_picture(size);
+        let at = 6 + 16 * sizes.len() + pictures.len();
+        // 256 is written as 0.
+        file.extend([size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
+        file.extend((picture.len() as u32).to_le_bytes());
+        file.extend((at as u32).to_le_bytes());
+        pictures.extend(picture);
+    }
+    file.extend(pictures);
+    file
+}
+
 fn hex([r, g, b]: Rgb) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
@@ -259,6 +296,32 @@ mod tests {
             }
             assert_eq!(tile_cover(0, 0, size), 0);
         }
+    }
+
+    #[test]
+    fn the_windows_icon_holds_the_same_pictures() {
+        let file = ico();
+        let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(file[..6], [0, 0, 1, 0, 5, 0]);
+        let mut end = 6 + 5 * 16;
+        for (i, size) in [16, 32, 64, 128, 256].into_iter().enumerate() {
+            let entry = 6 + i * 16;
+            assert_eq!(file[entry], (size % 256) as u8);
+            assert_eq!(number(entry + 12), end);
+            assert_eq!(number(end + 4), size);
+            assert_eq!(number(end + 8), 2 * size);
+            // A pixel in the middle, counted from the bottom.
+            let sprite = if size == 16 { &LEAP_SMALL } else { &LEAP };
+            let (x, y) = (size / 2, size / 2 + size / 8);
+            let from = (y * size + x) * 4;
+            let [r, g, b, a] = sprite.render(size)[from..from + 4] else {
+                unreachable!()
+            };
+            let at = end + 40 + ((size - 1 - y) * size + x) * 4;
+            assert_eq!(file[at..at + 4], [b, g, r, a]);
+            end += number(entry + 8);
+        }
+        assert_eq!(end, file.len());
     }
 
     /// The logos in `docs` are this icon; `cargo run -p algo-app --example icon` writes them again.

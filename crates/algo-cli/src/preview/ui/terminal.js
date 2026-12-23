@@ -42,6 +42,19 @@ function message(text) {
   $('term-msg').hidden = !text;
 }
 
+// On Windows, Ctrl+C with text selected copies it and Ctrl+V pastes, as in other terminals there.
+// The browser does both once xterm leaves the key alone. Without a selection, which goes with the
+// copy, Ctrl+C still stops the program.
+function useWindowsKeys(term, pane) {
+  term.attachCustomKeyEventHandler((e) => {
+    if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return true;
+    // By key code, like xterm: `key` is another letter on a Thai or Greek keyboard.
+    const [C, V] = [67, 86];
+    return !(e.keyCode === V || (e.keyCode === C && term.hasSelection()));
+  });
+  pane.addEventListener('copy', () => setTimeout(() => term.clearSelection()));
+}
+
 function createView() {
   const pane = document.createElement('div');
   pane.className = 'term-pane';
@@ -55,6 +68,7 @@ function createView() {
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
+  if (/^Win/.test(navigator.platform)) useWindowsKeys(term, pane);
   term.open(pane);
   return { term, fit, pane };
 }

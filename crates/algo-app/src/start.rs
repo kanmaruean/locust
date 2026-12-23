@@ -74,7 +74,8 @@ mod tests {
     #[test]
     fn folders_in_the_home_folder_are_short() {
         let home = Some(Path::new("/Users/me"));
-        assert_eq!(short(Path::new("/Users/me/graphs"), home), "~/graphs");
+        let there = Path::new("~").join("graphs").display().to_string();
+        assert_eq!(short(Path::new("/Users/me/graphs"), home), there);
         assert_eq!(
             short(Path::new("/Users/meg/graphs"), home),
             "/Users/meg/graphs"

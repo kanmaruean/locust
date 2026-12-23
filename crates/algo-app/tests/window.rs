@@ -11,6 +11,10 @@ use algo_cli::preview::link::PreviewLink;
 
 const GRAPH: &str = r#"{ "name": "window test", "nodes": [{ "id": "box", "op": "box" }], "outputs": ["box.mesh"] }"#;
 
+#[cfg(windows)]
+#[path = "window/windows.rs"]
+mod windows;
+
 /// Ends the app however the test goes.
 struct App(Child);
 
@@ -32,6 +36,9 @@ fn a_graph_opens_in_a_window_and_its_page_runs() {
         .arg(&graph)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        // On Windows, where the browser keeps its data, and errors in the log instead of a box.
+        .env("LOCALAPPDATA", &home)
+        .env("LOCUST_APP_TEST", "1")
         .spawn()
         .unwrap());
 
@@ -57,5 +64,6 @@ fn a_graph_opens_in_a_window_and_its_page_runs() {
     assert_eq!(page["unsaved"], false, "{page}");
 
     drop(app);
-    fs::remove_dir_all(&home).unwrap();
+    // On Windows the browser holds on to its files a little longer.
+    let _ = fs::remove_dir_all(&home);
 }

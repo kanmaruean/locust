@@ -764,7 +764,7 @@ fn api_term_new(state: &PreviewState, req: &Request) -> Response {
         Ok(b) => b,
         Err(e) => return Response::error(400, &format!("bad request: {e}")),
     };
-    let graph = fs::canonicalize(&state.graph_path).unwrap_or_else(|_| state.graph_path.clone());
+    let graph = crate::paths::canonicalize(&state.graph_path).unwrap_or_else(|_| state.graph_path.clone());
     let cwd = graph
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
