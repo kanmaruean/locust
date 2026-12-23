@@ -36,6 +36,12 @@ thread_local! {
 pub fn event_loop() -> EventLoop<AppEvent> {
     glib::set_prgname(Some(NAME));
     glib::set_application_name("Locust");
+    if gtk::init().is_err() {
+        eprintln!(
+            "Locust found no screen to open its window on. `locust preview GRAPH.json` serves the same page to a browser."
+        );
+        std::process::exit(1);
+    }
     let event_loop = EventLoopBuilder::with_user_event().build();
     // The dialogs have a thread of their own that waits to run GTK's events. It would get to
     // when the event loop ends, while this thread still tidies up. Holding on to the events until
