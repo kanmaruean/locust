@@ -1,7 +1,7 @@
 {
   "version": "0.1",
   "name": "small_building_ifc",
-  "description": "Two-storey building (metres) for BIM programs: export it with `--out building.ifc` and it opens with its steel frame, slabs, walls and openings on three named storeys. 8 x 6 m grid, storeys 3.2 m. Brick outer walls stand outside the outline (`side: right` of a counter-clockwise line) with mitred corners, a door and windows; the partitions stop at the faces of the walls they meet. The floor has a stair opening. `building_join` puts frame, slabs and walls together, names the project and the storeys, and gives one mesh with every opening cut.",
+  "description": "Two-storey building (metres) for BIM programs: export it with `--out building.ifc` and it opens with its steel frame, slabs, walls, doors and windows on three named storeys. 8 x 6 m grid, storeys 3.2 m. Brick outer walls stand outside the outline (`side: right` of a counter-clockwise line) with mitred corners, a front door and aluminium windows (`opening_kind`); the partitions stop at the faces of the walls they meet and have wooden doors. The floor has a stair opening. `building_join` puts frame, slabs and walls together, names the project and the storeys, and gives one mesh with every opening cut.",
   "nodes": [
     {
       "id": "columns",
@@ -193,6 +193,9 @@
         ],
         "opening_width_mm": [1000, 1500, 1500, 1500, 1500, 1500, 1000, 1500, 1500, 1500, 1500, 1500],
         "opening_height_mm": [2100, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300, 1300],
+        "opening_kind": ["door", "window_2_panes", "window_2_panes", "window_2_panes", "window_2_panes", "window_2_panes", "window", "window_2_panes", "window_2_panes", "window_2_panes", "window_2_panes", "window_2_panes"],
+        "door_opens_to": "left",
+        "frame_material": "aluminium",
         "opening_names": ["Front door", "Window 0.1", "Window 0.2", "Window 0.3", "Window 0.4", "Window 0.5", "Window 1.0", "Window 1.1", "Window 1.2", "Window 1.3", "Window 1.4", "Window 1.5"]
       }
     },
@@ -227,6 +230,8 @@
           [6.5, 3.4, 0.0],
           [3.0, 2.0, 3.2]
         ],
+        "opening_kind": ["door_left", "door_right", "door_left"],
+        "door_opens_to": ["right", "left", "right"],
         "opening_names": ["Door 0.1", "Door 0.2", "Door 1.1"]
       }
     },

@@ -100,10 +100,13 @@ pub struct BuildingStats {
     pub sections: BTreeMap<String, usize>,
     pub walls: usize,
     pub slabs: usize,
-    /// Doors, windows and holes in the walls and slabs.
+    /// Holes in the walls and slabs, those with a door or window in them included.
     pub openings: usize,
+    pub doors: usize,
+    pub windows: usize,
     pub storeys: Vec<StoreyStats>,
-    /// Missing when the parts don't go together (an opening in a corner two nodes' walls make).
+    /// Doors and windows left out. Missing when the parts don't go together (an opening in a
+    /// corner two nodes' walls make).
     pub mass_kg: Option<f64>,
 }
 
@@ -139,12 +142,16 @@ impl BuildingStats {
             })
             .collect();
         let parts = b.members.len() + b.walls.len() + b.slabs.len();
+        let fillings = b.walls.iter().flat_map(|w| &w.openings).filter_map(|o| o.filling);
+        let (doors, windows): (Vec<_>, Vec<_>) = fillings.partition(|f| f.is_door());
         Self {
             members,
             sections,
             walls: b.walls.len(),
             slabs: b.slabs.len(),
             openings: b.part_count() - parts,
+            doors: doors.len(),
+            windows: windows.len(),
             storeys,
             mass_kg: b.mass_kg().ok(),
         }

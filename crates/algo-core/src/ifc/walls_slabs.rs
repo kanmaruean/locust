@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use glam::{DVec2, DVec3};
 
+use super::fillings::Filled;
 use super::{File, Id, Level, Materials, Seen, Shared, mm, real, refs, rounded, text};
 use crate::building::{Building, JoinAt, Material, Slab, SlabBody, SlabKind, Wall, WallBody, WallJoin};
 use crate::error::Result;
@@ -65,14 +66,14 @@ struct Hole<'a> {
 }
 
 /// The name shown and the tag of a part: its own, or its title and number.
-fn label(name: &Option<String>, title: &str, mark: &str, n: usize) -> (String, String) {
+pub(super) fn label(name: &Option<String>, title: &str, mark: &str, n: usize) -> (String, String) {
     match name {
         Some(name) => (name.clone(), name.clone()),
         None => (format!("{title} {n}"), format!("{mark}{n}")),
     }
 }
 
-fn logical(v: bool) -> &'static str {
+pub(super) fn logical(v: bool) -> &'static str {
     if v { "IFCBOOLEAN(.T.)" } else { "IFCBOOLEAN(.F.)" }
 }
 
@@ -83,21 +84,31 @@ impl File {
         self.add("IFCPOLYLINE", format_args!("({})", refs(&points)))
     }
 
+    /// A closed outline.
+    pub(super) fn ring(&mut self, points: &[DVec2]) -> Id {
+        self.flat_line(points.iter().chain(points.first()).copied())
+    }
+
     /// A closed outline as a profile.
     fn outline(&mut self, points: &[DVec2]) -> Id {
-        let line = self.flat_line(points.iter().chain(points.first()).copied());
+        let line = self.ring(points);
         self.add("IFCARBITRARYCLOSEDPROFILEDEF", format_args!(".AREA.,$,#{line}"))
     }
 
-    /// Place something at `p` (metres) of `parent`, with its z and x along the given directions.
-    fn placed(&mut self, parent: Id, p: DVec3, z: DVec3, x: DVec3) -> Id {
+    /// Axes from `p` (metres), with z and x along the given directions.
+    pub(super) fn axes(&mut self, p: DVec3, z: DVec3, x: DVec3) -> Id {
         let at = self.point(p);
-        let axes = if z == DVec3::Z && x == DVec3::X {
+        if z == DVec3::Z && x == DVec3::X {
             self.add("IFCAXIS2PLACEMENT3D", format_args!("#{at},$,$"))
         } else {
             let (z, x) = (self.direction(z), self.direction(x));
             self.add("IFCAXIS2PLACEMENT3D", format_args!("#{at},#{z},#{x}"))
-        };
+        }
+    }
+
+    /// Place something at `p` (metres) of `parent`, with its z and x along the given directions.
+    pub(super) fn placed(&mut self, parent: Id, p: DVec3, z: DVec3, x: DVec3) -> Id {
+        let axes = self.axes(p, z, x);
         self.add("IFCLOCALPLACEMENT", format_args!("#{parent},#{axes}"))
     }
 
@@ -105,10 +116,11 @@ impl File {
         self.add("IFCEXTRUDEDAREASOLID", format_args!("#{profile},#{},#{},{}", s.origin, s.z, mm(depth)))
     }
 
-    fn body(&mut self, s: &Shared, solid: Id) -> Id {
-        self.add("IFCSHAPEREPRESENTATION", format_args!("#{},'Body','SweptSolid',(#{solid})", s.body_context))
+    pub(super) fn body(&mut self, s: &Shared, solids: &[Id]) -> Id {
+        self.add("IFCSHAPEREPRESENTATION", format_args!("#{},'Body','SweptSolid',({})", s.body_context, refs(solids)))
     }
 
+    /// Write the walls with their openings. Gives back the doors and windows to put in those.
     pub(super) fn walls<'a>(
         &mut self,
         b: &'a Building,
@@ -116,14 +128,15 @@ impl File {
         materials: &mut Materials<'a>,
         storeys: &mut [Level],
         on_storey: &[usize],
-    ) -> Result<()> {
+    ) -> Result<Vec<Filled<'a>>> {
         let (bodies, joins) = b.wall_bodies()?;
         let (mut types, mut seen, mut holes_seen) = (PlateTypes::new(), Seen::default(), Seen::default());
         let mut openings = 0;
         let mut written: Vec<(Id, String)> = Vec::new();
-        for (i, ((wall, body), &storey)) in b.walls.iter().zip(&bodies).zip(on_storey).enumerate() {
+        let mut filled = Vec::new();
+        for (i, ((wall, body), &on)) in b.walls.iter().zip(&bodies).zip(on_storey).enumerate() {
             let (material, material_id, style) = materials.of(self, &wall.material);
-            let storey = &mut storeys[storey];
+            let storey = &mut storeys[on];
             let [along, _] = wall.axes();
             let place = self.placed(storey.place, wall.ends[0] - DVec3::Z * storey.elevation, DVec3::Z, along);
             let shape = self.wall_shape(shared, wall, body, style);
@@ -156,7 +169,7 @@ impl File {
             ];
             self.plate_quantities(&plate, element, &own, [gross, net]);
 
-            for (o, &[x, z]) in wall.openings.iter().zip(&body.holes) {
+            for (o, &cut @ [x, z]) in wall.openings.iter().zip(&body.holes) {
                 let size = [x[1] - x[0], z[1] - z[0]];
                 // Seen from the left face: x along the wall, y up, swept through to the right.
                 let middle = DVec3::new(0.5 * (x[0] + x[1]), body.faces[1] + PAST_FACE, 0.5 * (z[0] + z[1]));
@@ -167,23 +180,29 @@ impl File {
                 );
                 let solid = self.swept(shared, profile, thickness + 2.0 * PAST_FACE);
                 openings += 1;
+                let key = holes_seen.key(&o.key);
                 let hole = Hole {
                     host: "wall",
                     name: &o.name,
-                    key: holes_seen.key(&o.key),
+                    key: key.clone(),
                     place,
                     solid,
                     size: Some(size),
                     depth: thickness,
                     area: size[0] * size[1],
                 };
-                self.opening(shared, element, openings, hole);
+                let opening = self.opening(shared, element, openings, hole);
+                if let Some(filling) = &o.filling {
+                    let body = filling.body(cut, body.faces);
+                    let external = wall.external;
+                    filled.push(Filled { filling, body, name: &o.name, key, opening, place, middle, storey: on, external });
+                }
             }
             written.push((element, key));
         }
         self.plate_types(&types);
         self.wall_joins(&joins, &written);
-        Ok(())
+        Ok(filled)
     }
 
     /// The wall's line and solid, in its own axes: from the start of its line, x along it.
@@ -200,7 +219,7 @@ impl File {
         ]);
         let solid = self.swept(s, profile, body.height);
         self.add("IFCSTYLEDITEM", format_args!("#{solid},(#{style}),$"));
-        let body = self.body(s, solid);
+        let body = self.body(s, &[solid]);
         self.add("IFCPRODUCTDEFINITIONSHAPE", format_args!("$,$,(#{axis},#{body})"))
     }
 
@@ -289,7 +308,7 @@ impl File {
         let profile = self.outline(&body.outline);
         let solid = self.swept(s, profile, body.thickness);
         self.add("IFCSTYLEDITEM", format_args!("#{solid},(#{style}),$"));
-        let body = self.body(s, solid);
+        let body = self.body(s, &[solid]);
         self.add("IFCPRODUCTDEFINITIONSHAPE", format_args!("$,$,(#{body})"))
     }
 
@@ -370,9 +389,9 @@ impl File {
         self.quantities(p.class, &list, element, &format!("{} ", p.class.to_ascii_lowercase()), p.key);
     }
 
-    /// Cut a hole into `element`; `n` is its number in the file.
-    fn opening(&mut self, shared: &Shared, element: Id, n: usize, hole: Hole<'_>) {
-        let body = self.body(shared, hole.solid);
+    /// Cut a hole into `element`; `n` is its number in the file. Gives back the opening.
+    fn opening(&mut self, shared: &Shared, element: Id, n: usize, hole: Hole<'_>) -> Id {
+        let body = self.body(shared, &[hole.solid]);
         let shape = self.add("IFCPRODUCTDEFINITIONSHAPE", format_args!("$,$,(#{body})"));
         let (name, tag) = label(hole.name, "Opening", "O", n);
         let what = format!("{} opening", hole.host);
@@ -393,6 +412,7 @@ impl File {
             ("VOLUME", "Volume", hole.area * hole.depth),
         ]);
         self.quantities("OpeningElement", &list, opening, &format!("{what} "), &hole.key);
+        opening
     }
 
     /// The types the walls or slabs share, each with its material layer.
