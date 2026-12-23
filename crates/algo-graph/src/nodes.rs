@@ -2841,7 +2841,7 @@ impl NodeOp for FormFindNode {
         NodeMeta {
             op: "form_find".into(),
             category: "physics".into(),
-            description: "Form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells); `angle_strength` turns every curve joint toward `angle_deg` degrees, or keeps its starting angle. `planar_faces` and `mesh_planar_quads` keep panels flat (planar glass or sheet panels; see `planarity`). `mesh_pressure` inflates closed meshes or bulges anchored open ones (cushions, pneumatic forms); `mesh_volume_factor` holds closed meshes at a share of their starting volume. `collision_radius` keeps particles apart (except those a segment or edge joins), and `obstacles` keeps them outside closed meshes by `obstacle_clearance` (cloth draped over a shape). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
+            description: "Form-finding: relax curves and meshes under goals until they settle. Curve points and mesh vertices within `tolerance` merge into shared particles. Every curve segment and unique mesh edge is a spring toward `rest_length_factor` x its starting length; `tension_only` makes it a cable that goes slack when shorter. `bending_strength` pulls consecutive curve points into line (bending-active rods, elastic gridshells); `angle_strength` turns every curve joint toward `angle_deg` degrees, or keeps its starting angle. `planar_faces` and `mesh_planar_quads` keep panels flat (planar glass or sheet panels; see `planarity`). `mesh_pressure` inflates closed meshes or bulges anchored open ones (cushions, pneumatic forms); `mesh_volume_factor` holds closed meshes at a share of their starting volume. `collision_radius` keeps particles apart (except those a segment or edge joins), and `obstacles` keeps them outside closed meshes by `obstacle_clearance` (cloth draped over a shape). `load` acts on every particle, plus optional point loads. Anchors fix particles along chosen axes; `pull_points` hold particles at `pull_targets`, away from where the model has them. A load of size f balances a spring of strength k stretched by 2 f / k model units, so the shape depends on the model's scale: a model drawn in mm instead of m needs loads 1000 times larger (or strengths 1000 times smaller) for the same shape. Hang a net with `load` [0, 0, -1] for a funicular tension form, or push it up with [0, 0, 1] for the matching compression shell (then check it with `truss_analysis` via `edges`). Each branch is one simulation; all branches together share one work budget of iterations x (goals + particles).".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, Some(json!([])), "Curves to relax; each segment is a spring (e.g. from `line` or `polyline`)"),
                 port("meshes", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Meshes to relax; each unique edge is a spring (e.g. from `mesh_plane`)"),
@@ -2873,6 +2873,9 @@ impl NodeOp for FormFindNode {
                 port("obstacles", ValueType::Mesh, ParamAccess::List, Some(json!([])), "Closed meshes the particles stay outside of (e.g. from `sphere`, `box` or `brep_to_mesh`). A part that rests on an obstacle needs no anchor, so with obstacles unanchored loads are not checked"),
                 port("obstacle_clearance", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Distance particles keep from the obstacles' surfaces, in model units (e.g. half a cloth's thickness)"),
                 port("collision_strength", ValueType::Number, ParamAccess::Item, Some(json!(1000.0)), "Weight of collisions and obstacles (> 0)"),
+                port("pull_points", ValueType::Point, ParamAccess::List, Some(json!([])), "Points of the starting model to hold somewhere else, each on a curve point or mesh vertex (see `start_points`), anchored or not; the rest of the shape follows"),
+                port("pull_targets", ValueType::Point, ParamAccess::List, Some(json!([])), "Where each of `pull_points` is held, along all axes; one per pull point"),
+                port("start_from", ValueType::Point, ParamAccess::List, Some(json!([])), "Positions to begin the simulation from, one per particle in the order of `points` (e.g. another run's `points`), instead of the model's; rest lengths, angles and volumes still come from the model"),
             ],
             outputs: vec![
                 out_port("curves", ValueType::Curve, "Relaxed curves, one per input curve"),
@@ -2885,23 +2888,24 @@ impl NodeOp for FormFindNode {
                 out_port("max_move", ValueType::Number, "Largest particle move in the last iteration, in model units"),
                 out_port("planarity", ValueType::Number, "Largest distance of a panel's points from their best-fit plane, in model units, per flat panel: `planar_faces` first, then mesh quads"),
                 out_port("volumes", ValueType::Number, "Volume enclosed by each relaxed mesh, or 0 for an open mesh"),
+                out_port("start_points", ValueType::Point, "Where the model has each particle before the simulation, in `points` order: the points that `anchors`, `load_points` and `pull_points` refer to"),
             ],
         }
     }
 
     fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<BTreeMap<String, DataTree<Value>>, CoreError> {
-        const PORTS: [&str; 30] = [
+        const PORTS: [&str; 33] = [
             "curves", "meshes", "anchors", "anchor_fixity", "load", "load_points", "loads",
             "rest_length_factor", "strength", "tension_only", "bending_strength",
             "mesh_rest_length_factor", "mesh_strength", "mesh_tension_only", "tolerance",
             "converge_tolerance", "max_iterations", "momentum", "angle_strength", "angle_deg",
             "planar_faces", "planar_strength", "mesh_planar_quads", "mesh_pressure",
             "mesh_volume_factor", "mesh_volume_strength", "collision_radius", "obstacles",
-            "collision_strength", "obstacle_clearance",
+            "collision_strength", "obstacle_clearance", "pull_points", "pull_targets", "start_from",
         ];
-        const OUTS: [&str; 10] = [
+        const OUTS: [&str; 11] = [
             "curves", "meshes", "edges", "edge_lengths", "points", "converged", "iterations", "max_move",
-            "planarity", "volumes",
+            "planarity", "volumes", "start_points",
         ];
         let trees: Vec<&DataTree<Value>> = PORTS
             .iter()
@@ -2988,6 +2992,16 @@ impl NodeOp for FormFindNode {
                 ));
             }
             let load_vecs = one_or_each(load_vecs, load_pts.len(), "loads")?;
+            let pull_pts: Vec<DVec3> = s[30].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            let pull_targets: Vec<DVec3> = s[31].iter().map(Value::as_point).collect::<Result<_, _>>()?;
+            if pull_pts.len() != pull_targets.len() {
+                return Err(CoreError::InvalidParameter(format!(
+                    "pull_targets needs one point per pull point: there are {} pull_points and {} pull_targets",
+                    pull_pts.len(),
+                    pull_targets.len()
+                )));
+            }
+            let start_from: Vec<DVec3> = s[32].iter().map(Value::as_point).collect::<Result<_, _>>()?;
 
             let all_points: Vec<DVec3> = curves
                 .iter()
@@ -3007,6 +3021,8 @@ impl NodeOp for FormFindNode {
                 curves: form_curves,
                 meshes: form_meshes,
                 anchors,
+                pulls: pull_pts.into_iter().zip(pull_targets).collect(),
+                start_from: (!start_from.is_empty()).then_some(start_from),
                 uniform_load: single_item(s[4], "load")?.as_vector()?,
                 point_loads: load_pts.into_iter().zip(load_vecs).collect(),
                 merge_tolerance: single_item(s[14], "tolerance")?.as_number()?,
@@ -3041,6 +3057,7 @@ impl NodeOp for FormFindNode {
             branch[7] = vec![Value::Number(result.max_move)];
             branch[8] = result.planarity.iter().map(|&d| Value::Number(d)).collect();
             branch[9] = result.volumes.iter().map(|&v| Value::Number(v)).collect();
+            branch[10] = result.start_points.iter().map(|&q| Value::Point(q)).collect();
             for (tree, items) in out_trees.iter_mut().zip(branch) {
                 tree.insert_branch(path.clone(), items);
             }

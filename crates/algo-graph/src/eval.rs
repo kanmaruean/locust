@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
 use algo_core::{Brep, BrepStats, Building, DataTree, MemberKind, Mesh, MeshStats, Value};
@@ -884,6 +885,8 @@ struct CachedNode {
     signature: u64,
     /// Everything the node put in the values map: its outputs, and for a `loop_end`, its body's.
     values: Vec<((String, String), DataTree<Value>)>,
+    /// How long the run that gave them took.
+    took: Duration,
 }
 
 impl EvalCache {
@@ -905,6 +908,18 @@ impl EvalCache {
     /// Nodes whose outputs the last evaluation took from the cache.
     pub fn reused(&self) -> &[String] {
         &self.reused
+    }
+
+    /// What a node gave on one of its outputs when it last ran. Nodes that run inside a loop are
+    /// kept with their `loop_end` and have nothing of their own here.
+    pub fn output(&self, node_id: &str, port: &str) -> Option<&DataTree<Value>> {
+        let node = self.nodes.get(node_id)?;
+        node.values.iter().find(|((id, p), _)| id == node_id && p == port).map(|(_, tree)| tree)
+    }
+
+    /// How long a node took when it last ran.
+    pub fn run_time(&self, node_id: &str) -> Option<Duration> {
+        self.nodes.get(node_id).map(|n| n.took)
     }
 
     /// The values and signature of an output inside a group node, by the path to its node
@@ -1184,6 +1199,7 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             cache.nodes.remove(node_id);
+            let started = Instant::now();
             if let Some(group) = self.group_of(self.node_lookup[node_id.as_str()]) {
                 let given = self.given_signatures(node_id, group, &signatures, given);
                 let inner = cache.inside.entry(node_id.clone()).or_default();
@@ -1191,6 +1207,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 self.eval_node(node_id, values)?;
             }
+            let took = started.elapsed();
             // A plain node sets only its own outputs; a loop_end also sets its loop_start's and its
             // body's, as they stand after the last pass.
             let touched = |id: &str| {
@@ -1210,6 +1227,7 @@ impl<'a> Evaluator<'a> {
                 CachedNode {
                     signature,
                     values: added,
+                    took,
                 },
             );
             cache.ran.push(node_id.clone());
@@ -2898,6 +2916,39 @@ mod tests {
         assert!(run(r#"{ "momentum": 1 }"#).contains("momentum"));
         assert!(run(r#"{ "angle_strength": 10, "angle_deg": 200 }"#).contains("180 degrees"));
         assert!(run(r#"{ "collision_radius": 0.1, "collision_strength": 0 }"#).contains("collision_strength"));
+        assert!(run(r#"{ "pull_points": [[0, 0, 0], [1, 0, 0]], "pull_targets": [0, 0, 1] }"#)
+            .contains("2 pull_points and 1 pull_targets"));
+        assert!(run(r#"{ "pull_points": [[3, 0, 0]], "pull_targets": [[3, 0, 1]] }"#).contains("pull point 0"));
+        assert!(run(r#"{ "start_from": [[0, 0, 0]] }"#).contains("start_from has 1 points"));
+    }
+
+    #[test]
+    fn form_find_holds_pulled_points_and_goes_on_from_another_run() {
+        use glam::DVec3;
+        // Springs that pull to zero length share the line between their ends evenly.
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [
+                    { "id": "net", "op": "polyline", "inputs": { "points": [[0, 0, 0], [1, 0, 0], [2, 0, 0]] } },
+                    { "id": "flat", "op": "form_find", "inputs": { "rest_length_factor": 0, "anchors": [[0, 0, 0], [2, 0, 0]] } },
+                    { "id": "up", "op": "form_find", "inputs": { "rest_length_factor": 0, "anchors": [[0, 0, 0], [2, 0, 0]],
+                        "pull_points": [2, 0, 0], "pull_targets": [2, 0, 6] } }
+                ],
+                "wires": [
+                    { "from": "net.curve", "to": "flat.curves" },
+                    { "from": "net.curve", "to": "up.curves" },
+                    { "from": "flat.points", "to": "up.start_from" }
+                ],
+                "outputs": ["up.points", "up.start_points", "flat.points"]
+            }"#,
+        )
+        .unwrap();
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let points = |ep: &str| -> Vec<DVec3> { endpoint_values(&out, ep).iter().map(|v| v.as_point().unwrap()).collect() };
+        let up = points("up.points");
+        assert!(up[1].distance(DVec3::new(1.0, 0.0, 3.0)) < 1e-6, "{up:?}");
+        assert_eq!(up[2], DVec3::new(2.0, 0.0, 6.0));
+        assert_eq!(points("up.start_points"), [DVec3::ZERO, DVec3::X, DVec3::new(2.0, 0.0, 0.0)]);
     }
 
     #[test]

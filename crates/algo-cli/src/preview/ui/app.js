@@ -225,9 +225,7 @@ const S = {
   fieldDown: null,      // the input control the pointer holds (a slider being dragged)
   pendingRender: false, // a rebuild that waits for that control to be let go
   hiddenLayers: new Set(),
-  evalInFlight: false,
-  evalPending: false,
-  evalTimer: 0,
+  evalPhase: 'idle',    // 'idle', 'queued', 'running', or 'again': running, with another run to follow
   workingTimer: 0,
   toastTimer: 0,
   fittedOnce: false,
@@ -241,6 +239,7 @@ function setRoot(root, floats) {
   S.root = root;
   S.floats = floats;
   resolveScope();
+  pullTool.cancel(); // a point is dragged in the graph it was pressed in
 }
 
 // Point S.doc at the group that S.scope opens. Groups that went away (undo, a reload, an AI's
@@ -432,7 +431,7 @@ function shiftFloats(ptr, index, delta) {
 }
 
 function undo() {
-  if (!S.undo.length) return;
+  if (pullTool.cancel() || !S.undo.length) return;
   S.redo.push(snapshot());
   restore(S.undo.pop());
   S.lastEditAt = -Infinity;
@@ -486,8 +485,12 @@ window.locustWindow = {
   redo() { editCommand('redo', redo); },
   save() { save(false); },
   async saveAndClose() {
-    await save(false);
-    tellWindow({ kind: 'save-finished', unsaved: !!isDirty() });
+    // The app waits for this answer, so it comes even when saving throws.
+    try {
+      await save(false);
+    } finally {
+      tellWindow({ kind: 'save-finished', unsaved: !!isDirty() });
+    }
   },
   exportAs(format) { exportAs(format); },
   run() { scheduleEval(true); },
@@ -544,6 +547,7 @@ function shortJson(v, max = 24) {
 function renderGraph(force = true) {
   if (typeof graphEditor !== 'undefined') graphEditor.render(force);
   quickInputs.render(force);
+  pullTool.update();
 }
 
 const TYPING_TYPES = new Set(['text', 'number', 'search']);
@@ -1135,45 +1139,46 @@ document.addEventListener('focusout', () => setTimeout(flushRenders, 0));
 // Evaluation
 // ---------------------------------------------------------------------------------------------
 
+// One run at a time, always of the newest graph, and every answer is drawn. Edits made while a run
+// is under way go into the next one together, so a slider that keeps moving redraws as often as
+// the graph can run.
 function scheduleEval(force) {
   if (!force && !$('auto').checked) return;
-  clearTimeout(S.evalTimer);
-  S.evalTimer = setTimeout(runEval, 25);
+  if (S.evalPhase === 'idle') {
+    S.evalPhase = 'queued';
+    setTimeout(runEval, 0); // edits made in one go are one run
+  } else if (S.evalPhase === 'running') {
+    S.evalPhase = 'again';
+  }
 }
 
-// A slider held down: solids are drawn coarse until it is let go.
+// A slider or a point of the shape is held: solids are drawn coarse until it is let go.
 function dragging() {
-  return !!(S.fieldDown && S.fieldDown.matches && S.fieldDown.matches('input[type=range]'));
+  return !!(S.fieldDown && S.fieldDown.matches && S.fieldDown.matches('input[type=range]')) || pullTool.pulling();
 }
 
 async function runEval() {
-  if (S.evalInFlight) { S.evalPending = true; return; }
-  S.evalInFlight = true;
-  S.evalPending = false;
+  S.evalPhase = 'running';
   $('busy').hidden = false;
   let result;
   try {
     const draft = dragging();
     const have = S.sendAll ? [] : viewer.keys();
-    S.sendAll = false;
-    const res = await api('POST', '/api/eval', { graph: S.root, preview: [...S.preview], format: 'binary', have, draft });
+    const res = await api('POST', '/api/eval', { graph: S.root, preview: [...S.preview], format: 'binary', have, draft, ...pullTool.request() });
     result = (res.headers.get('Content-Type') || '').startsWith('application/octet-stream')
       ? decodeScene(await res.arrayBuffer())
       : await res.json();
   } catch (e) {
     result = { ok: false, error: `The preview server did not answer (${e.message}). Is \`locust preview\` still running?` };
   }
-  S.evalInFlight = false;
-  if (S.evalPending) { runEval(); return; }
   // A layer sent as "you have it" that the viewer no longer holds: ask again for all of them.
-  if (result.ok && result.layers.some((l) => l.reuse && !viewer.has(l.key))) {
-    S.sendAll = true;
-    runEval();
-    return;
-  }
-  $('busy').hidden = true;
-  showResult(result);
-  if (result.ok && result.draft && !dragging()) scheduleEval(true);
+  S.sendAll = result.ok && result.layers.some((l) => l.reuse && !viewer.has(l.key));
+  const unfinished = result.ok && (dragging() ? !result.settled : result.draft);
+  const again = S.evalPhase === 'again' || S.sendAll || unfinished;
+  S.evalPhase = 'idle';
+  if (again) scheduleEval(true);
+  else $('busy').hidden = true;
+  if (!S.sendAll) showResult(result);
 }
 
 // The binary answer of /api/eval: "LCS1", the JSON part's length (u32), the JSON, padding to 4
@@ -1197,6 +1202,9 @@ function decodeScene(buf) {
     }
     if (l.points) l.points.positions = view(Float32Array, l.points.positions);
   }
+  // 8-byte numbers may start at any multiple of 4, so these are copies.
+  const doubles = (ref) => new Float64Array(buf.slice(bin + ref.at, bin + ref.at + ref.len * 8));
+  for (const p of r.particles || []) if (p.points) [p.start, p.points] = [doubles(p.start), doubles(p.points)];
   return r;
 }
 
@@ -1218,6 +1226,7 @@ function showResult(r) {
   } else {
     $('view').classList.add('stale');
   }
+  pullTool.update();
   if (hadErrors || !r.ok) renderGraph(false);
   renderLayers(r.ok ? r.layers : null);
   renderOutputs(r);
@@ -1414,13 +1423,14 @@ const viewer = (() => {
   // Each layer's objects by the layer's key, so an unchanged layer keeps its GPU buffers.
   let kept = new Map();
   let grid = null;
+  const dots = new Map(); // points drawn over the layers (see setDots), by name
   let frame = 0;
 
   if (!gl) {
     const msg = $('view-msg');
     msg.hidden = false;
     msg.textContent = 'This browser cannot draw the model: WebGL2 is not available. The node editor, inputs and outputs still work.';
-    return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {}, keys() { return []; }, has() { return false; } };
+    return { setLayers() {}, fit() { return false; }, redraw() {}, setView() {}, keys() { return []; }, has() { return false; }, camera() { return null; }, setDots() {} };
   }
 
   function shader(type, src) {
@@ -1481,8 +1491,9 @@ const viewer = (() => {
     layout(location=0) in vec3 aPos;
     uniform mat4 uMvp;
     uniform float uPointSize;
+    uniform vec4 uToward; // a place, and how far of the way there the points are drawn
     void main() {
-      gl_Position = uMvp * vec4(aPos, 1.0);
+      gl_Position = uMvp * vec4(mix(aPos, uToward.xyz, uToward.w), 1.0);
       gl_PointSize = uPointSize;
     }`, `#version 300 es
     precision highp float;
@@ -1687,6 +1698,32 @@ const viewer = (() => {
     ];
   }
 
+  // The camera's axes: right, up, and back from the model to the eye.
+  function axes() {
+    const sy = Math.sin(cam.yaw), cy = Math.cos(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
+    return { right: [-sy, cy, 0], up: [-sp * cy, -sp * sy, cp], back: [cp * cy, cp * sy, sp] };
+  }
+
+  // The camera in world coordinates, as pull.js takes it.
+  function camera() {
+    return {
+      eye: eye().map((x, k) => x + origin[k]), ...axes(), tan: Math.tan((20 * Math.PI) / 180),
+      width: canvas.clientWidth, height: Math.max(1, canvas.clientHeight),
+    };
+  }
+
+  // Points drawn over the layers: `points` is a flat list of world coordinates, null for none. With
+  // `front` they show through the model.
+  function setDots(name, points, { color, size, front } = {}) {
+    if (dots.has(name)) freeObjects([dots.get(name)]);
+    dots.delete(name);
+    if (points && points.length) {
+      const o = lineObject(name, Float32Array.from(points, (v, i) => v - origin[i % 3]), null, color, 'points');
+      dots.set(name, Object.assign(o, { size, front }));
+    }
+    redraw();
+  }
+
   function sceneRadius() {
     if (!sceneBox) return 10;
     return Math.max(Math.hypot(sceneBox[1][0] - sceneBox[0][0], sceneBox[1][1] - sceneBox[0][1], sceneBox[1][2] - sceneBox[0][2]) / 2, 1e-3);
@@ -1715,8 +1752,8 @@ const viewer = (() => {
     const near = Math.max(far / 5000, toCenter - radius * 3, 1e-4);
     const mvp = M4.mul(M4.perspective((40 * Math.PI) / 180, w / h, near, far), M4.lookAt(e, cam.target, up));
 
-    const lineCall = (o, pointSize) => {
-      gl.uniform4fv(lineProg.u.uColor, o.color);
+    const lineCall = (o, pointSize, color = o.color) => {
+      gl.uniform4fv(lineProg.u.uColor, color);
       gl.uniform1f(lineProg.u.uRound, o.kind === 'points' ? 1 : 0);
       gl.uniform1f(lineProg.u.uPointSize, pointSize);
       gl.bindVertexArray(o.vao);
@@ -1725,8 +1762,9 @@ const viewer = (() => {
       else gl.drawArrays(mode, 0, o.count);
     };
 
+    gl.useProgram(lineProg.p);
+    gl.uniform4f(lineProg.u.uToward, 0, 0, 0, 0);
     if ($('grid').checked && grid) {
-      gl.useProgram(lineProg.p);
       gl.uniformMatrix4fv(lineProg.u.uMvp, false, mvp);
       gl.depthMask(false);
       for (const o of [grid.minor, grid.xAxis, grid.yAxis]) lineCall(o, 1);
@@ -1765,6 +1803,18 @@ const viewer = (() => {
     }
     for (const o of visible) if (o.kind === 'lines') lineCall(o, 1);
     for (const o of visible) if (o.kind === 'points') lineCall(o, 7 * dpr);
+    // Nearer than the surface they lie on, which would cover half of each on a slope, and than the
+    // tubes they are inside of in a frame.
+    gl.uniform4f(lineProg.u.uToward, ...e, 0.02);
+    gl.depthMask(false);
+    for (const o of dots.values()) {
+      if (o.front) gl.disable(gl.DEPTH_TEST);
+      // On a white rim, to stand out from a model of any colour.
+      lineCall(o, (o.size + 3) * dpr, [1, 1, 1, 0.9]);
+      lineCall(o, o.size * dpr);
+      gl.enable(gl.DEPTH_TEST);
+    }
+    gl.depthMask(true);
     gl.bindVertexArray(null);
   }
 
@@ -1812,9 +1862,7 @@ const viewer = (() => {
     drag.y = e.clientY;
     if (drag.pan) {
       const s = (2 * cam.dist * Math.tan((20 * Math.PI) / 180)) / Math.max(1, canvas.clientHeight);
-      const sy = Math.sin(cam.yaw), cy = Math.cos(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
-      const right = [-sy, cy, 0];
-      const up = [-sp * cy, -sp * sy, cp];
+      const { right, up } = axes();
       for (let k = 0; k < 3; k++) cam.target[k] += (-dx * right[k] + dy * up[k]) * s;
     } else {
       cam.yaw -= dx * 0.008;
@@ -1835,7 +1883,196 @@ const viewer = (() => {
 
   buildGrid();
   redraw();
-  return { setLayers, fit, redraw, setView, keys, has };
+  return { setLayers, fit, redraw, setView, keys, has, camera, setDots };
+})();
+
+// ---------------------------------------------------------------------------------------------
+// Pulling points of a form-found shape in the 3D view (pull.js has the maths)
+// ---------------------------------------------------------------------------------------------
+
+const pullTool = (() => {
+  const canvas = $('gl');
+  const button = $('pull');
+  const label = $('pull-label');
+  const help = $('view-help');
+  const orbitHelp = help.textContent;
+  const pullHelp = 'Drag a point to pull it · Shift keeps it to an axis · Esc cancels · Double-click a pulled point to let it go · Drag elsewhere to orbit';
+  const CLICK_PX = 3;
+
+  // What the mode is doing, as one value:
+  //   { is: 'off' }
+  //   { is: 'ready', over }             over: the point under the pointer, or null
+  //   { is: 'held', point, pointer }    a point is pressed and has not moved yet
+  //   { is: 'pulling', point, pointer, to, axis }    the point follows the pointer to `to`
+  // A point is { node, start, index, from, grab }: the index-th of the points its node starts from,
+  // where it was when it was pressed, and how far on screen that was from the pointer. The graph
+  // changes only when the point is let go: until then runs get a copy of it with the pull.
+  let state = { is: 'off' };
+
+  const solvers = () => (S.root ? S.root.nodes.filter((n) => n.op === 'form_find') : []);
+  const nodeOf = (id) => solvers().find((n) => n.id === id);
+  // The points of the last run, one entry for each form_find node.
+  const shown = () => (S.lastResult && S.lastResult.ok && S.lastResult.particles) || [];
+  const pullable = () => shown().filter((p) => p.points && nodeOf(p.node));
+  const pullsOf = ({ node, start }) => Pull.pulls(nodeOf(node), start);
+
+  function set(next) {
+    state = next;
+    drawHeld();
+    canvas.classList.toggle('over-point', !!state.point || !!state.over);
+    canvas.classList.toggle('dragging', state.is === 'pulling');
+  }
+
+  // The dot under the pointer, and the coordinates next to it while it is dragged.
+  function drawHeld() {
+    const point = state.point || state.over;
+    const place = state.is === 'pulling' ? state.to : point && point.from;
+    viewer.setDots('held', place, { color: [0.13, 0.5, 0.86, 1], size: 10, front: true });
+    label.hidden = state.is !== 'pulling';
+    if (label.hidden) return;
+    const view = viewer.camera();
+    const s = Pull.project(view, state.to);
+    label.textContent = `${['x', 'y', 'z'].map((k, i) => `${k} ${state.to[i]}`).join('  ')}${state.axis ? `  along ${state.axis}` : ''}`;
+    if (!s) return;
+    const right = s[0] + 14 + label.offsetWidth <= view.width;
+    Object.assign(label.style, { left: `${right ? s[0] + 14 : s[0] - 14 - label.offsetWidth}px`, top: `${Math.max(0, s[1] - 30)}px` });
+  }
+
+  // After a run or an edit: the button, the dots and the help line.
+  function update() {
+    const nodes = solvers();
+    button.hidden = !nodes.length || !viewer.camera();
+    if (button.hidden) state = { is: 'off' };
+    // The point under the pointer is looked for again when the pointer moves next.
+    else if (state.is === 'ready' || (state.point && !nodeOf(state.point.node))) state = { is: 'ready', over: null };
+    const on = state.is !== 'off';
+    button.classList.toggle('on', on);
+    const all = [];
+    const pulled = [];
+    for (const p of on ? pullable() : []) {
+      for (const v of p.points) all.push(v);
+      for (const { to } of pullsOf(p)) pulled.push(...to);
+    }
+    viewer.setDots('points', all, { color: [0.13, 0.33, 0.55, 0.9], size: 5 });
+    viewer.setDots('pulled', pulled, { color: [0.9, 0.42, 0.1, 1], size: 9, front: true });
+    set(state);
+    const problems = on ? problemsText() : '';
+    help.classList.toggle('warn', !!problems);
+    if (!on) help.textContent = orbitHelp;
+    else help.textContent = !problems ? pullHelp : pullable().length ? `${problems} ${pullHelp}` : problems;
+  }
+
+  // Why some of the points can't be pulled, for the help line.
+  function problemsText() {
+    if (S.lastResult && !S.lastResult.ok) return 'Points can be pulled once the problems under Messages are fixed.';
+    return shown().filter((p) => p.problem).map((p) => `The points of ${p.node} can't be pulled: ${p.problem}.`).join(' ');
+  }
+
+  function pointAt(pointer) {
+    const lists = pullable();
+    const view = viewer.camera();
+    const hit = Pull.pick(view, lists.map((p) => ({ points: p.points, onTop: new Set(pullsOf(p).map((q) => q.index)) })), pointer);
+    if (!hit) return null;
+    const { node, start, points } = lists[hit.list];
+    const from = Pull.at(points, hit.index);
+    const s = Pull.project(view, from);
+    return { node, start, index: hit.index, from, grab: [s[0] - pointer[0], s[1] - pointer[1]] };
+  }
+
+  function follow(pointer, lock) {
+    const { point } = state;
+    const { to, axis } = Pull.follow(viewer.camera(), point.from, pointer.map((x, k) => x + point.grab[k]), lock);
+    const moved = state.is !== 'pulling' || to.some((x, k) => x !== state.to[k]);
+    set({ is: 'pulling', point, pointer, to, axis });
+    if (moved) scheduleEval(true);
+  }
+
+  // One undo step: pull a point to `to`, or let it go when that is null.
+  function edit({ node, start, index }, to) {
+    if (!nodeOf(node)) return;
+    beginEdit(true);
+    const lists = `/nodes/${S.root.nodes.findIndex((n) => n.id === node)}/inputs/pull_`;
+    setRoot(Pull.put(S.root, node, start, index, to), new Set([...S.floats].filter((f) => !f.startsWith(lists))));
+    S.lastEditAt = -Infinity;
+    afterEdit(true);
+    scheduleEval(true); // also with Live update off, as the view shows a frame of the drag
+  }
+
+  // Drop a drag. Gives whether there was one.
+  function cancel() {
+    if (!state.point) return false;
+    const drew = state.is === 'pulling';
+    set({ is: 'ready', over: null });
+    if (drew) scheduleEval(true);
+    return true;
+  }
+
+  function toggle() {
+    if (button.hidden) return;
+    cancel();
+    set(state.is === 'off' ? { is: 'ready', over: null } : { is: 'off' });
+    update();
+    if (state.is === 'ready') scheduleEval(true); // the points come with a run
+  }
+
+  const pointerOf = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  // These come before the viewer's own, which a point under the pointer keeps the event from.
+  const on = (type, fn) => canvas.addEventListener(type, (e) => { if (state.is !== 'off' && fn(e)) e.stopImmediatePropagation(); }, true);
+  on('pointerdown', (e) => {
+    if (state.is !== 'ready' || e.button !== 0) return false;
+    const pointer = pointerOf(e);
+    const point = pointAt(pointer);
+    if (!point) { set({ is: 'ready', over: null }); return false; }
+    canvas.setPointerCapture(e.pointerId);
+    set({ is: 'held', point, pointer });
+    return true;
+  });
+  on('pointermove', (e) => {
+    const pointer = pointerOf(e);
+    if (state.is === 'ready') {
+      const over = e.buttons ? null : pointAt(pointer);
+      if (over || state.over) set({ is: 'ready', over });
+      return false;
+    }
+    if (state.is === 'pulling' || Math.hypot(pointer[0] - state.pointer[0], pointer[1] - state.pointer[1]) > CLICK_PX) follow(pointer, e.shiftKey);
+    return true;
+  });
+  on('pointerup', () => {
+    if (!state.point) return false;
+    const { is, point, to } = state;
+    set({ is: 'ready', over: is === 'pulling' ? { ...point, from: to } : point });
+    if (is === 'pulling') edit(point, to);
+    return true;
+  });
+  on('pointercancel', cancel);
+  on('pointerleave', () => { if (state.over) set({ is: 'ready', over: null }); });
+  on('dblclick', (e) => {
+    const point = pointAt(pointerOf(e));
+    if (!point || !pullsOf(point).some((p) => p.index === point.index)) return false;
+    edit(point, null);
+    return true;
+  });
+  // Zooming, or pressing Shift, moves the held point too.
+  canvas.addEventListener('wheel', () => { if (state.is === 'pulling') follow(state.pointer, state.axis !== null); });
+  for (const type of ['keydown', 'keyup']) {
+    document.addEventListener(type, (e) => { if (e.key === 'Shift' && state.is === 'pulling') follow(state.pointer, type === 'keydown'); });
+  }
+  button.addEventListener('click', toggle);
+
+  return {
+    update,
+    cancel,
+    toggle,
+    pulling: () => state.is === 'pulling',
+    // What a run is asked for on top of the graph.
+    request() {
+      if (state.is === 'off') return {};
+      const points_of = solvers().map((n) => n.id);
+      if (state.is !== 'pulling') return { points_of };
+      const { point: { node, start, index }, to } = state;
+      return { points_of, pulling: node, graph: Pull.put(S.root, node, start, index, to) };
+    },
+  };
 })();
 
 // ---------------------------------------------------------------------------------------------
@@ -2231,9 +2468,11 @@ document.addEventListener('keydown', (e) => {
   if (mod && e.key.toLowerCase() === 'z' && !isTyping(e)) { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === 'y' && !isTyping(e)) { e.preventDefault(); redo(); return; }
   if (e.key === 'Escape' && !$('menu').hidden) { hideMenu(); return; }
+  if (e.key === 'Escape' && pullTool.cancel()) return;
   if (typeof graphEditor !== 'undefined' && graphEditor.onKey(e)) return;
   if (mod || e.altKey || isTyping(e)) return;
   if (e.key === 'f' || e.key === 'F') viewer.fit();
+  if (e.key === 'p' || e.key === 'P') pullTool.toggle();
   if (e.key === 'e' || e.key === 'E') { $('edges').checked = !$('edges').checked; viewer.redraw(); }
 });
 
