@@ -138,16 +138,7 @@ impl Sprite {
             );
         }
         for letter in *b"DGKLW" {
-            let mut path = String::new();
-            for (y, row) in self.rows.iter().enumerate() {
-                let mut x = left;
-                for run in row.as_bytes().chunk_by(|a, b| a == b) {
-                    if run[0] == letter {
-                        let _ = write!(path, "M{x} {}h{}v1h-{1}z", top + y, run.len());
-                    }
-                    x += run.len();
-                }
-            }
+            let path = self.path(|x, y| self.letter(x, y) == letter);
             if let (Some(rgb), false) = (colour(letter), path.is_empty()) {
                 let _ = write!(
                     svg,
@@ -158,6 +149,51 @@ impl Sprite {
         }
         svg.push_str("</svg>");
         svg
+    }
+
+    /// The drawing in one colour, that of the text around it. A gap keeps the leg (white in the
+    /// icon) off the body it crosses.
+    pub fn one_colour_svg(&self) -> String {
+        let (width, height) = (self.width(), self.rows.len());
+        let (left, top) = ((self.grid - width) / 2, (self.grid - height) / 2);
+        let by_leg = |x: usize, y: usize| {
+            (x.saturating_sub(1)..=x + 1)
+                .any(|x| (y.saturating_sub(1)..=y + 1).any(|y| self.letter(x, y) == b'W'))
+        };
+        let path = self.path(|x, y| match self.letter(x, y) {
+            b'W' => true,
+            b'.' | b'K' => false,
+            _ => !by_leg(x, y),
+        });
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{left} {top} {width} {height}"><path shape-rendering="crispEdges" fill="currentColor" d="{path}"/></svg>"#
+        )
+    }
+
+    /// The letter of a cell of the drawing.
+    fn letter(&self, x: usize, y: usize) -> u8 {
+        let cell = self.rows.get(y).and_then(|r| r.as_bytes().get(x));
+        cell.copied().unwrap_or(b'.')
+    }
+
+    /// An SVG path around the wanted cells of the drawing, run by run.
+    fn path(&self, wanted: impl Fn(usize, usize) -> bool) -> String {
+        let (left, top) = (
+            (self.grid - self.width()) / 2,
+            (self.grid - self.rows.len()) / 2,
+        );
+        let mut path = String::new();
+        for y in 0..self.rows.len() {
+            let cells: Vec<bool> = (0..self.width()).map(|x| wanted(x, y)).collect();
+            let mut x = left;
+            for run in cells.chunk_by(|a, b| a == b) {
+                if run[0] {
+                    let _ = write!(path, "M{x} {}h{}v1h-{1}z", top + y, run.len());
+                }
+                x += run.len();
+            }
+        }
+        path
     }
 }
 
@@ -225,12 +261,17 @@ mod tests {
         }
     }
 
-    /// `docs/logo.svg` is this icon; `cargo run -p algo-app --example icon` writes it again.
+    /// The logos in `docs` are this icon; `cargo run -p algo-app --example icon` writes them again.
     #[test]
-    fn the_logo_in_the_docs_is_up_to_date() {
-        assert_eq!(
-            include_str!("../../../docs/logo.svg").trim_end(),
-            LEAP.svg(true)
-        );
+    fn the_logos_in_the_docs_are_up_to_date() {
+        for (file, svg) in [
+            (include_str!("../../../docs/logo.svg"), LEAP.svg(true)),
+            (
+                include_str!("../../../docs/logo-mono.svg"),
+                LEAP.one_colour_svg(),
+            ),
+        ] {
+            assert_eq!(file.trim_end(), svg);
+        }
     }
 }
