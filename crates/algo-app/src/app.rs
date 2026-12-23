@@ -289,16 +289,20 @@ impl App {
         if let Some(note) = &preview.note {
             eprintln!("{note}");
         }
+        let in_front = self
+            .focused
+            .and_then(|id| Some(&self.docs.get(&id)?.window));
+        let screen = in_front
+            .and_then(|w| w.current_monitor())
+            .or_else(|| target.primary_monitor())
+            .map(|m| m.size().to_logical(m.scale_factor()));
         let mut builder = WindowBuilder::new()
             .with_title(file_name(&path))
-            .with_inner_size(LogicalSize::new(1280.0, 820.0))
+            .with_inner_size(window_size(screen))
             .with_min_inner_size(LogicalSize::new(720.0, 480.0))
             .with_theme(Some(Theme::Dark));
         // Not right on top of the window before it.
-        if let Some(at) = self
-            .focused
-            .and_then(|id| self.docs.get(&id)?.window.outer_position().ok())
-        {
+        if let Some(at) = in_front.and_then(|w| w.outer_position().ok()) {
             builder = builder.with_position(PhysicalPosition::new(at.x + 48, at.y + 48));
         }
         let window = platform::window(builder)
@@ -389,6 +393,7 @@ impl App {
             .with_title("Locust")
             .with_inner_size(size)
             .with_resizable(false)
+            .with_maximizable(false)
             .with_theme(Some(Theme::Dark));
         let window = platform::window(builder).build(target);
         let made = window.map_err(|e| e.to_string()).and_then(|window| {
@@ -778,9 +783,35 @@ fn web_view(
         })
 }
 
+/// How large a graph's window opens: smaller on a small screen, which also has to hold the title
+/// bar, the menus and the taskbar.
+fn window_size(screen: Option<LogicalSize<f64>>) -> LogicalSize<f64> {
+    let (width, height) = (1280.0, 820.0);
+    screen.map_or(LogicalSize::new(width, height), |s| {
+        LogicalSize::new(width.min(s.width * 0.9), height.min(s.height * 0.8))
+    })
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_fit_the_screen() {
+        let on = |width, height| {
+            let size = window_size(Some(LogicalSize::new(width, height)));
+            (size.width.round(), size.height.round())
+        };
+        assert_eq!(on(2560.0, 1440.0), (1280.0, 820.0));
+        assert_eq!(on(1280.0, 832.0), (1152.0, 666.0));
+        assert_eq!(on(1024.0, 768.0), (922.0, 614.0));
+        assert_eq!(window_size(None), LogicalSize::new(1280.0, 820.0));
+    }
 }

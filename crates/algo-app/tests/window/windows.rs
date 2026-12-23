@@ -3,19 +3,23 @@
 //! needs the mouse or the focus.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use algo_cli::preview::link::PreviewLink;
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+};
+use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetMenu, GetMenuItemCount, GetMenuItemID, GetSubMenu,
-    GetWindowTextW, GetWindowThreadProcessId, HMENU, IDCANCEL, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_COMMAND, WM_QUERYENDSESSION, WM_USER,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HMENU, IDCANCEL, IsWindowVisible,
+    PW_RENDERFULLCONTENT, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE,
+    WM_COMMAND, WM_QUERYENDSESSION, WM_USER,
 };
 use windows_sys::core::BOOL;
 
@@ -25,6 +29,8 @@ use super::{App, GRAPH};
 const MENUS: i32 = 4;
 /// The class of dialogs, those of `rfd` too.
 const DIALOG: &str = "#32770";
+/// The locust's green, as blue, green and red.
+const GREEN: [u8; 3] = [0xa0, 0xc4, 0x7c];
 /// `TDM_CLICK_BUTTON`, and the numbers `rfd` gives the buttons Save and Cancel.
 const CLICK_BUTTON: u32 = WM_USER + 102;
 const SAVE: usize = 1004;
@@ -38,7 +44,7 @@ struct Run {
 }
 
 impl Run {
-    fn start(name: &str, graphs: &[&str], more: &[(&str, &str)]) -> Self {
+    fn start(name: &str, graphs: &[&str]) -> Self {
         static TURN: Mutex<()> = Mutex::new(());
         let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let home = std::env::temp_dir().join(format!("locust-{name}-{}", std::process::id()));
@@ -58,7 +64,6 @@ impl Run {
             .env("TMP", home.join("temp"))
             .env("TEMP", home.join("temp"))
             .env("LOCUST_APP_TEST", "1")
-            .envs(more.iter().copied())
             .spawn()
             .unwrap();
         Self {
@@ -214,7 +219,7 @@ fn is_there(folder: &Path) -> bool {
 #[test]
 #[ignore = "opens windows"]
 fn the_windows_share_a_menu_bar_and_the_last_one_ends_the_app() {
-    let mut run = Run::start("windows", &["a.json", "b.json"], &[]);
+    let mut run = Run::start("windows", &["a.json", "b.json"]);
     let [a, b] = ["a.json", "b.json"].map(|name| run.wait(name, |run| run.window(name)));
     for window in [a, b] {
         run.wait("a menu bar", |_| (bar(window).1 == MENUS).then_some(()));
@@ -235,7 +240,7 @@ fn the_windows_share_a_menu_bar_and_the_last_one_ends_the_app() {
 #[test]
 #[ignore = "opens windows"]
 fn unsaved_edits_hold_up_closing_and_shutting_down() {
-    let mut run = Run::start("unsaved", &["graph.json"], &[]);
+    let mut run = Run::start("unsaved", &["graph.json"]);
     let page = run.wait_for_page();
     let window = run.wait("a window", |run| run.window("graph.json"));
     assert!(may_shut_down(window));
@@ -263,7 +268,7 @@ fn unsaved_edits_hold_up_closing_and_shutting_down() {
 #[test]
 #[ignore = "opens windows"]
 fn exports_ask_where_to_go() {
-    let mut run = Run::start("export", &["graph.json"], &[]);
+    let mut run = Run::start("export", &["graph.json"]);
     run.wait_for_page();
     let window = run.wait("a window", |run| run.window("graph.json"));
     // File, then Export (after New, Open, Open Recent, a line and Save), then GLB.
@@ -291,39 +296,55 @@ fn exports_ask_where_to_go() {
     run.wait_for_end();
 }
 
-/// The page has no address to ask, so this asks the browser's debugger for its title.
+/// The page has no server to ask, so this looks for the green of its locust in the window.
 #[test]
 #[ignore = "opens windows"]
 fn the_start_page_shows() {
-    let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
-    let debug = format!("--remote-debugging-port={port}");
-    let mut run = Run::start(
-        "start",
-        &[],
-        &[("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", &debug)],
-    );
-    run.wait("a start page", |_| {
-        let pages = pages(port)?.replace(' ', "");
-        pages.contains(r#""title":"Locust""#).then_some(())
-    });
+    let mut run = Run::start("start", &[]);
     let window = run.wait("a start window", |run| run.window("Locust"));
+    run.wait("a locust in the start window", |_| {
+        let green = pixels(window).iter().filter(|p| p[..3] == GREEN).count();
+        (green > 1000).then_some(())
+    });
     post(window, WM_CLOSE, 0);
     run.wait_for_end();
 }
 
-/// What the debugger says about the pages that are open.
-fn pages(port: u16) -> Option<String> {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .ok()?;
-    let ask =
-        format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(ask.as_bytes()).ok()?;
-    let mut answer = Vec::new();
-    // It may keep the connection open; what came until then is enough.
-    let _ = stream.read_to_end(&mut answer);
-    Some(String::from_utf8_lossy(&answer).into_owned())
+/// The colours of a window's pixels, as blue, green, red and nothing.
+fn pixels(hwnd: HWND) -> Vec<[u8; 4]> {
+    let mut size = RECT::default();
+    // SAFETY: `size` outlives the call; a window that is gone leaves it empty.
+    unsafe { GetWindowRect(hwnd, &mut size) };
+    let (width, height) = (size.right - size.left, size.bottom - size.top);
+    let mut pixels = vec![[0; 4]; (width * height) as usize];
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    // SAFETY: the picture has the size that `info` gives, 4 bytes a pixel, and so has the vector.
+    // Everything made here is let go of again, the picture after the context it was chosen in.
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let context = CreateCompatibleDC(screen);
+        let picture = CreateCompatibleBitmap(screen, width, height);
+        let before = SelectObject(context, picture);
+        PrintWindow(hwnd, context, PW_RENDERFULLCONTENT);
+        SelectObject(context, before);
+        let to = pixels.as_mut_ptr().cast();
+        GetDIBits(
+            context,
+            picture,
+            0,
+            height as u32,
+            to,
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        DeleteDC(context);
+        DeleteObject(picture);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+    pixels
 }

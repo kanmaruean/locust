@@ -17,6 +17,10 @@ serde_json.workspace = true
 [dev-dependencies]
 png.workspace = true
 
+# For the window tests to look at a window's pixels.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps"] }
+
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 pollster = "0.4"
 wry = "0.58"
