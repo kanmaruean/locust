@@ -36,6 +36,8 @@ use crate::geometry::Mesh;
 use crate::import::triangulate_polygon;
 use crate::step_revolution::{as_nurbs, widest_gap};
 
+mod round_faces;
+
 /// Deepest nesting of brackets accepted: the parser recurses on each level, so a hostile file
 /// with millions of `(` would overflow the stack. Real files nest a handful of levels.
 const MAX_NESTING: usize = 64;
@@ -916,7 +918,9 @@ fn import_shell(
         let cs = table.to_compressed_shell(s).map_err(|e| {
             CoreError::InvalidParameter(format!("its faces could not be read: {e}"))
         })?;
-        Ok(split_closed_edges(trim_open_conics(cs)))
+        Ok(agree_on_directions(split_closed_edges(trim_edges(
+            keep_to_domains(cs),
+        ))))
     };
     let outer = read(shell)?;
     let mut shells = vec![outer.clone()];
@@ -1058,19 +1062,110 @@ fn import_shell(
     Ok(Imported::Solid(breps, approximated))
 }
 
-/// The shell with its hyperbolas and parabolas ending at their edges' vertices. Truck's reader
-/// mixes up a hyperbola's parameters when it trims one, so that the edge can run far past its
-/// end, and it reads a parabola as a hyperbola of the same placement.
-fn trim_open_conics(mut cs: StepShell) -> StepShell {
+/// The shell with its splines cut to the range they are defined on. The knots of a periodic
+/// spline run on past both ends of it, where truck would evaluate the formula all the same.
+fn keep_to_domains(mut cs: StepShell) -> StepShell {
     for e in &mut cs.edges {
-        let StepCurve::Conic(Conic3D::Hyperbola(read)) = &e.curve else {
-            continue;
+        match &mut e.curve {
+            StepCurve::BSplineCurve(b) => *b = in_domain(b.clone()),
+            StepCurve::NurbsCurve(n) => {
+                *n = NurbsCurve::new(in_domain(n.non_rationalized().clone()));
+            }
+            _ => {}
+        }
+    }
+    for f in &mut cs.faces {
+        match &mut f.surface {
+            StepSurface::BSplineSurface(b) => {
+                let knots = [(b.uknot_vec(), b.udegree()), (b.vknot_vec(), b.vdegree())];
+                let cuts = [BSplineSurface::ucut, BSplineSurface::vcut];
+                **b = surface_in_domain(b.as_ref().clone(), knots, cuts);
+            }
+            StepSurface::NurbsSurface(n) => {
+                let knots = [(n.uknot_vec(), n.udegree()), (n.vknot_vec(), n.vdegree())];
+                let cuts = [NurbsSurface::ucut, NurbsSurface::vcut];
+                **n = surface_in_domain(n.as_ref().clone(), knots, cuts);
+            }
+            _ => {}
+        }
+    }
+    cs
+}
+
+/// Where a spline's knots start to define it and where they stop, if they run on past there.
+fn domain(knots: &KnotVec, degree: usize) -> (Option<f64>, Option<f64>) {
+    let last = knots.len() - 1;
+    let (from, to) = (knots[degree], knots[last - degree]);
+    if from >= to {
+        // Too few points for the degree: it is defined nowhere, and there is nothing to keep.
+        return (None, None);
+    }
+    (
+        (knots[0] < from).then_some(from),
+        (to < knots[last]).then_some(to),
+    )
+}
+
+fn in_domain<P>(mut curve: BSplineCurve<P>) -> BSplineCurve<P>
+where
+    BSplineCurve<P>: Cut,
+{
+    let (from, to) = domain(curve.knot_vec(), curve.degree());
+    if let Some(t) = from {
+        curve = curve.cut(t);
+    }
+    if let Some(t) = to {
+        let _ = curve.cut(t);
+    }
+    curve
+}
+
+/// [`in_domain`] both ways across a surface, given its knots and degree each way and how to cut it.
+fn surface_in_domain<S>(
+    mut surface: S,
+    knots: [(&KnotVec, usize); 2],
+    cuts: [fn(&mut S, f64) -> S; 2],
+) -> S {
+    for ((knots, degree), cut) in knots.into_iter().zip(cuts) {
+        let (from, to) = domain(knots, degree);
+        if let Some(t) = from {
+            surface = cut(&mut surface, t);
+        }
+        if let Some(t) = to {
+            let _ = cut(&mut surface, t);
+        }
+    }
+    surface
+}
+
+/// The shell with its curves ending at their edges' vertices. Truck's reader leaves splines whole,
+/// mixes up a hyperbola's parameters when it trims one, so that the edge can run far past its
+/// end, and reads a parabola as a hyperbola of the same placement.
+fn trim_edges(mut cs: StepShell) -> StepShell {
+    for e in &mut cs.edges {
+        let [p, q] = [e.vertices.0, e.vertices.1].map(|v| cs.vertices[v]);
+        let read = match &e.curve {
+            StepCurve::Conic(Conic3D::Hyperbola(read)) => read,
+            StepCurve::BSplineCurve(b) => {
+                e.curve = StepCurve::BSplineCurve(trim(b.clone(), p, q, join));
+                continue;
+            }
+            StepCurve::NurbsCurve(n) => {
+                e.curve = StepCurve::NurbsCurve(trim(n.clone(), p, q, join_rational));
+                continue;
+            }
+            StepCurve::Polyline(pl) if pl.len() > 1 => {
+                let spline = polyline_bspline(&pl.iter().copied().collect::<Vec<_>>());
+                e.curve = StepCurve::BSplineCurve(trim(spline, p, q, join));
+                continue;
+            }
+            _ => continue,
         };
         let placed = *read.transform();
         let Some(back) = placed.invert() else {
             continue;
         };
-        let ends = [e.vertices.0, e.vertices.1].map(|v| back.transform_point(cs.vertices[v]));
+        let ends = [p, q].map(|p| back.transform_point(p));
         // The unit hyperbola is (cosh t, sinh t) and the unit parabola (t², 2t).
         let off = |x_at: fn(f64) -> f64| ends.iter().map(|p| (p.x - x_at(p.y)).abs()).sum::<f64>();
         let conic = if off(|y| y.hypot(1.0)) <= off(|y| y * y / 4.0) {
@@ -1154,6 +1249,72 @@ fn split_closed_edges(mut cs: StepShell) -> StepShell {
     cs
 }
 
+/// The shell with every edge passed once each way, as a closed shell's edges are. OpenCascade
+/// writes the loops of some faces (a rounded circular edge, on a torus whose axes it had to turn
+/// into a right-handed set) the wrong way round; where faces disagree, the fewer are reversed.
+/// A shell that can't be settled is left as it is.
+fn agree_on_directions(mut cs: StepShell) -> StepShell {
+    let mut passes: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for (f, face) in cs.faces.iter().enumerate() {
+        for e in face.boundaries.iter().flatten() {
+            let way = e.orientation == face.orientation;
+            passes.entry(e.index).or_default().push((f, way));
+        }
+    }
+    // The faces each face meets, and whether the two disagree there.
+    let mut meets: Vec<Vec<(usize, bool)>> = vec![Vec::new(); cs.faces.len()];
+    for at in passes.values() {
+        if let [(f, a), (g, b)] = at[..]
+            && f != g
+        {
+            meets[f].push((g, a == b));
+            meets[g].push((f, a == b));
+        }
+    }
+    if !meets.iter().flatten().any(|&(_, disagree)| disagree) {
+        return cs;
+    }
+    let mut reversed: Vec<Option<bool>> = vec![None; cs.faces.len()];
+    for start in 0..cs.faces.len() {
+        if reversed[start].is_some() {
+            continue;
+        }
+        reversed[start] = Some(false);
+        let mut group = vec![start];
+        let mut next = 0;
+        while let Some(&f) = group.get(next) {
+            next += 1;
+            for &(g, disagree) in &meets[f] {
+                let want = reversed[f].map(|r| r != disagree);
+                if reversed[g].is_none() {
+                    reversed[g] = want;
+                    group.push(g);
+                } else if reversed[g] != want {
+                    return cs;
+                }
+            }
+        }
+        let count = group.iter().filter(|&&f| reversed[f] == Some(true)).count();
+        if 2 * count > group.len() {
+            for f in group {
+                reversed[f] = reversed[f].map(|r| !r);
+            }
+        }
+    }
+    for (face, _) in cs
+        .faces
+        .iter_mut()
+        .zip(&reversed)
+        .filter(|(_, r)| **r == Some(true))
+    {
+        for lp in &mut face.boundaries {
+            lp.reverse();
+            lp.iter_mut().for_each(|e| e.orientation = !e.orientation);
+        }
+    }
+    cs
+}
+
 /// The one face of a shell that has no edges.
 fn edgeless_face(shell: &StepShell) -> Option<&CompressedFace<StepSurface>> {
     match shell.faces.as_slice() {
@@ -1176,16 +1337,53 @@ fn exact_shell(shell: &StepShell) -> std::result::Result<(KernelShell, usize), S
         }
         return Ok((ball.boundaries()[0].compress(), 0));
     }
-    if shell
-        .faces
-        .iter()
-        .any(|f| f.boundaries.iter().all(Vec::is_empty))
-    {
-        return Err("a face has no edges (a whole closed surface other than a sphere)".into());
+    let whole_ring = edgeless_face(shell).is_some_and(|face| {
+        matches!(&face.surface, StepSurface::ElementarySurface(e)
+            if matches!(e.as_ref(), ElementarySurface::ToroidalSurface(_)))
+    });
+    let edgeless = |f: &CompressedFace<StepSurface>| f.boundaries.iter().all(Vec::is_empty);
+    if !whole_ring && shell.faces.iter().any(edgeless) {
+        return Err(
+            "a face has no edges (a whole closed surface other than a sphere or a torus)".into(),
+        );
     }
     let (rebuilt, approximated) = rebuild_shell(shell)?;
-    let split = split_wide_faces(split_seam_faces(rebuilt)?)?;
-    Ok((reframe_revolved_faces(split), approximated))
+    let split = round_faces::split_round_faces(rebuilt)?;
+    let parted = part_touching_corners(reframe_revolved_faces(split));
+    Ok((parted, approximated))
+}
+
+/// Where a solid touches itself at one point, a file has one vertex for both sides, which truck
+/// refuses; here each side gets a vertex of its own in the same place.
+fn part_touching_corners(mut ks: KernelShell) -> KernelShell {
+    // The edges that follow one another round each vertex, joined into groups.
+    let mut groups: BTreeMap<usize, Vec<BTreeSet<usize>>> = BTreeMap::new();
+    for lp in ks.faces.iter().flat_map(|f| &f.boundaries) {
+        for (k, e) in lp.iter().enumerate() {
+            let (a, b) = ks.edges[e.index].vertices;
+            let at = groups.entry(if e.orientation { b } else { a }).or_default();
+            let mut joined = BTreeSet::from([e.index, lp[(k + 1) % lp.len()].index]);
+            at.retain(|g| {
+                let apart = g.is_disjoint(&joined);
+                if !apart {
+                    joined.extend(g);
+                }
+                apart
+            });
+            at.push(joined);
+        }
+    }
+    for (v, at) in groups {
+        for group in at.iter().skip(1) {
+            ks.vertices.push(ks.vertices[v]);
+            let new = ks.vertices.len() - 1;
+            for &e in group {
+                let (a, b) = &mut ks.edges[e].vertices;
+                *(if *a == v { a } else { b }) = new;
+            }
+        }
+    }
+    ks
 }
 
 /// A mesh with its triangles facing the other way.
@@ -1366,7 +1564,7 @@ fn rebuild_shell(cs: &StepShell) -> std::result::Result<(KernelShell, usize), St
     }
     let mut faces = Vec::with_capacity(cs.faces.len());
     for f in &cs.faces {
-        let samples: Vec<Point3> = f
+        let mut samples: Vec<Point3> = f
             .boundaries
             .iter()
             .flatten()
@@ -1382,6 +1580,7 @@ fn rebuild_shell(cs: &StepShell) -> std::result::Result<(KernelShell, usize), St
                 [cs.vertices[from], cs.vertices[to]]
             }))
             .collect();
+        samples.extend(tip_inside(cs, f));
         let mut seen = BTreeSet::new();
         let has_seam = f.boundaries.iter().flatten().any(|e| !seen.insert(e.index));
         let surface = rebuild_surface(&f.surface, &samples, has_seam)?;
@@ -1401,645 +1600,11 @@ fn rebuild_shell(cs: &StepShell) -> std::result::Result<(KernelShell, usize), St
     ))
 }
 
-// ------------------------------------------------------------------------------------------------
-// Seams: CAD files close a full turn of a cylinder, cone, sphere or surface of revolution with
-// one face whose loop runs along a seam edge twice. The kernel's faces need simple loops (and
-// truck's own revolutions are made of three faces of 120°), so such a face is cut into three
-// along copies of its seam turned by 120° and 240°.
-// ------------------------------------------------------------------------------------------------
-
-fn end_vertex(ks: &KernelShell, e: CompressedEdgeIndex) -> usize {
-    let (a, b) = ks.edges[e.index].vertices;
-    if e.orientation { b } else { a }
-}
-
-/// Split edge `e` at parameter `t` into two edges, in every loop that uses it. Returns the new vertex.
-fn split_edge(ks: &mut KernelShell, e: usize, t: f64) -> usize {
-    let second = ks.edges[e].curve.cut(t);
-    let m = ks.vertices.len();
-    ks.vertices.push(second.front());
-    let (a, b) = ks.edges[e].vertices;
-    ks.edges[e].vertices = (a, m);
-    ks.edges.push(CompressedEdge {
-        vertices: (m, b),
-        curve: second,
-    });
-    let j = ks.edges.len() - 1;
-    for face in &mut ks.faces {
-        for boundary in &mut face.boundaries {
-            let old = std::mem::take(boundary);
-            for x in old {
-                if x.index != e {
-                    boundary.push(x);
-                } else if x.orientation {
-                    boundary.push(x);
-                    boundary.push(CompressedEdgeIndex {
-                        index: j,
-                        orientation: true,
-                    });
-                } else {
-                    boundary.push(CompressedEdgeIndex {
-                        index: j,
-                        orientation: false,
-                    });
-                    boundary.push(x);
-                }
-            }
-        }
-    }
-    m
-}
-
-/// The vertex of face `f`'s loop at `p`, splitting the loop's edge through `p` when there is none.
-fn vertex_at(
-    ks: &mut KernelShell,
-    f: usize,
-    p: Point3,
-    tol: f64,
-) -> std::result::Result<usize, String> {
-    let lp = ks.faces[f].boundaries[0].clone();
-    if let Some(v) = lp
-        .iter()
-        .map(|&e| end_vertex(ks, e))
-        .find(|&v| ks.vertices[v].distance(p) < tol)
-    {
-        return Ok(v);
-    }
-    let mut best: Option<(f64, usize, f64)> = None;
-    for e in lp {
-        let curve = &ks.edges[e.index].curve;
-        let (t, d) = nearest_in_range(curve, p);
-        if best.is_none_or(|(bd, _, _)| d < bd) {
-            best = Some((d, e.index, t));
-        }
-    }
-    match best {
-        Some((d, e, t)) if d < tol => {
-            let (t0, t1) = ks.edges[e].curve.range_tuple();
-            if t <= t0 || t >= t1 {
-                return Err("a seam's cut meets its face's boundary at the end of an edge but not at a corner".into());
-            }
-            Ok(split_edge(ks, e, t))
-        }
-        _ => Err("a full-turn face's boundary does not meet the copies of its seam".into()),
-    }
-}
-
-/// Angles about a world axis, measured from a reference direction.
-struct AngleFrame {
-    o: Point3,
-    axis: Vector3,
-    x: Vector3,
-    y: Vector3,
-    /// Points closer than this to the axis have no angle (poles).
-    tol: f64,
-}
-
-impl AngleFrame {
-    fn radial(&self, p: Point3) -> Vector3 {
-        let d = p - self.o;
-        d - self.axis * d.dot(self.axis)
-    }
-    fn on_axis(&self, p: Point3) -> bool {
-        self.radial(p).magnitude() < self.tol
-    }
-    /// Angle in [0, 2π).
-    fn angle(&self, p: Point3) -> f64 {
-        let r = self.radial(p);
-        r.dot(self.y)
-            .atan2(r.dot(self.x))
-            .rem_euclid(std::f64::consts::TAU)
-    }
-    fn rotation(&self, angle: f64) -> Matrix4 {
-        Matrix4::from_translation(self.o.to_vec())
-            * Matrix4::from_axis_angle(self.axis, truck_modeling::Rad(angle))
-            * Matrix4::from_translation(-self.o.to_vec())
-    }
-}
-
-/// `a - b` wrapped into (-π, π].
-fn angle_diff(a: f64, b: f64) -> f64 {
-    let d = (a - b).rem_euclid(std::f64::consts::TAU);
-    if d > std::f64::consts::PI {
-        d - std::f64::consts::TAU
-    } else {
-        d
-    }
-}
-
-/// Where the half-plane at `angle` crosses the loop's edges (other than `skip`), as points.
-/// Points on the axis (poles) count once.
-fn half_plane_crossings(
-    ks: &KernelShell,
-    lp: &[CompressedEdgeIndex],
-    skip: usize,
-    frame: &AngleFrame,
-    angle: f64,
-    tol: f64,
-) -> Vec<Point3> {
-    const N: usize = 96;
-    let mut out: Vec<Point3> = Vec::new();
-    let push = |p: Point3, out: &mut Vec<Point3>| {
-        if !out.iter().any(|q| q.distance(p) < tol) {
-            out.push(p);
-        }
-    };
-    for v in lp.iter().map(|&e| end_vertex(ks, e)) {
-        let p = ks.vertices[v];
-        if frame.on_axis(p) || angle_diff(frame.angle(p), angle).abs() < 1e-9 {
-            push(p, &mut out);
-        }
-    }
-    for e in lp.iter().filter(|e| e.index != skip) {
-        let c = &ks.edges[e.index].curve;
-        let (t0, t1) = c.range_tuple();
-        let f = |t: f64| {
-            let p = c.subs(t);
-            if frame.on_axis(p) {
-                None
-            } else {
-                Some(angle_diff(frame.angle(p), angle))
-            }
-        };
-        let mut prev: Option<(f64, f64)> = None;
-        for k in 0..=N {
-            let t = t0 + (t1 - t0) * k as f64 / N as f64;
-            let Some(d) = f(t) else {
-                prev = None;
-                continue;
-            };
-            if let Some((tp, dp)) = prev
-                && dp * d < 0.0
-                && dp.abs() < 1.5
-                && d.abs() < 1.5
-            {
-                let (mut lo, mut hi, mut dlo) = (tp, t, dp);
-                for _ in 0..80 {
-                    let mid = 0.5 * (lo + hi);
-                    let Some(dm) = f(mid) else { break };
-                    if dm * dlo <= 0.0 {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                        dlo = dm;
-                    }
-                }
-                push(c.subs(0.5 * (lo + hi)), &mut out);
-            }
-            prev = Some((t, d));
-        }
-    }
-    out
-}
-
-fn split_seam_faces(mut ks: KernelShell) -> std::result::Result<KernelShell, String> {
-    let size = size_of(&ks.vertices);
-    let tol = (size * 1e-6).max(1e-6);
-    let mut f = 0;
-    while f < ks.faces.len() {
-        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for e in ks.faces[f].boundaries.iter().flatten() {
-            *counts.entry(e.index).or_default() += 1;
-        }
-        let seams: Vec<usize> = counts
-            .iter()
-            .filter(|&(_, &n)| n > 1)
-            .map(|(&e, _)| e)
-            .collect();
-        if seams.is_empty() {
-            f += 1;
-            continue;
-        }
-        if seams.len() > 1 {
-            return Err("a face closes on itself both ways round (a whole torus band)".into());
-        }
-        let Surface::RevolutedCurve(proc) = ks.faces[f].surface.clone() else {
-            return Err(
-                "a closed spline surface (one face around a full turn) is not supported yet".into(),
-            );
-        };
-        let seam = seams[0];
-        let outer_at = ks.faces[f]
-            .boundaries
-            .iter()
-            .position(|lp| lp.iter().filter(|e| e.index == seam).count() == 2)
-            .ok_or("a seam is not passed twice in one loop")?;
-        if outer_at != 0 {
-            let b = &mut ks.faces[f].boundaries;
-            b.swap(0, outer_at);
-        }
-        let rev = proc.entity();
-        let tr = *proc.transform();
-        let surface = ks.faces[f].surface.clone();
-        let o = tr.transform_point(rev.origin());
-        let axis = tr.transform_vector(rev.axis()).normalize();
-        let seam_curve = ks.edges[seam].curve.clone();
-        let (s0, s1) = seam_curve.range_tuple();
-        let seam_mid = seam_curve.subs(0.5 * (s0 + s1));
-        let r0 = {
-            let d = seam_mid - o;
-            d - axis * d.dot(axis)
-        };
-        if r0.magnitude() < tol {
-            return Err("a seam runs along its surface's axis".into());
-        }
-        let frame = AngleFrame {
-            o,
-            axis,
-            x: r0.normalize(),
-            y: axis.cross(r0.normalize()),
-            tol,
-        };
-
-        // The two passes along the seam; `a` is the one with angle 0+ on its left.
-        let lp = ks.faces[f].boundaries[0].clone();
-        let mut uses: Vec<usize> = (0..lp.len()).filter(|&k| lp[k].index == seam).collect();
-        if lp[uses[0]].orientation == lp[uses[1]].orientation {
-            return Err("a seam is not passed once each way".into());
-        }
-        let traversed = |e: CompressedEdgeIndex, ks: &KernelShell| {
-            let mut c = ks.edges[e.index].curve.clone();
-            if !e.orientation {
-                c.invert();
-            }
-            c
-        };
-        let ca = traversed(lp[uses[0]], &ks);
-        let (t0, t1) = ca.range_tuple();
-        let tangent = ca.der(0.5 * (t0 + t1));
-        let Some((u, v)) = surface.search_nearest_parameter(seam_mid, None, 100) else {
-            return Err("a seam is not on its face".into());
-        };
-        let left = surface.normal(u, v).cross(tangent);
-        if left.dot(axis.cross(r0)) < 0.0 {
-            uses.swap(0, 1);
-        }
-        let a_orientation = lp[uses[0]].orientation;
-
-        // The holes' angles, so the cuts can go between them.
-        let hole_angles: Vec<Vec<f64>> = ks.faces[f].boundaries[1..]
-            .iter()
-            .map(|h| {
-                h.iter()
-                    .flat_map(|e| {
-                        let c = &ks.edges[e.index].curve;
-                        let (a, b) = c.range_tuple();
-                        (0..=8)
-                            .map(move |k| c.subs(a + (b - a) * k as f64 / 8.0))
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|p| !frame.on_axis(*p))
-                    .map(|p| frame.angle(p))
-                    .collect()
-            })
-            .collect();
-        let clear_of_holes = |angle: f64| {
-            hole_angles.iter().all(|hs| {
-                let lo = hs.iter().copied().fold(f64::INFINITY, f64::min);
-                let hi = hs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                !(lo - 0.02..=hi + 0.02).contains(&angle)
-            })
-        };
-
-        // Pick the cut angles: near 120° and 240°, between holes, each meeting the outer loop twice.
-        let profile_world = rev.entity_curve().transformed(tr);
-        let (pa, pb) = profile_world.range_tuple();
-        let profile_angle = (0..=8)
-            .map(|k| profile_world.subs(pa + (pb - pa) * k as f64 / 8.0))
-            .find(|p| !frame.on_axis(*p))
-            .map(|p| frame.angle(p))
-            .ok_or("a surface of revolution's profile lies on its axis")?;
-        let mut cuts: Vec<(f64, Point3, Point3, Curve)> = Vec::new();
-        for targets in [
-            [120.0f64, 100.0, 140.0, 90.0, 150.0, 75.0, 165.0],
-            [240.0, 260.0, 220.0, 270.0, 210.0, 285.0, 195.0],
-        ] {
-            let mut found = None;
-            for deg in targets {
-                let angle = deg.to_radians();
-                if !clear_of_holes(angle) {
-                    continue;
-                }
-                let cross =
-                    half_plane_crossings(&ks, &ks.faces[f].boundaries[0], seam, &frame, angle, tol);
-                let [p, q] = cross.as_slice() else { continue };
-                // The profile turned to this angle, cut down to run between the two crossings.
-                let turn = frame.rotation(angle - profile_angle);
-                let iso = profile_world.transformed(turn);
-                let (tp, dp) = nearest_in_range(&iso, *p);
-                let (tq, dq) = nearest_in_range(&iso, *q);
-                if dp > tol * 10.0 || dq > tol * 10.0 || (tp - tq).abs() < 1e-12 {
-                    continue;
-                }
-                let (lo, hi) = if tp < tq { (tp, tq) } else { (tq, tp) };
-                let seg = sub_curve(iso, lo, hi);
-                // Runs from the crossing at its start to the one at its end.
-                let (from, to) = if tp < tq { (*p, *q) } else { (*q, *p) };
-                found = Some((angle, from, to, seg));
-                break;
-            }
-            cuts.push(found.ok_or("a full-turn face could not be cut into three (its boundary meets the cutting planes oddly)")?);
-        }
-
-        // Make the cut ends vertices, then cut-edges between them.
-        let mut cut_edges = Vec::new();
-        for (angle, from, to, curve) in cuts {
-            let vf = vertex_at(&mut ks, f, from, tol)?;
-            let vt = vertex_at(&mut ks, f, to, tol)?;
-            if vf == vt {
-                return Err("a cut across a full-turn face starts and ends at one point".into());
-            }
-            ks.edges.push(CompressedEdge {
-                vertices: (vf, vt),
-                curve,
-            });
-            cut_edges.push((angle, ks.edges.len() - 1, vf, vt));
-        }
-
-        // Walk the outer loop from `a`: it meets one end of each cut (the "x" ends) before the
-        // seam's second pass and the other ends ("y") after it.
-        let lp = ks.faces[f].boundaries[0].clone();
-        let n = lp.len();
-        let ia = lp
-            .iter()
-            .position(|&e| e.index == seam && e.orientation == a_orientation)
-            .ok_or("lost the seam")?;
-        let l: Vec<CompressedEdgeIndex> = (0..n).map(|k| lp[(ia + k) % n]).collect();
-        let ib = l
-            .iter()
-            .position(|&e| e.index == seam && e.orientation != a_orientation)
-            .ok_or("lost the seam's second pass")?;
-        let pos_of =
-            |from: usize, to: usize, v: usize| (from..to).find(|&k| end_vertex(&ks, l[k]) == v);
-        let mut ends = Vec::new();
-        for &(_, e, vf, vt) in &cut_edges {
-            // x is the end met first after `a`.
-            let (x, y, x_is_to) = match (pos_of(0, ib, vf), pos_of(0, ib, vt)) {
-                (Some(_), None) => (vf, vt, false),
-                (None, Some(_)) => (vt, vf, true),
-                (Some(pf), Some(pt)) => {
-                    if pf <= pt {
-                        (vf, vt, false)
-                    } else {
-                        (vt, vf, true)
-                    }
-                }
-                (None, None) => {
-                    return Err("a cut's ends are not on the face's boundary in order".into());
-                }
-            };
-            ends.push((e, x, y, x_is_to));
-        }
-        let (e1, x1, y1, x1_to) = ends[0];
-        let (e2, x2, y2, x2_to) = ends[1];
-        let p_x1 = pos_of(0, ib, x1).ok_or("the first cut is not on the face's boundary")?;
-        let p_x2 = pos_of(p_x1, ib, x2).ok_or("the cuts meet the face's boundary out of order")?;
-        let p_y2 = pos_of(ib, n, y2).ok_or("the second cut is not on the face's boundary")?;
-        let p_y1 = pos_of(p_y2, n, y1).ok_or("the cuts meet the face's boundary out of order")?;
-        // An edge from x to y, or from y to x, out of a cut edge stored from `vf` to `vt`.
-        let x_to_y = |e: usize, x_is_to: bool| CompressedEdgeIndex {
-            index: e,
-            orientation: !x_is_to,
-        };
-        let y_to_x = |e: usize, x_is_to: bool| CompressedEdgeIndex {
-            index: e,
-            orientation: x_is_to,
-        };
-        let s0: Vec<_> = l[..=p_x1]
-            .iter()
-            .copied()
-            .chain([x_to_y(e1, x1_to)])
-            .chain(l[p_y1 + 1..].iter().copied())
-            .collect();
-        let s1: Vec<_> = [y_to_x(e1, x1_to)]
-            .into_iter()
-            .chain(l[p_x1 + 1..=p_x2].iter().copied())
-            .chain([x_to_y(e2, x2_to)])
-            .chain(l[p_y2 + 1..=p_y1].iter().copied())
-            .collect();
-        let s2: Vec<_> = [y_to_x(e2, x2_to)]
-            .into_iter()
-            .chain(l[p_x2 + 1..=p_y2].iter().copied())
-            .collect();
-
-        // Holes go to the sector their angles fall in.
-        let (th1, th2) = (cut_edges[0].0, cut_edges[1].0);
-        let mut sectors = vec![vec![s0], vec![s1], vec![s2]];
-        let holes: Vec<Vec<CompressedEdgeIndex>> = ks.faces[f].boundaries[1..].to_vec();
-        for (h, angles) in holes.into_iter().zip(&hole_angles) {
-            let mean = angles.iter().sum::<f64>() / angles.len().max(1) as f64;
-            let k = if mean < th1 {
-                0
-            } else if mean < th2 {
-                1
-            } else {
-                2
-            };
-            sectors[k].push(h);
-        }
-        let orientation = ks.faces[f].orientation;
-        let mut sectors = sectors.into_iter();
-        ks.faces[f].boundaries = sectors.next().expect("three sectors");
-        for b in sectors {
-            ks.faces.push(CompressedFace {
-                surface: surface.clone(),
-                boundaries: b,
-                orientation,
-            });
-        }
-        f += 1;
-    }
-    Ok(ks)
-}
-
-/// Widest turn about its axis a face on a surface of revolution may make: truck's mesher finds
-/// points on such a face by following its angle, and loses its way on a face that goes most of
-/// the way round. Wider faces (with no seam) are cut in two across the middle of their turn.
-const MAX_FACE_TURN: f64 = 150.0 * std::f64::consts::PI / 180.0;
-
-fn split_wide_faces(mut ks: KernelShell) -> std::result::Result<KernelShell, String> {
-    let size = size_of(&ks.vertices);
-    let tol = (size * 1e-6).max(1e-6);
-    let mut f = 0;
-    let mut guard = 0;
-    while f < ks.faces.len() {
-        guard += 1;
-        if guard > 100_000 {
-            return Err("cutting wide faces did not finish".into());
-        }
-        let Surface::RevolutedCurve(proc) = ks.faces[f].surface.clone() else {
-            f += 1;
-            continue;
-        };
-        let rev = proc.entity();
-        let tr = *proc.transform();
-        let o = tr.transform_point(rev.origin());
-        let axis = tr.transform_vector(rev.axis()).normalize();
-        let x = {
-            let a = if axis.x.abs() < 0.9 {
-                Vector3::unit_x()
-            } else {
-                Vector3::unit_y()
-            };
-            (a - axis * a.dot(axis)).normalize()
-        };
-        let frame = AngleFrame {
-            o,
-            axis,
-            x,
-            y: axis.cross(x),
-            tol,
-        };
-        let sample = |lp: &[CompressedEdgeIndex], ks: &KernelShell| -> Vec<f64> {
-            lp.iter()
-                .flat_map(|e| {
-                    let c = &ks.edges[e.index].curve;
-                    let (a, b) = c.range_tuple();
-                    (0..=12)
-                        .map(move |k| c.subs(a + (b - a) * k as f64 / 12.0))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|p| !frame.on_axis(*p))
-                .map(|p| frame.angle(p))
-                .collect()
-        };
-        let mut angles = sample(&ks.faces[f].boundaries[0], &ks);
-        if angles.len() < 2 {
-            f += 1;
-            continue;
-        }
-        let gap = widest_gap(&mut angles).expect("there are angles");
-        let turn = std::f64::consts::TAU - gap.0;
-        if turn <= MAX_FACE_TURN {
-            f += 1;
-            continue;
-        }
-        let start = gap.1 + gap.0;
-        let hole_angles: Vec<Vec<f64>> = ks.faces[f].boundaries[1..]
-            .iter()
-            .map(|h| sample(h, &ks))
-            .collect();
-        let rel = |a: f64| (a - start).rem_euclid(std::f64::consts::TAU);
-        let clear = |cut: f64| {
-            hole_angles.iter().all(|hs| {
-                let lo = hs.iter().map(|&a| rel(a)).fold(f64::INFINITY, f64::min);
-                let hi = hs.iter().map(|&a| rel(a)).fold(f64::NEG_INFINITY, f64::max);
-                !(lo - 0.02..=hi + 0.02).contains(&rel(cut))
-            })
-        };
-        let profile_world = rev.entity_curve().transformed(tr);
-        let (pa, pb) = profile_world.range_tuple();
-        let profile_angle = (0..=8)
-            .map(|k| profile_world.subs(pa + (pb - pa) * k as f64 / 8.0))
-            .find(|p| !frame.on_axis(*p))
-            .map(|p| frame.angle(p))
-            .ok_or("a surface of revolution's profile lies on its axis")?;
-        let mut cut = None;
-        for frac in [0.5, 0.42, 0.58, 0.35, 0.65] {
-            let angle = (start + turn * frac).rem_euclid(std::f64::consts::TAU);
-            if !clear(angle) {
-                continue;
-            }
-            let cross = half_plane_crossings(
-                &ks,
-                &ks.faces[f].boundaries[0],
-                usize::MAX,
-                &frame,
-                angle,
-                tol,
-            );
-            let [p, q] = cross.as_slice() else { continue };
-            let iso = profile_world.transformed(frame.rotation(angle - profile_angle));
-            let (tp, dp) = nearest_in_range(&iso, *p);
-            let (tq, dq) = nearest_in_range(&iso, *q);
-            if dp > tol * 10.0 || dq > tol * 10.0 || (tp - tq).abs() < 1e-12 {
-                continue;
-            }
-            let (lo, hi) = if tp < tq { (tp, tq) } else { (tq, tp) };
-            let (from, to) = if tp < tq { (*p, *q) } else { (*q, *p) };
-            cut = Some((angle, from, to, sub_curve(iso, lo, hi)));
-            break;
-        }
-        let Some((angle, from, to, curve)) = cut else {
-            return Err(
-                "a face that goes most of the way round its axis could not be cut in two".into(),
-            );
-        };
-        let vf = vertex_at(&mut ks, f, from, tol)?;
-        let vt = vertex_at(&mut ks, f, to, tol)?;
-        if vf == vt {
-            return Err("a cut across a wide face starts and ends at one point".into());
-        }
-        ks.edges.push(CompressedEdge {
-            vertices: (vf, vt),
-            curve,
-        });
-        let e = ks.edges.len() - 1;
-        // Split the outer loop along the cut: one side runs from vf round to vt, the other back.
-        let lp = ks.faces[f].boundaries[0].clone();
-        let n = lp.len();
-        let k_from = (0..n)
-            .filter(|&k| end_vertex(&ks, lp[k]) == vf)
-            .collect::<Vec<_>>();
-        let k_to = (0..n)
-            .filter(|&k| end_vertex(&ks, lp[k]) == vt)
-            .collect::<Vec<_>>();
-        let ([kf], [kt]) = (k_from.as_slice(), k_to.as_slice()) else {
-            return Err("a wide face's cut ends at a corner its loop passes twice".into());
-        };
-        let take = |from: usize, to: usize| -> Vec<CompressedEdgeIndex> {
-            let mut v = Vec::new();
-            let mut k = (from + 1) % n;
-            loop {
-                v.push(lp[k]);
-                if k == to {
-                    break;
-                }
-                k = (k + 1) % n;
-            }
-            v
-        };
-        // Side A: from vf round to vt, closed by the cut from vt back to vf.
-        let mut side_a = take(*kf, *kt);
-        side_a.push(CompressedEdgeIndex {
-            index: e,
-            orientation: false,
-        });
-        let mut side_b = take(*kt, *kf);
-        side_b.push(CompressedEdgeIndex {
-            index: e,
-            orientation: true,
-        });
-        let a_angles = sample(&side_a[..side_a.len() - 1], &ks);
-        let a_mean = a_angles.iter().map(|&a| rel(a)).sum::<f64>() / a_angles.len().max(1) as f64;
-        let a_below = a_mean < rel(angle);
-        let mut faces_a = vec![side_a];
-        let mut faces_b = vec![side_b];
-        for (h, hs) in ks.faces[f].boundaries[1..].iter().zip(&hole_angles) {
-            let mean = hs.iter().map(|&a| rel(a)).sum::<f64>() / hs.len().max(1) as f64;
-            if (mean < rel(angle)) == a_below {
-                faces_a.push(h.clone());
-            } else {
-                faces_b.push(h.clone());
-            }
-        }
-        let surface = ks.faces[f].surface.clone();
-        let orientation = ks.faces[f].orientation;
-        ks.faces[f].boundaries = faces_a;
-        ks.faces.push(CompressedFace {
-            surface,
-            boundaries: faces_b,
-            orientation,
-        });
-        // Look at this face again: one cut may not be enough.
-    }
-    Ok(ks)
-}
-
 /// Every face on a surface of revolution with its profile turned about the axis so the face's
 /// angles run from near 0 up, never across the 0 / 360° wrap of the surface's parameters, where
 /// the mesher would stretch triangles across the whole turn. truck's own revolutions are built
-/// the same way, each face starting at its own profile.
+/// the same way, each face starting at its own profile. A torus's profile closes too, and starts
+/// where the face is not.
 fn reframe_revolved_faces(mut ks: KernelShell) -> KernelShell {
     for f in 0..ks.faces.len() {
         let Surface::RevolutedCurve(proc) = &ks.faces[f].surface else {
@@ -2086,16 +1651,21 @@ fn reframe_revolved_faces(mut ks: KernelShell) -> KernelShell {
         }
         let gap = widest_gap(&mut angles).expect("there are angles");
         let start = gap.1 + gap.0 / 2.0;
-        if start
-            .rem_euclid(std::f64::consts::TAU)
-            .min(std::f64::consts::TAU - start.rem_euclid(std::f64::consts::TAU))
-            < 1e-9
+        let local: Vec<Point3> = samples.iter().map(|&p| inv.transform_point(p)).collect();
+        let around_tube =
+            round_faces::start_ring_clear_of(rev.entity_curve(), rev.origin(), axis, &local);
+        if around_tube.is_none()
+            && start
+                .rem_euclid(std::f64::consts::TAU)
+                .min(std::f64::consts::TAU - start.rem_euclid(std::f64::consts::TAU))
+                < 1e-9
         {
             continue;
         }
         let turn = Matrix4::from_translation(rev.origin().to_vec())
             * Matrix4::from_axis_angle(rev.axis().normalize(), truck_modeling::Rad(start))
             * Matrix4::from_translation(-rev.origin().to_vec());
+        let turn = turn * around_tube.unwrap_or_else(Matrix4::identity);
         let profile = rev.entity_curve().transformed(turn);
         let turned = RevolutedCurve::by_revolution(profile, rev.origin(), rev.axis());
         let mut new_proc = Processor::new(turned).transformed(*proc.transform());
@@ -2105,6 +1675,54 @@ fn reframe_revolved_faces(mut ks: KernelShell) -> KernelShell {
         ks.faces[f].surface = Surface::RevolutedCurve(new_proc);
     }
     ks
+}
+
+/// The tip of a cone (or the middle of a disc) when it is inside the face: when the face's
+/// boundary goes once round the axis and not back. Files without seams don't mark it.
+fn tip_inside(cs: &StepShell, face: &CompressedFace<StepSurface>) -> Option<Point3> {
+    let (line, origin, axis, transform) = match &face.surface {
+        StepSurface::ElementarySurface(e) => match e.as_ref() {
+            ElementarySurface::ConicalSurface(c) => {
+                let rev = c.entity();
+                (
+                    *rev.entity_curve(),
+                    rev.origin(),
+                    rev.axis(),
+                    *c.transform(),
+                )
+            }
+            _ => return None,
+        },
+        StepSurface::SweptCurve(sw) => match sw.as_ref() {
+            SweptCurve::RevolutedCurve(rp) => {
+                let rev = rp.entity();
+                let StepCurve::Line(line) = rev.entity_curve() else {
+                    return None;
+                };
+                (*line, rev.origin(), rev.axis(), *rp.transform())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let tip = crossing_of_axis(line, origin, axis.normalize())?;
+    let inverse = transform.inverse_transform()?;
+    let axis = axis.normalize();
+    let mut turned = 0.0;
+    for e in face.boundaries.iter().flatten() {
+        let curve = &cs.edges[e.index].curve;
+        let (t0, t1) = curve.range_tuple();
+        let out: Vec<Vector3> = (0..=24)
+            .map(|k| curve.subs(t0 + (t1 - t0) * f64::from(k) / 24.0))
+            .map(|p| inverse.transform_point(p) - origin)
+            .map(|d| d - axis * d.dot(axis))
+            .collect();
+        for w in out.windows(2) {
+            let by = axis.dot(w[0].cross(w[1])).atan2(w[0].dot(w[1]));
+            turned += if e.orientation { by } else { -by };
+        }
+    }
+    (turned.abs() > std::f64::consts::PI).then(|| transform.transform_point(tip))
 }
 
 fn size_of(points: &[Point3]) -> f64 {
@@ -2131,20 +1749,9 @@ fn edge_curve(c: &StepCurve, p: Point3, q: Point3) -> std::result::Result<(Curve
             }
             Ok((Curve::Line(Line(p, q)), true))
         }
-        StepCurve::BSplineCurve(b) => {
-            Ok((Curve::BSplineCurve(trim(b.clone(), p, q, closed)), true))
-        }
-        StepCurve::NurbsCurve(n) => Ok((Curve::NurbsCurve(trim(n.clone(), p, q, closed)), true)),
-        StepCurve::Polyline(pl) => {
-            let pts: Vec<Point3> = pl.iter().copied().collect();
-            if pts.len() < 2 {
-                return Err("an edge is a polyline with fewer than two points".into());
-            }
-            Ok((
-                Curve::BSplineCurve(trim(polyline_bspline(&pts), p, q, closed)),
-                true,
-            ))
-        }
+        StepCurve::BSplineCurve(b) => Ok((Curve::BSplineCurve(b.clone()), true)),
+        StepCurve::NurbsCurve(n) => Ok((Curve::NurbsCurve(n.clone()), true)),
+        StepCurve::Polyline(_) => Err("an edge is a polyline with fewer than two points".into()),
         _ => match exact_conic(c) {
             Some(n) => Ok((Curve::NurbsCurve(n), true)),
             None => fitted(c).map(|b| (Curve::BSplineCurve(b), false)),
@@ -2152,9 +1759,9 @@ fn edge_curve(c: &StepCurve, p: Point3, q: Point3) -> std::result::Result<(Curve
     }
 }
 
-/// `curve` cut down to the part between the points nearest `p` and `q` (all of it when the edge
-/// is closed or already ends there).
-fn trim<C>(mut curve: C, p: Point3, q: Point3, closed: bool) -> C
+/// `curve` cut down to the part from the point nearest `p` to the one nearest `q`. On a closed
+/// curve that part can run on through the curve's start, where `join` puts its halves together.
+fn trim<C>(mut curve: C, p: Point3, q: Point3, join: impl Fn(C, C) -> C) -> C
 where
     C: ParametricCurve<Point = Point3>
         + BoundedCurve
@@ -2163,18 +1770,39 @@ where
         + SearchNearestParameter<truck_modeling::D1, Point = Point3>
         + Clone,
 {
-    if closed {
-        return curve;
-    }
     let (t0, t1) = curve.range_tuple();
     let tol = 1e-7 * (1.0 + p.to_vec().magnitude().max(q.to_vec().magnitude()));
-    if curve.subs(t0).distance(p) < tol && curve.subs(t1).distance(q) < tol {
+    let (front, back) = (curve.subs(t0), curve.subs(t1));
+    if front.distance(p) < tol && back.distance(q) < tol {
         return curve;
     }
-    let (a, da) = nearest_in_range(&curve, p);
-    let (b, db) = nearest_in_range(&curve, q);
+    let loops = front.distance(back) < tol;
+    if !loops && p.distance(q) < tol {
+        return curve;
+    }
+    let (mut a, da) = nearest_in_range(&curve, p);
+    let (mut b, db) = nearest_in_range(&curve, q);
     if !(da.is_finite() && db.is_finite()) {
         return curve;
+    }
+    if loops {
+        // The curve's start is its end too: leave from the one and arrive at the other.
+        let close = 1e-9 * (t1 - t0);
+        a = if t1 - a < close || front.distance(p) < tol {
+            t0
+        } else {
+            a
+        };
+        b = if b - t0 < close || back.distance(q) < tol {
+            t1
+        } else {
+            b
+        };
+        if a >= b {
+            let after = curve.cut(a);
+            let _ = curve.cut(b);
+            return join(after, curve);
+        }
     }
     let (lo, hi, flip) = if a <= b { (a, b, false) } else { (b, a, true) };
     curve = sub_curve(curve, lo, hi);
@@ -2182,6 +1810,35 @@ where
         curve.invert();
     }
     curve
+}
+
+/// One spline carried on by another of the same degree that starts where it ends.
+fn join(mut first: BSplineCurve<Point3>, mut second: BSplineCurve<Point3>) -> BSplineCurve<Point3> {
+    first.clamp();
+    second.clamp();
+    let knots = join_knots(first.knot_vec(), second.knot_vec(), first.degree());
+    let mut points = first.control_points().clone();
+    points.extend(&second.control_points()[1..]);
+    BSplineCurve::new(knots, points)
+}
+
+/// [`join`] for rational splines, whose weights are first made to meet too.
+fn join_rational(first: NurbsCurve<Vector4>, second: NurbsCurve<Vector4>) -> NurbsCurve<Vector4> {
+    let [mut first, mut second] = [first, second].map(|c| c.non_rationalized().clone());
+    first.clamp();
+    second.clamp();
+    let knots = join_knots(first.knot_vec(), second.knot_vec(), first.degree());
+    let mut points = first.control_points().clone();
+    let scale = points[points.len() - 1].w / second.control_points()[0].w;
+    points.extend(second.control_points()[1..].iter().map(|p| *p * scale));
+    NurbsCurve::new(BSplineCurve::new(knots, points))
+}
+
+fn join_knots(first: &KnotVec, second: &KnotVec, degree: usize) -> KnotVec {
+    let shift = first[first.len() - 1] - second[0];
+    let more = second[degree + 1..].iter().map(|t| t + shift);
+    let knots = first[..first.len() - 1].iter().copied();
+    KnotVec::from(knots.chain(more).collect::<Vec<f64>>())
 }
 
 /// The parameter in the curve's own range nearest `p`, and the distance there. A rational
@@ -2564,23 +2221,30 @@ fn crossing_of_axis(line: Line<Point3>, origin: Point3, axis: Vector3) -> Option
 /// An arc of a circle in the xz-plane around `center`, from angle `a` to `b` (from +x toward +z),
 /// as an exact rational NURBS.
 fn arc_nurbs(center: Point3, r: f64, a: f64, b: f64) -> NurbsCurve<Vector4> {
+    circle_arc(center, Vector3::unit_x() * r, Vector3::unit_z() * r, a, b)
+}
+
+/// An arc around `center` from angle `a` to `b`, where the radius `x` is angle 0 and the radius
+/// `y` a quarter turn, as an exact rational NURBS.
+fn circle_arc(center: Point3, x: Vector3, y: Vector3, a: f64, b: f64) -> NurbsCurve<Vector4> {
     #[derive(Clone)]
     struct Arc {
         center: Point3,
-        r: f64,
+        x: Vector3,
+        y: Vector3,
         range: (f64, f64),
     }
     impl ParametricCurve for Arc {
         type Point = Point3;
         type Vector = Vector3;
         fn subs(&self, t: f64) -> Point3 {
-            self.center + Vector3::new(t.cos(), 0.0, t.sin()) * self.r
+            self.center + self.x * t.cos() + self.y * t.sin()
         }
         fn der(&self, t: f64) -> Vector3 {
-            Vector3::new(-t.sin(), 0.0, t.cos()) * self.r
+            self.y * t.cos() - self.x * t.sin()
         }
         fn der2(&self, t: f64) -> Vector3 {
-            Vector3::new(-t.cos(), 0.0, -t.sin()) * self.r
+            self.x * -t.cos() - self.y * t.sin()
         }
         fn parameter_range(&self) -> truck_modeling::ParameterRange {
             use std::ops::Bound::Included;
@@ -2588,10 +2252,12 @@ fn arc_nurbs(center: Point3, r: f64, a: f64, b: f64) -> NurbsCurve<Vector4> {
         }
     }
     impl BoundedCurve for Arc {}
+    let range = (a, b);
     exact_conic(&Arc {
         center,
-        r,
-        range: (a, b),
+        x,
+        y,
+        range,
     })
     .expect("a circle's arc is exact")
 }
@@ -2600,8 +2266,10 @@ fn arc_nurbs(center: Point3, r: f64, a: f64, b: f64) -> NurbsCurve<Vector4> {
 fn surface_curve(c: &StepCurve) -> std::result::Result<Curve, String> {
     Ok(match c {
         StepCurve::Line(l) => Curve::Line(*l),
-        StepCurve::BSplineCurve(b) => Curve::BSplineCurve(b.clone()),
-        StepCurve::NurbsCurve(n) => Curve::NurbsCurve(n.clone()),
+        StepCurve::BSplineCurve(b) => Curve::BSplineCurve(in_domain(b.clone())),
+        StepCurve::NurbsCurve(n) => {
+            Curve::NurbsCurve(NurbsCurve::new(in_domain(n.non_rationalized().clone())))
+        }
         StepCurve::Polyline(pl) => {
             Curve::BSplineCurve(polyline_bspline(&pl.iter().copied().collect::<Vec<_>>()))
         }
@@ -2894,24 +2562,85 @@ mod tests {
         assert!(read_step(&fixture("box_in.step"), f64::NAN).is_err());
     }
 
-    /// A whole torus and a closed spline face are not rebuilt as solids yet: they come in as
-    /// closed meshes from the file's own surfaces, with a note saying why.
+    /// A face closed on a spline surface is not rebuilt yet, whether a seam closes it or the file
+    /// leaves that out: it comes in as a closed mesh of the file's own surfaces, with a note.
     #[test]
-    fn unsupported_faces_fall_back_to_meshes() {
-        for (name, occ_volume) in [("torus.step", 9869.604), ("loft_vase.step", 5768.551)] {
+    fn closed_spline_faces_fall_back_to_meshes() {
+        // The second file's splines are periodic: their knots run on past both their ends.
+        for name in ["loft_vase.step", "vase_no_seams.step"] {
             let r = read_step(&fixture(name), 1.0).unwrap();
-            assert!(r.breps.is_empty(), "{name}");
-            assert_eq!(r.meshes.len(), 1, "{name}");
-            assert!(
-                r.notes.iter().any(|n| n.contains("imported as a mesh")),
+            assert_eq!((r.breps.len(), r.meshes.len()), (0, 1), "{name}");
+            let note = r.notes.concat();
+            assert!(note.contains("a closed spline surface"), "{name}: {note}");
+            assert!(!note.contains("left out"), "{name}: {note}");
+            let v = volume(&r.meshes[0]);
+            assert!((v / 5768.551 - 1.0).abs() < 0.03, "{name}: volume {v}");
+        }
+    }
+
+    /// Faces that go all the way round an axis, written by OpenCascade, with its volumes.
+    #[test]
+    fn faces_that_go_round_an_axis_become_solids() {
+        let ring = fixture("torus.step");
+        let start = ring.find("EDGE_LOOP").unwrap();
+        let end = start + ring[start..].find(';').unwrap();
+        let bare_ring = format!("{}VERTEX_LOOP('',#22){}", &ring[..start], &ring[end..]);
+        let files = [
+            // Rounded ends, one of whose loops the file has the wrong way round; a ring groove
+            // that a keyway cuts through; and a cross hole that cuts the shaft's seam in two.
+            ("a shaft", fixture("shaft.step"), 1422.578268586),
+            // A corner cut off across the seam, and a hole beside the poles.
+            ("a ball", fixture("ball_cuts.step"), 806.847316166),
+            // A round scoop whose edge passes so near the pole that its angle jumps there.
+            ("a scooped ball", fixture("near_pole.step"), 176.130986686),
+            // A notch cuts the edge of a round dent, a closed curve, and what is left of it runs on
+            // through the curve's start. Trimmed the wrong way round, the volume is 10% off.
+            ("a dented cone", fixture("past_start.step"), 164.670162999),
+            // Hollow cones, and hollow pyramids, that touch at their tips.
+            (
+                "touching tips",
+                fixture("touching_tips.step"),
+                3629.427748532,
+            ),
+            // Rings, closed both ways: with a corner cut out, whole, and whole with no edges.
+            ("a cut ring", fixture("ring_cut.step"), 463.721198177),
+            ("a ring", ring, 9869.604401089),
+            ("a ring without edges", bare_ring, 9869.604401089),
+            // As programs write it that give the loops of a face and no seam.
+            ("a cone", fixture("cone_no_seams.step"), 214.915007998),
+        ];
+        for (name, text, occ_volume) in files {
+            let r = read_step(&text, 1.0).unwrap();
+            assert_eq!(
+                (r.breps.len(), r.meshes.len()),
+                (1, 0),
                 "{name}: {:?}",
                 r.notes
             );
-            let v = volume(&r.meshes[0]);
+            let measured = crate::finish::measure(&r.breps[0], None).unwrap().volume;
             assert!(
-                (v - occ_volume).abs() < 0.03 * occ_volume,
-                "{name}: volume {v} vs {occ_volume}"
+                (measured / occ_volume - 1.0).abs() < 1e-6,
+                "{name}: {measured}"
             );
+            let mesh = r.breps[0].to_mesh(0.01).unwrap();
+            assert!(mesh.stats().is_watertight, "{name}: {:?}", mesh.stats());
+            let v = volume(&mesh);
+            assert!(
+                (v / occ_volume - 1.0).abs() < 5e-3,
+                "{name}: mesh volume {v}"
+            );
+        }
+    }
+
+    /// Two edges of a sliver of a face, so close that a coarse mesh makes them one line with four
+    /// triangles on it.
+    #[test]
+    fn a_sliver_of_a_face_does_not_fold_the_mesh() {
+        let r = read_step(&fixture("sliver.step"), 1.0).unwrap();
+        assert_eq!((r.breps.len(), r.meshes.len()), (1, 0), "{:?}", r.notes);
+        for tolerance in [0.2, 0.09, 0.02] {
+            let stats = r.breps[0].to_mesh(tolerance).unwrap().stats();
+            assert!(stats.is_watertight, "at {tolerance}: {stats:?}");
         }
     }
 
@@ -3004,9 +2733,13 @@ mod tests {
         assert_eq!((huge.breps.len(), huge.meshes.len()), (0, 1));
         // The ball has no edges to take a size from, and still isn't meshed to 0.01 mm.
         assert!(huge.meshes[0].faces().len() < 100_000);
-        // Grown to all of its 500 m before it is built, this ring would be lost.
+        // Nor would a ring 500 m across, grown to all of that before it is built.
         let ring = read_step(&fixture("torus.step"), 1e4).unwrap();
-        assert_eq!((ring.breps.len(), ring.meshes.len()), (0, 1));
+        assert_eq!((ring.breps.len(), ring.meshes.len()), (1, 0));
+        let v = crate::finish::measure(&ring.breps[0], None).unwrap().volume;
+        assert!((v / 9869.604401089e12 - 1.0).abs() < 1e-9, "{v}");
+        let huge = read_step(&fixture("torus.step"), 1e6).unwrap();
+        assert_eq!((huge.breps.len(), huge.meshes.len()), (0, 1));
         // Nor does a ball on its own have a corner to tell that it is too big.
         let huge = read_step(&fixture("sphere.step"), 1e6).unwrap();
         assert_eq!((huge.breps.len(), huge.meshes.len()), (0, 1));

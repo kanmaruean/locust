@@ -1201,6 +1201,9 @@ pub(crate) fn tessellate_solid_faces(solid: &Solid, tolerance: f64) -> Result<Fa
 
 /// Finer tolerances tried, as fractions of the asked one, when a solid's mesh has gaps.
 const CLOSING_TOLERANCES: [f64; 3] = [0.7, 0.5, 0.35];
+/// Finer ones still, tried when the mesh has no gaps but more than two triangles on an edge: a
+/// sliver of a face between two edges so close that both became the same straight line.
+const PARTING_TOLERANCES: [f64; 3] = [0.2, 0.1, 0.05];
 
 /// [`tessellate_solid`], meshed again at finer tolerances when the mesh does not close.
 ///
@@ -1212,14 +1215,18 @@ pub(crate) fn tessellate_solid_closed(
     solid: &Solid,
     tolerance: f64,
 ) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
-    let closes = |(vertices, faces): &(Vec<DVec3>, Vec<[u32; 3]>)| {
-        Mesh::new(vertices.clone(), faces.clone()).is_ok_and(|mesh| mesh.stats().is_watertight)
+    let stats = |(vertices, faces): &(Vec<DVec3>, Vec<[u32; 3]>)| {
+        Mesh::new(vertices.clone(), faces.clone()).map(|mesh| mesh.stats())
     };
+    let closes = |mesh: &_| stats(mesh).is_ok_and(|s| s.is_watertight);
     let first = tessellate_solid(solid, tolerance)?;
     if closes(&first) {
         return Ok(first);
     }
-    for fraction in CLOSING_TOLERANCES {
+    let flattened =
+        stats(&first).is_ok_and(|s| s.open_boundary_edges == 0 && s.non_manifold_edges > 0);
+    let finer_still: &[f64] = if flattened { &PARTING_TOLERANCES } else { &[] };
+    for fraction in CLOSING_TOLERANCES.iter().chain(finer_still) {
         let finer_tolerance = tolerance * fraction;
         if finer_tolerance < Brep::MIN_TESSELLATION_TOL {
             break;
