@@ -1,3 +1,4 @@
+pub mod annotate;
 pub mod building;
 pub mod climate;
 pub mod curves;

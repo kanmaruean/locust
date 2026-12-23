@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 
 use algo_core::drawing::{
-    Arrange, Layer, Linetype, SectionSpec, Source, ViewFrame, ViewSpec, contour_curves, curves_drawing,
+    Arrange, Layer, Linetype, Page, Paper, SectionSpec, Source, ViewFrame, ViewSpec, contour_curves, curves_drawing,
     section_curves, section_drawing, sheet, view_drawing,
 };
 use algo_core::{CoreError, DataTree, Drawing, Polyline, Value, ValueType, zip_longest};
 use serde_json::json;
 
-use crate::finish::per_branch;
+use crate::finish::{per_branch, per_branch_with};
 use crate::lists::whole;
 use crate::nodes::{require_input, single_item};
 use crate::registry::{NodeMeta, NodeOp, ParamAccess, PortSpec, eval_generator_node, optional_port, out_port, port};
@@ -22,7 +22,7 @@ const TOLERANCE: &str = "Largest distance between a B-Rep's curved faces and the
 const PREFIX: &str = "Put before the layer names, one per item (the last repeats): `WALL` gives `WALL-CUT`, `WALL-VISIBLE`, ... so parts can be told apart in CAD";
 const CREASE: &str = "Mesh edges are drawn where the surface turns by more than this: lower it to show gentler folds, or set 180 to draw only the outline of an organic mesh (`multipipe`, lattices, gyroids). B-Rep edges are always drawn, except where two faces run on smoothly";
 
-fn bad(msg: impl Into<String>) -> CoreError {
+pub(crate) fn bad(msg: impl Into<String>) -> CoreError {
     CoreError::InvalidParameter(msg.into())
 }
 
@@ -33,15 +33,15 @@ fn sources(values: &[Value], tolerance: f64) -> Result<Vec<Source>, CoreError> {
     values.iter().map(|v| Source::new(v, tolerance)).collect()
 }
 
-fn texts(values: &[Value]) -> Result<Vec<String>, CoreError> {
+pub(crate) fn texts(values: &[Value]) -> Result<Vec<String>, CoreError> {
     values.iter().map(|v| v.as_text().map(str::to_string)).collect()
 }
 
-fn number(slice: &[Value], label: &str) -> Result<f64, CoreError> {
+pub(crate) fn number(slice: &[Value], label: &str) -> Result<f64, CoreError> {
     single_item(slice, label)?.as_number()
 }
 
-fn flag(slice: &[Value], label: &str) -> Result<bool, CoreError> {
+pub(crate) fn flag(slice: &[Value], label: &str) -> Result<bool, CoreError> {
     single_item(slice, label)?.as_bool()
 }
 
@@ -276,30 +276,53 @@ impl NodeOp for DrawingSheetNode {
         NodeMeta {
             op: "drawing_sheet".into(),
             category: "drawing".into(),
-            description: "Put drawings together: side by side in a `row` (bottoms level) or `column` (left edges level), with a title and scale under each, or on top of each other (`overlay`). Geometry stays at real size; `plot_scale` sizes text, hatching, dashes and line widths so they read right when plotted at that scale. The first drawing keeps its coordinates.".into(),
+            description: "Put drawings together: side by side in a `row` (bottoms level) or `column` (left edges level), with a title and scale under each, or on top of each other (`overlay`). With `paper` the sheet is framed at that size, with a `title_block` and general `notes`. Geometry stays at real size; `plot_scale` sizes text, hatching, dashes and line widths so they read right when plotted at that scale. The first drawing keeps its coordinates.".into(),
             inputs: vec![
                 port("drawings", ValueType::Drawing, ParamAccess::List, None, "The drawings, in order (use `merge_lists` to join several wires)"),
                 port("arrange", ValueType::Text, ParamAccess::Item, Some(json!("row")), "`row`, `column` or `overlay`"),
                 optional_port("titles", ValueType::Text, ParamAccess::List, "A title under each drawing, in order; leave one empty for none"),
                 port("gap", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Space between drawings in mm at real size; 0 picks 20 mm on paper"),
-                port("plot_scale", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "The scale it will be plotted at: 50 for 1:50, 0.5 for 2:1; 0 picks a usual scale that fits A3"),
+                port("plot_scale", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "The scale it will be plotted at: 50 for 1:50, 0.5 for 2:1; 0 picks a usual scale that fits the paper (A3 when there is none)"),
+                port("paper", ValueType::Text, ParamAccess::Item, Some(json!("none")), "Frame the sheet on `A0` to `A4` paper (add ` portrait` to stand it up) or `WIDTHxHEIGHT` in mm; `none` for no frame, unless there is a title block or notes: then A3"),
+                optional_port("title_block", ValueType::Drawing, ParamAccess::Item, "From a `title_block` node, or a drawing of your own in paper millimetres; goes in the lower right corner"),
+                optional_port("notes", ValueType::Text, ParamAccess::List, "General notes, numbered and wrapped beside the title block"),
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "One drawing with everything on it")],
         }
     }
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
-        per_branch(inputs, &["drawings", "arrange", "gap", "plot_scale"], &["titles"], &["drawing"], |b, titles| {
+        let ports = ["drawings", "arrange", "gap", "plot_scale", "paper"];
+        per_branch_with(inputs, &ports, &["titles", "title_block", "notes"], &["drawing"], |b, optional| {
             let drawings: Vec<&Drawing> = b[0].iter().map(Value::as_drawing).collect::<Result<_, _>>()?;
             let name = single_item(b[1], "arrange")?.as_text()?;
             let arrange = Arrange::from_name(name)
                 .ok_or_else(|| bad(format!("unknown arrangement '{name}'; use row, column or overlay")))?;
-            let titles = texts(titles)?;
+            let titles = texts(optional[0])?;
             if titles.len() > drawings.len() {
                 return Err(bad(format!("{} titles for {} drawing(s); give one per drawing at most", titles.len(), drawings.len())));
             }
             let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-            let sheet = sheet(&drawings, arrange, number(b[2], "gap")?, &titles, number(b[3], "plot_scale")?)?;
+            let title_block = match optional[1] {
+                [] => None,
+                t => Some(single_item(t, "title_block")?.as_drawing()?.clone()),
+            };
+            let notes = texts(optional[2])?;
+            let paper = match single_item(b[4], "paper")?.as_text()?.trim() {
+                "" | "none" if title_block.is_none() && notes.is_empty() => None,
+                "" | "none" => Some("A3"),
+                name => Some(name),
+            };
+            let page = paper
+                .map(|name| {
+                    let paper = Paper::from_name(name).ok_or_else(|| {
+                        bad(format!("unknown paper '{name}'; use A0, A1, A2, A3 or A4, with ` portrait` to stand it up, or WIDTHxHEIGHT in mm from 100 to 5000"))
+                    })?;
+                    Ok::<_, CoreError>(Page { paper, title_block, notes })
+                })
+                .transpose()?;
+            let (gap, scale) = (number(b[2], "gap")?, number(b[3], "plot_scale")?);
+            let sheet = sheet(&drawings, arrange, gap, &titles, scale, page.as_ref())?;
             Ok(vec![vec![Value::Drawing(sheet)]])
         })
     }

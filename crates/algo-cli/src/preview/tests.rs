@@ -353,6 +353,21 @@ fn shows_and_exports_building_frames() {
 }
 
 #[test]
+fn shows_dimensions_and_their_text() {
+    let (_dir, state) = state_with(GRAPH, "dimensions");
+    let graph = json!({ "version": "0.1", "nodes": [
+        { "id": "block", "op": "box", "inputs": { "size_x": 40.0, "size_y": 20.0, "size_z": 10.0 } },
+        { "id": "plan", "op": "drawing_view" },
+        { "id": "size", "op": "drawing_dimensions", "inputs": { "ends": "tick", "texts": ["1"] } }
+    ], "wires": [{ "from": "block.mesh", "to": "plan.geometry" }, { "from": "plan.drawing", "to": "size.drawing" }], "outputs": ["size.drawing"] });
+    let r = handle(&state, post("/api/eval", json!({ "graph": graph, "preview": [] })));
+    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    // Four sides; two extension lines, the dimension line and two ticks; and the strokes of a "1".
+    let lines = body["layers"][0]["lines"]["indices"].as_array().unwrap().len() / 2;
+    assert!((4 + 5 + 3..4 + 5 + 8).contains(&lines), "{lines}");
+}
+
+#[test]
 fn exports_geometry() {
     let (_dir, state) = state_with(GRAPH, "export");
     let r = handle(&state, post("/api/export?format=glb", json!({ "graph": graph_json() })));

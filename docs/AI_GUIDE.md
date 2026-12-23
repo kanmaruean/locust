@@ -104,7 +104,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Buildings for BIM programs: steel, timber or concrete frames, walls with doors and windows, floors and roofs | `building_frame` with `frame_section`, next to `frame_analysis` or `truss_analysis`; `building_walls`, `building_slabs`, `building_join` | `.ifc` (columns, beams, braces, walls, slabs, openings), `.glb` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids) or `import_mesh` (OBJ/STL), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
-| 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves`, `drawing_sheet` on `brep_*` solids or meshes | `.dxf`, `.svg`, `.png` via `render` |
+| 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves` on `brep_*` solids or meshes; `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_notes`; `drawing_sheet` with a `title_block` | `.dxf`, `.svg`, `.png` via `render` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Panelled facades, roofs and canopies; a part repeated over a surface | `surface_grid`, then `surface_panels` or `place_in_cells` | `.glb`, `.stl`, `.obj`; `.step` with exact solids placed `rigid` or `fit` |
@@ -120,7 +120,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (164 Operators)
+## 5. Operator Quick Reference (169 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -142,7 +142,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Panel**: `surface_grid`, `surface_panels`, `place_in_cells`
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
-- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `section_curves`, `contour_curves` (cuts as curves in space)
+- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `section_curves`, `contour_curves` (cuts as curves in space)
 - **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
@@ -280,12 +280,24 @@ Plans, elevations, sections and isometrics as flat line work at real size (1 uni
 - **`drawing_view`**: `geometry` (solids, meshes and curves in one list) seen from a named `view` or along `direction`. Visible lines go on layer `VISIBLE`, hidden ones dashed on `HIDDEN` (off with `hidden_lines: false`). Overlapping lines are drawn once, so there is nothing to clean up in CAD.
 - **`drawing_section`**: cut by the plane through `origin`, square to `direction`, which is the way you look: `[0, 0, -1]` for a floor plan (origin 1200 above the floor), `[0, 1, 0]` for a section seen from the front, `[1, 0, 0]` from the left. Cut outlines go on `CUT` (closed polylines and circles), hatching on `HATCH`, and what lies behind on `VISIBLE`; `depth` limits how far behind, `beyond: false` leaves only the cut. Each item is cut and hatched on its own. A plane exactly on a flat face takes the material behind it; if a section comes out empty, move the plane a little or turn `direction` round.
 - **`drawing_curves`**: grid lines, centre lines or contours on a layer of their own, with `color`, `linetype` and `lineweight_mm`.
-- **`drawing_sheet`**: drawings in a `row` or `column` with `titles` and the scale under each, or on top of each other (`overlay`, for a grid over a plan). It takes one list: join wires with `merge_lists`. `plot_scale` (50 for 1:50; 0 picks one that fits A3) sizes text, hatching, dashes and line widths, never the geometry.
+- **`drawing_sheet`**: drawings in a `row` or `column` with `titles` and the scale under each, or on top of each other (`overlay`, for a grid over a plan). It takes one list: join wires with `merge_lists`. `plot_scale` (50 for 1:50; 0 picks one that fits the paper) sizes text, hatching, dashes and line widths, never the geometry. See below for `paper`, `title_block` and `notes`.
 - **Layers per part**: `layer_prefix` takes one name per item (the last repeats): `["WALL", "SLAB"]` gives `WALL-CUT`, `SLAB-CUT`, ...
 - **What is exact**: on B-Reps, straight edges, circles and the outlines of cylinders, cones and spheres are true lines, arcs, circles and ellipses, and cut outlines have true arcs. Freeform faces, and slanted cuts through round ones, give polylines whose points lie on the surface. Meshes are drawn as they are: a 32-sided mesh cylinder gives 32 sides, so build round parts from `brep_*` nodes when they go to CAD. On organic meshes (`multipipe`, `lattice_mesh`, `tpms_lattice`) set `crease_angle_deg: 180` and `hidden_lines: false`, or every small facet is drawn.
 - **`section_curves` / `contour_curves`**: the same cuts as closed curves in space, to loft, analyse or lay out as slices; `contour_curves` gives one branch per level.
 - **Curves without a drawing**: a graph that outputs only curves also exports to `.dxf`, as they lie in space, on a layer per node. A graph that outputs drawings and curves is refused: put the curves on a drawing with `drawing_curves`.
-- **Check it**: `locust render` (and `render_graph`) draws a graph whose only geometry is drawings, and `eval` reports each drawing's size, scale and entities per layer. Dimensions, title blocks and `.dwg` files are left to the CAD program.
+- **Check it**: `locust render` (and `render_graph`) draws a graph whose only geometry is drawings, and `eval` reports each drawing's size, scale and entities per layer. `.dwg` files are left to the CAD program: open the DXF there and save it.
+
+#### Dimensions, notes and title blocks (`drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block`)
+
+Each of the first four takes a `drawing` and gives it back with something added, so chain them: `drawing_view` → `drawing_dimensions` (across) → `drawing_dimensions` (`along: "vertical"`) → `drawing_radius_dimensions` → `drawing_sheet`. **Dimension each view before it goes on a sheet.** Points are given in the model's own coordinates, for elevations and sections too; the drawing knows its view. Distances named `_mm` are paper millimetres, so they look the same at any plot scale; the sizes written are always the model's.
+
+- **`drawing_dimensions`**: without `points`, the overall size. With `points`, a `chain` between neighbours, the `total`, or `both`; `along` is `horizontal`, `vertical` or `aligned`. The line stands 10 mm outside the drawing (`side` picks where), and the next one on that side goes outside it. Extension lines start at your points, so give points on the edge of the part nearest that side. `line_at` puts the line through a point instead. `ends: "tick"` for buildings, `texts` such as `<> TYP.` to add words round the size.
+- **`drawing_radius_dimensions`**: reads circles and arcs from the drawing. Without `points`, every size once with its count (`4x Ø12`); with `points`, the circle nearest each. `texts: ["<> H7"]` adds a fit. If texts run into each other, set `angle_deg` and `offset_mm` per circle. Needs `brep_*` solids seen along the axis.
+- **`drawing_angle_dimensions`**: at `vertex`, counterclockwise on the drawing from `from` to `to`; swap them for the other angle.
+- **`drawing_notes`**: text on an arrow to each point, or centred on it with `arrow: false` (room names). `\n` in a text starts a new line.
+- **Sheets**: `drawing_sheet` with `paper` (`A3`, `A4 portrait`, `594x420`) draws the paper's edge and a border, puts the `title_block` in the lower right corner and numbered `notes` beside it, and picks the largest usual scale that fits. A `plot_scale` that does not fit is refused, naming one that does. `title_block` fills in the scale and paper size itself; `more: ["Client: ACME"]` adds boxes.
+- **In CAD**: DXF gets true `DIMENSION` entities (linear, radius, diameter, angular) with dimension styles named `LOCUST-...`, and `LEADER`s. Moving or stretching them measures again. The frame is in model space at real size: plot the border's window at the sheet's scale. A framed SVG is the size of the paper and prints at scale.
+- **Limits**: isometric and slanted views refuse dimensions, as their sizes are foreshortened. Text is not moved off lines of the drawing it lands on: look at a render and adjust.
 
 ### Climate & Energy Analysis
 
@@ -457,7 +469,8 @@ See `examples/` for complete working graphs:
 - `examples/chamfered_bracket.json` — Extruded angle bracket: inside corner filleted (`concave`), outer edges chamfered (`brep_chamfer`), with `brep_edges` showing the chamfered edges
 - `examples/mould_cavity.json` — A part with every edge filleted, grown by a 0.5 mm clearance (`brep_offset`) and cut out of a mould block
 - `examples/drawing_bearing_block.json` — A bearing block on one sheet: plan, hatched section through the bore, side view with hidden lines and isometric (`drawing_view` + `drawing_section` + `drawing_sheet` → `.dxf` / `.svg`)
-- `examples/drawing_house.json` — A small house: floor plan cut 1200 above the floor with grid lines over it, section and front elevation, walls and slabs on layers of their own
+- `examples/drawing_house.json` — A small house on A3: floor plan cut 1200 above the floor with grid lines, dimensions and room names, section with heights, front elevation, general notes and a title block; walls and slabs on layers of their own
+- `examples/drawing_gusset_plate.json` — A bolted plate for the workshop: hole pitches, `4x Ø22`, `5x R10`, an aligned size and an angle as real CAD dimensions, notes on arrows and a title block (→ `.dxf` / `.svg`)
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
 - `examples/grouped_pavilion.json` — Pavilion from two reusable groups: a slab, and a column that holds two slabs (`groups`, `group:NAME`)

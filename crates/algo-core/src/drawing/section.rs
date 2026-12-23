@@ -490,7 +490,7 @@ pub fn section_drawing(sources: &[Source], spec: &SectionSpec) -> Result<Drawing
     let plane = Plane { frame, height: spec.origin.dot(frame.eye) };
     let cuts: Vec<Vec<CutLoop>> = sources.iter().map(|s| cut(s, plane, size)).collect();
 
-    let mut drawing = Drawing::default();
+    let mut drawing = Drawing { frame: Some(*frame), ..Drawing::default() };
     for (i, loops) in cuts.iter().enumerate() {
         let prefix = prefix_of(&spec.view.prefixes, i);
         if loops.is_empty() {

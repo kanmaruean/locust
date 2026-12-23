@@ -4,7 +4,8 @@ use std::io::Write;
 
 use glam::DVec2;
 
-use super::{Drawing, HATCH_SPACING, Path, Shape, bulge_arc, hatch_lines, tidy};
+use super::text::{CAPITAL, lay_lines};
+use super::{Align, Drawing, HATCH_SPACING, Path, Shape, bulge_arc, hatch_lines, tidy};
 use crate::error::{CoreError, Result};
 
 /// The screen colour of an AutoCAD colour index: the named ones, black for 7, grey for the rest.
@@ -39,13 +40,17 @@ fn escape(text: &str) -> String {
 }
 
 /// Write `drawing` as SVG. The page is the drawing's real size in millimetres, so it opens to
-/// scale; line widths and dashes are sized for the drawing's plot scale.
+/// scale; a sheet framed on paper is that paper's size, so it prints at the plot scale. Line
+/// widths and dashes are sized for the plot scale.
 pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     drawing.check()?;
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let scale = drawing.resolved_scale();
-    let margin = 10.0 * scale;
-    let (lo, hi) = (lo - DVec2::splat(margin), hi + DVec2::splat(margin));
+    let margin = DVec2::splat(10.0 * scale);
+    let (lo, hi, paper) = match drawing.page {
+        Some((corner, paper)) => (corner, corner + paper * scale, paper),
+        None => (lo - margin, hi + margin, hi - lo + 2.0 * margin),
+    };
     let size = hi - lo;
     // SVG's y runs down; everything is placed from the top left corner.
     let at = |p: DVec2| format!("{} {}", tidy(p.x - lo.x), tidy(hi.y - p.y));
@@ -72,7 +77,9 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     writeln!(w, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
     writeln!(
         w,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="{0}mm" height="{1}mm" viewBox="0 0 {0} {1}">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="{}mm" height="{}mm" viewBox="0 0 {} {}">"#,
+        tidy(paper.x),
+        tidy(paper.y),
         tidy(size.x),
         tidy(size.y)
     )?;
@@ -88,65 +95,84 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
             tidy(f64::from(layer.lineweight) / 100.0 * scale),
         )?;
         for e in drawing.entities.iter().filter(|e| e.layer == i) {
-            match &e.shape {
-                Shape::Line(a, b) => writeln!(w, r#"<path d="M{}L{}"/>"#, at(*a), at(*b))?,
-                Shape::Circle { center, radius } => writeln!(
-                    w,
-                    r#"<circle cx="{}" cy="{}" r="{}"/>"#,
-                    tidy(center.x - lo.x),
-                    tidy(hi.y - center.y),
-                    tidy(*radius)
-                )?,
-                Shape::Arc { center, radius, start, end } => {
-                    let (a, b) = (DVec2::from_angle(*start), DVec2::from_angle(*end));
-                    let r = tidy(*radius);
-                    let large = (end - start > std::f64::consts::PI) as u8;
-                    writeln!(
+            for shape in e.shape.drawn(scale).iter() {
+                match shape {
+                    Shape::Line(a, b) => writeln!(w, r#"<path d="M{}L{}"/>"#, at(*a), at(*b))?,
+                    Shape::Circle { center, radius } => writeln!(
                         w,
-                        r#"<path d="M{}A{r} {r} 0 {large} 0 {}"/>"#,
-                        at(*center + a * *radius),
-                        at(*center + b * *radius)
-                    )?;
-                }
-                Shape::Ellipse { center, major, ratio, start, end } => {
-                    let minor = major.perp() * *ratio;
-                    let on = |t: f64| *center + *major * t.cos() + minor * t.sin();
-                    let turn = tidy(-major.to_angle().to_degrees());
-                    let (rx, ry) = (tidy(major.length()), tidy(major.length() * ratio));
-                    // Two halves, since one arc command cannot draw a whole ellipse.
-                    let mid = 0.5 * (start + end);
-                    write!(w, r#"<path d="M{}"#, at(on(*start)))?;
-                    for t in [mid, *end] {
-                        write!(w, "A{rx} {ry} {turn} 0 0 {}", at(on(t)))?;
+                        r#"<circle cx="{}" cy="{}" r="{}"/>"#,
+                        tidy(center.x - lo.x),
+                        tidy(hi.y - center.y),
+                        tidy(*radius)
+                    )?,
+                    Shape::Arc { center, radius, start, end } => {
+                        let (a, b) = (DVec2::from_angle(*start), DVec2::from_angle(*end));
+                        let r = tidy(*radius);
+                        let large = (end - start > std::f64::consts::PI) as u8;
+                        writeln!(
+                            w,
+                            r#"<path d="M{}A{r} {r} 0 {large} 0 {}"/>"#,
+                            at(*center + a * *radius),
+                            at(*center + b * *radius)
+                        )?;
                     }
-                    writeln!(w, r#""/>"#)?;
-                }
-                Shape::Path(p) => writeln!(w, r#"<path d="{}"/>"#, path(p))?,
-                Shape::Hatch(loops) => {
-                    let mut d = String::new();
-                    for (a, b) in hatch_lines(loops, HATCH_SPACING * scale, 1e-4 * size.length()) {
-                        d += &format!("M{}L{}", at(a), at(b));
+                    Shape::Ellipse { center, major, ratio, start, end } => {
+                        let minor = major.perp() * *ratio;
+                        let on = |t: f64| *center + *major * t.cos() + minor * t.sin();
+                        let turn = tidy(-major.to_angle().to_degrees());
+                        let (rx, ry) = (tidy(major.length()), tidy(major.length() * ratio));
+                        // Two halves, since one arc command cannot draw a whole ellipse.
+                        let mid = 0.5 * (start + end);
+                        write!(w, r#"<path d="M{}"#, at(on(*start)))?;
+                        for t in [mid, *end] {
+                            write!(w, "A{rx} {ry} {turn} 0 0 {}", at(on(t)))?;
+                        }
+                        writeln!(w, r#""/>"#)?;
                     }
-                    if !d.is_empty() {
-                        writeln!(w, r#"<path d="{d}"/>"#)?;
+                    Shape::Path(p) => writeln!(w, r#"<path d="{}"/>"#, path(p))?,
+                    Shape::Hatch(loops) => {
+                        let mut d = String::new();
+                        for (a, b) in hatch_lines(loops, HATCH_SPACING * scale, 1e-4 * size.length()) {
+                            d += &format!("M{}L{}", at(a), at(b));
+                        }
+                        if !d.is_empty() {
+                            writeln!(w, r#"<path d="{d}"/>"#)?;
+                        }
                     }
-                }
-                Shape::Text { at: p, height, text } => {
-                    // A capital letter is about 0.72 of the font size in common sans-serif fonts.
-                    writeln!(
-                        w,
-                        r##"<text x="{}" y="{}" font-size="{}" font-family="Arial, Helvetica, sans-serif" text-anchor="middle" fill="{}" stroke="none">{}</text>"##,
-                        tidy(p.x - lo.x),
-                        tidy(hi.y - p.y + height * scale),
-                        tidy(height * scale / 0.72),
-                        css_color(layer.color),
-                        escape(text)
-                    )?;
-                }
-                Shape::Curve(_) => {
-                    for (pts, closed) in e.shape.outlines(0.0) {
-                        let p = Path { vertices: pts.into_iter().map(|p| (p, 0.0)).collect(), closed };
-                        writeln!(w, r#"<path d="{}"/>"#, path(&p))?;
+                    Shape::Solid(p) => {
+                        let d = format!("M{}L{}L{}Z", at(p[0]), at(p[1]), at(p[2]));
+                        writeln!(w, r#"<path d="{d}" fill="{}" stroke="none"/>"#, css_color(layer.color))?;
+                    }
+                    Shape::Text { at: p, height, text, angle, align, valign } => {
+                        let h = height * scale;
+                        let turn = DVec2::from_angle(*angle);
+                        let anchor = match align {
+                            Align::Left => "start",
+                            Align::Center => "middle",
+                            Align::Right => "end",
+                        };
+                        for (start, line) in lay_lines(text, *align, *valign).into_iter().filter(|l| !l.1.trim().is_empty()) {
+                            let p = *p + turn.rotate(DVec2::new(0.0, start.y * h));
+                            let (x, y) = (tidy(p.x - lo.x), tidy(hi.y - p.y));
+                            let turned = match tidy(-angle.to_degrees()) {
+                                0.0 => String::new(),
+                                deg => format!(r#" transform="rotate({deg} {x} {y})""#),
+                            };
+                            writeln!(
+                                w,
+                                r##"<text x="{x}" y="{y}" font-size="{}" font-family="Arial, Helvetica, sans-serif" text-anchor="{anchor}" fill="{}" stroke="none"{turned}>{}</text>"##,
+                                tidy(h / CAPITAL),
+                                css_color(layer.color),
+                                escape(line)
+                            )?;
+                        }
+                    }
+                    Shape::Dimension(_) | Shape::Leader { .. } => unreachable!("drawn as lines and text above"),
+                    Shape::Curve(_) => {
+                        for (pts, closed) in shape.outlines(0.0) {
+                            let p = Path { vertices: pts.into_iter().map(|p| (p, 0.0)).collect(), closed };
+                            writeln!(w, r#"<path d="{}"/>"#, path(&p))?;
+                        }
                     }
                 }
             }

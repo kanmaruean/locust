@@ -2,7 +2,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 160-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 169-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -19,7 +19,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
   - Exact NURBS **B-Rep CAD solids** (`brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`) backed by [`truck`](https://github.com/ricosjp/truck)
   - **Finishing solids**: round edges (`brep_fillet`) and bevel them (`brep_chamfer`) with exact cylinders, ball corners and mitres; grow or shrink a solid (`brep_offset`) and hollow it into walls with chosen faces left open (`brep_shell`); measure area, volume and centre of mass (`brep_measure`). `brep_edges` and `brep_faces` list and number a solid's edges and faces, and pick them by number, by rule (`at:+z`, `parallel:z`, `concave`, `normal:+z`) or by a nearby point, so the preview shows which ones an operation takes. Fillets and chamfers work on straight edges between flat faces (boxes, extrusions, plates with holes, shells); offsets and shells on solids made of flat, cylindrical and spherical faces, filleted ones included. What these cannot build exactly they refuse with an error naming the edge, face or corner, rather than build it wrong.
   - Export to **STEP (`.step`/`.stp`, ISO 10303-21)** (exact `ADVANCED_BREP` for B-Rep graphs, automatic `FACETED_BREP` fallback for meshes, which `--step exact` refuses; the same graph writes the same file every time, apart from the `FILE_NAME` timestamp, so STEP files diff cleanly in git), **GLB (`.glb` with `COLOR_0`)**, binary **STL**, and **OBJ**.
-- **2D Drawings**: plans, elevations, isometrics and hatched sections of solids and meshes, with hidden lines removed exactly (`drawing_view`, `drawing_section`), grid and centre lines (`drawing_curves`), and sheets with titles and a plot scale (`drawing_sheet`). They export to **DXF** (AutoCAD 2000 format, millimetres at real size) and **SVG** on clean layers (`CUT`, `HATCH`, `VISIBLE`, `HIDDEN`, with a prefix per part), with circles and arcs of B-Rep solids as true circles and arcs, ready to dimension in CAD. `section_curves` and `contour_curves` give the same cuts as curves in space.
+- **2D Drawings**: plans, elevations, isometrics and hatched sections of solids and meshes, with hidden lines removed exactly (`drawing_view`, `drawing_section`), grid and centre lines (`drawing_curves`), and sheets with titles and a plot scale (`drawing_sheet`), framed on A0 to A4 paper with a title block (`title_block`) and general notes. **Dimensions and notes** are added by nodes too: chains and overall sizes (`drawing_dimensions`), hole diameters and corner radii read from the drawing (`drawing_radius_dimensions`), angles (`drawing_angle_dimensions`), arrows with text and room names (`drawing_notes`). In DXF they are real dimensions and leaders that CAD programs measure and edit as their own. Drawings export to **DXF** (AutoCAD 2000 format, millimetres at real size) and **SVG** on clean layers (`CUT`, `HATCH`, `VISIBLE`, `HIDDEN`, with a prefix per part), with circles and arcs of B-Rep solids as true circles and arcs. `section_curves` and `contour_curves` give the same cuts as curves in space.
 - **File Import**: bring in parts you already have. `import_step` reads STEP files (AP203/AP214/AP242) as exact B-Rep solids: planes, cylinders, cones, spheres, tori, B-spline and NURBS surfaces, extrusions and revolutions come in exact, units are converted to millimetres and assembly parts are placed where the file puts them, so an imported part can be cut, joined, latticed and exported to STEP again. `import_mesh` reads OBJ (objects and groups, polygons triangulated) and binary or ASCII STL. Pass a file with `--file NODE.file=part.step`, the MCP tools' `files` argument, or the Open file button in `locust preview`.
 - **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Everyday Geometry**: `mirror`, `orient` (from plane to plane) and `polar_array` for points, curves, meshes and exact solids alike; planes as their own wire type (`plane`, `plane_3pt`, or typed as `"XY"`); circular arcs by angle, three points or start direction (`arc`, `arc_3pt`, `arc_tangent`); `offset_curve` with sharp or round corners, trimmed where it would cross itself; and vector maths (`vector_between`, `vector_unit`, `vector_cross`, `vector_angle`, ...).
@@ -55,6 +55,7 @@ If you know Grasshopper and its plugins, this table shows which Locust features 
 | `surface_grid`, `surface_panels`, `place_in_cells` | Divide Surface, LunchBox panels and Surface Morph |
 | `weather_data`, `sun_path`, `solar_radiation`, `sun_hours`, `energy_balance` | Ladybug and Honeybee |
 | `drawing_view`, `drawing_section`, `section_curves`, `contour_curves` | Make2D, Section and Contour |
+| `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes` | Dimension components and Text Tag |
 | `script`, `script_list` (Rhai) | GhPython and other script components |
 | `locust optimize` (one objective) | Galapagos |
 | `locust optimize` with `objectives` (Pareto front) | Wallacei, Octopus |
@@ -79,7 +80,7 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Discover all 164 operators as JSON
+# Discover all 169 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -109,7 +110,7 @@ locust eval examples/climate_office_energy.json
 # With a real weather file (EPW) instead of the clear-sky year (the file replaces the wire into site.weather)
 locust eval examples/climate_office_energy.json --text site.weather=bangkok.epw
 
-# 2D drawings: a house's floor plan, section and elevation on one sheet, for AutoCAD or any other CAD program
+# 2D drawings: a house's dimensioned plan, section and elevation on an A3 sheet with a title block, for CAD programs
 locust eval examples/drawing_house.json --out out/house.dxf
 locust render examples/drawing_bearing_block.json --out out/block_drawing.png --width 2400 --height 900
 
@@ -170,7 +171,7 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 164 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 169 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
@@ -187,7 +188,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
   - `inflated_pillow.json` — Closed mesh inflated to a target volume (`mesh_volume_factor`)
   - `cloth_drape.json` — Cloth draped over a ball (`obstacles`)
   - `drawing_bearing_block.json` — Plan, section, side view and isometric of a bearing block on one sheet (→ `.dxf` / `.svg`)
-  - `drawing_house.json` — Floor plan with grid lines, section and elevation of a small house, walls and slabs on their own layers (→ `.dxf`)
+  - `drawing_house.json` — Dimensioned floor plan with grid lines and room names, section and elevation of a small house on A3 with a title block, walls and slabs on their own layers (→ `.dxf`)
+  - `drawing_gusset_plate.json` — Workshop drawing of a bolted plate: hole pitches, diameters, radii and an angle, with notes and a title block (→ `.dxf` / `.svg`)
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
   - `arched_pavilion.json` — Arch ribs from an arc and its offset, turned around the centre by `polar_array`, with lamps placed by `orient`
   - `mirrored_bracket.json` — Half a bracket joined with its mirror image and placed on a slope (→ `.step`)

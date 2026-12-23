@@ -303,7 +303,7 @@ impl EvalOutput {
         match drawings[..] {
             [] => {}
             [one] => return Ok(one.clone()),
-            _ => return sheet(&drawings, Arrange::Row, 0.0, &[], 0.0).map_err(|e| e.to_string()),
+            _ => return sheet(&drawings, Arrange::Row, 0.0, &[], 0.0, None).map_err(|e| e.to_string()),
         }
         if curves == 0 {
             return Err("graph evaluation produced no drawing or curves; add a drawing_view or drawing_section node and output its drawing".into());
