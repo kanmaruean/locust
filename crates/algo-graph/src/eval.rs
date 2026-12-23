@@ -713,16 +713,11 @@ fn validate_level(
     }
 
     if order.len() != node_map.len() {
-        let cycle_nodes: Vec<&str> = in_degree
-            .iter()
-            .filter(|&(_, &deg)| deg > 0)
-            .map(|(&id, _)| id)
-            .collect();
         issues.push(ValidationIssue {
             code: "GRAPH_CYCLE",
             node_id: None,
             port: None,
-            message: format!("cycle detected involving nodes: {}", cycle_nodes.join(", ")),
+            message: format!("cycle detected involving nodes: {}", nodes_on_cycles(&adj).join(", ")),
             suggestion: Some("break the circular wire dependency to form a DAG".into()),
         });
     }
@@ -734,6 +729,62 @@ fn validate_level(
     }
 
     (issues, order)
+}
+
+/// The nodes that lie on a cycle, in id order: those that can be reached from themselves along
+/// wires. Nodes that only come before, after or between cycles are left out.
+/// These are the strongly connected components with a wire inside them (Kosaraju's algorithm, with
+/// no recursion, so a long chain of nodes can't overflow the stack).
+fn nodes_on_cycles<'a>(adj: &BTreeMap<&'a str, BTreeSet<&'a str>>) -> Vec<&'a str> {
+    let mut finished = Vec::with_capacity(adj.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (&root, targets) in adj {
+        if !seen.insert(root) {
+            continue;
+        }
+        let mut path = vec![(root, targets.iter())];
+        while let Some((id, targets)) = path.last_mut() {
+            match targets.next() {
+                Some(&next) => {
+                    if seen.insert(next) {
+                        path.push((next, adj[next].iter()));
+                    }
+                }
+                None => {
+                    finished.push(*id);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    let mut sources: BTreeMap<&str, Vec<&'a str>> = BTreeMap::new();
+    for (&src, targets) in adj {
+        for &dst in targets {
+            sources.entry(dst).or_default().push(src);
+        }
+    }
+    let mut on_cycle: BTreeSet<&'a str> = BTreeSet::new();
+    let mut placed: BTreeSet<&str> = BTreeSet::new();
+    for &root in finished.iter().rev() {
+        if !placed.insert(root) {
+            continue;
+        }
+        let mut component = vec![root];
+        let mut done = 0;
+        while let Some(&id) = component.get(done) {
+            done += 1;
+            for &src in sources.get(id).into_iter().flatten() {
+                if placed.insert(src) {
+                    component.push(src);
+                }
+            }
+        }
+        if component.len() > 1 || adj[root].contains(root) {
+            on_cycle.extend(component);
+        }
+    }
+    on_cycle.into_iter().collect()
 }
 
 /// Split a topological order into the nodes the declared outputs depend on (kept in order)
@@ -1655,6 +1706,142 @@ mod tests {
         let (report, _) = validate(&doc, &default_registry());
         assert!(!report.valid);
         assert!(report.issues.iter().any(|i| i.code == "GRAPH_CYCLE"));
+    }
+
+    /// The messages of the GRAPH_CYCLE issues for a graph of `math_add` nodes with these wires.
+    fn cycle_messages(ids: &[&str], wires: &[(&str, &str)]) -> Vec<String> {
+        let nodes: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "op": "math_add" }))
+            .collect();
+        let wires: Vec<_> = wires
+            .iter()
+            .map(|(from, to)| serde_json::json!({ "from": format!("{from}.result"), "to": to }))
+            .collect();
+        let doc: GraphDoc =
+            serde_json::from_value(serde_json::json!({ "nodes": nodes, "wires": wires })).unwrap();
+        let (report, _) = validate(&doc, &default_registry());
+        report
+            .issues
+            .into_iter()
+            .filter(|i| i.code == "GRAPH_CYCLE")
+            .map(|i| i.message)
+            .collect()
+    }
+
+    #[test]
+    fn cycle_message_names_only_nodes_on_a_cycle() {
+        // `first` feeds the cycle a <-> b, which feeds `last`.
+        let ids = ["last", "b", "a", "first"];
+        let wires = [
+            ("first", "a.a"),
+            ("a", "b.a"),
+            ("b", "a.b"),
+            ("b", "last.a"),
+        ];
+        assert_eq!(
+            cycle_messages(&ids, &wires),
+            ["cycle detected involving nodes: a, b"]
+        );
+
+        // `between` is fed by one cycle and feeds another, c <-> d, but is on neither.
+        let ids = ["a", "b", "between", "c", "d"];
+        let wires = [
+            ("a", "b.a"),
+            ("b", "a.a"),
+            ("b", "between.a"),
+            ("between", "c.a"),
+            ("c", "d.a"),
+            ("d", "c.b"),
+        ];
+        assert_eq!(
+            cycle_messages(&ids, &wires),
+            ["cycle detected involving nodes: a, b, c, d"]
+        );
+
+        // A node wired to itself, and one after it.
+        assert_eq!(
+            cycle_messages(&["a", "b"], &[("a", "a.a"), ("a", "b.a")]),
+            ["cycle detected involving nodes: a"]
+        );
+        assert!(cycle_messages(&["a", "b"], &[("a", "b.a"), ("a", "b.b")]).is_empty());
+    }
+
+    #[test]
+    fn cycle_message_inside_a_group_names_only_nodes_on_the_cycle() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [{ "id": "g", "op": "group:ring" }],
+                "groups": {
+                    "ring": {
+                        "nodes": [
+                            { "id": "a", "op": "math_add" },
+                            { "id": "b", "op": "math_add" },
+                            { "id": "after", "op": "math_add" }
+                        ],
+                        "wires": [
+                            { "from": "a.result", "to": "b.a" },
+                            { "from": "b.result", "to": "a.a" },
+                            { "from": "b.result", "to": "after.a" }
+                        ],
+                        "outputs": [{ "name": "out", "from": "after.result" }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let (report, _) = validate(&doc, &default_registry());
+        let messages: Vec<&str> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "GRAPH_CYCLE")
+            .map(|i| i.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].ends_with("cycle detected involving nodes: a, b"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn nodes_on_cycles_matches_reachability_on_random_graphs() {
+        use algo_core::random::Rng;
+        let ids: Vec<String> = (0..12).map(|i| format!("n{i:02}")).collect();
+        let mut rng = Rng::seeded(2026, "cycles");
+        let mut with_cycle = 0;
+        for _ in 0..5000 {
+            let n = 1 + rng.below(ids.len() as u64) as usize;
+            let mut adj: BTreeMap<&str, BTreeSet<&str>> = ids[..n]
+                .iter()
+                .map(|id| (id.as_str(), BTreeSet::new()))
+                .collect();
+            for _ in 0..rng.below(2 * n as u64 + 1) {
+                let (src, dst) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+                adj.get_mut(ids[src].as_str()).unwrap().insert(&ids[dst]);
+            }
+            let reaches_itself = |start: &str| {
+                let mut seen: BTreeSet<&str> = BTreeSet::new();
+                let mut stack: Vec<&str> = adj[start].iter().copied().collect();
+                while let Some(id) = stack.pop() {
+                    if seen.insert(id) {
+                        stack.extend(&adj[id]);
+                    }
+                }
+                seen.contains(start)
+            };
+            let expected: Vec<&str> = adj
+                .keys()
+                .copied()
+                .filter(|id| reaches_itself(id))
+                .collect();
+            assert_eq!(nodes_on_cycles(&adj), expected, "{adj:?}");
+            with_cycle += usize::from(!expected.is_empty());
+        }
+        assert!(
+            (1000..4900).contains(&with_cycle),
+            "{with_cycle} graphs with a cycle"
+        );
     }
 
     #[test]
