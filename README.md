@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="" width="96" align="right">
+
 # locust
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
@@ -78,6 +80,32 @@ cd locust
 cargo build --release
 # Binary is at ./target/release/locust
 ```
+
+### Desktop app
+
+The app opens graphs in windows of their own instead of a browser tab: the same 3D view, node graph and terminal as `locust preview`, plus menus, file dialogs, recent graphs, and a question before unsaved edits are lost. Build it from a clone of the repository:
+
+```bash
+# macOS: Locust.app, to drag into Applications
+crates/algo-app/macos/bundle.sh
+
+# Windows: a .zip with Locust.exe, which runs from any folder
+powershell -ExecutionPolicy Bypass -File crates\algo-app\windows\bundle.ps1
+
+# Linux: a .tar.gz with an installer for your user (./install.sh, and ./install.sh --uninstall)
+crates/algo-app/linux/bundle.sh
+
+# Or just build it and open a graph
+cargo run --release -p algo-app -- examples/twisted_tower.json
+```
+
+The packages land in `target/release/bundle`. They are not signed for others: on another Mac or PC the system warns about them or refuses to open them.
+
+- **Windows** needs the Microsoft Edge WebView2 Runtime. Windows 11 has it; the app says where to get it if it is missing.
+- **Linux** needs GTK 3 and WebKitGTK 4.1. To build on Debian or Ubuntu: `sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev`. A package runs on systems with a C library at least as new as the one it was built on. If the window stays blank with an NVIDIA card, try starting it with `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+- On Windows and Linux, starting the app again opens a second one, which can have the same graph open. Saving asks before it overwrites a file that changed in the meantime.
+
+The app is a program of its own, `locust-app`. AI tools reach its windows through `locust mcp`, so install the `locust` CLI as well to work with them.
 
 ## Quick Start
 
@@ -161,7 +189,7 @@ For Claude Code: `claude mcp add locust -- locust mcp`.
 
 ### Live preview while an AI works
 
-Run `locust preview graph.json` and start the AI tool in the window's terminal (or anywhere on the same machine). Its `locust mcp` server finds the open window by itself: every graph it evaluates or renders without error appears in the window as it arrives, and `preview_get_graph` lets it read what you have on screen, unsaved edits included. Nothing reaches the graph file until you press Save.
+Run `locust preview graph.json`, or open the graph in the [desktop app](#desktop-app), and start the AI tool in the window's terminal (or anywhere on the same machine). Its `locust mcp` server finds the open window by itself: every graph it evaluates or renders without error appears in the window as it arrives, and `preview_get_graph` lets it read what you have on screen, unsaved edits included. Nothing reaches the graph file until you press Save.
 
 - Pass `show_in_preview: false` to `eval_graph` / `render_graph` for scratch graphs you don't want shown.
 - `LOCUST_PREVIEW=off` or `locust mcp --no-preview` turns the link off.
@@ -178,7 +206,8 @@ Run `locust preview graph.json` and start the AI tool in the window's terminal (
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, parts lists and nested cutting sheets, OBJ/STL/STEP readers, and headless PNG renderer.
 - `crates/algo-graph`: Declarative JSON DAG schema, static validator, 172 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
-- `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server.
+- `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server, and the preview server as a library.
+- `crates/algo-app`: Desktop app (`locust-app`) around the preview, with its icon and the packaging for each system.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
 - `examples/`:
   - `cad_flange.json` — Exact NURBS B-Rep mechanical flange (→ `.step`)
