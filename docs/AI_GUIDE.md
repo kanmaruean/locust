@@ -23,7 +23,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `optimize_graph`
    - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
-   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, and `.dxf` or `.svg` for drawings)
+   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf` or `.svg` for drawings, and `.ifc` for building frames)
    - MCP: `eval_graph`
 
 ## 2. Graph JSON Schema
@@ -101,6 +101,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Space frames / MultiPipe strut networks | `space_truss_dish`, `multipipe`, `color_by_curves`, `subdivide_mesh`, `smooth_mesh` | `.glb` (preserves per-face colors), `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Lattice-filled parts (unit cells, Voronoi foam, gyroid infill) | `unit_cell_lattice`, `populate_solid` + `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`; `brep_pipe` for exact struts | `.stl`, `.glb`, `.obj`; `.step` via `brep_pipe` (exact) or `faceted_brep` |
 | Structural checks and sizing (trusses, portal and building frames, beams) | `truss_analysis` (pin joints), `frame_analysis` + `frame_section` (rigid joints), `locust optimize` | `.glb` (utilization colours), `.png` via `render` |
+| Steel, timber or concrete frames for BIM programs | `building_frame` with `frame_section`, next to `frame_analysis` or `truss_analysis` | `.ifc` (columns, beams, braces), `.glb` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids) or `import_mesh` (OBJ/STL), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
 | 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves`, `drawing_sheet` on `brep_*` solids or meshes | `.dxf`, `.svg`, `.png` via `render` |
@@ -119,7 +120,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (160 Operators)
+## 5. Operator Quick Reference (161 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -136,7 +137,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Mesh CSG Boolean**: `csg_union`, `csg_difference`, `csg_intersection`
 - **Exact NURBS B-Rep**: `brep_box`, `brep_cylinder`, `brep_sphere`, `brep_extrude`, `brep_extrude_holes`, `brep_revolve`, `brep_loft`, `brep_pipe`, `brep_union`, `brep_union_all`, `brep_difference`, `brep_intersection`, `brep_to_mesh`
 - **Finishing solids**: `brep_fillet`, `brep_chamfer`, `brep_offset`, `brep_shell`, `brep_measure`, and `brep_edges` / `brep_faces` to list and pick edges and faces
-- **Structure**: `truss_analysis`, `frame_analysis`, `frame_section`
+- **Structure**: `truss_analysis`, `frame_analysis`, `frame_section`, `building_frame` (beams, columns and braces for IFC)
 - **Lattice**: `unit_cell_lattice`, `voronoi_lattice`, `populate_solid`, `lattice_mesh`, `tpms_lattice`
 - **Panel**: `surface_grid`, `surface_panels`, `place_in_cells`
 - **Physics**: `form_find`
@@ -193,6 +194,19 @@ These replace most small `script_list` nodes. Every list operator works branch b
 - **Outputs per member** (after splitting, in `members` order): `axial_force_kn` (tension +), `shear_y_kn`, `shear_z_kn`, `torsion_knm`, `moment_y_knm`, `moment_z_knm` (each the value of largest magnitude along the member, with its sign; positive `moment_y_knm` puts the +z side in tension, so a sagging beam has a negative `moment_y_knm`), `stress_mpa` (|N|/A + |My|/Wy + |Mz|/Wz at the worst point) and `utilization` (stress / yield, or compression over the Euler load using the smaller I and the length of the straight run the member is part of, whichever is larger; supports, corners and nodes where other members meet the run end that length, but load points don't, nor do vertices or line ends where one member just carries on straight, so a column can be drawn in pieces; a curved member drawn as short segments is still checked segment by segment, so check its buckling separately; an unbraced frame that can sway buckles over a longer length than this, so keep a margin; shear and torsion stresses are not included). Per node: `nodes`, `displacement_mm`, `rotation_deg`. Per support: `reactions_kn`, `reaction_moments_knm`. Totals: `max_displacement_mm` (anywhere along the members, including mid-span sag), `max_utilization`, `max_moment_knm`, `mass_kg`. Geometry: `deformed` (each member's bent shape), `moment_diagram` (closed outlines drawn on the tension side) and the utilization-coloured `mesh`.
 - **Planar frames**: a frame drawn in one plane (e.g. x-z) still lives in 3D. If its supports are pins about every axis, the whole frame can fall over sideways out of its plane, and the analysis fails as a mechanism. Pin it only in the frame's plane, e.g. `support_rotation_fixity: [1, 0, 1]` for a frame in the x-z plane, or hold it sideways with supports or bracing.
 - **Results to check**: moments in kN·m are easy to compare with hand formulas (cantilever PL, simply supported wL²/8, fixed-ended wL²/12, pinned portal under a side load Hh/2). `locust optimize` with `fe.mass_kg` as the objective and `fe.max_utilization` ≤ 1 and a deflection limit as constraints sizes the sections (`examples/portal_frame_sizing.json`).
+
+### Building Frames for BIM (`building_frame`, `.ifc`)
+
+`building_frame` turns centre lines into the beams, columns and braces of a building. Output its `building` and export with `--out frame.ifc`: an IFC4 file in millimetres, z up, that BIM programs read as members with sections and materials instead of loose surfaces.
+
+- **From an analysis**: wire the curves of `frame_analysis` or `truss_analysis` into `elements`, and `section` of `frame_section` into `section`, so the frame in the file is the frame that was checked. Set the same `model_unit_m` and `up_vector`. Sections can also be typed: `circle D`, `tube DxT`, `rectangle WxH`, `box WxHxT`, `i_beam WxHxWEBxFLANGE` in mm.
+- **Members**: each straight run of a curve is one member, even with points along it (a column drawn through two floors stays whole; draw two lines for two pieces). Slope decides the kind: 75 degrees or more is a column, 20 or less a beam, anything between a brace. Set `kind` where that is wrong, e.g. `beam` for a steep rafter. `names` gives members the names shown in the BIM program.
+- **Materials**: `material` is the grade shown (`S355`), `material_kind` its family (steel, aluminium, wood, concrete, other). `density_kg_m3`, `e_modulus_mpa` and `yield_mpa` are recorded when given; only the density has a usual value.
+- **Storeys**: given as `storey_levels` (with `storey_names`), or found: the lowest point, then every height with level beams at least 2 m above the storey before. A column or brace belongs to the storey at its foot, a beam to the one at its height; members up to 0.5 m under a level still belong to it.
+- **What the file holds**: project, site, building and storeys; each member with its type, profile, material, centre line, extruded solid, slope, length, cross-section and painted area, volume and weight. Several `building_frame` outputs go into one file. Meshes and solids of other nodes are left out, and the export says which (`export_note`).
+- **Ids**: a member's id comes from the project and building name, the node and output it came through, and its place in the list. Changing sizes, sections or positions keeps it; renaming the project or node, or adding a curve before it, does not. `project_name` is the graph's name unless set: give different projects different names.
+- **Limits**: members run from point to point, so beams reach the column's centre line and nothing is trimmed at joints. Sections have sharp corners (no root radius), so an I-beam weighs a little less than the rolled one. Loads, supports, hinges and results are not written, nor floors, walls or map coordinates.
+- **Other formats**: `mesh` gives the same members with their real sections for `.glb`, `.stl` or drawings (`drawing_view`).
 
 ### Lattices (`unit_cell_lattice`, `voronoi_lattice`, `lattice_mesh`, `tpms_lattice`)
 
@@ -397,7 +411,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio:
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
-- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg", "step": "auto" | "exact" }`
+- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg" | "ifc", "step": "auto" | "exact" }`
 - `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
 - `list_groups`: `{ "name": "column" }` (optional): the user's saved node groups with their inputs and outputs; with `name`, also the definition to copy into a graph's `groups`
@@ -420,6 +434,7 @@ See `examples/` for complete working graphs:
 - `examples/cloth_drape.json` — Cloth falling onto a ball it cannot pass through (`obstacles`)
 - `examples/steel_frame_building.json` — Unbraced two-storey steel building frame (box columns, I-beams from `frame_section`) with floor line loads and wind, checked by `frame_analysis` (moments, bent shape, moment diagrams, utilization-coloured mesh)
 - `examples/portal_frame_sizing.json` — Portal frame with in-plane pinned bases: `locust optimize` finds the lightest tube columns and box beam that keep utilization ≤ 1, deflection ≤ span/250 and walls no thinner than 1/40 of the section
+- `examples/braced_frame_ifc.json` — Braced two-storey steel frame (box columns, I-beams, tube braces) checked by `frame_analysis` and written as columns, beams and braces on named storeys with `building_frame` (→ `.ifc`)
 - `examples/truss_tower_sizing.json` — The braced tower with tube diameter and wall thickness as genes: `locust optimize` finds the lightest tubes that keep utilization ≤ 1 and the top displacement ≤ 0.3 mm
 - `examples/truss_tower_tradeoff.json` — The same tower with two objectives, mass and top displacement: `locust optimize` returns the weight-against-stiffness Pareto front of safe designs
 - `examples/climate_courtyard_radiation.json` — Yearly sunlight and December sun hours on a Bangkok courtyard floor shaded by four blocks, with a sun path (`weather_clear_sky` → `weather_data` → `solar_radiation`, `sun_hours`, `sun_path`)

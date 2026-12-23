@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use algo_core::{
-    CoreError, DataTree, FrameInput, FrameLoad, FrameMember, FrameSection, FrameSupport, Polyline, Value,
-    ValueType, analyze_frame, member_mesh,
+    CoreError, DataTree, FrameInput, FrameLoad, FrameMember, FrameSection, FrameSupport, Polyline, SectionShape,
+    Value, ValueType, analyze_frame, member_mesh,
 };
 use glam::DVec3;
 use serde_json::json;
@@ -305,83 +305,8 @@ fn analyze_branch(s: &[&[Value]]) -> Result<Vec<Vec<Value>>, CoreError> {
 
 pub struct FrameSectionNode;
 
-const SECTION_OUTS: [&str; 8] = ["area_mm2", "iy_mm4", "iz_mm4", "j_mm4", "wy_mm3", "wz_mm3", "mass_kg_m", "wall_ratio"];
-
-/// Properties of a section: `[A, Iy, Iz, J, Wy, Wz]` in mm units. `b` is the width along local y,
-/// `h` the depth along local z, `t` the wall (or web) thickness, `tf` the flange thickness.
-pub fn section_properties(shape: &str, b: f64, h: f64, t: f64, tf: f64) -> Result<[f64; 6], CoreError> {
-    let need = |v: f64, label: &str| -> Result<f64, CoreError> {
-        if v.is_finite() && v > 0.0 { Ok(v) } else { Err(invalid(format!("frame_section {shape} needs {label} > 0, got {v}"))) }
-    };
-    Ok(match shape {
-        "circle" => {
-            let d = need(b, "width_mm (the diameter)")?;
-            let i = PI * d.powi(4) / 64.0;
-            [PI * d * d / 4.0, i, i, 2.0 * i, i / (d / 2.0), i / (d / 2.0)]
-        }
-        "tube" => {
-            let d = need(b, "width_mm (the outside diameter)")?;
-            let t = need(t, "thickness_mm")?;
-            if 2.0 * t >= d {
-                return Err(invalid(format!("frame_section tube wall {t} mm is too thick for diameter {d} mm")));
-            }
-            let di = d - 2.0 * t;
-            let i = PI * (d.powi(4) - di.powi(4)) / 64.0;
-            [PI * (d * d - di * di) / 4.0, i, i, 2.0 * i, i / (d / 2.0), i / (d / 2.0)]
-        }
-        "rectangle" => {
-            let (b, h) = (need(b, "width_mm")?, need(h, "height_mm")?);
-            let (long, short) = (b.max(h), b.min(h));
-            // Torsion constant of a solid rectangle (Roark).
-            let j = long * short.powi(3) * (1.0 / 3.0 - 0.21 * short / long * (1.0 - short.powi(4) / (12.0 * long.powi(4))));
-            [b * h, b * h.powi(3) / 12.0, h * b.powi(3) / 12.0, j, b * h * h / 6.0, h * b * b / 6.0]
-        }
-        "box" => {
-            let (b, h, t) = (need(b, "width_mm")?, need(h, "height_mm")?, need(t, "thickness_mm")?);
-            if 2.0 * t >= b.min(h) {
-                return Err(invalid(format!("frame_section box wall {t} mm is too thick for {b} x {h} mm")));
-            }
-            let (bi, hi) = (b - 2.0 * t, h - 2.0 * t);
-            let iy = (b * h.powi(3) - bi * hi.powi(3)) / 12.0;
-            let iz = (h * b.powi(3) - hi * bi.powi(3)) / 12.0;
-            // Thin-walled closed section (Bredt): J = 4 Am² t / perimeter of the mid-line.
-            let (bm, hm) = (b - t, h - t);
-            let j = 2.0 * t * bm * bm * hm * hm / (bm + hm);
-            [b * h - bi * hi, iy, iz, j, iy / (h / 2.0), iz / (b / 2.0)]
-        }
-        "i_beam" => {
-            let (b, h, tw) = (need(b, "width_mm (flange width)")?, need(h, "height_mm")?, need(t, "thickness_mm (web)")?);
-            let tf = if tf == 0.0 { tw } else { need(tf, "flange_mm")? };
-            if 2.0 * tf >= h || tw >= b {
-                return Err(invalid(format!("frame_section i_beam plates ({tw} mm web, {tf} mm flange) do not fit {b} x {h} mm")));
-            }
-            let hw = h - 2.0 * tf;
-            let iy = (b * h.powi(3) - (b - tw) * hw.powi(3)) / 12.0;
-            let iz = 2.0 * tf * b.powi(3) / 12.0 + hw * tw.powi(3) / 12.0;
-            // Open thin-walled section: sum of b t³ / 3 over the plates (mid-line lengths).
-            let j = (2.0 * b * tf.powi(3) + (h - tf) * tw.powi(3)) / 3.0;
-            [2.0 * b * tf + hw * tw, iy, iz, j, iy / (h / 2.0), iz / (b / 2.0)]
-        }
-        other => {
-            return Err(invalid(format!(
-                "frame_section shape must be circle, tube, rectangle, box or i_beam, got '{other}'"
-            )));
-        }
-    })
-}
-
-/// Slenderness of a section's walls (see the `wall_ratio` output); sizes already checked.
-fn wall_ratio(shape: &str, b: f64, h: f64, t: f64, tf: f64) -> f64 {
-    match shape {
-        "tube" => b / t,
-        "box" => b.max(h) / t,
-        "i_beam" => {
-            let tf = if tf == 0.0 { t } else { tf };
-            ((h - 2.0 * tf) / t).max((b - t) / (2.0 * tf))
-        }
-        _ => 0.0,
-    }
-}
+const SECTION_OUTS: [&str; 9] =
+    ["area_mm2", "iy_mm4", "iz_mm4", "j_mm4", "wy_mm3", "wz_mm3", "mass_kg_m", "wall_ratio", "section"];
 
 impl NodeOp for FrameSectionNode {
     fn meta(&self) -> NodeMeta {
@@ -406,6 +331,7 @@ impl NodeOp for FrameSectionNode {
                 out_port("wz_mm3", ValueType::Number, "Elastic section modulus about local z in mm³"),
                 out_port("mass_kg_m", ValueType::Number, "Mass per metre in kg/m"),
                 out_port("wall_ratio", ValueType::Number, "How slender the walls are, for a local buckling limit: D/t for a tube, largest side / t for a box, the larger of web depth / web thickness and flange outstand / flange thickness for an I-beam, 0 for solid sections. E.g. keep D/t <= 50 and box b/t <= 35 with a `locust optimize` constraint"),
+                out_port("section", ValueType::Text, "The shape and its sizes as text, e.g. `i_beam 120x240x6.2x9.8`, for `building_frame`"),
             ],
         }
     }
@@ -418,11 +344,13 @@ impl NodeOp for FrameSectionNode {
             |row| {
                 let shape = row[0].as_text()?.trim().to_ascii_lowercase();
                 let num = |i: usize| row[i].as_number();
-                let p = section_properties(&shape, num(1)?, num(2)?, num(3)?, num(4)?)?;
+                let section = SectionShape::new(&shape, num(1)?, num(2)?, num(3)?, num(4)?)?;
+                let p = section.properties();
                 let density = num(5)?;
                 let mut out: Vec<Value> = p.iter().map(|&v| Value::Number(v)).collect();
                 out.push(Value::Number(p[0] * 1e-6 * density));
-                out.push(Value::Number(wall_ratio(&shape, num(1)?, num(2)?, num(3)?, num(4)?)));
+                out.push(Value::Number(section.wall_ratio()));
+                out.push(Value::Text(section.to_string()));
                 Ok(out)
             },
         )
@@ -432,6 +360,10 @@ impl NodeOp for FrameSectionNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn section_properties(shape: &str, b: f64, h: f64, t: f64, tf: f64) -> Result<[f64; 6], CoreError> {
+        Ok(SectionShape::new(shape, b, h, t, tf)?.properties())
+    }
 
     fn close(a: f64, b: f64, rel: f64) -> bool {
         (a - b).abs() <= rel * b.abs()

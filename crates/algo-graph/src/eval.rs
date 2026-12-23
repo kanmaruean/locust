@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
-use algo_core::{Brep, BrepStats, DataTree, Mesh, MeshStats, Value};
+use algo_core::{Brep, BrepStats, Building, DataTree, MemberKind, Mesh, MeshStats, Value};
 use serde::Serialize;
 
 use crate::error::{GraphError, Result, ValidationIssue, ValidationReport};
@@ -13,6 +13,8 @@ use crate::schema::{Endpoint, GraphDoc, GraphView, NodeSpecDoc};
 /// Result of evaluating a validated graph.
 #[derive(Debug, Clone)]
 pub struct EvalOutput {
+    /// The graph's own name, if it has one.
+    pub graph_name: Option<String>,
     /// All evaluated node output trees indexed by `(node_id, port_name)`.
     pub values: BTreeMap<(String, String), DataTree<Value>>,
     /// Requested output endpoints in the order declared in `GraphDoc::outputs`.
@@ -49,6 +51,9 @@ pub struct OutputSummary {
     /// Size, scale and layers of the output's drawings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drawing_stats: Option<Vec<DrawingStats>>,
+    /// Members and storeys of the output's buildings, taken together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub building_stats: Option<BuildingStats>,
     /// `[min, max]` over the output's numbers, when it has any (e.g. member forces).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_range: Option<[f64; 2]>,
@@ -85,6 +90,46 @@ impl DrawingStats {
     }
 }
 
+/// What the buildings of one output hold.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildingStats {
+    /// Members by kind: `column`, `beam`, `brace`.
+    pub members: BTreeMap<&'static str, usize>,
+    /// Each section with its number of members, by the name an IFC file gives it.
+    pub sections: BTreeMap<String, usize>,
+    pub storeys: Vec<StoreyStats>,
+    pub mass_kg: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreyStats {
+    pub name: String,
+    pub elevation_m: f64,
+    pub members: usize,
+}
+
+impl BuildingStats {
+    fn of(b: &Building) -> Self {
+        let mut members: BTreeMap<_, _> = MemberKind::ALL.iter().map(|k| (k.as_str(), 0)).collect();
+        let mut sections = BTreeMap::new();
+        for m in &b.members {
+            *members.entry(m.kind.as_str()).or_insert(0) += 1;
+            *sections.entry(m.shape.designation()).or_insert(0) += 1;
+        }
+        let levels = b.levels();
+        let mut on_level = vec![0; levels.len()];
+        for i in b.storey_of(&levels) {
+            on_level[i] += 1;
+        }
+        let storeys = levels
+            .into_iter()
+            .zip(on_level)
+            .map(|(l, members)| StoreyStats { name: l.name, elevation_m: l.elevation * b.unit_m, members })
+            .collect();
+        Self { members, sections, storeys, mass_kg: b.mass_kg() }
+    }
+}
+
 impl OutputSummary {
     /// Summarize one output's tree. With `geometry` false the mesh and solid statistics are left
     /// out, which skips tessellating solids and checking meshes (a quick summary).
@@ -93,10 +138,12 @@ impl OutputSummary {
         let mut meshes = Vec::new();
         let mut brep_agg: Option<BrepStats> = None;
         let mut drawings = Vec::new();
+        let mut buildings = Vec::new();
         for v in tree.iter_items() {
             types.insert(v.value_type().to_string());
             match v {
                 Value::Drawing(d) => drawings.push(DrawingStats::of(d)),
+                Value::Building(b) => buildings.push(b.clone()),
                 Value::Mesh(m) if geometry => meshes.push(m.clone()),
                 Value::Brep(b) if geometry => {
                     let s = b.stats();
@@ -149,6 +196,10 @@ impl OutputSummary {
             combined_mesh_stats,
             brep_stats: brep_agg,
             drawing_stats: Some(drawings).filter(|d| !d.is_empty()),
+            building_stats: Some(buildings)
+                .filter(|b| !b.is_empty())
+                .and_then(|b| Building::merge(b).ok())
+                .map(|b| BuildingStats::of(&b)),
             number_range,
             values: values.filter(|v| !v.is_empty()),
         }
@@ -248,8 +299,33 @@ impl EvalOutput {
         Ok(out)
     }
 
+    /// One building of every member the outputs hold, for an IFC file. A member's key becomes the
+    /// output it came through, the branch and place there, and its place in the node's list, so
+    /// it stays the same while the graph's numbers change.
+    pub fn collect_building(&self) -> std::result::Result<Building, String> {
+        let mut parts = Vec::new();
+        for (end, tree) in &self.outputs {
+            for (path, items) in tree.branches() {
+                for (i, v) in items.iter().enumerate() {
+                    if let Value::Building(b) = v {
+                        let mut part = b.clone();
+                        for m in &mut part.members {
+                            m.key = format!("{end}/{path}/{i}/{}", m.key);
+                        }
+                        parts.push(part);
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err("the graph outputs no building members; wire the centre lines and sections into a building_frame node and output its building".into());
+        }
+        Building::merge(parts).map_err(|e| e.to_string())
+    }
+
     /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from resolved outputs
-    /// and merge them into a single exportable mesh.
+    /// and merge them into a single exportable mesh. Buildings show only when there is nothing
+    /// else, since their node gives its mesh separately.
     pub fn collect_merged_mesh(&self) -> std::result::Result<Mesh, String> {
         let mut owned_meshes: Vec<Mesh> = Vec::new();
         for (_, tree) in &self.outputs {
@@ -267,6 +343,13 @@ impl EvalOutput {
             }
         }
 
+        if owned_meshes.is_empty() {
+            for v in self.outputs.iter().flat_map(|(_, tree)| tree.iter_items()) {
+                if let Value::Building(b) = v {
+                    owned_meshes.push(b.to_mesh().map_err(|e| e.to_string())?);
+                }
+            }
+        }
         if owned_meshes.is_empty() {
             return Err("graph evaluation produced no mesh or B-Rep geometry".into());
         }
@@ -630,16 +713,11 @@ fn validate_level(
     }
 
     if order.len() != node_map.len() {
-        let cycle_nodes: Vec<&str> = in_degree
-            .iter()
-            .filter(|&(_, &deg)| deg > 0)
-            .map(|(&id, _)| id)
-            .collect();
         issues.push(ValidationIssue {
             code: "GRAPH_CYCLE",
             node_id: None,
             port: None,
-            message: format!("cycle detected involving nodes: {}", cycle_nodes.join(", ")),
+            message: format!("cycle detected involving nodes: {}", nodes_on_cycles(&adj).join(", ")),
             suggestion: Some("break the circular wire dependency to form a DAG".into()),
         });
     }
@@ -651,6 +729,62 @@ fn validate_level(
     }
 
     (issues, order)
+}
+
+/// The nodes that lie on a cycle, in id order: those that can be reached from themselves along
+/// wires. Nodes that only come before, after or between cycles are left out.
+/// These are the strongly connected components with a wire inside them (Kosaraju's algorithm, with
+/// no recursion, so a long chain of nodes can't overflow the stack).
+fn nodes_on_cycles<'a>(adj: &BTreeMap<&'a str, BTreeSet<&'a str>>) -> Vec<&'a str> {
+    let mut finished = Vec::with_capacity(adj.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (&root, targets) in adj {
+        if !seen.insert(root) {
+            continue;
+        }
+        let mut path = vec![(root, targets.iter())];
+        while let Some((id, targets)) = path.last_mut() {
+            match targets.next() {
+                Some(&next) => {
+                    if seen.insert(next) {
+                        path.push((next, adj[next].iter()));
+                    }
+                }
+                None => {
+                    finished.push(*id);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    let mut sources: BTreeMap<&str, Vec<&'a str>> = BTreeMap::new();
+    for (&src, targets) in adj {
+        for &dst in targets {
+            sources.entry(dst).or_default().push(src);
+        }
+    }
+    let mut on_cycle: BTreeSet<&'a str> = BTreeSet::new();
+    let mut placed: BTreeSet<&str> = BTreeSet::new();
+    for &root in finished.iter().rev() {
+        if !placed.insert(root) {
+            continue;
+        }
+        let mut component = vec![root];
+        let mut done = 0;
+        while let Some(&id) = component.get(done) {
+            done += 1;
+            for &src in sources.get(id).into_iter().flatten() {
+                if placed.insert(src) {
+                    component.push(src);
+                }
+            }
+        }
+        if component.len() > 1 || adj[root].contains(root) {
+            on_cycle.extend(component);
+        }
+    }
+    on_cycle.into_iter().collect()
 }
 
 /// Split a topological order into the nodes the declared outputs depend on (kept in order)
@@ -914,6 +1048,7 @@ fn evaluate_inner(
     }
 
     Ok(EvalOutput {
+        graph_name: doc.name.clone(),
         values,
         outputs,
         eval_order: level.order,
@@ -1571,6 +1706,142 @@ mod tests {
         let (report, _) = validate(&doc, &default_registry());
         assert!(!report.valid);
         assert!(report.issues.iter().any(|i| i.code == "GRAPH_CYCLE"));
+    }
+
+    /// The messages of the GRAPH_CYCLE issues for a graph of `math_add` nodes with these wires.
+    fn cycle_messages(ids: &[&str], wires: &[(&str, &str)]) -> Vec<String> {
+        let nodes: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "op": "math_add" }))
+            .collect();
+        let wires: Vec<_> = wires
+            .iter()
+            .map(|(from, to)| serde_json::json!({ "from": format!("{from}.result"), "to": to }))
+            .collect();
+        let doc: GraphDoc =
+            serde_json::from_value(serde_json::json!({ "nodes": nodes, "wires": wires })).unwrap();
+        let (report, _) = validate(&doc, &default_registry());
+        report
+            .issues
+            .into_iter()
+            .filter(|i| i.code == "GRAPH_CYCLE")
+            .map(|i| i.message)
+            .collect()
+    }
+
+    #[test]
+    fn cycle_message_names_only_nodes_on_a_cycle() {
+        // `first` feeds the cycle a <-> b, which feeds `last`.
+        let ids = ["last", "b", "a", "first"];
+        let wires = [
+            ("first", "a.a"),
+            ("a", "b.a"),
+            ("b", "a.b"),
+            ("b", "last.a"),
+        ];
+        assert_eq!(
+            cycle_messages(&ids, &wires),
+            ["cycle detected involving nodes: a, b"]
+        );
+
+        // `between` is fed by one cycle and feeds another, c <-> d, but is on neither.
+        let ids = ["a", "b", "between", "c", "d"];
+        let wires = [
+            ("a", "b.a"),
+            ("b", "a.a"),
+            ("b", "between.a"),
+            ("between", "c.a"),
+            ("c", "d.a"),
+            ("d", "c.b"),
+        ];
+        assert_eq!(
+            cycle_messages(&ids, &wires),
+            ["cycle detected involving nodes: a, b, c, d"]
+        );
+
+        // A node wired to itself, and one after it.
+        assert_eq!(
+            cycle_messages(&["a", "b"], &[("a", "a.a"), ("a", "b.a")]),
+            ["cycle detected involving nodes: a"]
+        );
+        assert!(cycle_messages(&["a", "b"], &[("a", "b.a"), ("a", "b.b")]).is_empty());
+    }
+
+    #[test]
+    fn cycle_message_inside_a_group_names_only_nodes_on_the_cycle() {
+        let doc: GraphDoc = serde_json::from_str(
+            r#"{
+                "nodes": [{ "id": "g", "op": "group:ring" }],
+                "groups": {
+                    "ring": {
+                        "nodes": [
+                            { "id": "a", "op": "math_add" },
+                            { "id": "b", "op": "math_add" },
+                            { "id": "after", "op": "math_add" }
+                        ],
+                        "wires": [
+                            { "from": "a.result", "to": "b.a" },
+                            { "from": "b.result", "to": "a.a" },
+                            { "from": "b.result", "to": "after.a" }
+                        ],
+                        "outputs": [{ "name": "out", "from": "after.result" }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let (report, _) = validate(&doc, &default_registry());
+        let messages: Vec<&str> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "GRAPH_CYCLE")
+            .map(|i| i.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].ends_with("cycle detected involving nodes: a, b"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn nodes_on_cycles_matches_reachability_on_random_graphs() {
+        use algo_core::random::Rng;
+        let ids: Vec<String> = (0..12).map(|i| format!("n{i:02}")).collect();
+        let mut rng = Rng::seeded(2026, "cycles");
+        let mut with_cycle = 0;
+        for _ in 0..5000 {
+            let n = 1 + rng.below(ids.len() as u64) as usize;
+            let mut adj: BTreeMap<&str, BTreeSet<&str>> = ids[..n]
+                .iter()
+                .map(|id| (id.as_str(), BTreeSet::new()))
+                .collect();
+            for _ in 0..rng.below(2 * n as u64 + 1) {
+                let (src, dst) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+                adj.get_mut(ids[src].as_str()).unwrap().insert(&ids[dst]);
+            }
+            let reaches_itself = |start: &str| {
+                let mut seen: BTreeSet<&str> = BTreeSet::new();
+                let mut stack: Vec<&str> = adj[start].iter().copied().collect();
+                while let Some(id) = stack.pop() {
+                    if seen.insert(id) {
+                        stack.extend(&adj[id]);
+                    }
+                }
+                seen.contains(start)
+            };
+            let expected: Vec<&str> = adj
+                .keys()
+                .copied()
+                .filter(|id| reaches_itself(id))
+                .collect();
+            assert_eq!(nodes_on_cycles(&adj), expected, "{adj:?}");
+            with_cycle += usize::from(!expected.is_empty());
+        }
+        assert!(
+            (1000..4900).contains(&with_cycle),
+            "{with_cycle} graphs with a cycle"
+        );
     }
 
     #[test]

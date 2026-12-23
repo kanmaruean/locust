@@ -17,7 +17,7 @@ use algo_graph::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out};
 
 #[derive(Parser)]
 #[command(
@@ -66,7 +66,8 @@ enum Commands {
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
-        /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf or .svg for drawings and curves).
+        /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf or .svg for drawings and curves;
+        /// .ifc for the beams and columns of `building_frame`).
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Explicit export format (defaults to inferring from --out extension).
@@ -256,6 +257,7 @@ enum ExportFormat {
     Step,
     Dxf,
     Svg,
+    Ifc,
 }
 
 impl ExportFormat {
@@ -267,6 +269,7 @@ impl ExportFormat {
             ExportFormat::Step => "step",
             ExportFormat::Dxf => "dxf",
             ExportFormat::Svg => "svg",
+            ExportFormat::Ifc => "ifc",
         }
     }
 }
@@ -573,6 +576,7 @@ fn main() -> ExitCode {
 
             let mut exported_path: Option<String> = None;
             let mut step_written: Option<StepWritten> = None;
+            let mut note = None;
             if let Some(out_path) = out {
                 let kind = match ExportKind::from_str_or_ext(&out_path, format.map(ExportFormat::as_str)) {
                     Ok(k) => k,
@@ -584,6 +588,7 @@ fn main() -> ExitCode {
                 match export_eval_output(&eval_output, &out_path, kind, step.into()) {
                     Ok(written) => {
                         step_written = written;
+                        note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
                         exported_path = Some(out_path.display().to_string());
                     }
                     Err(e) => {
@@ -600,6 +605,7 @@ fn main() -> ExitCode {
                     "exported_to": exported_path,
                     "step_mode": step_written.map(|s| s.mode),
                     "step_faces": step_written.map(|s| s.faces),
+                    "export_note": note,
                     "report": report,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap());
@@ -636,6 +642,19 @@ fn main() -> ExitCode {
                             size[1],
                             algo_core::drawing::scale_label(d.plot_scale),
                             layers.join(", ")
+                        );
+                    }
+                    if let Some(b) = &out_sum.building_stats {
+                        let list = |items: Vec<String>| items.join(", ");
+                        println!(
+                            "    building: {}; {:.0} kg",
+                            list(b.members.iter().filter(|(_, n)| **n > 0).map(|(k, n)| format!("{n} {k}{}", if *n == 1 { "" } else { "s" })).collect()),
+                            b.mass_kg
+                        );
+                        println!("    sections: {}", list(b.sections.iter().map(|(s, n)| format!("{n} x {s}")).collect()));
+                        println!(
+                            "    storeys: {}",
+                            list(b.storeys.iter().map(|s| format!("{} at {:.3} m ({})", s.name, s.elevation_m, s.members)).collect())
                         );
                     }
                     if let Some([lo, hi]) = out_sum.number_range {
@@ -675,6 +694,9 @@ fn main() -> ExitCode {
                         }
                     } else {
                         println!("Exported to {path}");
+                    }
+                    if let Some(note) = note {
+                        eprintln!("note: {note}");
                     }
                 }
             }

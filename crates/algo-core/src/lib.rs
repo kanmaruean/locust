@@ -1,6 +1,7 @@
 pub mod arc;
 pub mod brep;
 mod brep_bool;
+pub mod building;
 pub mod climate;
 mod collision;
 pub mod csg;
@@ -14,6 +15,7 @@ pub mod finish;
 pub mod fea;
 pub mod frame;
 pub mod geometry;
+pub mod ifc;
 pub mod import;
 pub mod lattice;
 pub mod multipipe;
@@ -23,6 +25,7 @@ pub mod physics;
 pub mod random;
 pub mod render;
 mod ruled_face;
+pub mod section;
 pub mod step_import;
 mod step_revolution;
 mod surface_search;
@@ -37,6 +40,7 @@ pub use climate::{
     clear_sky_weather, color_meshes, direct_sun_hours, incident_radiation, legend_color, sun_position, sun_vectors,
     test_faces,
 };
+pub use building::{Building, BuildingMember, Material, MaterialKind, MemberKind, Storey};
 pub use csg::CsgOp;
 pub use curve_offset::{Corners, offset_curve};
 pub use drawing::Drawing;
@@ -59,5 +63,6 @@ pub use random::{Rng, populate_mesh};
 pub use plane::{Plane, RigidMove};
 pub use physics::{EdgeGoals, FormCurve, FormFindInput, FormFindResult, FormMesh, MeshGoals, Spring, DEFAULT_WORK_BUDGET, form_find, mesh_boundary_points};
 pub use render::{CameraView, RenderOptions, render_mesh_png};
+pub use section::SectionShape;
 pub use tree::{DataPath, DataTree, zip_longest};
 pub use value::{Value, ValueType};
