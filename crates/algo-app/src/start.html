@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Locust</title>
+<style>
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; background: #1d2024; color: #e3e6ea; font: 13px system-ui, sans-serif; user-select: none; -webkit-user-select: none; cursor: default; }
+main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 32px; }
+svg { width: 160px; display: block; }
+h1 { margin: 0; font-size: 26px; color: #7cc4a0; }
+h2 { margin: 0 0 8px; padding: 0 10px; font-size: 12px; font-weight: 600; color: #9aa3ad; }
+.actions { display: flex; gap: 10px; }
+button { font: inherit; color: inherit; border: 1px solid #3a4048; border-radius: 6px; background: #2b3036; padding: 8px 16px; }
+button:hover { border-color: #56606b; }
+button:focus-visible { outline: 2px solid #7cc4a0; outline-offset: 1px; }
+button.primary { background: #5aa883; border-color: #5aa883; color: #0f1a14; font-weight: 600; }
+button.primary:hover { background: #7cc4a0; }
+aside { width: 300px; padding: 28px 12px; background: #24282d; border-left: 1px solid #3a4048; overflow-y: auto; }
+aside:empty { display: none; }
+ul { list-style: none; margin: 0; padding: 0; }
+li button { display: block; width: 100%; padding: 7px 10px; border-color: transparent; background: none; text-align: left; }
+li button:hover { background: #2b3036; }
+li b, li span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+li b { font-weight: 500; }
+li span { margin-top: 2px; font-size: 11px; color: #9aa3ad; }
+</style>
+</head>
+<body>
+<main>
+{{invader}}
+<h1>Locust</h1>
+<div class="actions">
+<button type="button" class="primary" id="new">New graph…</button>
+<button type="button" id="open">Open…</button>
+</div>
+</main>
+<aside>{{recent}}</aside>
+<script>
+const tell = (message) => window.ipc.postMessage(JSON.stringify(message));
+document.getElementById('new').addEventListener('click', () => tell({ kind: 'new' }));
+document.getElementById('open').addEventListener('click', () => tell({ kind: 'open' }));
+for (const b of document.querySelectorAll('[data-recent]')) {
+  b.addEventListener('click', () => tell({ kind: 'recent', index: Number(b.dataset.recent) }));
+}
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+</script>
+</body>
+</html>

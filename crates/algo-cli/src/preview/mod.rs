@@ -23,9 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -89,6 +89,8 @@ pub struct PreviewState {
     pub live: Live,
     /// The folder of groups saved for other graphs, if there is one to use.
     pub groups_dir: Option<PathBuf>,
+    /// Set by [`Self::stop`]: [`serve`] returns at the next connection.
+    stopped: AtomicBool,
     /// Held from a save's stamp check to its rename, so overlapping saves run one at a time.
     save_lock: Mutex<()>,
     /// Node results of the last run, so the next run only re-runs nodes whose inputs changed.
@@ -110,6 +112,7 @@ impl PreviewState {
             terminals: Some(Terminals::default()),
             live: Live::default(),
             groups_dir: saved_groups::default_dir(),
+            stopped: AtomicBool::new(false),
             save_lock: Mutex::new(()),
             eval_cache: Mutex::new(EvalCache::default()),
             scene_cache: Mutex::new(SceneCache::default()),
@@ -137,6 +140,16 @@ impl PreviewState {
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.port)
+    }
+
+    /// End the terminals' programs and let [`serve`] return, which frees the port.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(terminals) = &self.terminals {
+            terminals.close_all();
+        }
+        // `serve` sits waiting for a connection: this one wakes it.
+        let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_secs(1));
     }
 }
 
@@ -168,53 +181,105 @@ pub fn run(options: PreviewOptions, registry: NodeRegistry) -> Result<(), String
     if options.graph == Path::new("-") {
         return Err("preview needs a graph file to read and save, not stdin".into());
     }
-    // Read the graph once up front, so a typo in the path fails here and not in the browser.
-    let raw = fs::read_to_string(&options.graph)
-        .map_err(|e| format!("failed to read '{}': {e}", options.graph.display()))?;
-    serde_json::from_str::<GraphDoc>(&raw).map_err(|e| format!("failed to parse graph JSON: {e}"))?;
+    check_graph_file(&options.graph)?;
     let texts = text_inputs::load_specs(&options.text, &options.file)?;
 
-    let listener = bind(options.port)?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let mut state = PreviewState::new(options.graph.clone(), texts, registry, port);
-    if !options.terminal {
-        state = state.without_terminals();
-    }
-    let state = Arc::new(state);
-    // The token goes in the address the browser opens; the page keeps it and drops it from the
-    // address bar.
-    let url = format!("{}?token={}", state.url(), state.token);
+    let preview = Preview::start(&options.graph, texts, options.port, options.terminal, registry)?;
+    let url = preview.address();
     println!("Locust preview of '{}' at {url}", options.graph.display());
     println!("Edits are saved to the graph file only when you press Save. Press Ctrl+C to stop.");
-    if state.terminals.is_some() {
+    if preview.state.terminals.is_some() {
         println!(
             "The window has terminals that run commands on this machine as you; keep the address above to yourself (--no-terminal turns them off)."
         );
     }
-    // Lets Locust's MCP server, started by an AI tool anywhere on this machine, find this window
-    // and show the graphs it works on. Removed when the preview stops normally; a file left by a
-    // preview that was killed is removed by the next MCP server that finds nothing there.
-    let graph_path = fs::canonicalize(&options.graph).unwrap_or_else(|_| options.graph.clone());
-    let _session = link::sessions_dir().and_then(|dir| {
-        let info = SessionInfo {
-            url: state.url(),
-            token: state.token.clone(),
-            graph_path: graph_path.display().to_string(),
-            pid: std::process::id(),
-        };
-        match SessionFile::write(&dir, &info, port) {
-            Ok(file) => Some(file),
-            Err(e) => {
-                println!("Note: could not write the session file in '{}' ({e}); only programs started in this window's terminals can reach it over MCP.", dir.display());
-                None
-            }
-        }
-    });
+    if let Some(note) = &preview.note {
+        println!("Note: {note}");
+    }
     if options.open_browser {
         open_browser(&url);
     }
-    serve(listener, state);
+    preview.wait();
     Ok(())
+}
+
+/// Read a graph file once before serving it, so a wrong path or a broken file fails here and not
+/// in the window.
+pub fn check_graph_file(path: &Path) -> Result<(), String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    serde_json::from_str::<GraphDoc>(&raw).map_err(|e| format!("failed to parse graph JSON: {e}"))?;
+    Ok(())
+}
+
+/// A preview server running on its own thread, for `locust preview` and for each window of the
+/// desktop app. Dropping it ends its terminals, frees the port and removes the session file.
+pub struct Preview {
+    pub state: Arc<PreviewState>,
+    /// Something the user should know about, though the preview works.
+    pub note: Option<String>,
+    /// Lets Locust's MCP server, started by an AI tool anywhere on this machine, find this window
+    /// and show the graphs it works on. Removed when the preview stops normally; a file left by a
+    /// preview that was killed is removed by the next MCP server that finds nothing there.
+    _session: Option<SessionFile>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Preview {
+    /// Serve the graph at `path`, which [`check_graph_file`] should have passed.
+    pub fn start(
+        path: &Path,
+        texts: Vec<(String, String)>,
+        port: Option<u16>,
+        terminals: bool,
+        registry: NodeRegistry,
+    ) -> Result<Self, String> {
+        let listener = bind(port)?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let mut state = PreviewState::new(path.to_path_buf(), texts, registry, port);
+        if !terminals {
+            state = state.without_terminals();
+        }
+        let state = Arc::new(state);
+        let mut note = None;
+        let session = link::sessions_dir().and_then(|dir| {
+            let info = SessionInfo {
+                url: state.url(),
+                token: state.token.clone(),
+                graph_path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).display().to_string(),
+                pid: std::process::id(),
+            };
+            SessionFile::write(&dir, &info, port)
+                .map_err(|e| {
+                    note = Some(format!(
+                        "could not write the session file in '{}' ({e}); only programs started in this window's terminals can reach it over MCP.",
+                        dir.display()
+                    ));
+                })
+                .ok()
+        });
+        let served = Arc::clone(&state);
+        let server = std::thread::spawn(move || serve(listener, served));
+        Ok(Self { state, note, _session: session, server: Some(server) })
+    }
+
+    /// The address to open, with the access token: the page keeps the token and drops it from the
+    /// address bar.
+    pub fn address(&self) -> String {
+        format!("{}?token={}", self.state.url(), self.state.token)
+    }
+
+    /// Serve until the process stops.
+    pub fn wait(mut self) {
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.state.stop();
+    }
 }
 
 fn bind(port: Option<u16>) -> Result<TcpListener, String> {
@@ -230,11 +295,14 @@ fn bind(port: Option<u16>) -> Result<TcpListener, String> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("cannot listen on 127.0.0.1: {e}"))
 }
 
-/// Accept connections forever, answering each on its own thread, at most
+/// Accept connections until [`PreviewState::stop`], answering each on its own thread, at most
 /// [`MAX_CONNECTIONS`] at a time.
 pub fn serve(listener: TcpListener, state: Arc<PreviewState>) {
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
+        if state.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(stream) = stream else { continue };
         if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             open.fetch_sub(1, Ordering::SeqCst);
@@ -1076,7 +1144,7 @@ fn api_save(state: &PreviewState, req: &Request) -> Response {
 /// Write `bytes` to a temporary file next to `path`, then rename it over `path`, so a failed
 /// write never leaves a half-written graph. A symlinked graph keeps its link: the file it points
 /// to is the one replaced.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         fs::canonicalize(path)?
     } else {

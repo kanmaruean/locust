@@ -4,6 +4,14 @@ members = [
     "crates/algo-core",
     "crates/algo-graph",
     "crates/algo-cli",
+    "crates/algo-app",
+]
+# The desktop app is built when asked for (`-p algo-app` or `--workspace`): on Linux it needs GTK
+# and WebKitGTK, which the rest does without.
+default-members = [
+    "crates/algo-core",
+    "crates/algo-graph",
+    "crates/algo-cli",
 ]
 
 [workspace.package]
@@ -37,3 +45,4 @@ portable-pty = "0.9"
 getrandom = "0.3"
 algo-core = { path = "crates/algo-core" }
 algo-graph = { path = "crates/algo-graph" }
+algo-cli = { path = "crates/algo-cli" }

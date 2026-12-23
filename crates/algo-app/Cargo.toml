@@ -1,0 +1,41 @@
+[package]
+name = "algo-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "locust-app"
+path = "src/main.rs"
+
+[dependencies]
+algo-cli.workspace = true
+algo-graph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+pollster = "0.4"
+wry = "0.58"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication"] }
+rfd = { version = "0.18", default-features = false }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+muda = { version = "0.22", default-features = false, features = ["common-controls-v6"] }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+
+# These link to the system's GTK 3 and WebKitGTK 4.1.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+muda = { version = "0.22", default-features = false, features = ["gtk3"] }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+tao = { version = "0.38", default-features = false, features = ["rwh_06", "x11"] }

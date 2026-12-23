@@ -1,14 +1,11 @@
-mod export_io;
 mod mcp;
-mod preview;
-mod saved_groups;
-mod text_inputs;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use algo_cli::{export_io, preview, saved_groups, text_inputs};
 use algo_core::{CameraView, RenderOptions};
 use algo_graph::optimize::{Goal, Method, OptimizeReport, ParetoReport, SolutionSummary};
 use algo_graph::{
