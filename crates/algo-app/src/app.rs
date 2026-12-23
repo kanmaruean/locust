@@ -640,7 +640,8 @@ impl App {
         for (i, path) in menus.recent_paths.iter().enumerate() {
             let _ = menus.recent.append(&MenuItem::with_id(
                 format!("recent:{i}"),
-                file_name(path),
+                // A single & would mark the letter after it.
+                file_name(path).replace('&', "&&"),
                 true,
                 None,
             ));

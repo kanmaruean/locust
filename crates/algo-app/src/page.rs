@@ -101,7 +101,7 @@ pub fn shortcut_script() -> String {
     let keys: std::collections::BTreeMap<_, _> = PAGE_SHORTCUTS.into_iter().collect();
     format!(
         "if (self === top) {{ const keys = {}; addEventListener('keydown', (e) => {{ \
-         const id = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && keys[e.key.toLowerCase()]; \
+         const id = e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && keys[window.keyOf ? keyOf(e) : e.key.toLowerCase()]; \
          if (id) {{ e.preventDefault(); e.stopPropagation(); window.ipc.postMessage(JSON.stringify({{ kind: 'menu', id }})); }} \
          }}, true); }}",
         serde_json::to_string(&keys).unwrap_or_default()
