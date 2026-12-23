@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
-use algo_core::{Brep, BrepStats, DataTree, Mesh, MeshStats, Value};
+use algo_core::{Brep, BrepStats, Building, DataTree, MemberKind, Mesh, MeshStats, Value};
 use serde::Serialize;
 
 use crate::error::{GraphError, Result, ValidationIssue, ValidationReport};
@@ -13,6 +13,8 @@ use crate::schema::{Endpoint, GraphDoc, GraphView, NodeSpecDoc};
 /// Result of evaluating a validated graph.
 #[derive(Debug, Clone)]
 pub struct EvalOutput {
+    /// The graph's own name, if it has one.
+    pub graph_name: Option<String>,
     /// All evaluated node output trees indexed by `(node_id, port_name)`.
     pub values: BTreeMap<(String, String), DataTree<Value>>,
     /// Requested output endpoints in the order declared in `GraphDoc::outputs`.
@@ -49,6 +51,9 @@ pub struct OutputSummary {
     /// Size, scale and layers of the output's drawings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drawing_stats: Option<Vec<DrawingStats>>,
+    /// Members and storeys of the output's buildings, taken together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub building_stats: Option<BuildingStats>,
     /// `[min, max]` over the output's numbers, when it has any (e.g. member forces).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_range: Option<[f64; 2]>,
@@ -85,6 +90,46 @@ impl DrawingStats {
     }
 }
 
+/// What the buildings of one output hold.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildingStats {
+    /// Members by kind: `column`, `beam`, `brace`.
+    pub members: BTreeMap<&'static str, usize>,
+    /// Each section with its number of members, by the name an IFC file gives it.
+    pub sections: BTreeMap<String, usize>,
+    pub storeys: Vec<StoreyStats>,
+    pub mass_kg: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoreyStats {
+    pub name: String,
+    pub elevation_m: f64,
+    pub members: usize,
+}
+
+impl BuildingStats {
+    fn of(b: &Building) -> Self {
+        let mut members: BTreeMap<_, _> = MemberKind::ALL.iter().map(|k| (k.as_str(), 0)).collect();
+        let mut sections = BTreeMap::new();
+        for m in &b.members {
+            *members.entry(m.kind.as_str()).or_insert(0) += 1;
+            *sections.entry(m.shape.designation()).or_insert(0) += 1;
+        }
+        let levels = b.levels();
+        let mut on_level = vec![0; levels.len()];
+        for i in b.storey_of(&levels) {
+            on_level[i] += 1;
+        }
+        let storeys = levels
+            .into_iter()
+            .zip(on_level)
+            .map(|(l, members)| StoreyStats { name: l.name, elevation_m: l.elevation * b.unit_m, members })
+            .collect();
+        Self { members, sections, storeys, mass_kg: b.mass_kg() }
+    }
+}
+
 impl OutputSummary {
     /// Summarize one output's tree. With `geometry` false the mesh and solid statistics are left
     /// out, which skips tessellating solids and checking meshes (a quick summary).
@@ -93,10 +138,12 @@ impl OutputSummary {
         let mut meshes = Vec::new();
         let mut brep_agg: Option<BrepStats> = None;
         let mut drawings = Vec::new();
+        let mut buildings = Vec::new();
         for v in tree.iter_items() {
             types.insert(v.value_type().to_string());
             match v {
                 Value::Drawing(d) => drawings.push(DrawingStats::of(d)),
+                Value::Building(b) => buildings.push(b.clone()),
                 Value::Mesh(m) if geometry => meshes.push(m.clone()),
                 Value::Brep(b) if geometry => {
                     let s = b.stats();
@@ -149,6 +196,10 @@ impl OutputSummary {
             combined_mesh_stats,
             brep_stats: brep_agg,
             drawing_stats: Some(drawings).filter(|d| !d.is_empty()),
+            building_stats: Some(buildings)
+                .filter(|b| !b.is_empty())
+                .and_then(|b| Building::merge(b).ok())
+                .map(|b| BuildingStats::of(&b)),
             number_range,
             values: values.filter(|v| !v.is_empty()),
         }
@@ -248,8 +299,33 @@ impl EvalOutput {
         Ok(out)
     }
 
+    /// One building of every member the outputs hold, for an IFC file. A member's key becomes the
+    /// output it came through, the branch and place there, and its place in the node's list, so
+    /// it stays the same while the graph's numbers change.
+    pub fn collect_building(&self) -> std::result::Result<Building, String> {
+        let mut parts = Vec::new();
+        for (end, tree) in &self.outputs {
+            for (path, items) in tree.branches() {
+                for (i, v) in items.iter().enumerate() {
+                    if let Value::Building(b) = v {
+                        let mut part = b.clone();
+                        for m in &mut part.members {
+                            m.key = format!("{end}/{path}/{i}/{}", m.key);
+                        }
+                        parts.push(part);
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err("the graph outputs no building members; wire the centre lines and sections into a building_frame node and output its building".into());
+        }
+        Building::merge(parts).map_err(|e| e.to_string())
+    }
+
     /// Collect all `Mesh` values (and auto-tessellate any `Brep` values) from resolved outputs
-    /// and merge them into a single exportable mesh.
+    /// and merge them into a single exportable mesh. Buildings show only when there is nothing
+    /// else, since their node gives its mesh separately.
     pub fn collect_merged_mesh(&self) -> std::result::Result<Mesh, String> {
         let mut owned_meshes: Vec<Mesh> = Vec::new();
         for (_, tree) in &self.outputs {
@@ -267,6 +343,13 @@ impl EvalOutput {
             }
         }
 
+        if owned_meshes.is_empty() {
+            for v in self.outputs.iter().flat_map(|(_, tree)| tree.iter_items()) {
+                if let Value::Building(b) = v {
+                    owned_meshes.push(b.to_mesh().map_err(|e| e.to_string())?);
+                }
+            }
+        }
         if owned_meshes.is_empty() {
             return Err("graph evaluation produced no mesh or B-Rep geometry".into());
         }
@@ -914,6 +997,7 @@ fn evaluate_inner(
     }
 
     Ok(EvalOutput {
+        graph_name: doc.name.clone(),
         values,
         outputs,
         eval_order: level.order,

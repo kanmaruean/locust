@@ -204,7 +204,7 @@ pub fn build_layer_at(
 
     for value in tree.iter_items() {
         match value {
-            Value::Mesh(_) | Value::Brep(_) => {
+            Value::Mesh(_) | Value::Brep(_) | Value::Building(_) => {
                 // Once the budget is spent, skip a solid before tessellating it.
                 if budget.triangles >= MAX_PREVIEW_TRIANGLES || !budget.vertices_fit(1) {
                     cut_mesh = true;
@@ -220,6 +220,16 @@ pub fn build_layer_at(
                         }
                         Err(e) => {
                             layer.notes.push(format!("a solid could not be tessellated: {e}"));
+                            continue;
+                        }
+                    },
+                    Value::Building(b) => match b.to_mesh() {
+                        Ok(m) => {
+                            tessellated = m;
+                            &tessellated
+                        }
+                        Err(e) => {
+                            layer.notes.push(format!("a building could not be shown: {e}"));
                             continue;
                         }
                     },

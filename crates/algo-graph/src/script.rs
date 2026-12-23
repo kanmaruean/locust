@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use algo_core::{Brep, CoreError, DataPath, DataTree, Drawing, Mesh, Plane, Polyline, Value, ValueType, zip_longest};
+use algo_core::{Brep, Building, CoreError, DataPath, DataTree, Drawing, Mesh, Plane, Polyline, Value, ValueType, zip_longest};
 use glam::DVec3;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, ImmutableString, Position, Scope};
 use serde_json::json;
@@ -523,6 +523,10 @@ struct ScriptBrep(Rc<Brep>);
 #[derive(Debug, Clone)]
 struct ScriptDrawing(Rc<Drawing>);
 
+/// Scripts can pass a building on, but not look inside it.
+#[derive(Debug, Clone)]
+struct ScriptBuilding(Rc<Building>);
+
 fn value_to_dynamic(value: &Value) -> Dynamic {
     match value {
         Value::Number(n) => Dynamic::from_float(*n),
@@ -535,6 +539,7 @@ fn value_to_dynamic(value: &Value) -> Dynamic {
         Value::Mesh(m) => Dynamic::from(ScriptMesh(Rc::new(m.clone()))),
         Value::Brep(b) => Dynamic::from(ScriptBrep(Rc::new(b.clone()))),
         Value::Drawing(d) => Dynamic::from(ScriptDrawing(Rc::new(d.clone()))),
+        Value::Building(b) => Dynamic::from(ScriptBuilding(Rc::new(b.clone()))),
         Value::Text(t) => Dynamic::from(ImmutableString::from(t.as_str())),
     }
 }
@@ -642,6 +647,10 @@ fn scalar_to_value(engine: &Engine, value: Dynamic, copied: &mut usize) -> Resul
     if value.is::<ScriptDrawing>() {
         let drawing = unshare(value.cast::<ScriptDrawing>().0, |d| d.entities.len(), copied)?;
         return Ok(Value::Drawing(drawing));
+    }
+    if value.is::<ScriptBuilding>() {
+        let building = unshare(value.cast::<ScriptBuilding>().0, |b| b.members.len(), copied)?;
+        return Ok(Value::Building(building));
     }
     if value.is::<ScriptBrep>() {
         let size = |b: &Brep| {

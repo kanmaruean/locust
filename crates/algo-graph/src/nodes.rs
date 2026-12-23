@@ -189,6 +189,7 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(TrussAnalysisNode);
     reg.register(crate::frame::FrameAnalysisNode);
     reg.register(crate::frame::FrameSectionNode);
+    reg.register(crate::building::BuildingFrameNode);
 
     // Physics & form-finding (Kangaroo-style)
     reg.register(FormFindNode);

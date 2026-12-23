@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out};
 use crate::preview::link::PreviewLink;
 use crate::saved_groups::{self, Kept};
 
@@ -185,7 +185,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_graph",
-            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), or .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves).",
+            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves), or .ifc (beams, columns and braces from `building_frame`, for BIM programs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,7 +199,7 @@ fn tool_definitions() -> Value {
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, or .svg)."
+                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, .svg, or .ifc)."
                     },
                     "show_in_preview": {
                         "type": "boolean",
@@ -212,7 +212,7 @@ fn tool_definitions() -> Value {
                     },
                     "format": {
                         "type": "string",
-                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg"],
+                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg", "ifc"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
                     },
                     "step": {
@@ -566,6 +566,7 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
 
     let mut exported_to: Option<String> = None;
     let mut step_written: Option<StepWritten> = None;
+    let mut export_note: Option<String> = None;
     if let Some(out_str) = args.get("out_path").and_then(Value::as_str) {
         let out_path = Path::new(out_str);
         let explicit_fmt = args.get("format").and_then(Value::as_str);
@@ -580,6 +581,7 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
         match export_eval_output(&eval_output, out_path, kind, step) {
             Ok(written) => {
                 step_written = written;
+                export_note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
                 exported_to = Some(out_str.to_string());
             }
             Err(e) => return tool_error(json!({ "error": e })),
@@ -590,6 +592,7 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
         "exported_to": exported_to,
         "step_mode": step_written.map(|s| s.mode),
         "step_faces": step_written.map(|s| s.faces),
+        "export_note": export_note,
         "report": eval_output.inspection_report(&doc)
     });
     if let Some(shown) = show_in_preview(args, preview) {

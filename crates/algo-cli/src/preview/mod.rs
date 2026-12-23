@@ -44,7 +44,7 @@ use self::link::{SessionFile, SessionInfo, TOKEN_HEADER};
 use self::live::{Live, Working};
 use self::scene::{Detail, SceneBuilder, SceneCache, encode_binary};
 use self::terminal::{Spawn, Terminals};
-use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes};
+use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes, ifc_left_out};
 use crate::saved_groups::{self, Kept};
 use crate::text_inputs;
 
@@ -1124,7 +1124,8 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         Some("step" | "stp") => ExportKind::Step,
         Some("dxf") => ExportKind::Dxf,
         Some("svg") => ExportKind::Svg,
-        other => return Response::error(400, &format!("unknown export format {other:?}; use glb, stl, obj, step, dxf or svg")),
+        Some("ifc") => ExportKind::Ifc,
+        other => return Response::error(400, &format!("unknown export format {other:?}; use glb, stl, obj, step, dxf, svg or ifc")),
     };
     let body: EvalRequest = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
@@ -1151,6 +1152,7 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         ExportKind::Step => "step",
         ExportKind::Dxf => "dxf",
         ExportKind::Svg => "svg",
+        ExportKind::Ifc => "ifc",
     };
     let stem: String = state
         .graph_path
@@ -1172,6 +1174,11 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
         resp = resp
             .with_header("X-Locust-Step-Mode", step.mode)
             .with_header("X-Locust-Step-Faces", &step.faces.to_string());
+    }
+    if let Some(note) = (kind == ExportKind::Ifc).then(|| ifc_left_out(&out)).flatten() {
+        // Node names go into it, and a header holds plain characters only.
+        let plain: String = note.chars().map(|c| if matches!(c, ' '..='~') { c } else { '?' }).collect();
+        resp = resp.with_header("X-Locust-Export-Note", &plain);
     }
     resp
 }
