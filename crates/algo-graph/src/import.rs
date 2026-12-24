@@ -24,7 +24,7 @@ const NO_FILE: &str = "no file given: pass one with `--file NODE.file=PATH` on t
 /// The last few files read, with what came of them: a graph that runs again (a preview edit,
 /// an optimizer pass) does not read an unchanged file again. Keyed by a hash of the file text
 /// and the node's settings, checked against the text itself.
-struct Cache<T> {
+pub(crate) struct Cache<T> {
     entries: Mutex<Vec<CacheEntry<T>>>,
 }
 
@@ -32,13 +32,13 @@ struct Cache<T> {
 type CacheEntry<T> = (u64, Arc<str>, Arc<T>);
 
 impl<T> Cache<T> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: Mutex::new(Vec::new()),
         }
     }
 
-    fn get_or(
+    pub(crate) fn get_or(
         &self,
         text: &str,
         settings: &str,
@@ -101,7 +101,7 @@ fn scale_of(v: &Value) -> Result<f64, CoreError> {
     Ok(s)
 }
 
-fn file_text(v: &Value) -> Result<&str, CoreError> {
+pub(crate) fn file_text(v: &Value) -> Result<&str, CoreError> {
     let t = v.as_text()?;
     if t.trim().is_empty() {
         return Err(CoreError::InvalidParameter(NO_FILE.into()));

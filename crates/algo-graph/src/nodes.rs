@@ -182,6 +182,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(crate::annotate::DrawingAngleDimensionsNode);
     reg.register(crate::annotate::DrawingNotesNode);
     reg.register(crate::annotate::TitleBlockNode);
+    reg.register(crate::template::DrawingImageNode);
+    reg.register(crate::template::DrawingTableNode);
+    reg.register(crate::template::DrawingLegendNode);
+    reg.register(crate::template::TitleBlockSideNode);
     reg.register(crate::finish::BrepEdgesNode);
     reg.register(crate::finish::BrepFacesNode);
     reg.register(crate::finish::BrepFilletNode);
