@@ -9,6 +9,7 @@
 //! that multiply into millions of shapes are left out with a note, never followed.
 
 mod build;
+mod clips;
 mod curves;
 mod exact;
 mod hatch;

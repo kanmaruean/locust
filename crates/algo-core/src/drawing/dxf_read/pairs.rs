@@ -12,7 +12,7 @@ const BINARY: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\0";
 const SKIPPED: [&[u8]; 3] = [b"CLASSES", b"THUMBNAILIMAGE", b"ACDSDATA"];
 
 /// The only objects of use: sheets, picture files, and the order things are drawn in.
-const OBJECTS: [&[u8]; 3] = [b"LAYOUT", b"IMAGEDEF", b"SORTENTSTABLE"];
+const OBJECTS: [&[u8]; 5] = [b"LAYOUT", b"IMAGEDEF", b"SORTENTSTABLE", b"DICTIONARY", b"SPATIAL_FILTER"];
 
 /// A value as the file has it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,6 +123,12 @@ impl<'a> Item<'a, '_> {
         })
     }
 
+    /// The handle of the dictionary with what programs keep about it.
+    pub fn dictionary(&self) -> Option<u64> {
+        let from = self.pairs.iter().position(|p| p.code == 102 && p.text().trim_ascii() == b"{ACAD_XDICTIONARY")?;
+        self.pairs.get(from + 1).filter(|p| p.code == 360).and_then(|p| handle(p.text()))
+    }
+
     /// Whether CAD programs show it only in views of the scales it was made for: they note a version
     /// and then whether that is on.
     pub fn is_annotative(&self) -> bool {
@@ -135,6 +141,11 @@ impl<'a> Item<'a, '_> {
     pub fn points(&self, code: i32) -> Vec<DVec3> {
         points(self.pairs, code)
     }
+}
+
+/// A handle, which files write with the digits of 16.
+pub(super) fn handle(raw: &[u8]) -> Option<u64> {
+    u64::from_str_radix(std::str::from_utf8(raw.trim_ascii()).ok()?, 16).ok()
 }
 
 /// Every point whose x is `code`, in order: y and z are read as they follow.
