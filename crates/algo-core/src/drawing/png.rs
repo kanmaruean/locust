@@ -208,13 +208,14 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
         let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight)) / 25.0 * w.min(h) / 800.0;
         let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * scale * zoom).collect();
-        for shape in e.shape.drawn(scale).iter() {
+        let letters = flat.letters_of(e);
+        for shape in e.shape.drawn_in(scale, letters).iter() {
             match shape {
                 Shape::Solid(p) => canvas.solid(&[p.map(at).to_vec()], color),
                 Shape::Text { at: p, height, text, angle, align, valign } => {
                     let turn = DVec2::from_angle(*angle) * height * scale;
                     let tol = 0.05 / (height * scale * zoom);
-                    for mut letter in outlines(text, *align, *valign, layer.letters, tol) {
+                    for mut letter in outlines(text, *align, *valign, letters, tol) {
                         letter.iter_mut().flatten().for_each(|q| *q = at(*p + turn.rotate(*q)));
                         canvas.solid(&letter, color);
                     }

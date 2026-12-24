@@ -236,7 +236,9 @@ impl Placed {
 /// The letters of a text in capital heights from its position, before it is turned. Every picture
 /// of a text is made from this, so this is where its font is chosen.
 fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed> {
-    let [latin, thai] = &FONTS[usize::from(letters.bold)];
+    let bold = letters.is_bold();
+    let [latin, thai] = &FONTS[usize::from(bold)];
+    let arial = Letters { bold, ..Letters::default() }.stretch();
     let mut out: Vec<Placed> = Vec::new();
     for (start, line) in lay_lines(text, Align::Left, valign) {
         let first = out.len();
@@ -248,9 +250,10 @@ fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed
             let font = if is_thai(c) { thai } else { latin };
             let glyphs = if is_thai(c) { font.thai_run(run) } else { font.run(run) };
             let natural: f64 = glyphs.iter().map(|g| g.2).sum();
-            // Noto's Thai runs a little wider than that of the fonts CAD programs take: it goes in
-            // the room theirs would.
-            let wide = if is_thai(c) && natural > 0.0 { line_width(run) * letters.stretch() / natural } else { letters.width };
+            // The letters stand in for those of the font a CAD program takes, in the room those
+            // have: Liberation's are as wide as Arial's, and Noto's Thai is a little wider than most.
+            let own = if is_thai(c) { natural / line_width(run).max(1e-9) } else { arial };
+            let wide = if own > 0.0 { letters.stretch_of(run) / own } else { letters.width };
             for (glyph, off, room) in glyphs {
                 out.push(Placed { glyph: font.glyph(glyph), at: at + off * DVec2::new(wide, 1.0), wide });
                 at.x += wide * room;
@@ -288,6 +291,7 @@ pub(crate) fn solid(text: &str, align: Align, valign: VAlign, letters: Letters) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drawing::Font;
 
     /// The corners of a text's letters, taken together.
     fn points(text: &str, letters: Letters) -> Vec<DVec2> {
@@ -315,8 +319,17 @@ mod tests {
             let alone = sizes("I", plain)[1].x;
             assert!((second - alone - units / 2048.0 / 0.716).abs() < 1e-9, "{c}");
         }
-        let narrow = Letters { width: 0.85, ..plain };
-        assert!((sizes("WALL 200", narrow)[1].x - 0.85 * sizes("WALL 200", plain)[1].x).abs() < 1e-9);
+        let named = |name: &str, bold: bool| Letters { font: Font::named(name).unwrap(), bold, width: 1.0 };
+        let wide = |letters: Letters, times: f64, of: Letters| {
+            let [a, b] = [letters, of].map(|l| sizes("WALL 200", l)[1]);
+            assert!((a.x - times * b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9, "{letters:?}: {a} and {b}");
+        };
+        wide(Letters { width: 0.85, ..plain }, 0.85, plain);
+        wide(named("Arial", false), 1.0, plain);
+        wide(named("Arial Narrow", false), 0.82, plain);
+        wide(named("Arial Narrow", true), 0.886 / 1.08, Letters { bold: true, ..plain });
+        // A font of lines has no bold letters.
+        assert_eq!(points("A", named("isocp.shx", true)), points("A", plain));
     }
 
     #[test]
@@ -348,6 +361,10 @@ mod tests {
         for text in ["ห้องประชุมชั้นที่", "น้ำ", "ปู่"] {
             assert!((end(text) - line_width(text)).abs() < 1e-9, "{text}");
         }
+        // The Thai fonts of Windows run wider at the same capital height.
+        let browallia = Letters::of(Font::named("Browallia New").unwrap());
+        let [a, b] = [browallia, plain].map(|l| sizes("ห้อง", l)[1]);
+        assert!(a.x > 1.1 * b.x && a.y == b.y);
         // A tone mark goes up for a vowel under it, and for the ring of the vowel after it.
         assert!(top("ที่") > top("ท่") + 0.1 && top("น้ำ") > top("น้") + 0.1);
         // Beside a tall stem, not across it: the mark moves left.

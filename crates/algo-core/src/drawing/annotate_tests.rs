@@ -63,7 +63,7 @@ fn round(points: &[[f64; 3]]) -> RoundSpec {
 
 fn drawn(d: &Drawing) -> Vec<annotate::Drawn> {
     let scale = d.resolved_scale();
-    d.entities.iter().filter_map(|e| if let Shape::Dimension(x) = &e.shape { Some(x.drawn(scale)) } else { None }).flatten().collect()
+    d.entities.iter().filter_map(|e| if let Shape::Dimension(x) = &e.shape { Some(x.drawn(scale, Letters::default())) } else { None }).flatten().collect()
 }
 
 fn texts(parts: &[Shape]) -> Vec<String> {
@@ -281,7 +281,7 @@ fn aligned_sizes_are_true_on_slanted_views() {
     assert!(iso().add_linear(&linear(&[[0.0; 3], [50.0, -50.0, 50.0]], Along::Aligned)).unwrap_err().to_string().contains("one spot"));
     // Put on a sheet and drawn bigger, it says the same.
     let Shape::Dimension(dim) = &d.entities.iter().find(|e| matches!(e.shape, Shape::Dimension(_))).unwrap().shape else { panic!() };
-    assert_eq!(texts(&dim.scaled(3.0).drawn(1.0)[0].parts), ["100"]);
+    assert_eq!(texts(&dim.scaled(3.0).drawn(1.0, Letters::default())[0].parts), ["100"]);
 }
 
 #[test]
@@ -547,5 +547,5 @@ fn text_wraps_and_is_drawn_inside_its_room() {
     let half = 0.5 * line_width("Ø12.5 (4x)");
     // Brackets reach under the line.
     assert!(set(Letters::default()).iter().all(|p| p.x.abs() <= half && p.y.abs() <= 0.85));
-    assert!(set(Letters { width: 0.5, bold: false }).iter().all(|p| p.x.abs() <= 0.5 * half));
+    assert!(set(Letters { width: 0.5, ..Letters::default() }).iter().all(|p| p.x.abs() <= 0.5 * half));
 }

@@ -592,7 +592,7 @@ impl SideBlock {
     }
 
     fn letters(&self, bold: bool) -> Letters {
-        Letters { bold, width: self.letter_width }
+        Letters { font: None, bold, width: self.letter_width }
     }
 
     fn align(&self) -> Align {

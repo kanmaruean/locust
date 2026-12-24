@@ -107,6 +107,14 @@ impl<'a> Item<'a, '_> {
         Some(DVec3::new(x, self.real(code + 10).unwrap_or(0.0), self.real(code + 20).unwrap_or(0.0)))
     }
 
+    /// Whether CAD programs show it only in views of the scales it was made for: they note a version
+    /// and then whether that is on.
+    pub fn is_annotative(&self) -> bool {
+        let from = self.extra.iter().position(|p| p.code == 1001 && p.text().trim_ascii().eq_ignore_ascii_case(b"AcadAnnotative"));
+        let own = self.extra[from.map_or(self.extra.len(), |n| n + 1)..].iter().take_while(|p| p.code != 1001);
+        own.filter(|p| p.code == 1070).nth(1).and_then(Pair::whole) == Some(1)
+    }
+
     /// Every point whose x is `code`, in order.
     pub fn points(&self, code: i32) -> Vec<DVec3> {
         points(self.pairs, code)

@@ -14,7 +14,8 @@ use super::texts::Written;
 use super::DxfOptions;
 use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
-    AttributeDef, Block, Drawing, Entity, Fill, Ink, Insert, Link, Pen, Shape, matches_name, standard_scale,
+    AttributeDef, Block, Drawing, Entity, Fill, Ink, Insert, Letters as Lettering, Link, Pen, Shape, matches_name,
+    standard_scale,
 };
 
 /// Blocks inside blocks followed this deep.
@@ -96,6 +97,8 @@ pub(super) struct Look {
     layer: usize,
     ink: Ink,
     pen: Pen,
+    /// How a text is written, where that is not the way of its layer.
+    letters: Option<Lettering>,
 }
 
 impl Look {
@@ -286,7 +289,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let (ink, pen) = self.tables.look(i, &self.letters);
         let zero = self.tables.layers[layer].name == "0";
         let look = match place.host {
-            None => Look { layer, ink, pen },
+            None => Look { layer, ink, pen, letters: None },
             Some((host, host_ink, host_pen)) => {
                 let layer = if zero { host } else { layer };
                 let ink = match (ink, host_ink) {
@@ -295,7 +298,7 @@ impl<'a, 'f> Build<'a, 'f> {
                     (ink, _) => ink,
                 };
                 let pen = if zero && pen == Pen::default() { host_pen } else { pen };
-                Look { layer, ink, pen }
+                Look { layer, ink, pen, letters: None }
             }
         };
         if i.flags(60) == 1 {
@@ -304,7 +307,28 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         // Layer 0 of a block shows on the layer the block is put on.
         let inherited = zero && target.is_block && place.host.is_none();
-        (inherited || self.wanted(look.layer)).then_some(look)
+        if !inherited && !self.wanted(look.layer) {
+            return None;
+        }
+        // The definition of an attribute shows nothing by itself.
+        let seen = i.kind != "ATTDEF" || !(target.is_block || place.host.is_some());
+        (!seen || !self.is_annotative(i) || self.shows_annotative()).then_some(look)
+    }
+
+    /// Whether CAD programs show an entity only in views of the scales it was made for.
+    fn is_annotative(&self, i: &Item<'a, 'f>) -> bool {
+        i.is_annotative()
+            || i.kind == "INSERT" && self.tables.annotative.contains(&self.letters.name(i.text(2).unwrap_or(b"")).to_uppercase())
+    }
+
+    /// Count something annotative, and say whether it is to be shown.
+    fn shows_annotative(&mut self) -> bool {
+        self.notes.count(if self.options.annotative {
+            "# annotative objects (texts, dimensions, blocks) are shown; AutoCAD shows each only at the scales it was made for: `annotative` false leaves them out"
+        } else {
+            "# annotative objects (texts, dimensions, blocks) are left out, as `annotative` is false"
+        });
+        self.options.annotative
     }
 
     /// Put a shape on the drawing, unless it is nothing or nonsense.
@@ -320,7 +344,7 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         target.shown += 1;
         let layer = self.local(target, look.layer);
-        target.drawing.entities.push(Entity { ink: look.ink, pen: look.pen, scale, ..Entity::new(layer, shape) });
+        target.drawing.entities.push(Entity { ink: look.ink, pen: look.pen, scale, letters: look.letters, ..Entity::new(layer, shape) });
     }
 
     /// Put a shape drawn in millimetres on the drawing.
@@ -431,10 +455,16 @@ impl<'a, 'f> Build<'a, 'f> {
         }
     }
 
-    pub fn write(&mut self, t: Written, i: &Item, place: &Place, look: Look, target: &mut Target) {
+    pub fn write(&mut self, t: Written, i: &Item<'a, 'f>, place: &Place, look: Look, target: &mut Target) {
         self.note_letters(&t);
         let height = t.at.z;
+        let look = Look { letters: self.own_letters(i, &t, look.layer), ..look };
         self.add_flat(target, look, i, place, height, vec![t.shape()]);
+    }
+
+    /// How a text is written, where that is not the way of the layer it goes on.
+    fn own_letters(&self, i: &Item<'a, 'f>, t: &Written, layer: usize) -> Option<Lettering> {
+        Some(self.lettering(i, t.stored)).filter(|l| *l != self.tables.layers[layer].letters)
     }
 
     /// An attribute's definition: part of a block, or in the model its tag, as CAD programs show it.
@@ -458,6 +488,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let m = self.plane(i, place, t.at.z);
         let default = t.text.clone();
         let Shape::Text { at, height, angle, align, valign, .. } = t.shape().transformed(&m, 0.0) else { return };
+        let letters = self.own_letters(i, &t, look.layer);
         let layer = self.local(target, look.layer);
         let height = height * mean_scale(&m.matrix2) / self.plot;
         if !(at.is_finite() && at.abs().max_element() < FARTHEST && height.is_finite()) {
@@ -471,6 +502,7 @@ impl<'a, 'f> Build<'a, 'f> {
             valign,
             layer,
             ink: look.ink,
+            letters,
             invisible: flags & INVISIBLE != 0,
             ..AttributeDef::new(tag, at, height)
         });
@@ -666,6 +698,9 @@ impl<'a, 'f> Build<'a, 'f> {
             let hidden = a.flags(70) & 1 == 1;
             let same = block.attributes[n].invisible == hidden
                 && places[n].iter().any(|there| same_place(&here, size, there, self.plot * mean_scale(&m.matrix2)));
+            if same && !hidden && !text.trim().is_empty() && a.is_annotative() && !self.shows_annotative() {
+                continue;
+            }
             if same || hidden {
                 insert.values[n].1 = text;
             } else {

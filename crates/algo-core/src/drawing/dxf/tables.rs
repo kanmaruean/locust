@@ -9,7 +9,7 @@ use super::fonts::Fonts;
 use super::images::Pictures;
 use super::{FIRST_FREE, dxf_text};
 use crate::drawing::layouts::edge_layer;
-use crate::drawing::{Block, Drawing, Layer, Linetype, Link, Shape, host_layer, layer_name};
+use crate::drawing::{Block, Drawing, Layer, Letters, Linetype, Link, Shape, host_layer, layer_name};
 
 /// A layer of the file.
 pub(super) struct FileLayer {
@@ -107,7 +107,7 @@ impl Tables {
         drawing.layers.iter().for_each(|l| self.layer(None, l));
         let usual = drawing.resolved_scale();
         for e in &drawing.entities {
-            Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, &mut self.styles);
+            Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, drawing.letters_of(e), &mut self.styles);
             if let Shape::Insert(i) = &e.shape {
                 self.block(&i.block);
             }
@@ -177,8 +177,8 @@ impl Tables {
         self.known.get(&address(block)).map_or("", |&i| &self.blocks[i].name)
     }
 
-    /// The name of the dimension style an entity is written with at a plot scale.
-    pub fn style_name(&self, shape: &Shape, scale: f64) -> String {
-        Style::of(shape, scale, self.scale).map(|s| s.name()).unwrap_or_default()
+    /// The name of the dimension style an entity in `letters` is written with at a plot scale.
+    pub fn style_name(&self, shape: &Shape, scale: f64, letters: Letters) -> String {
+        Style::of(shape, scale, self.scale, letters).map(|s| s.name()).unwrap_or_default()
     }
 }

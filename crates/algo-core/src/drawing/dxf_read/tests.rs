@@ -252,6 +252,42 @@ fn values_go_to_the_attribute_they_stand_on() {
 }
 
 #[test]
+fn annotative_objects_are_told_apart_and_can_be_left_out() {
+    let note = |on: i32| format!("1001 OTHER\n1070 1\n1070 1\n1001 AcadAnnotative\n1000 AnnotativeData\n1002 {{\n1070 1\n1070 {on}\n1002 }}\n");
+    let text = |says: &str, on: i32| format!("0 TEXT\n8 A\n10 0\n20 0\n40 2\n1 {says}\n{}", note(on));
+    let line = "0 LINE\n8 A\n10 0\n20 0\n11 9\n21 0\n";
+    let block = |name: &str, more: &str| format!("0 BLOCK\n8 0\n2 {name}\n70 0\n10 0\n20 0\n{line}{more}0 ENDBLK\n");
+    let attribute = |kind: &str, on: i32| format!("0 {kind}\n8 0\n10 0\n20 0\n40 2\n1 K-{on}\n2 CODE\n70 0\n{}", note(on));
+    let records = "0 TABLE\n2 BLOCK_RECORD\n0 BLOCK_RECORD\n5 A1\n2 MARK\n".to_string() + &note(1) + "0 ENDTAB";
+    let blocks = block("CHAIR", &attribute("ATTDEF", 1)) + &block("MARK", "");
+    let put = |name: &str, more: &str| format!("0 INSERT\n8 0\n66 1\n2 {name}\n10 0\n20 0\n{more}0 SEQEND\n8 0\n");
+    let all = [
+        text("always", 0),
+        text("at 1:50", 1),
+        put("CHAIR", &attribute("ATTRIB", 1)),
+        put("CHAIR", &attribute("ATTRIB", 0)),
+        put("MARK", ""),
+        text("elsewhere", 1).replace("8 A", "8 B"),
+    ];
+    let whole = file("", &records, &blocks, &all.concat());
+    let read = |annotative: bool| {
+        let options = DxfOptions { annotative, skip_layers: vec!["B".into()], ..DxfOptions::default() };
+        let got = read_dxf_with(whole.as_bytes(), &options).unwrap();
+        let mut texts = texts(&got.drawing);
+        texts.sort();
+        let note = got.notes.iter().find(|n| n.contains("annotative")).unwrap().clone();
+        (texts, got.drawing.entities.len(), note)
+    };
+    let (texts, count, note) = read(true);
+    assert_eq!((texts, count), (["K-0", "K-1", "always", "at 1:50"].map(String::from).to_vec(), 5));
+    assert!(note.starts_with("3 annotative") && note.contains("`annotative` false"), "{note}");
+    // The chair whose code is left out still shows.
+    let (texts, count, note) = read(false);
+    assert_eq!((texts, count), (["K-0", "always"].map(String::from).to_vec(), 3));
+    assert!(note.starts_with("3 annotative") && note.contains("left out"), "{note}");
+}
+
+#[test]
 fn odd_block_names_come_through_a_drawing_and_back() {
     let named = |name: &str, body: &str| format!("0 BLOCK\n8 0\n2 {name}\n70 0\n10 0\n20 0\n{body}\n0 ENDBLK\n");
     let line = |to: i32| format!("0 LINE\n8 0\n10 0\n20 0\n11 {to}\n21 0");
@@ -532,7 +568,7 @@ fn locusts_own_files_come_back_the_same() {
     on("DOT", Shape::Note(Box::new(Note { end: LeaderEnd::Dot, ink: Ink::ByLayer, ..note })));
     on("SYMBOLS", Shape::Insert(Insert { on_paper: true, ..Insert::new(lamp, v(100.0, 400.0)) }));
     let bold = d.layers.iter().position(|l| l.name == "TEXT").unwrap();
-    d.layers[bold].letters = crate::drawing::Letters { bold: true, width: 0.85 };
+    d.layers[bold].letters = crate::drawing::Letters { font: None, bold: true, width: 0.85 };
     let own = d.entities[0].layer;
     d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70) }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
 
@@ -571,7 +607,7 @@ fn locusts_own_files_come_back_the_same() {
 
 #[test]
 fn a_layer_takes_the_letters_its_texts_agree_on() {
-    let styles = "0 TABLE\n2 STYLE\n0 STYLE\n2 HEADS\n70 0\n41 0.8\n3 arialbd.ttf\n0 STYLE\n2 SLIM\n70 0\n41 0.8\n3 arial.ttf\n0 ENDTAB";
+    let styles = "0 TABLE\n2 STYLE\n0 STYLE\n2 HEADS\n70 0\n41 0.8\n3 arialbd.ttf\n0 STYLE\n2 SLIM\n70 0\n41 0.8\n3 arial.ttf\n0 STYLE\n2 NOTED\n70 0\n41 1\n3 letters.ttf\n1001 ACAD\n1000 Letters\n1071 33554466\n0 ENDTAB";
     let text = |layer: &str, style: &str, width: f64| format!("0 TEXT\n8 {layer}\n10 0\n20 0\n40 1\n1 ROOM\n7 {style}\n41 {width}\n");
     let note = "0 MTEXT\n8 NOTES\n10 0\n20 0\n40 1\n1 ROOM\n7 SLIM\n";
     let all = [
@@ -581,6 +617,7 @@ fn a_layer_takes_the_letters_its_texts_agree_on() {
         text("MIXED", "SLIM", 0.8),
         text("MIXED", "SLIM", 1.0),
         text("NONSENSE", "SLIM", 0.0),
+        text("NOTED", "NOTED", 1.0),
         note.to_string(),
     ];
     let got = read(&file("", styles, "", &all.concat())).drawing;
@@ -588,7 +625,8 @@ fn a_layer_takes_the_letters_its_texts_agree_on() {
         let l = got.layers.iter().find(|l| l.name == name).unwrap().letters;
         (l.bold, l.width)
     };
-    assert_eq!(["HEADS", "SAME", "MIXED", "NONSENSE", "NOTES"].map(letters), [(true, 0.8), (false, 0.8), (false, 1.0), (false, 1.0), (false, 0.8)]);
+    assert_eq!(["HEADS", "SAME", "NOTES", "NOTED"].map(letters), [(true, 0.8), (false, 0.8), (false, 0.8), (true, 1.0)]);
+    assert_eq!(["MIXED", "NONSENSE"].map(letters), [(false, 1.0); 2]);
 }
 
 #[test]

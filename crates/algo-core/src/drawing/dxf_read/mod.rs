@@ -63,11 +63,13 @@ pub struct DxfOptions {
     pub layers: Vec<String>,
     /// Not what lies on these.
     pub skip_layers: Vec<String>,
+    /// Also what CAD programs show only at the scales it was made for.
+    pub annotative: bool,
 }
 
 impl Default for DxfOptions {
     fn default() -> Self {
-        Self { unit: None, scale: 1.0, layers: Vec::new(), skip_layers: Vec::new() }
+        Self { unit: None, scale: 1.0, layers: Vec::new(), skip_layers: Vec::new(), annotative: true }
     }
 }
 
