@@ -14,6 +14,7 @@ pub mod frame;
 pub mod groups;
 pub mod import;
 pub mod lattice;
+pub mod layers;
 pub mod layouts;
 pub mod lists;
 pub mod loops;
