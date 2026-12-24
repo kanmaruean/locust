@@ -3,7 +3,7 @@
 use glam::{DAffine3, DVec2, DVec3};
 
 use super::build::{Build, Look, Place, Target, plane_axes};
-use super::curves::{size, through};
+use super::curves::{chord_tolerance, size, through};
 use super::pairs::{Item, Pair};
 use crate::drawing::{Fill, Path, Shape, nearest_index};
 use crate::drawing::Ink;
@@ -37,7 +37,7 @@ impl<'a, 'f> Build<'a, 'f> {
             return;
         }
         if curved && let Some(s) = through(points, None, None) {
-            line = s.chords(self.chord_tolerance(size(line.iter().copied())), on);
+            line = s.chords(chord_tolerance(size(line.iter().copied())), on);
         }
         let reach = line[0].distance(line[1]);
         let way = (line[0] - line[1]).normalize_or_zero();

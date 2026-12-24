@@ -5,15 +5,16 @@ use std::sync::Arc;
 
 use glam::{DAffine2, DAffine3, DMat2, DMat3, DVec2, DVec3};
 
+use super::curves::chorded;
 use super::letters::Letters;
 use super::notes::Notes;
 use super::pairs::{Item, Pair, Sections, items};
 use super::tables::Tables;
 use super::texts::Written;
 use super::DxfOptions;
-use crate::drawing::flat::mean_scale;
+use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
-    AttributeDef, Block, Drawing, Entity, Ink, Insert, Link, Pen, Shape, matches_name, standard_scale,
+    AttributeDef, Block, Drawing, Entity, Fill, Ink, Insert, Link, Pen, Shape, matches_name, standard_scale,
 };
 
 /// Blocks inside blocks followed this deep.
@@ -123,8 +124,6 @@ pub(super) struct Build<'a, 'f> {
     pub unit: f64,
     /// The plot scale of the drawing and its blocks.
     pub plot: f64,
-    /// How far chords may lie off curves that are no arcs, in millimetres.
-    pub tol: f64,
     options: &'f DxfOptions,
     pub notes: Notes,
     /// Blocks made, with the shapes they show; none for those that can't be.
@@ -190,7 +189,6 @@ impl<'a, 'f> Build<'a, 'f> {
             tables,
             unit,
             plot: 1.0,
-            tol: 0.0,
             options,
             notes,
             done: HashMap::new(),
@@ -200,7 +198,6 @@ impl<'a, 'f> Build<'a, 'f> {
         let model = file.model.iter().filter(|i| i.flags(67) != 1);
         b.letter_layers(model.chain(file.order.iter().flat_map(|key| &file.blocks[key].items)));
         b.plot = b.plot_scale();
-        b.tol = 0.002 * b.plot;
         b
     }
 
@@ -368,7 +365,18 @@ impl<'a, 'f> Build<'a, 'f> {
             }
             return;
         }
-        let shape = match shape.transformed(m, self.tol) {
+        // Arcs stretched one way are no arcs any more.
+        let shape = if even_scale(&m.matrix2).is_some() {
+            shape
+        } else {
+            let k = x.length().max(y.length());
+            match shape {
+                Shape::Path(p) => Shape::Path(chorded(&p, k)),
+                Shape::Fill(f) => Shape::Fill(Fill { loops: f.loops.iter().map(|l| chorded(l, k)).collect(), ..f }),
+                s => s,
+            }
+        };
+        let shape = match shape.transformed(m, 0.0) {
             Shape::Text { at, height, text, angle, align, valign } => {
                 Shape::Text { at, height: height * mean_scale(&m.matrix2) / self.plot, text, angle, align, valign }
             }
@@ -449,7 +457,7 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         let m = self.plane(i, place, t.at.z);
         let default = t.text.clone();
-        let Shape::Text { at, height, angle, align, valign, .. } = t.shape().transformed(&m, self.tol) else { return };
+        let Shape::Text { at, height, angle, align, valign, .. } = t.shape().transformed(&m, 0.0) else { return };
         let layer = self.local(target, look.layer);
         let height = height * mean_scale(&m.matrix2) / self.plot;
         if !(at.is_finite() && at.abs().max_element() < FARTHEST && height.is_finite()) {
@@ -650,7 +658,7 @@ impl<'a, 'f> Build<'a, 'f> {
             let hidden = a.flags(70) & 1 == 1;
             let same = def.invisible == hidden && {
                 let plane = self.plane(a, place, t.at.z);
-                let here = t.shape().transformed(&plane, self.tol);
+                let here = t.shape().transformed(&plane, 0.0);
                 // Turned with the block, or so that it can be read, as Locust and people do.
                 let there = [false, true].map(|readable| def.text("", &m, readable));
                 there.iter().any(|t| same_place(&here, mean_scale(&plane.matrix2), t, self.plot * mean_scale(&m.matrix2)))

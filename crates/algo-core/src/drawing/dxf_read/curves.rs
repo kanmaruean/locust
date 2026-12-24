@@ -4,7 +4,7 @@ use glam::{DVec2, DVec3};
 
 use super::build::{Build, Look, Place, Target};
 use super::pairs::{Item, Pair};
-use crate::drawing::{Path, Shape};
+use crate::drawing::{Path, Shape, bulge_arc};
 
 /// Highest degree worked out; CAD programs go to 11 at most.
 const MAX_DEGREE: usize = 25;
@@ -140,12 +140,34 @@ pub(super) fn through(points: &[DVec3], start: Option<DVec3>, end: Option<DVec3>
     Spline::new(3, knots, &control, &[])
 }
 
-impl<'a, 'f> Build<'a, 'f> {
-    /// How far chords may lie off a curve of this size.
-    pub fn chord_tolerance(&self, size: f64) -> f64 {
-        self.tol.clamp(2e-4 * size, 2e-3 * size)
-    }
+/// How far chords may lie off a curve this big, in millimetres. It goes by the curve alone: a sheet can
+/// show any small part of a big drawing, and a block can be put many times bigger than it is drawn.
+pub(super) fn chord_tolerance(size: f64) -> f64 {
+    (2e-4 * size).min(1.0)
+}
 
+/// A path with its arcs cut into chords, each fine enough for its own size; `k` is how many
+/// millimetres one of its units comes to.
+pub(super) fn chorded(p: &Path, k: f64) -> Path {
+    let mut vertices = Vec::with_capacity(p.vertices.len());
+    for (a, b, bulge) in p.segments() {
+        if bulge == 0.0 || a == b {
+            vertices.push((a, 0.0));
+            continue;
+        }
+        let across = 2.0 * bulge_arc(a, b, bulge).1;
+        let arc = Path { vertices: vec![(a, bulge), (b, 0.0)], closed: false };
+        let mut points = arc.flatten(chord_tolerance(across * k) / k);
+        points.pop();
+        vertices.extend(points.into_iter().map(|p| (p, 0.0)));
+    }
+    if !p.closed {
+        vertices.extend(p.vertices.last().map(|v| (v.0, 0.0)));
+    }
+    Path { vertices, closed: p.closed }
+}
+
+impl<'a, 'f> Build<'a, 'f> {
     pub fn spline(&mut self, i: &Item<'a, 'f>, place: &Place, look: Look, target: &mut Target) {
         const CLOSED: i64 = 1;
         let all = |code: i32| i.pairs.iter().filter(|p| p.code == code).filter_map(Pair::real).collect::<Vec<f64>>();
@@ -154,7 +176,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let on = |p: DVec3| place.at.transform_point3(p).truncate();
         let spline = Spline::new(degree, all(40), &control, &all(41)).or_else(|| through(&fit, i.point(12), i.point(13)));
         let points: Vec<DVec2> = match &spline {
-            Some(s) => s.chords(self.chord_tolerance(size(control.iter().chain(&fit).copied().map(on))), on),
+            Some(s) => s.chords(chord_tolerance(size(control.iter().chain(&fit).copied().map(on))), on),
             None => {
                 self.notes.count("# damaged splines are shown as lines between their points");
                 control.iter().chain(&fit).copied().map(on).collect()
@@ -164,7 +186,7 @@ impl<'a, 'f> Build<'a, 'f> {
         points.dedup();
         let closed = i.flags(70) & CLOSED != 0 && points.len() > 2;
         // Closed ones end where they start.
-        if closed && points[0].distance(points[points.len() - 1]) <= self.tol {
+        if closed && points[0].distance(points[points.len() - 1]) <= 1e-6 * size(points.iter().copied()) {
             points.pop();
         }
         if points.len() > 1 {

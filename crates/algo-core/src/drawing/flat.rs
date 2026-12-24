@@ -18,7 +18,7 @@ use crate::geometry::Polyline;
 const MAX_DEPTH: usize = 64;
 
 /// The one factor a transform makes every length bigger by, when there is one.
-fn even_scale(m: &DMat2) -> Option<f64> {
+pub(crate) fn even_scale(m: &DMat2) -> Option<f64> {
     let (x, y) = (m.x_axis, m.y_axis);
     let k = x.length();
     ((y.length() - k).abs() <= 1e-9 * k && x.dot(y).abs() <= 1e-9 * k * k).then_some(k)

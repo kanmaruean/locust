@@ -5,7 +5,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
 use glam::{DVec2, DVec3};
 
 use super::build::{Build, Look, Place, Target};
-use super::curves::{Spline, size, through};
+use super::curves::{Spline, chord_tolerance, chorded, size, through};
 use super::outlines::sweep;
 use super::pairs::{Item, Pair, points};
 use crate::drawing::{Fill, Path, PatternLine, Shape};
@@ -45,9 +45,12 @@ impl<'a, 'f> Build<'a, 'f> {
         for path in split(&i.pairs[from..to], 92) {
             loops.extend(self.boundary(path));
         }
-        loops.retain(|l| l.vertices.len() > 2 || (l.vertices.len() == 2 && l.vertices.iter().any(|v| v.1 != 0.0)));
         if loops.is_empty() {
             return self.notes.left_out("HATCH without a boundary");
+        }
+        loops.retain(encloses);
+        if loops.is_empty() {
+            return self.notes.left_out("HATCH with an empty boundary");
         }
         let after = Item { kind: "", pairs: &i.pairs[to..], extra: &[], parts: Vec::new() };
         // Islands: every other one is filled; or only the outer ring; or everything inside.
@@ -57,8 +60,8 @@ impl<'a, 'f> Build<'a, 'f> {
             _ => usize::MAX,
         };
         if depth < usize::MAX && loops.len() <= MOST_NESTED {
-            let tol = self.tol / self.unit;
-            let flat: Vec<Vec<DVec2>> = loops.iter().map(|l| l.flatten(tol)).collect();
+            let corners = |l: &Path| chorded(l, self.unit).vertices.into_iter().map(|v| v.0).collect();
+            let flat: Vec<Vec<DVec2>> = loops.iter().map(corners).collect();
             let inside = |k: usize| (0..flat.len()).filter(|o| *o != k && holds(&flat[*o], &flat[k])).count();
             let keep: Vec<bool> = (0..flat.len()).map(|k| inside(k) <= depth).collect();
             let mut keep = keep.into_iter();
@@ -104,7 +107,7 @@ impl<'a, 'f> Build<'a, 'f> {
             return vec![closed(vertices)];
         }
         let edges: Vec<Piece> = split(path, 72).into_iter().filter_map(|e| self.edge(e)).filter(|e| e.len() > 1).collect();
-        chained(edges, self.tol / self.unit)
+        chained(edges)
     }
 
     fn edge(&mut self, pairs: &[Pair<'a>]) -> Option<Piece> {
@@ -121,7 +124,7 @@ impl<'a, 'f> Build<'a, 'f> {
                 let major = e.point(11)?.truncate();
                 let ratio = e.real(40)?;
                 let whole = Shape::Ellipse { center: center()?, major, ratio, start: start.min(start + turn), end: start.max(start + turn) };
-                let tol = self.chord_tolerance(2.0 * major.length() * self.unit) / self.unit;
+                let tol = chord_tolerance(2.0 * major.length() * self.unit) / self.unit;
                 let (mut points, round) = whole.outlines(tol).pop()?;
                 if round {
                     points.push(points[0]);
@@ -138,7 +141,7 @@ impl<'a, 'f> Build<'a, 'f> {
                 let spline = Spline::new(e.whole(94)?.clamp(0, 1000) as usize, all(40), &control, &all(42))
                     .or_else(|| through(&fit, e.point(12), e.point(13)));
                 let flat = |p: DVec3| p.truncate();
-                let tol = self.chord_tolerance(size(control.iter().chain(&fit).copied().map(flat)) * self.unit) / self.unit;
+                let tol = chord_tolerance(size(control.iter().chain(&fit).copied().map(flat)) * self.unit) / self.unit;
                 let points = match spline {
                     Some(s) => s.chords(tol, flat),
                     None => control.into_iter().map(flat).collect(),
@@ -157,17 +160,42 @@ fn split<'p, 'a>(pairs: &'p [Pair<'a>], code: i32) -> Vec<&'p [Pair<'a>]> {
 }
 
 fn closed(mut vertices: Piece) -> Path {
-    if vertices.len() > 1 && vertices[0].0.distance(vertices[vertices.len() - 1].0) <= 1e-9 * (1.0 + vertices[0].0.length()) {
+    if vertices.len() > 1 && vertices[0].0.distance(vertices[vertices.len() - 1].0) <= noise(&vertices) {
         vertices.pop();
     }
     Path { vertices, closed: true }
 }
 
+/// How far apart numbers that mean one point can be: files round them, and the ends of arcs are
+/// worked out.
+fn noise(points: &[(DVec2, f64)]) -> f64 {
+    let farthest = points.iter().map(|v| v.0.abs().max_element()).fold(0.0, f64::max);
+    1e-6 * size(points.iter().map(|v| v.0)) + 1e-12 * farthest
+}
+
+/// Whether a loop has anything inside: not when all its points are one, or lie on one line.
+fn encloses(l: &Path) -> bool {
+    let Some(&(from, _)) = l.vertices.first() else { return false };
+    let small = noise(&l.vertices);
+    if l.segments().any(|(a, b, bulge)| bulge != 0.0 && a.distance(b) > small) {
+        return true;
+    }
+    let far = l.vertices.iter().map(|v| v.0 - from).max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    let along = far.unwrap_or_default().normalize_or_zero();
+    l.vertices.iter().any(|v| (v.0 - from).perp_dot(along).abs() > small)
+}
+
+/// Edges a loop looks through for the one that goes on; past that it takes them as they come.
+const MOST_SEARCHED: usize = 2000;
+
 /// Edges joined end to end into loops. They follow each other in most files, some of them the
 /// wrong way round; where one doesn't, the nearest of the rest goes on.
-fn chained(mut edges: Vec<Piece>, tol: f64) -> Vec<Path> {
+fn chained(mut edges: Vec<Piece>) -> Vec<Path> {
     let start = |e: &Piece| e[0].0;
     let end = |e: &Piece| e[e.len() - 1].0;
+    // By the size of the hatch itself, which can be a small thing on a big drawing.
+    let all: Piece = edges.iter().flatten().copied().collect();
+    let tol = noise(&all);
     let mut out = Vec::new();
     edges.reverse();
     while let Some(mut path) = edges.pop() {
@@ -177,11 +205,16 @@ fn chained(mut edges: Vec<Piece>, tol: f64) -> Vec<Path> {
                 path = reversed(&path);
             }
         }
-        while start(&path).distance(end(&path)) > tol && !edges.is_empty() {
+        while !edges.is_empty() {
             let here = end(&path);
             let off = |e: &Piece| here.distance(start(e)).min(here.distance(end(e)));
             let last = edges.len() - 1;
-            let next = if off(&edges[last]) <= tol {
+            // Closed, unless the next edge starts nearer: sides can be as short as the noise.
+            let gap = here.distance(start(&path));
+            if path.len() > 2 && gap <= tol && gap <= off(&edges[last]) {
+                break;
+            }
+            let next = if off(&edges[last]) <= tol || edges.len() > MOST_SEARCHED {
                 last
             } else {
                 (0..edges.len()).rev().min_by(|a, b| off(&edges[*a]).total_cmp(&off(&edges[*b]))).unwrap_or(last)

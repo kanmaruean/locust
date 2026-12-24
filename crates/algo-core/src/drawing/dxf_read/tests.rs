@@ -303,6 +303,74 @@ fn patterns_fill_what_their_outline_holds() {
     assert!((38.0..=60.0).contains(&drawn), "{drawn}");
 }
 
+/// A solid hatch whose boundary is edges from point to point, all of them in one path.
+fn edged_hatch(layer: &str, loops: &[&[(f64, f64)]]) -> String {
+    let edges = loops.iter().flat_map(|l| (0..l.len()).map(|k| (l[k], l[(k + 1) % l.len()])));
+    let edges: Vec<String> = edges.map(|(a, b)| format!("72 1\n10 {}\n20 {}\n11 {}\n21 {}\n", a.0, a.1, b.0, b.1)).collect();
+    format!("0 HATCH\n8 {layer}\n10 0\n20 0\n2 SOLID\n70 1\n91 1\n92 1\n93 {}\n{}97 0\n75 0\n76 1\n", edges.len(), edges.concat())
+}
+
+/// The corners of a rectangle, its short side first.
+fn upright(x: f64, y: f64, w: f64, h: f64) -> [(f64, f64); 4] {
+    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+}
+
+#[test]
+fn small_things_on_a_big_drawing_keep_their_shape() {
+    // A sofa drawn in metres: a cushion, a round foot, a rounded back.
+    let sofa = [
+        "0 BLOCK\n8 0\n2 SOFA\n70 0\n10 0\n20 0\n".to_string(),
+        edged_hatch("CUSHION", &[&upright(0.0, 0.0, 0.07, 0.2)]),
+        "0 CIRCLE\n8 FOOT\n10 1\n20 1\n40 0.05\n".to_string(),
+        "0 LWPOLYLINE\n8 BACK\n90 2\n70 1\n10 2\n20 0\n42 1\n10 2.1\n20 0\n42 1\n".to_string(),
+        "0 SPLINE\n8 CORD\n70 0\n71 2\n72 6\n73 3\n40 0\n40 0\n40 0\n40 1\n40 1\n40 1\n10 3\n20 0\n10 3.05\n20 0.1\n10 3.1\n20 0\n".to_string(),
+        "0 ENDBLK\n".to_string(),
+    ];
+    let (far, wide) = (500_000.0, 400_000.0);
+    let whole = [
+        "0 LINE\n8 SITE\n10 0\n20 0\n11 700000\n21 0\n".to_string(),
+        edged_hatch("POST", &[&upright(far, wide, 70.0, 200.0)]),
+        edged_hatch("PIN", &[&upright(far, wide, 0.5, 5.0)]),
+        edged_hatch("KERB", &[&[(0.0, 0.0), (0.001, 0.0), (0.002, 0.001), (600_000.0, 0.0), (0.0, 100_000.0)]]),
+        edged_hatch("FRAME", &[&upright(far, wide, 60.0, 90.0), &upright(far + 20.0, wide + 20.0, 10.0, 30.0)]),
+        edged_hatch("NOTHING", &[&[(far, wide), (far, wide), (far, wide)]]),
+        edged_hatch("NOTHING", &[&[(far, wide), (far + 9.0, wide)]]),
+        edged_hatch("NOTHING", &[&[(far, wide), (far + 9.0, wide + 9.0), (far + 5.0, wide + 5.0)]]),
+        format!("0 INSERT\n8 0\n2 SOFA\n10 {far}\n20 0\n41 1000\n42 1000\n"),
+    ];
+    let got = read(&file("", "", &sofa.concat(), &whole.concat()));
+    let flat = got.drawing.flat();
+    let fills = |layer: &str| -> Vec<Vec<f64>> {
+        let on = flat.entities.iter().filter(|e| flat.layers[e.layer].name == layer);
+        on.filter_map(|e| if let Shape::Fill(f) = &e.shape { Some(f.loops.iter().map(|l| l.area().abs()).collect()) } else { None }).collect()
+    };
+    for (layer, areas) in [("POST", vec![14_000.0]), ("PIN", vec![2.5]), ("KERB", vec![3e10]), ("FRAME", vec![5400.0, 300.0]), ("CUSHION", vec![14_000.0])] {
+        let found = fills(layer);
+        assert_eq!((found.len(), found[0].len()), (1, areas.len()), "{layer}: {found:?}");
+        assert!(found[0].iter().zip(&areas).all(|(a, b)| (a - b).abs() < 1e-5 * b), "{layer}: {found:?}");
+    }
+    assert!(fills("NOTHING").is_empty());
+    assert!(got.notes.iter().any(|n| n.contains("HATCH with an empty boundary 3")), "{:?}", got.notes);
+    let around = |d: &Drawing, layer: &str| measure(d, layer).0;
+    assert!((around(&got.drawing, "FOOT") - 100.0 * PI).abs() < 0.1);
+    assert!((around(&got.drawing, "BACK") - 100.0 * PI).abs() < 0.1);
+    // A parabola 100 wide and 50 high.
+    let cord = 50.0 * (5f64.sqrt() + 2f64.asinh() / 2.0);
+    assert!((around(&got.drawing, "CORD") - cord).abs() < 0.1, "{} for {cord}", around(&got.drawing, "CORD"));
+
+    // Taken apart and stretched where it is read, as a tilted block is: its arcs are chords now.
+    let tilted = format!("0 INSERT\n8 0\n2 SOFA\n10 {far}\n20 0\n41 1000\n42 1000\n43 1000\n210 0\n220 0.6\n230 0.8\n");
+    let got = read(&file("", "", &sofa.concat(), &(whole[0].clone() + &tilted)));
+    assert!(got.blocks.len() == 1 && got.drawing.entities.iter().all(|e| !matches!(e.shape, Shape::Insert(_))));
+    // An ellipse of 50 by 40, by Ramanujan's formula.
+    let h = (10.0f64 / 90.0).powi(2);
+    let ellipse = PI * 90.0 * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
+    for layer in ["FOOT", "BACK"] {
+        let long = around(&got.drawing, layer);
+        assert!((long - ellipse).abs() < 0.3, "{layer}: {long} for {ellipse}");
+    }
+}
+
 #[test]
 fn what_cannot_be_shown_is_counted() {
     let got = model("0 REGION\n8 A\n1 acis\n0 REGION\n8 A\n0 3DSOLID\n8 A\n0 LINE\n8 A\n10 0\n20 0\n11 1\n21 0\n0 WHATNOT\n8 A");
