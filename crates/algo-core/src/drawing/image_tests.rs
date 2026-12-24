@@ -271,5 +271,5 @@ fn a_watermark_lies_under_the_views_of_a_sheet() {
     assert_eq!(d.pictures().unwrap().len(), 1);
     let view = d.sheet_view(0).unwrap();
     assert!(matches!(view.entities[1].shape, Shape::Image(_)), "after the paper's edge");
-    assert!(!d.display_lines().is_empty());
+    assert!(!d.display().lines.is_empty());
 }

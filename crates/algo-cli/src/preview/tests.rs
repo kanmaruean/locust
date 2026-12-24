@@ -362,9 +362,14 @@ fn shows_dimensions_and_their_text() {
     ], "wires": [{ "from": "block.mesh", "to": "plan.geometry" }, { "from": "plan.drawing", "to": "size.drawing" }], "outputs": ["size.drawing"] });
     let r = handle(&state, post("/api/eval", json!({ "graph": graph, "preview": [] })));
     let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    // Four sides; two extension lines, the dimension line and two ticks; and the strokes of a "1".
+    // Four sides; two extension lines, the dimension line and two ticks; and a filled "1".
     let lines = body["layers"][0]["lines"]["indices"].as_array().unwrap().len() / 2;
-    assert!((4 + 5 + 3..4 + 5 + 8).contains(&lines), "{lines}");
+    assert_eq!(lines, 4 + 5);
+    let solids = &body["layers"][0]["solids"];
+    let corners = solids["positions"].as_array().unwrap().len() / 3;
+    let corner = |i: &serde_json::Value| i.as_u64().unwrap() < corners as u64;
+    let indices = solids["indices"].as_array().unwrap();
+    assert!(corners >= 6 && indices.len() == 3 * (corners - 2) && indices.iter().all(corner), "{solids}");
 }
 
 #[test]

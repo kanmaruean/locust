@@ -1,10 +1,6 @@
-//! Text on drawings: how wide it runs, wrapping it, and drawing it as lines where there is no
-//! font (the preview).
+//! Text on drawings: how wide it runs, wrapping it, and where its lines go.
 
 use glam::DVec2;
-
-use super::thai;
-use crate::render::glyph_5x7;
 
 /// Where a text's position lies across it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,10 +31,18 @@ pub(crate) const LINE_PITCH: f64 = 5.0 / 3.0;
 /// A zero-width space: put between Thai words, it is where a line may end.
 pub(crate) const BREAK: char = '\u{200B}';
 
-/// The width of a character in Arial, as a part of its capital height.
+/// The width of a character in Arial, as a part of its capital height. It is rounded, and written
+/// files depend on it, so it stays as it is: pictures place letters by the font's own widths.
 pub(crate) fn advance(c: char) -> f64 {
     let em = match c {
-        '\u{0E01}'..='\u{0E5B}' => 0.556 * thai::width(c).unwrap_or(1.0),
+        // Thai as wide as in Microsoft Sans Serif, which stands in where Arial has no letters.
+        _ if is_thai_mark(c) => 0.0,
+        'เ' => 0.324,
+        'ะ' | 'า' | 'ำ' | 'โ'..='ๅ' => 0.463,
+        'ง' | 'ร' | 'ว' | 'ๆ' | '฿' | '๐' | '๑' => 0.51,
+        'ฬ' | 'แ' | '๗' => 0.602,
+        'ญ' | 'ณ' => 0.695,
+        'ฌ' | 'ฒ' => 0.741,
         // Marks a place to break a line at, and shows nothing.
         BREAK => 0.0,
         'i' | 'j' | 'l' | '\'' | '|' => 0.24,
@@ -69,14 +73,29 @@ pub(crate) fn text_size(text: &str) -> DVec2 {
     DVec2::new(width, 1.0 + LINE_PITCH * (lines - 1) as f64)
 }
 
+pub(crate) fn is_thai(c: char) -> bool {
+    ('\u{0E01}'..='\u{0E5B}').contains(&c)
+}
+
+/// A vowel or tone mark above or below the letter before it.
+fn is_thai_mark(c: char) -> bool {
+    matches!(c, 'ั' | 'ิ'..='ฺ' | '็'..='๎')
+}
+
+/// Whether a line of Thai can end between two letters: not between a letter and its marks or the
+/// vowels that follow it, nor after a vowel written before its letter.
+fn parts_thai(before: Option<char>, after: char) -> bool {
+    let leads = matches!(before, Some('เ'..='ไ'));
+    !leads && !is_thai_mark(after) && !matches!(after, 'ะ' | 'า' | 'ำ' | 'ๅ' | 'ๆ' | 'ฯ')
+}
+
 /// Whether a line may end between two letters of a word, as in scripts written without spaces.
 /// Thai words can't be told apart without a dictionary, so this only keeps syllables' signs with
 /// their letters; a zero-width space between words says where to break instead.
 fn may_part(a: char, b: char) -> bool {
-    let is_thai = |c: char| ('\u{0E01}'..='\u{0E5B}').contains(&c);
     let wide = |c: char| ('\u{2E80}'..='\u{D7FF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c);
     if is_thai(a) && is_thai(b) {
-        return thai::parts_between(Some(a), b);
+        return parts_thai(Some(a), b);
     }
     (wide(a) || wide(b)) && !"、。，．）」』！？：；".contains(b) && !"（「『".contains(a)
 }
@@ -123,7 +142,7 @@ pub(crate) fn wrap(text: &str, width: f64) -> Vec<String> {
                 }
                 for c in piece.chars() {
                     // Marks and vowels of a letter stay with it.
-                    if !line.is_empty() && thai::parts_between(line.chars().next_back(), c) && line_width(&line) + advance(c) > width {
+                    if !line.is_empty() && parts_thai(line.chars().next_back(), c) && line_width(&line) + advance(c) > width {
                         out.push(std::mem::take(&mut line));
                     }
                     line.push(c);
@@ -195,65 +214,4 @@ pub(crate) fn lay_lines(text: &str, align: Align, valign: VAlign) -> Vec<(DVec2,
             (DVec2::new(x, top - 1.0 - LINE_PITCH * i as f64), line)
         })
         .collect()
-}
-
-/// The text's letters as straight strokes, in capital heights from its position: the lit points
-/// of the 5 x 7 font joined to their neighbours.
-pub(crate) fn strokes(text: &str, align: Align, valign: VAlign) -> Vec<(DVec2, DVec2)> {
-    let mut out = Vec::new();
-    for (start, line) in lay_lines(text, align, valign) {
-        let mut x = start.x;
-        // The font has only capitals: squeeze them evenly into the room the text takes.
-        let capital = |c: char| if advance(c) > 0.0 { advance(c.to_ascii_uppercase()) } else { 0.0 };
-        let squeeze = line_width(line) / line.chars().map(capital).sum::<f64>().max(1e-9);
-        let mut thai = thai::Pen::default();
-        let mut letters = line.chars().peekable();
-        while let Some(c) = letters.next() {
-            let wide = capital(c) * squeeze;
-            let unit = 0.556 / CAPITAL / 12.0;
-            let is_thai = thai.draw(c, letters.peek().copied(), DVec2::new(x, start.y), DVec2::new(unit * squeeze, unit), &mut out);
-            if wide > 0.0 && !is_thai {
-                let glyph = glyph_5x7(c.to_ascii_uppercase());
-                let lit = |col: i32, row: i32| {
-                    (0..5).contains(&col) && (0..7).contains(&row) && glyph[row as usize] >> (4 - col) & 1 == 1
-                };
-                let at = |col: i32, row: i32| {
-                    DVec2::new(x + wide * (0.12 + 0.76 * f64::from(col) / 4.0), start.y + 1.0 - f64::from(row) / 6.0)
-                };
-                for (dx, dy) in [(1, 0), (0, 1), (1, 1), (-1, 1)] {
-                    // Diagonals only where the points don't already meet round a corner.
-                    let joined = |c: i32, r: i32| {
-                        lit(c, r)
-                            && lit(c + dx, r + dy)
-                            && (dx == 0 || dy == 0 || !(lit(c + dx, r) || lit(c, r + dy)))
-                    };
-                    for row in 0..7 {
-                        for col in 0..5 {
-                            if !joined(col, row) || joined(col - dx, row - dy) {
-                                continue;
-                            }
-                            let (mut c2, mut r2) = (col, row);
-                            while joined(c2, r2) {
-                                (c2, r2) = (c2 + dx, r2 + dy);
-                            }
-                            out.push((at(col, row), at(c2, r2)));
-                        }
-                    }
-                }
-                // A point with no neighbours, such as the dot of a colon.
-                for row in 0..7 {
-                    for col in 0..5 {
-                        let alone = lit(col, row)
-                            && (-1..=1).all(|a| (-1..=1).all(|b| (a, b) == (0, 0) || !lit(col + a, row + b)));
-                        if alone {
-                            let p = at(col, row);
-                            out.push((p, p - DVec2::new(0.0, 0.12)));
-                        }
-                    }
-                }
-            }
-            x += wide;
-        }
-    }
-    out
 }

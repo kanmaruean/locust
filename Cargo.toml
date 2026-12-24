@@ -28,6 +28,8 @@ clap = { version = "4", features = ["derive"] }
 png = "0.17"
 # JPEG pictures on drawings; without its hand-written vector code, so pixels are the same everywhere.
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+# Reads fonts and sets Thai (its vowels and tone marks stand on each other) for letters in pictures.
+rustybuzz = "0.20"
 base64 = "0.22"
 truck-geometry = "0.5"
 truck-modeling = "0.6"

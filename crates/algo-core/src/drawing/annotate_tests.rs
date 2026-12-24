@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use glam::{DVec2, DVec3};
 
 use super::annotate::Measure;
-use super::text::{line_width, strokes, wrap};
+use super::text::{line_width, wrap};
 use super::*;
 use crate::Value;
 use crate::brep::Brep;
@@ -539,9 +539,13 @@ fn text_wraps_and_is_drawn_inside_its_room() {
     assert_eq!(lines.concat(), thai);
     let marks = |c: char| matches!(c, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}');
     assert!(lines.iter().all(|l| !l.starts_with(marks)));
-    for (a, b) in strokes("Ø12.5 (4x)", Align::Center, VAlign::Middle) {
-        for p in [a, b] {
-            assert!(p.x.abs() <= 0.5 * line_width("Ø12.5 (4x)") && p.y.abs() <= 0.5 + 1e-9);
-        }
-    }
+    let leading = "ห้องประชุมใหญ่ชั้นที่";
+    let lines = wrap(leading, 3.0);
+    assert!(lines.len() > 3 && lines.concat() == leading, "{lines:?}");
+    assert!(lines.iter().all(|l| !l.starts_with(marks) && !l.ends_with('ใ')), "{lines:?}");
+    let set = |letters| super::glyphs::outlines("Ø12.5 (4x)", Align::Center, VAlign::Middle, letters, 0.01).concat().concat();
+    let half = 0.5 * line_width("Ø12.5 (4x)");
+    // Brackets reach under the line.
+    assert!(set(Letters::default()).iter().all(|p| p.x.abs() <= half && p.y.abs() <= 0.85));
+    assert!(set(Letters { width: 0.5, bold: false }).iter().all(|p| p.x.abs() <= 0.5 * half));
 }

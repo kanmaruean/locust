@@ -19,6 +19,7 @@ mod dxf_read;
 mod equipment;
 mod fill;
 mod flat;
+mod glyphs;
 mod image;
 mod layouts;
 mod merge;
@@ -34,7 +35,6 @@ mod symbols;
 mod table;
 mod template;
 mod text;
-mod thai;
 mod view;
 
 use std::borrow::Cow;
@@ -46,7 +46,7 @@ use crate::error::{CoreError, Result};
 use crate::geometry::Polyline;
 
 use annotate::leader_parts;
-use text::{strokes, text_size};
+use text::text_size;
 
 pub use annotate::{
     Along, DimStyle, Dimension, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, check_text_height, size_text,
@@ -59,6 +59,7 @@ pub use dxf_read::{DxfImport, DxfOptions, UNITS, read_dxf, read_dxf_with};
 pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSide, Tags};
 pub use fill::{Fill, PatternLine};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
+pub use glyphs::Solid;
 pub use image::{Image, Picture};
 pub use layouts::{Layout, Viewport, matches_name};
 pub use model_space::{join_sheets, model_space};
@@ -679,38 +680,50 @@ impl Drawing {
         if finite && self.layouts_are_sound() { Ok(()) } else { Err(CoreError::NonFiniteCoordinate { context: "drawing" }) }
     }
 
-    /// The straight pieces to show on screen: arcs as chords, hatches as their lines, text as
-    /// strokes, blocks as what they show. A drawing with sheets shows those, side by side.
-    pub fn display_lines(&self) -> Vec<(Vec<DVec2>, bool)> {
+    /// What to show on screen: arcs as chords, hatches as their lines, letters and arrowheads
+    /// filled, blocks as what they show. A drawing with sheets shows those, side by side.
+    pub fn display(&self) -> Display {
         if !self.layouts.is_empty() {
-            return self.shown().display_lines();
+            return self.shown().display();
         }
-        let Some((lo, hi)) = self.bounds() else { return Vec::new() };
+        let mut out = Display::default();
+        let Some((lo, hi)) = self.bounds() else { return out };
         let tol = 2e-4 * (hi - lo).length();
         let usual = self.resolved_scale();
-        let pieces = |lines: Vec<(DVec2, DVec2)>| lines.into_iter().map(|(a, b)| (vec![a, b], false)).collect();
-        let lines = |s: &Shape, scale: f64, stretch: f64| match s {
-            Shape::Hatch(loops) => pieces(hatch_lines(loops, HATCH_SPACING * scale, tol)),
-            Shape::Fill(f) if !f.is_solid() => pieces(f.pattern(tol)),
-            Shape::Text { at, height, text, angle, align, valign } => {
-                let turn = DVec2::from_angle(*angle) * height * scale;
-                strokes(text, *align, *valign)
-                    .into_iter()
-                    .map(|(a, b)| [a, b].map(|p| *at + turn.rotate(p * DVec2::new(stretch, 1.0))))
-                    .map(|line| (line.to_vec(), false))
-                    .collect()
-            }
-            s => s.outlines(tol),
-        };
-        let mut out = Vec::new();
         let flat = self.flat();
         for e in &flat.entities {
             let scale = e.scale.unwrap_or(usual);
-            let stretch = flat.stretch(e.layer);
-            out.extend(e.shape.drawn(scale).iter().flat_map(|s| lines(s, scale, stretch)));
+            let letters = flat.layers[e.layer].letters;
+            let parts = e.shape.drawn(scale);
+            // Triangles of a drawing's own can lie under other things, so only arrowheads are filled.
+            let own = matches!(parts, Cow::Borrowed(_));
+            for shape in parts.iter() {
+                let mut pieces = |lines: Vec<(DVec2, DVec2)>| out.lines.extend(lines.into_iter().map(|(a, b)| (vec![a, b], false)));
+                match shape {
+                    Shape::Hatch(loops) => pieces(hatch_lines(loops, HATCH_SPACING * scale, tol)),
+                    Shape::Fill(f) if !f.is_solid() => pieces(f.pattern(tol)),
+                    Shape::Text { at, height, text, angle, align, valign } => {
+                        let turn = DVec2::from_angle(*angle) * height * scale;
+                        let (mut corners, triangles) = glyphs::solid(text, *align, *valign, letters);
+                        corners.iter_mut().for_each(|p| *p = *at + turn.rotate(*p));
+                        out.solids.push((corners, triangles));
+                    }
+                    Shape::Solid(p) if !own => out.solids.push((p.to_vec(), vec![[0, 1, 2]])),
+                    s => out.lines.extend(s.outlines(tol)),
+                }
+            }
         }
         out
     }
+}
+
+/// A drawing as the preview shows it.
+#[derive(Debug, Clone, Default)]
+pub struct Display {
+    /// Points to join up, and whether the last is joined to the first.
+    pub lines: Vec<(Vec<DVec2>, bool)>,
+    /// Texts and arrowheads, each as corners and the triangles between them.
+    pub solids: Vec<Solid>,
 }
 
 /// `1:50`, or `2:1` for an enlargement.
