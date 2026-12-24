@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use super::*;
 use crate::drawing::{
     Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Form, Ink, Insert, Layer, Layout, LeaderEnd, LeaderMeets, Linetype, Link, Note, Paper,
-    Path, Pen, Placing, Plotting, Shape, VAlign, Viewport, render_drawing_png, write_dxf,
+    Path, Pen, Placing, Plotting, Shape, VAlign, Viewport, nearest_index, render_drawing_png, write_dxf,
 };
 use crate::random::Rng;
 
@@ -590,6 +590,20 @@ fn patterns_fill_what_their_outline_holds() {
     // Rows 2 apart across 10, those through the hole less its 2.
     let drawn: f64 = fills[1].pattern(1e-6).iter().map(|(a, b)| a.distance(*b)).sum();
     assert!((38.0..=60.0).contains(&drawn), "{drawn}");
+}
+
+#[test]
+fn gradients_are_shown_in_the_colour_between_theirs() {
+    let hatch = |tail: &str| {
+        let square = "92 2\n72 0\n73 1\n93 4\n10 0\n20 0\n10 9\n20 0\n10 9\n20 9\n10 0\n20 9\n97 0\n";
+        format!("0 HATCH\n8 A\n62 1\n2 SOLID\n70 1\n91 1\n{square}75 0\n76 1\n{tail}")
+    };
+    let ink = |tail: &str| model(&hatch(tail)).drawing.entities[0].ink;
+    // From black to a light blue, on a hatch that itself says red.
+    let blue = "450 1\n451 0\n452 0\n453 2\n463 0\n63 0\n421 0\n463 1\n63 256\n421 39372\n470 CYLINDER\n";
+    assert_eq!(ink(blue), Ink::Index(nearest_index([0, 76, 102])));
+    assert_eq!(ink("450 0\n"), Ink::Index(1));
+    assert_eq!(ink("450 1\n453 0\n"), Ink::Index(1));
 }
 
 /// A solid hatch whose boundary is edges from point to point, all of them in one path.
