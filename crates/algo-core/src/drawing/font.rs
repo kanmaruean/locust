@@ -189,6 +189,11 @@ impl Font {
         if self.0 == "Times New Roman" { 18 } else { 34 }
     }
 
+    /// One of the Thai fonts of Windows, whose lines are thinner than Arial's.
+    pub(crate) fn is_thin_thai(self) -> bool {
+        self.family().is_some_and(|f| f.capital == THAI_CAPITAL)
+    }
+
     /// Whether it has Thai letters. A font that isn't known was chosen by somebody who knows it.
     pub(crate) fn has_thai(self) -> bool {
         if let Some(f) = self.family() {
