@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::build::Build;
 use super::pairs::Pair;
 use crate::drawing::cad_style::VARIABLES;
+use crate::drawing::color::nearest_index;
 use crate::drawing::CadStyle;
 
 /// The record of a dimension style.
@@ -16,6 +17,22 @@ pub(super) struct Record<'a> {
 
 /// The group codes of the arrows of a style: a handle, and in old files a name.
 const HEADS: [(i32, i32); 4] = [(341, 0), (342, 5), (343, 6), (344, 7)];
+
+/// The index of a colour, which LibreDWG writes the way DWG files hold it: its kind in the top byte.
+fn color(value: f64) -> f64 {
+    let raw = value as i64;
+    if value.abs() <= 256.0 || !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&raw) {
+        return value;
+    }
+    let [kind, r, g, b] = (raw as u32).to_be_bytes();
+    match kind {
+        0xC1 => 0.0,
+        0xC2 => f64::from(nearest_index([r, g, b])),
+        0xC3 => f64::from(b),
+        // By layer, as for a colour that says nothing.
+        _ => 256.0,
+    }
+}
 
 impl<'a> Build<'a, '_> {
     /// The dimension styles, their sizes for a drawing in millimetres. The styles for one kind of
@@ -48,6 +65,7 @@ impl<'a> Build<'a, '_> {
         let mut values: BTreeMap<u16, f64> = BTreeMap::new();
         for (code, ..) in VARIABLES {
             let value = first(i32::from(code)).and_then(Pair::real).filter(|v| v.is_finite());
+            let value = if (176..=178).contains(&code) { value.map(color) } else { value };
             values.extend(value.map(|v| (code, v)));
         }
         if self.unit != 1.0 {
@@ -78,5 +96,18 @@ impl<'a> Build<'a, '_> {
             text,
             kinds: BTreeMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::color;
+
+    #[test]
+    fn colors_as_dwg_files_hold_them_are_read() {
+        let raw = |v: u32| f64::from(v as i32);
+        assert_eq!([0.0, 7.0, 256.0].map(color), [0.0, 7.0, 256.0]);
+        assert_eq!([0xC000_0000, 0xC100_0000, 0xC300_0005, 0xC2FF_0000].map(|v| color(raw(v))), [256.0, 0.0, 5.0, 1.0]);
+        assert_eq!(color(f64::from(0xC000_0000_u32)), 256.0);
     }
 }

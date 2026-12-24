@@ -1,5 +1,6 @@
 //! A quick PNG of a drawing, black on white, to look it over without a CAD program.
 
+use std::f64::consts::PI;
 use std::io::Write;
 
 use glam::DVec2;
@@ -24,6 +25,9 @@ impl Canvas {
     fn line(&mut self, a: DVec2, b: DVec2, width: f64, color: [u8; 3], pattern: &[f64], phase: f64) {
         let length = a.distance(b);
         let dir = (b - a).normalize_or_zero();
+        if self.covers {
+            return self.plotted_line(a, dir, length, width, color, pattern, phase);
+        }
         let half = 0.5 * width.max(1.0);
         let strength = width.clamp(0.35, 1.0);
         let period: f64 = pattern.iter().map(|x| x.abs()).sum();
@@ -68,6 +72,86 @@ impl Canvas {
         }
     }
 
+    /// A line as a plotter draws it, each dash with round ends and each pixel as dark as the exact
+    /// share of it that is covered: patterns and symbols on a sheet can be finer than a pixel.
+    #[allow(clippy::too_many_arguments)]
+    fn plotted_line(&mut self, a: DVec2, dir: DVec2, length: f64, width: f64, color: [u8; 3], pattern: &[f64], phase: f64) {
+        let half = 0.5 * width.max(0.35);
+        let mut dash = |from: f64, to: f64| {
+            // Each end is half round in `n` steps, more of them for wide lines. The corners between
+            // the line's edges lie a little further out, so that the end has a half circle's area.
+            let n = if half < 1.0 { 3 } else { (PI * half.sqrt()).ceil() as usize + 2 };
+            let turn = PI / n as f64;
+            let more = (n - 2) as f64;
+            let out = ((1.0 + more * PI / turn.sin()).sqrt() - 1.0) / more;
+            let ahead = if dir == DVec2::ZERO { DVec2::X } else { dir } * half;
+            let corner = |k: usize| {
+                let far = if k == 0 || k == n { 1.0 } else { out };
+                ahead.rotate(DVec2::from_angle(k as f64 * turn - 0.5 * PI)) * far
+            };
+            let outline: Vec<DVec2> =
+                (0..=n).map(|k| a + dir * to + corner(k)).chain((0..=n).map(|k| a + dir * from - corner(k))).collect();
+            self.convex(&outline, color);
+        };
+        let period: f64 = pattern.iter().map(|x| x.abs()).sum();
+        // Dashes too fine to tell apart make a whole line.
+        if period < 0.5 {
+            return dash(0.0, length);
+        }
+        let mut at = -phase.rem_euclid(period);
+        while at < length {
+            for x in pattern {
+                let (from, to) = (at.max(0.0), (at + x.abs()).min(length));
+                if *x > 0.0 && (from < to || length == 0.0 && at <= 0.0 && at + x > 0.0) {
+                    dash(from, to);
+                }
+                at += x.abs();
+            }
+            if length == 0.0 {
+                break;
+            }
+        }
+    }
+
+    /// What a convex outline goes round, like [`Self::solid`], touching only the pixels it is on.
+    fn convex(&mut self, outline: &[DVec2], color: [u8; 3]) {
+        let sides = || outline.iter().copied().zip(outline.iter().copied().cycle().skip(1));
+        let top = outline.iter().fold(f64::INFINITY, |m, p| m.min(p.y)).floor().max(0.0);
+        let bottom = outline.iter().fold(f64::NEG_INFINITY, |m, p| m.max(p.y)).ceil().min(self.h as f64);
+        let mut change = Vec::new();
+        for y in top as usize..bottom.max(0.0) as usize {
+            let row = y as f64;
+            let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (a, b) in sides().filter(|(a, b)| a.y.min(b.y) < row + 1.0 && a.y.max(b.y) > row) {
+                for v in [row.clamp(a.y.min(b.y), a.y.max(b.y)), (row + 1.0).clamp(a.y.min(b.y), a.y.max(b.y))] {
+                    let x = if a.y == b.y { a.x } else { a.x + (b.x - a.x) * (v - a.y) / (b.y - a.y) };
+                    (left, right) = (left.min(x), right.max(x));
+                }
+            }
+            let (left, right) = (left.floor().max(0.0), right.ceil().min(self.w as f64));
+            if left >= right {
+                continue;
+            }
+            change.clear();
+            change.resize((right - left) as usize + 2, 0.0);
+            let from = DVec2::new(left, 0.0);
+            sides().for_each(|(a, b)| cover_row(&mut change, a - from, b - from, y));
+            self.shade(left as usize, y, &change, color);
+        }
+    }
+
+    /// Colour a row of pixels from what [`cover_row`] gave.
+    fn shade(&mut self, left: usize, y: usize, change: &[f64], color: [u8; 3]) {
+        let mut covered: f64 = 0.0;
+        for (x, by) in change[..change.len() - 2].iter().enumerate() {
+            covered += by;
+            let share = covered.abs().min(1.0);
+            if share > 1e-6 {
+                self.blend(left + x, y, color, share);
+            }
+        }
+    }
+
     fn blend(&mut self, x: usize, y: usize, color: [u8; 3], cover: f64) {
         let i = 3 * (y * self.w + x);
         for (dst, &src) in self.rgb[i..i + 3].iter_mut().zip(&color) {
@@ -88,51 +172,17 @@ impl Canvas {
             return;
         }
         let (w, h) = ((hi.x - lo.x) as usize, (hi.y - lo.y) as usize);
-        // Each side covers what is to its right, counted off again by the side it ends at. Kept as
-        // the change from one pixel to the next, so that a side only touches the pixels it is on.
         let mut change = vec![0.0; (w + 2) * h];
         for l in loops {
             for (a, b) in l.iter().zip(l.iter().cycle().skip(1)) {
                 let (a, b) = (*a - lo, *b - lo);
-                if a.y == b.y {
-                    continue;
-                }
-                let (top, bottom, way) = if a.y < b.y { (a, b, 1.0) } else { (b, a, -1.0) };
-                let slope = (bottom.x - top.x) / (bottom.y - top.y);
-                for y in top.y.max(0.0) as usize..(bottom.y.ceil().max(0.0) as usize).min(h) {
-                    let (from, to) = (top.y.max(y as f64), bottom.y.min(y as f64 + 1.0));
-                    let [p, q] = [from, to].map(|y| (top.x + slope * (y - top.y)).clamp(0.0, w as f64));
-                    let (left, right) = (p.min(q), p.max(q));
-                    // The mean room between the side and an upright line to its right, along the row.
-                    let room = |x: f64| {
-                        if x >= right {
-                            x - 0.5 * (left + right)
-                        } else if x > left {
-                            0.5 * (x - left).powi(2) / (right - left)
-                        } else {
-                            0.0
-                        }
-                    };
-                    let mut before = 0.0;
-                    let (first, last) = (left as usize, right as usize);
-                    for (x, pixel) in change[y * (w + 2)..][first..=last + 1].iter_mut().enumerate() {
-                        let x = (first + x) as f64;
-                        let share = room(x + 1.0) - room(x);
-                        *pixel += way * (to - from) * (share - before);
-                        before = share;
-                    }
+                for y in a.y.min(b.y).max(0.0) as usize..(a.y.max(b.y).ceil().max(0.0) as usize).min(h) {
+                    cover_row(&mut change[y * (w + 2)..][..w + 2], a, b, y);
                 }
             }
         }
         for (y, row) in change.chunks(w + 2).enumerate() {
-            let mut covered: f64 = 0.0;
-            for (x, by) in row[..w].iter().enumerate() {
-                covered += by;
-                let share = covered.abs().min(1.0);
-                if share > 1e-6 {
-                    self.blend(lo.x as usize + x, lo.y as usize + y, color, share);
-                }
-            }
+            self.shade(lo.x as usize, lo.y as usize + y, row, color);
         }
     }
 
@@ -168,6 +218,39 @@ impl Canvas {
                 self.blend(x, y, color, f64::from(c) / 4.0);
             }
         }
+    }
+}
+
+/// What one side of an outline covers in row `y` of pixels: all that is to its right, counted off
+/// again by the side the outline ends at. Kept as the change from one pixel to the next, so that a
+/// side only touches the pixels it is on. The row has two places more than it has pixels.
+fn cover_row(row: &mut [f64], a: DVec2, b: DVec2, y: usize) {
+    let (top, bottom, way) = if a.y < b.y { (a, b, 1.0) } else { (b, a, -1.0) };
+    let (from, to) = (top.y.max(y as f64), bottom.y.min(y as f64 + 1.0));
+    if from >= to {
+        return;
+    }
+    let slope = (bottom.x - top.x) / (bottom.y - top.y);
+    let w = (row.len() - 2) as f64;
+    let [p, q] = [from, to].map(|y| (top.x + slope * (y - top.y)).clamp(0.0, w));
+    let (left, right) = (p.min(q), p.max(q));
+    // The mean room between the side and an upright line to its right, along the row.
+    let room = |x: f64| {
+        if x >= right {
+            x - 0.5 * (left + right)
+        } else if x > left {
+            0.5 * (x - left).powi(2) / (right - left)
+        } else {
+            0.0
+        }
+    };
+    let mut before = 0.0;
+    let (first, last) = (left as usize, right as usize);
+    for (x, pixel) in row[first..=last + 1].iter_mut().enumerate() {
+        let x = (first + x) as f64;
+        let share = room(x + 1.0) - room(x);
+        *pixel += way * (to - from) * (share - before);
+        before = share;
     }
 }
 
@@ -383,5 +466,24 @@ mod tests {
             let bars = dark.windows(3).filter(|w| w[1] > 0.3 && w[1] > w[0] && w[1] >= w[2]).count();
             assert_eq!(bars, 3, "{at}: {dark:?}");
         }
+    }
+
+    /// However short they are, strokes on a sheet are as dark as their area, dash by dash.
+    #[test]
+    fn strokes_of_a_sheet_count_for_their_area() {
+        let dark = |length: f64, width: f64, pattern: &[f64]| {
+            let mut c = Canvas { w: 40, h: 40, rgb: vec![255; 4800], covers: true };
+            let a = DVec2::new(8.3, 20.6);
+            c.line(a, a + DVec2::from_angle(0.4) * length, width, [0; 3], pattern, 1.0);
+            c.rgb.iter().step_by(3).map(|v| 1.0 - f64::from(*v) / 255.0).sum::<f64>()
+        };
+        let area = |length: f64, width: f64| width * (length + 0.25 * PI * width);
+        for (length, width) in [(0.0, 0.43), (0.1, 0.43), (3.0, 0.43), (15.0, 0.43), (0.2, 0.9), (12.0, 2.2), (9.0, 5.0)] {
+            let (got, want) = (dark(length, width, &[]), area(length, width));
+            assert!((got - want).abs() < 0.03 + 0.01 * want, "{length} x {width}: {got} for {want}");
+        }
+        // From 1 on in a pattern of 4 and 2: dashes of 3, 4 and 4 in 15.
+        let got = dark(15.0, 0.5, &[4.0, -2.0]);
+        assert!((got - area(3.0, 0.5) - 2.0 * area(4.0, 0.5)).abs() < 0.05, "{got}");
     }
 }
