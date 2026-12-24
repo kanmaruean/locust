@@ -207,9 +207,10 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(ScriptNode);
     reg.register(ScriptListNode);
 
-    // File import (OBJ, STL, STEP)
+    // File import (OBJ, STL, STEP, IFC)
     reg.register(crate::import::ImportMeshNode);
     reg.register(crate::import::ImportStepNode);
+    reg.register(crate::import_ifc::ImportIfcNode);
     reg.register(crate::import::ImportRevitNode);
 
     // Climate & energy (Ladybug / Honeybee-style)

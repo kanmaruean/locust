@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use algo_core::ifc_import::is_ifc;
 use algo_core::import::{FileFormat, MeshImport, file_bytes, read_obj, read_stl};
 use algo_core::revit_import::{RevitFamily, read_rfa};
 use algo_core::step_import::{StepImport, read_step};
@@ -23,10 +24,12 @@ type Outputs = BTreeMap<String, DataTree<Value>>;
 
 const NO_FILE: &str = "no file given: pass one with `--file NODE.file=PATH` on the command line, the `files` argument of the MCP tools, or the Open file button on the node in `locust preview`";
 
+const IS_IFC: &str = "this is an IFC file: use `import_ifc`";
+
 /// The last few files read, with what came of them: a graph that runs again (a preview edit,
 /// an optimizer pass) does not read an unchanged file again. Keyed by a hash of the file text
 /// and the node's settings, checked against the text itself.
-struct Cache<T> {
+pub(crate) struct Cache<T> {
     entries: Mutex<Vec<CacheEntry<T>>>,
 }
 
@@ -34,13 +37,13 @@ struct Cache<T> {
 type CacheEntry<T> = (u64, Arc<str>, Arc<T>);
 
 impl<T> Cache<T> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: Mutex::new(Vec::new()),
         }
     }
 
-    fn get_or(
+    pub(crate) fn get_or(
         &self,
         text: &str,
         settings: &str,
@@ -94,7 +97,7 @@ fn per_branch(
     Ok(outs.iter().map(|n| n.to_string()).zip(out_trees).collect())
 }
 
-fn scale_of(v: &Value) -> Result<f64, CoreError> {
+pub(crate) fn scale_of(v: &Value) -> Result<f64, CoreError> {
     let s = v.as_number()?;
     if !s.is_finite() || s <= 0.0 {
         return Err(CoreError::InvalidParameter(format!(
@@ -104,7 +107,7 @@ fn scale_of(v: &Value) -> Result<f64, CoreError> {
     Ok(s)
 }
 
-fn file_text(v: &Value) -> Result<&str, CoreError> {
+pub(crate) fn file_text(v: &Value) -> Result<&str, CoreError> {
     let t = v.as_text()?;
     if t.trim().is_empty() {
         return Err(CoreError::InvalidParameter(NO_FILE.into()));
@@ -159,6 +162,9 @@ impl NodeOp for ImportMeshNode {
                 let parts = match format {
                     FileFormat::Obj => read_obj(&bytes, scale)?,
                     FileFormat::Stl => read_stl(&bytes, scale)?,
+                    FileFormat::Step if is_ifc(&String::from_utf8_lossy(&bytes)) => {
+                        return Err(CoreError::InvalidParameter(IS_IFC.into()));
+                    }
                     FileFormat::Step => {
                         return Err(CoreError::InvalidParameter(
                             "this is a STEP file: use `import_step` for exact solids".into(),
@@ -254,6 +260,9 @@ impl NodeOp for ImportStepNode {
                     return Err(CoreError::InvalidParameter(
                         "this is not a STEP file: use `import_mesh` for OBJ and STL".into(),
                     ));
+                }
+                if is_ifc(&text) {
+                    return Err(CoreError::InvalidParameter(IS_IFC.into()));
                 }
                 let read =
                     STEP_CACHE.get_or(&text, &format!("{scale:e}"), || read_step(&text, scale))?;
@@ -526,6 +535,17 @@ mod tests {
             mesh.faces().len()
         );
         assert!(items(&out, "breps").is_empty());
+    }
+
+    #[test]
+    fn an_ifc_file_is_sent_to_its_own_node() {
+        let ifc = include_str!("../../../examples/files/wall_speaker.ifc");
+        for node in [&ImportStepNode as &dyn NodeOp, &ImportMeshNode] {
+            let err = run(node, vec![("file", Value::Text(ifc.into()))])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("import_ifc"), "{err}");
+        }
     }
 
     const TORUS: &[u8] = include_bytes!("../../algo-core/tests/revit/arc_a_2020.rfa");

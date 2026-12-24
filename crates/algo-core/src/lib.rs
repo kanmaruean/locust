@@ -18,6 +18,7 @@ pub mod fea;
 pub mod frame;
 pub mod geometry;
 pub mod ifc;
+pub mod ifc_import;
 pub mod import;
 pub mod lattice;
 pub mod load_case;

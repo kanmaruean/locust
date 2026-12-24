@@ -72,6 +72,15 @@ const BUILD_REACH: f64 = 1e5;
 /// Read a STEP file's text. `scale` multiplies every coordinate after the file's unit has been
 /// converted to millimetres (1 keeps millimetres).
 pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
+    read(text, scale, false)
+}
+
+/// As [`read_step`], for the exact solids alone: what is not one is left out, not meshed.
+pub(crate) fn read_step_solids(text: &str) -> Result<Vec<Brep>> {
+    read(text, 1.0, true).map(|r| r.breps)
+}
+
+fn read(text: &str, scale: f64, solids_only: bool) -> Result<StepImport> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(CoreError::InvalidParameter(format!(
             "import scale must be a finite number > 0, got {scale}"
@@ -219,12 +228,12 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
         let res = catch_unwind(AssertUnwindSafe(|| {
             import_shell(
                 &table,
-                id,
                 shell,
                 &voids,
                 kind.closed,
                 factor,
                 &instances[&id],
+                solids_only,
             )
         }));
         match res {
@@ -980,12 +989,12 @@ type KernelShell = CompressedShell<Point3, Curve, Surface>;
 
 fn import_shell(
     table: &Table,
-    id: u64,
     shell: &ShellHolder,
     voids: &[(&ShellHolder, bool)],
     closed: bool,
     factor: f64,
     placements: &[Matrix4],
+    solids_only: bool,
 ) -> Result<Imported> {
     let maps: Vec<Matrix4> = placements
         .iter()
@@ -1037,6 +1046,9 @@ fn import_shell(
         return Ok(Imported::Mesh(meshes(mesh)?, why));
     }
     let why_mesh = |why: String| -> Result<Imported> {
+        if solids_only {
+            return Err(CoreError::InvalidParameter(why));
+        }
         let meshed = shells
             .iter()
             .map(|s| tessellate_step_shell(s, 1.0))
@@ -1141,7 +1153,6 @@ fn import_shell(
         }
         breps.push(if flipped { brep.inverted() } else { brep });
     }
-    let _ = id;
     Ok(Imported::Solid(breps, approximated))
 }
 

@@ -687,7 +687,7 @@ function fieldRow(node, idx, port, ctx) {
     if (filePort) line.append(openFileButton(ep, 'Change'));
   } else if (filePort && !from) {
     line.append(openFileButton(ep, 'Open file'));
-    tip.push('Open an OBJ, STL or STEP file from this computer; saving keeps the file out of the graph.');
+    tip.push('Open an OBJ, STL, STEP or IFC file from this computer; saving keeps the file out of the graph.');
   } else if (from) {
     if (!ctx.dot) note(`← ${from}`); // on the canvas the wire shows it
     tip.push(`Comes from ${from}.`);
@@ -733,10 +733,10 @@ function openFileButton(ep, label) {
     type: 'button',
     class: 'gset',
     'data-ctl': `${ep}#file`,
-    title: 'Open an OBJ, STL, STEP or Revit family file',
+    title: 'Open an OBJ, STL, STEP, IFC or Revit family file',
     text: label,
     onclick: () => {
-      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21,.rfa' });
+      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21,.ifc,.rfa' });
       picker.addEventListener('change', () => {
         const file = picker.files && picker.files[0];
         if (!file) return;

@@ -4,7 +4,7 @@
 
 ## Key Docs
 - [README.md](README.md): Overview, features, quick start, and MCP client configuration.
-- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 173-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), buildings for BIM (frames, walls and slabs with openings to IFC), lattices, surface panelling, parts lists and cutting sheets (CSV, DXF), climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
+- [docs/AI_GUIDE.md](docs/AI_GUIDE.md): Complete AI design guide — JSON DAG schema, DataTree rules, pitfalls, 174-operator reference, reusable node groups, planes, mirror, orient, polar array, arcs, curve offsets, vector maths, list and tree tools, seeded random values, finishing solids (fillet, chamfer, offset, shell, measure), file import (STEP, STL, OBJ, IFC), 2D drawings (plans, sections, elevations to DXF and SVG), loops, structural analysis (pin-jointed trusses and rigid-jointed frames), buildings for BIM (frames, walls and slabs with openings to IFC), lattices, surface panelling, parts lists and cutting sheets (CSV, DXF), climate and energy analysis, form-finding, optimization, scripting, and MCP workflow.
 - [AGENTS.md](AGENTS.md): Repository architecture and conventions for coding agents.
 
 ## Examples
@@ -51,6 +51,7 @@
 - [examples/drawing_gusset_plate.json](examples/drawing_gusset_plate.json): Workshop drawing of a bolted plate with sizes, hole diameters, corner radii and an angle as real CAD dimensions (`drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`).
 - [examples/import_step_bracket.json](examples/import_step_bracket.json): Angle bracket read from a STEP file as an exact solid (`import_step`) with a hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`.
 - [examples/import_stl_lattice.json](examples/import_stl_lattice.json): The same bracket read from an STL file (`import_mesh`) and filled with an octet lattice; run with `--file part.file=examples/files/angle_bracket.stl`.
+- [examples/import_ifc_speaker.json](examples/import_ifc_speaker.json): Wall speaker read from an IFC file (`import_ifc`) and drawn from the top, front and side; run with `--file part.file=examples/files/wall_speaker.ifc`
 - [examples/rounded_tray.json](examples/rounded_tray.json): A box hollowed into a 3 mm walled tray (`brep_shell`), corners rounded inside and out (`brep_fillet`), then measured (`brep_measure`).
 - [examples/chamfered_bracket.json](examples/chamfered_bracket.json): Extruded angle bracket with a filleted inside corner and chamfered outer edges (`brep_fillet`, `brep_chamfer`, `brep_edges`).
 - [examples/mould_cavity.json](examples/mould_cavity.json): A rounded part grown by a clearance (`brep_offset`) and cut out of a mould block.
