@@ -4,6 +4,7 @@
 
 mod annotations;
 mod blocks;
+mod cad_styles;
 mod fonts;
 mod images;
 mod layouts;
@@ -477,11 +478,13 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let dashes = plotting.map_or(if first.is_some() { 1.0 } else { scale }, |p| p.dashes);
     let on_paper = plotting.map_or(first.is_some(), |p| p.dashes_on_paper);
     let on_screen = plotting.is_none_or(|p| p.weights_on_screen);
-    for (name, code, value) in [("$LTSCALE", 40, dashes), ("$DIMSCALE", 40, scale), ("$TEXTSIZE", 40, 2.5 * scale)] {
+    let style = styles.iter().find(|s| s.for_dimensions());
+    let overall = style.map_or(scale, |s| s.overall(scale));
+    for (name, code, value) in [("$LTSCALE", 40, dashes), ("$DIMSCALE", 40, overall), ("$TEXTSIZE", 40, 2.5 * scale)] {
         d.put(9, name)?;
         d.num(code, value)?;
     }
-    if let Some(style) = styles.iter().find(|s| s.for_dimensions()) {
+    if let Some(style) = style {
         style.header(&mut d)?;
     }
     if let Some(layout) = first {
@@ -613,20 +616,26 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.record("APPID", 0x12, T_APPID, "AcDbRegAppTableRecord", "ACAD")?;
     d.put(70, 0)?;
     d.put(0, "ENDTAB")?;
-    d.table("DIMSTYLE", T_DIMSTYLE, 1 + styles.len())?;
+    // An office can have a style of that name itself.
+    let standard = styles.iter().find(|s| s.is_standard());
+    d.table("DIMSTYLE", T_DIMSTYLE, styles.len() + standard.is_none() as usize)?;
     d.put(100, "AcDbDimStyleTable")?;
-    d.record("DIMSTYLE", 0x27, T_DIMSTYLE, "AcDbDimStyleTableRecord", "Standard")?;
-    d.put(70, 0)?;
-    for (code, v) in [(40, scale), (41, 2.5), (42, 0.625), (43, 3.75), (44, 1.25), (140, 2.5), (141, 2.5), (147, 0.625)] {
-        d.num(code, v)?;
+    if let Some(s) = standard {
+        d.dimstyle(0x27, T_DIMSTYLE, s, &blocks)?;
+    } else {
+        d.record("DIMSTYLE", 0x27, T_DIMSTYLE, "AcDbDimStyleTableRecord", "Standard")?;
+        d.put(70, 0)?;
+        for (code, v) in [(40, scale), (41, 2.5), (42, 0.625), (43, 3.75), (44, 1.25), (140, 2.5), (141, 2.5), (147, 0.625)] {
+            d.num(code, v)?;
+        }
+        for (code, v) in [(73, 0), (74, 0), (77, 1), (78, 8), (271, 0), (278, 46)] {
+            d.put(code, v)?;
+        }
+        d.handle(340, STYLE_STANDARD)?;
     }
-    for (code, v) in [(73, 0), (74, 0), (77, 1), (78, 8), (271, 0), (278, 46)] {
-        d.put(code, v)?;
-    }
-    d.handle(340, STYLE_STANDARD)?;
-    for s in styles {
+    for s in styles.iter().filter(|s| !s.is_standard()) {
         let h = d.free();
-        d.dimstyle(h, T_DIMSTYLE, s)?;
+        d.dimstyle(h, T_DIMSTYLE, s, &blocks)?;
     }
     d.put(0, "ENDTAB")?;
     d.table("BLOCK_RECORD", T_BLOCK, 1 + sheets.len() + blocks.len())?;

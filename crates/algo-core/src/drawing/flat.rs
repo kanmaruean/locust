@@ -10,7 +10,7 @@ use glam::{DAffine2, DMat2, DVec2, DVec3};
 
 use super::annotate::readable;
 use super::{
-    Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Letters, Path, PatternLine, Pen, Shape, VAlign, host_layer,
+    Dimension, Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Letters, Path, PatternLine, Pen, Shape, VAlign, host_layer,
 };
 use crate::geometry::Polyline;
 
@@ -150,6 +150,11 @@ struct Piece<'a> {
 impl Entity {
     /// What it is drawn with at a plot scale. `letters` are those of the entity.
     fn pieces<'a>(&'a self, scale: f64, letters: Letters) -> Vec<Piece<'a>> {
+        if let Shape::Dimension(d) = &self.shape
+            && let Some(letters) = d.own_letters()
+        {
+            return self.of_dimension(d, scale, letters);
+        }
         let formatted = match &self.shape {
             Shape::Styled(t) => Some(&**t),
             Shape::Note(n) => n.given.as_ref().and_then(|g| g.text.as_ref()),
@@ -170,6 +175,39 @@ impl Entity {
                 let (ink, letters) = (r.ink.unwrap_or(self.ink), r.letters);
                 Piece { shape: Cow::Owned(r.shape(scale)), ink, pen: self.pen, letters }
             }));
+        }
+        out
+    }
+
+    /// The lines, arrows and text of a dimension in a style of an office.
+    fn of_dimension(&self, dimension: &Dimension, scale: f64, letters: Letters) -> Vec<Piece<'static>> {
+        let mut out = Vec::new();
+        for drawn in dimension.drawn(scale, letters) {
+            for (k, part) in drawn.parts.iter().enumerate() {
+                let (own, pen) = drawn.look(k).unwrap_or_default();
+                // `ByBlock` is what the dimension itself has.
+                let (ink, pen) = (if own == Ink::ByBlock { self.ink } else { own }, pen.in_block(self.pen, None));
+                let Shape::Insert(head) = part else {
+                    out.push(Piece { shape: Cow::Owned(part.clone()), ink, pen, letters });
+                    continue;
+                };
+                let m = head.transform(scale);
+                let block = head.block.drawing.flat();
+                for e in &block.entities {
+                    let layer = &block.layers[e.layer];
+                    let on_host = layer.name == "0";
+                    for p in e.pieces(1.0, letters) {
+                        let ink = match p.ink {
+                            Ink::ByBlock => ink,
+                            Ink::ByLayer if !on_host => Ink::Index(layer.color),
+                            own => own,
+                        };
+                        let own = if on_host { p.pen } else { Pen { lineweight: p.pen.lineweight.or(Some(layer.lineweight)), ..p.pen } };
+                        let shape = p.shape.transformed(&m, 1e-3 * mean_scale(&m.matrix2));
+                        out.push(Piece { shape: Cow::Owned(shape), ink, pen: own.in_block(pen, None), letters });
+                    }
+                }
+            }
         }
         out
     }
@@ -357,6 +395,7 @@ impl Drawing {
                 Shape::Insert(_) => false,
                 Shape::Note(n) => n.ink == Ink::ByLayer && n.lineweight.is_none() && n.given.is_none(),
                 Shape::Styled(_) => false,
+                Shape::Dimension(d) => d.style().cad.is_none(),
                 _ => true,
             });
         if plain {
@@ -398,6 +437,12 @@ impl Drawing {
                     }
                 }
                 Shape::Styled(_) => e.taken_apart(&mut flat.out.entities),
+                Shape::Dimension(d) if d.style().cad.is_some() => {
+                    for Piece { shape, ink, pen, letters } in e.pieces(e.scale.unwrap_or(scale), self.letters_of(e)) {
+                        let letters = flat.own_letters(&shape, letters, e.layer);
+                        flat.out.entities.push(Entity { ink, pen, letters, shape: shape.into_owned(), ..*e });
+                    }
+                }
                 _ => flat.out.entities.push(e.clone()),
             }
         }

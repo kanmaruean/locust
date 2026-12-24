@@ -5,12 +5,15 @@ use std::io::Write;
 
 use glam::DVec2;
 
+use super::blocks::Definition;
+use super::cad_styles::{kind_of, style_of};
 use super::notes::{DOT, DOT_ACROSS};
 use super::fonts::{Fonts, style_name};
 use super::{Dxf, dxf_text};
 use crate::drawing::annotate::{Drawn, Measure, leader_line};
 use crate::drawing::text::text_size;
-use crate::drawing::{Align, DimStyle, Dimension, Ends, LeaderEnd, LeaderMeets, Letters, Note, Shape, VAlign};
+use crate::drawing::layer_name;
+use crate::drawing::{Align, CadStyle, DimStyle, Dimension, Ends, LeaderEnd, LeaderMeets, Letters, Note, Shape, VAlign};
 use crate::error::Result;
 
 /// The block of one dimension: its handles, name and entities.
@@ -35,6 +38,8 @@ pub(super) struct Style {
     other: bool,
     letters: Letters,
     note: Option<NoteLook>,
+    /// The style of an office it is instead, or what that does another way for a kind of dimensions.
+    cad: Option<(&'static CadStyle, Option<u8>)>,
 }
 
 /// What sets the leaders of a [`Note`] apart from those of dimensions.
@@ -60,16 +65,19 @@ impl NoteLook {
 impl Style {
     /// The style of a shape in `letters`, drawn at `scale` on a drawing of scale `usual`.
     pub(super) fn of(shape: &Shape, scale: f64, usual: f64, letters: Letters) -> Option<Self> {
+        if let Some(style) = style_of(shape) {
+            return Some(Self::cad(style, None));
+        }
         let mut note = None;
         let (look, level, times) = match shape {
             Shape::Dimension(d) => (d.style(), matches!(d, Dimension::Round { .. }), d.times()),
             // As `leader_parts` draws them: arrows no longer than 3.5 mm.
             Shape::Leader { height, .. } => {
-                (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5) }, true, 1.0)
+                (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5), cad: None }, true, 1.0)
             }
             Shape::Note(n) => {
                 note = Some(NoteLook::of(n));
-                (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: n.height }, true, 1.0)
+                (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: n.height, cad: None }, true, 1.0)
             }
             _ => return None,
         };
@@ -78,11 +86,25 @@ impl Style {
             // Their text is an entity of its own, with its own style.
             _ => Letters::default(),
         };
-        Some(Self { look, level, times, scale, other: scale != usual, letters, note })
+        Some(Self { look, level, times, scale, other: scale != usual, letters, note, cad: None })
+    }
+
+    pub(super) fn cad(style: &'static CadStyle, kind: Option<u8>) -> Self {
+        let look = DimStyle { ends: Ends::Arrow, decimals: 0, text_height: 2.5, cad: None };
+        Self { look, level: false, times: 1.0, scale: 1.0, other: false, letters: Letters::default(), note: None, cad: Some((style, kind)) }
+    }
+
+    /// Whether it takes the place of the style every file has.
+    pub(super) fn is_standard(&self) -> bool {
+        self.cad.is_some() && self.name().eq_ignore_ascii_case("Standard")
     }
 
     /// Add the style a shape needs to `out`, once.
     pub(super) fn add(shape: &Shape, scale: f64, usual: f64, letters: Letters, out: &mut Vec<Self>) {
+        if let Some(style) = style_of(shape) {
+            let new = Self::records(style).filter(|s| !out.contains(s)).collect::<Vec<_>>();
+            return out.extend(new);
+        }
         let Some(s) = Self::of(shape, scale, usual, letters) else { return };
         // New dimensions start with the first style, which must measure as is.
         for s in [Self { times: 1.0, ..s }, s] {
@@ -94,6 +116,9 @@ impl Style {
 
     /// The style new dimensions start with, as header variables, for programs that go by them.
     pub(super) fn header(&self, d: &mut Dxf<impl Write>) -> Result<()> {
+        if let Some((style, _)) = self.cad {
+            return d.cad_header(&d.tables.name_of(self), style);
+        }
         d.put(9, "$DIMSTYLE")?;
         d.put(2, self.name())?;
         for (name, v) in [
@@ -116,7 +141,9 @@ impl Style {
 
     /// See to it that the file has the text style it writes with.
     pub(super) fn register(&self, fonts: &Fonts) {
-        fonts.style(self.letters);
+        if self.cad.is_none() {
+            fonts.style(self.letters);
+        }
     }
 
     /// Whether new dimensions can start with it: not when it is one for notes alone.
@@ -141,7 +168,16 @@ impl Style {
         if !self.level && self.look.ends == Ends::Tick { self.look.tick() } else { 0.0 }
     }
 
+    /// Its overall scale, on a drawing of scale `usual`.
+    pub(super) fn overall(&self, usual: f64) -> f64 {
+        self.cad.map_or(usual, |c| c.0.real(40))
+    }
+
     pub(super) fn name(&self) -> String {
+        if let Some((style, kind)) = self.cad {
+            let kind = kind.map_or(String::new(), |k| format!("${k}"));
+            return dxf_text(&layer_name(&style.name)) + &kind;
+        }
         let kind = match (self.level, self.look.ends) {
             (true, _) => "RADIAL",
             (false, Ends::Arrow) => "ARROW",
@@ -181,7 +217,10 @@ pub(super) fn words(text: &str, many: bool) -> String {
 
 impl<W: Write> Dxf<'_, W> {
     /// One table entry for each style a drawing uses.
-    pub(super) fn dimstyle(&mut self, handle: u32, table: u32, style: &Style) -> Result<()> {
+    pub(super) fn dimstyle(&mut self, handle: u32, table: u32, style: &Style, blocks: &[Definition]) -> Result<()> {
+        if let Some((cad, kind)) = style.cad {
+            return self.cad_style(handle, table, &self.tables.name_of(style), kind.map_or(cad, |k| cad.of_kind(k)), blocks);
+        }
         self.record("DIMSTYLE", handle, table, "AcDbDimStyleTableRecord", &style.name())?;
         self.put(70, 0)?;
         let look = style.look;
@@ -346,12 +385,21 @@ impl<W: Write> Dxf<'_, W> {
             let name = format!("*D{}", blocks.len() + 1);
             let mut body = Vec::new();
             let mut inside = Dxf::inside(&mut body, self, record);
-            for part in &drawn.parts {
+            for (k, part) in drawn.parts.iter().enumerate() {
+                (inside.ink, inside.pen) = drawn.look(k).unwrap_or_default();
                 // Layer 0 in a block takes the layer the dimension is on.
-                inside.shape("0", part, scale, &mut Vec::new())?;
+                match (part, style_of(&shape)) {
+                    (Shape::Text { at, height, text, angle, .. }, Some(cad)) => {
+                        inside.cad_text(cad.of_kind(kind_of(dim)), *at, height * scale, text, *angle)?;
+                    }
+                    _ => inside.shape("0", part, scale, &mut Vec::new())?,
+                }
             }
             self.next = inside.next;
             self.dimension(layer, &name, &style, &drawn, drawn.size / dim.times())?;
+            if let Some(cad) = dim.style().cad {
+                self.cad_overrides(cad, kind_of(dim), dim.times(), scale)?;
+            }
             blocks.push(DimBlock { record, begin, end, name, body });
         }
         Ok(())

@@ -10,6 +10,8 @@ pub mod error;
 pub mod eval;
 pub mod fabrication;
 mod finish;
+#[cfg(test)]
+mod cad_style_tests;
 mod fonts;
 pub mod frame;
 pub mod groups;

@@ -348,7 +348,7 @@ enum Part {
     /// How far each legend stands in from the column's edges, and its corners.
     Legends(Vec<(f64, DVec2, DVec2)>),
     KeyPlan,
-    Revisions(Laid),
+    Revisions(Box<Laid>),
     Status(Set),
     Space,
 }
@@ -874,7 +874,7 @@ impl SideBlock {
             }
             Section::Revisions => {
                 let table = self.revision_table()?;
-                Ok((table.size.y, Part::Revisions(table)))
+                Ok((table.size.y, Part::Revisions(Box::new(table))))
             }
             Section::Status => {
                 let status = self.filled_in(&self.status);

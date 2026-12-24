@@ -10,6 +10,7 @@
 
 mod build;
 mod curves;
+mod dimstyles;
 mod exact;
 mod hatch;
 mod leaders;
@@ -147,7 +148,8 @@ pub fn read_dxf_with(bytes: &[u8], options: &DxfOptions) -> Result<DxfImport> {
 
     let file = File::of(&sections, &letters);
     let mut build = Build::new(&file, letters, tables, mm_per_unit * options.scale, options);
-    let (drawing, blocks) = build.all();
+    let (mut drawing, blocks) = build.all();
+    drawing.dim_styles = build.dim_styles();
     let base = if base.is_finite() { base } else { DVec2::ZERO };
     Ok(DxfImport { drawing, blocks, notes: build.notes.lines(), version, unit, mm_per_unit, unit_known: given.is_some(), base })
 }

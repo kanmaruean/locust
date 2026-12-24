@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use algo_core::drawing::{
-    Along, DimStyle, Ends, Ink, LeaderEnd, LeaderMeets, LinearSpec, NotePlace, NotesSpec, RoundKind, RoundSpec, Side, Sizes, TitleBlock,
+    Along, CadStyle, DimStyle, Ends, Ink, LeaderEnd, LeaderMeets, LinearSpec, NotePlace, NotesSpec, RoundKind, RoundSpec, Side, Sizes, TitleBlock,
     note_text,
 };
 use algo_core::{CoreError, DataTree, Drawing, Value, ValueType};
@@ -40,7 +40,36 @@ fn style(ends: Ends, decimals: &[Value], height: &[Value]) -> Result<DimStyle, C
     let decimals = whole(single_item(decimals, "decimals")?, "decimals")?;
     let decimals =
         u8::try_from(decimals).ok().filter(|d| *d <= 8).ok_or_else(|| bad(format!("decimals must be from 0 to 8, got {decimals}")))?;
-    Ok(DimStyle { ends, decimals, text_height: number(height, "text_height_mm")? })
+    Ok(DimStyle { ends, decimals, text_height: number(height, "text_height_mm")?, cad: None })
+}
+
+/// The ports for a dimension style of an office. The first is optional and stands apart from the others.
+fn cad_ports() -> [PortSpec; 3] {
+    [
+        optional_port("style_from", ValueType::Drawing, ParamAccess::Item, "The `drawing` of an `import_dxf` node, straight from it, whose dimension styles to use: any DXF saved from a drawing of your office. The dimensions are then drawn as `style` there says: text height and font, arrows, offsets, gaps, what stands after the size, colours; and the DXF gets that style and its arrows under their own names, so CAD programs edit them like the office's own"),
+        port("style", ValueType::Text, ParamAccess::Item, Some(json!("")), "The name of one of its dimension styles, which decides instead of `ends`, `decimals`, `text_height_mm` and `font`"),
+        port("style_scale", ValueType::Text, ParamAccess::Item, Some(json!("own")), "`own`: the style's own overall scale, as in CAD (at DIMSCALE 30, text of 2.5 is 75 mm high in the model); `plot`: sized for the plot scale of the drawing"),
+    ]
+}
+
+/// The style of an office, when one is wired; `usual` is what the other ports say.
+fn cad_style(usual: DimStyle, from: &[Value], name: &[Value], scale: &[Value], font: &[Value]) -> Result<DimStyle, CoreError> {
+    let named = single_item(name, "style")?.as_text()?;
+    let to_plot = choice(scale, "style_scale", &[("own", false), ("plot", true)])?;
+    if from.is_empty() {
+        if !named.trim().is_empty() {
+            return Err(bad(format!("`style` names the dimension style `{named}`, but there is no file to take it from: wire the `drawing` of `import_dxf` to `style_from`")));
+        }
+        return Ok(usual);
+    }
+    let style = CadStyle::named(&single_item(from, "style_from")?.as_drawing()?.dim_styles, named)?;
+    if (usual.ends, usual.decimals, usual.text_height) != (Ends::Arrow, 2, 2.5) || !single_item(font, "font")?.as_text()?.trim().is_empty() {
+        return Err(bad(format!(
+            "the dimension style `{}` decides about ends, decimals, text height and font: leave `ends`, `decimals`, `text_height_mm` and `font` as they are, or change the style in the CAD program",
+            style.name
+        )));
+    }
+    DimStyle::from_cad(style, to_plot)
 }
 
 fn drawing_of(slice: &[Value]) -> Result<Drawing, CoreError> {
@@ -69,6 +98,7 @@ pub(crate) struct DrawingDimensionsNode;
 impl NodeOp for DrawingDimensionsNode {
     fn meta(&self) -> NodeMeta {
         let [decimals, height] = style_ports();
+        let [style_from, style, style_scale] = cad_ports();
         NodeMeta {
             op: "drawing_dimensions".into(),
             category: "drawing".into(),
@@ -86,6 +116,9 @@ impl NodeOp for DrawingDimensionsNode {
                 decimals,
                 height,
                 font_port(),
+                style_from,
+                style,
+                style_scale,
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
         }
@@ -94,8 +127,8 @@ impl NodeOp for DrawingDimensionsNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch_with(
             inputs,
-            &["drawing", "along", "sizes", "side", "offset_mm", "ends", "decimals", "text_height_mm", "font"],
-            &["points", "line_at", "texts"],
+            &["drawing", "along", "sizes", "side", "offset_mm", "ends", "decimals", "text_height_mm", "font", "style", "style_scale"],
+            &["points", "line_at", "texts", "style_from"],
             &["drawing"],
             |b, optional| {
                 let mut drawing = drawing_of(b[0])?;
@@ -126,7 +159,7 @@ impl NodeOp for DrawingDimensionsNode {
                         p => Some(single_item(p, "line_at")?.as_point()?),
                     },
                     texts: texts(optional[2])?,
-                    style: style(ends, b[6], b[7])?,
+                    style: cad_style(style(ends, b[6], b[7])?, optional[3], b[9], b[10], b[8])?,
                 })?;
                 in_font(&mut drawing, before, b[8])?;
                 Ok(vec![vec![Value::Drawing(drawing)]])
@@ -139,6 +172,7 @@ pub(crate) struct DrawingRadiusDimensionsNode;
 impl NodeOp for DrawingRadiusDimensionsNode {
     fn meta(&self) -> NodeMeta {
         let [decimals, height] = style_ports();
+        let [style_from, style, style_scale] = cad_ports();
         NodeMeta {
             op: "drawing_radius_dimensions".into(),
             category: "drawing".into(),
@@ -153,6 +187,9 @@ impl NodeOp for DrawingRadiusDimensionsNode {
                 decimals,
                 height,
                 font_port(),
+                style_from,
+                style,
+                style_scale,
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
         }
@@ -161,8 +198,8 @@ impl NodeOp for DrawingRadiusDimensionsNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch_with(
             inputs,
-            &["drawing", "kind", "angle_deg", "offset_mm", "decimals", "text_height_mm", "font"],
-            &["points", "texts"],
+            &["drawing", "kind", "angle_deg", "offset_mm", "decimals", "text_height_mm", "font", "style", "style_scale"],
+            &["points", "texts", "style_from"],
             &["drawing"],
             |b, optional| {
                 let mut drawing = drawing_of(b[0])?;
@@ -178,7 +215,7 @@ impl NodeOp for DrawingRadiusDimensionsNode {
                     angles_deg: numbers(b[2])?,
                     offsets: numbers(b[3])?,
                     texts: texts(optional[1])?,
-                    style: style(Ends::Arrow, b[4], b[5])?,
+                    style: cad_style(style(Ends::Arrow, b[4], b[5])?, optional[2], b[7], b[8], b[6])?,
                 })?;
                 in_font(&mut drawing, before, b[6])?;
                 Ok(vec![vec![Value::Drawing(drawing)]])
@@ -191,6 +228,7 @@ pub(crate) struct DrawingAngleDimensionsNode;
 impl NodeOp for DrawingAngleDimensionsNode {
     fn meta(&self) -> NodeMeta {
         let [decimals, height] = style_ports();
+        let [style_from, style, style_scale] = cad_ports();
         NodeMeta {
             op: "drawing_angle_dimensions".into(),
             category: "drawing".into(),
@@ -205,6 +243,9 @@ impl NodeOp for DrawingAngleDimensionsNode {
                 decimals,
                 height,
                 font_port(),
+                style_from,
+                style,
+                style_scale,
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
         }
@@ -213,8 +254,8 @@ impl NodeOp for DrawingAngleDimensionsNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch_with(
             inputs,
-            &["drawing", "vertex", "from", "to", "radius_mm", "decimals", "text_height_mm", "font"],
-            &["texts"],
+            &["drawing", "vertex", "from", "to", "radius_mm", "decimals", "text_height_mm", "font", "style", "style_scale"],
+            &["texts", "style_from"],
             &["drawing"],
             |b, optional| {
                 let mut drawing = drawing_of(b[0])?;
@@ -228,7 +269,7 @@ impl NodeOp for DrawingAngleDimensionsNode {
                 if texts.len() > count {
                     return Err(bad(format!("{} texts for {count} angle(s); give one per angle at most", texts.len())));
                 }
-                let style = style(Ends::Arrow, b[5], b[6])?;
+                let style = cad_style(style(Ends::Arrow, b[5], b[6])?, optional[1], b[8], b[9], b[7])?;
                 for i in 0..count {
                     let at = |k: usize| corners[k][i.min(corners[k].len() - 1)];
                     let text = texts.get(i).map_or("", String::as_str);

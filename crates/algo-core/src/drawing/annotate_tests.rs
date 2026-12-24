@@ -35,7 +35,7 @@ fn seen(b: Brep, view: &str) -> Drawing {
     view_drawing(&[Source::new(&Value::Brep(b), 0.0).unwrap()], &spec).unwrap()
 }
 
-const STYLE: DimStyle = DimStyle { ends: Ends::Arrow, decimals: 2, text_height: 2.5 };
+const STYLE: DimStyle = DimStyle { ends: Ends::Arrow, decimals: 2, text_height: 2.5, cad: None };
 
 fn linear(points: &[[f64; 3]], along: Along) -> LinearSpec {
     LinearSpec {

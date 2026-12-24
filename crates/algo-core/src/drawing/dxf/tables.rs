@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::annotations::Style;
+use super::cad_styles::style_of;
 use super::fonts::Fonts;
 use super::images::Pictures;
 use super::own::{OwnLineTypes, OwnStyles};
@@ -82,6 +83,8 @@ impl Tables {
         if !drawing.layers.iter().any(|l| l.name == "0") {
             t.layer(None, &Layer::new("0", 7, Linetype::Continuous, 25));
         }
+        // The arrows of an office's dimensions keep the names CAD programs know them by.
+        drawing.entities.iter().for_each(|e| t.heads(&e.shape));
         t.add(drawing);
         t.on_paper = true;
         drawing.layouts.iter().filter(|l| l.plotting.is_none()).for_each(|l| t.add(&l.sheet));
@@ -127,9 +130,17 @@ impl Tables {
             Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, drawing.letters_of(e), &mut self.styles);
             e.pen.linetype.into_iter().for_each(|l| self.lines.add(l));
             self.own.add(&e.shape);
+            self.heads(&e.shape);
             if let Shape::Insert(i) = &e.shape {
                 self.block(&i.block);
             }
+        }
+    }
+
+    /// The blocks a dimension's style has for arrows.
+    fn heads(&mut self, shape: &Shape) {
+        for style in style_of(shape).into_iter().flat_map(|s| std::iter::once(s).chain(s.kinds.values())) {
+            style.heads.values().for_each(|b| self.block(b));
         }
     }
 
@@ -215,6 +226,13 @@ impl Tables {
 
     /// The name of the dimension style an entity in `letters` is written with at a plot scale.
     pub fn style_name(&self, shape: &Shape, scale: f64, letters: Letters) -> String {
-        Style::of(shape, scale, self.scale, letters).map(|s| s.name()).unwrap_or_default()
+        Style::of(shape, scale, self.scale, letters).map(|s| self.name_of(&s)).unwrap_or_default()
+    }
+
+    /// The name of a style, with a number where another file's has the same.
+    pub fn name_of(&self, style: &Style) -> String {
+        let name = style.name();
+        let before = self.styles.iter().take_while(|s| *s != style).filter(|s| s.name().eq_ignore_ascii_case(&name)).count();
+        if before == 0 { name } else { format!("{name}_{}", before + 1) }
     }
 }
