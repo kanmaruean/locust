@@ -290,4 +290,6 @@ fn colour_indices_are_the_ones_cad_programs_show() {
         assert_eq!(nearest_index(rgb), index, "{index}");
     }
     assert_eq!((nearest_index([0; 3]), nearest_index([254, 2, 1])), (7, 1));
+    // White hides what is behind it on paper: 7 would be black there.
+    assert_eq!([[255; 3], [240, 245, 250], [12; 3]].map(nearest_index), [255, 255, 7]);
 }

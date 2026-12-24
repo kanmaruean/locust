@@ -82,14 +82,12 @@ pub fn index_rgb(index: u8) -> [u8; 3] {
     }
 }
 
-/// The index nearest a colour, for files that can't hold true colours. Black gives 7, which is
-/// black on paper.
+/// The index nearest a colour, for files that can't hold true colours. 7 stands for black, which it is
+/// on paper, and never for white: that is 255, in which CAD programs plot nothing.
 pub fn nearest_index(rgb: [u8; 3]) -> u8 {
-    if rgb == [0; 3] {
-        return 7;
-    }
     let off = |i: &u8| -> i32 {
-        index_rgb(*i).into_iter().zip(rgb).map(|(a, b)| (i32::from(a) - i32::from(b)).pow(2)).sum()
+        let plotted = if *i == 7 { [0; 3] } else { index_rgb(*i) };
+        plotted.into_iter().zip(rgb).map(|(a, b)| (i32::from(a) - i32::from(b)).pow(2)).sum()
     };
-    (1..=254).min_by_key(off).unwrap_or(7)
+    (1..=255).min_by_key(off).unwrap_or(7)
 }
