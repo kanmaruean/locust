@@ -560,7 +560,9 @@ fn locusts_own_files_come_back_the_same() {
         end: LeaderEnd::Arrow,
         arrow: 2.5,
         meets: LeaderMeets::FirstLine,
+        gap: None,
         ink: Ink::Index(5),
+        lineweight: None,
         height: 2.5,
         text: "two\nlines".into(),
     };

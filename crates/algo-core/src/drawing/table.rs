@@ -62,6 +62,12 @@ pub struct Table {
     /// How it is written, and its title and headings where that is another way.
     pub letters: Letters,
     pub heading: Option<Letters>,
+    /// Capital heights of the title and the headings, where they are not to go by the texts'.
+    pub title_height: Option<f64>,
+    pub heading_height: Option<f64>,
+    /// Write every text exactly as high as asked, and refuse one that doesn't fit, instead of making
+    /// it smaller.
+    pub exact: bool,
 }
 
 impl Default for Table {
@@ -80,6 +86,9 @@ impl Default for Table {
             lines: Layer::new("TABLE", 7, Linetype::Continuous, 18),
             letters: Letters::default(),
             heading: None,
+            title_height: None,
+            heading_height: None,
+            exact: false,
         }
     }
 }
@@ -176,8 +185,10 @@ impl Table {
                 return Err(bad(format!("{what} of a table must be from 0 to 5000, got {v}")));
             }
         }
-        if !(0.5..=50.0).contains(&self.text_height) {
-            return Err(bad(format!("the text of a table must be 0.5 to 50 mm high, got {}", self.text_height)));
+        for h in [Some(self.text_height), self.title_height, self.heading_height].into_iter().flatten() {
+            if !(0.5..=50.0).contains(&h) {
+                return Err(bad(format!("the text of a table must be 0.5 to 50 mm high, got {h}")));
+            }
         }
         if !(1.0..=1000.0).contains(&self.drawing_height) {
             return Err(bad(format!("drawings in a table can be 1 to 1000 mm high, got {}", self.drawing_height)));
@@ -205,10 +216,10 @@ impl Table {
         let headings: Vec<Cell> = self.columns.iter().map(|c| Cell::Text(c.heading.clone())).collect();
         let mut rows = Vec::new();
         if headed {
-            rows.push(self.row(&headings, &widths, 0.0, LEAST_HEADING, "the headings", self.heading())?);
+            rows.push(self.row(&headings, &widths, 0.0, LEAST_HEADING, "the headings", (self.heading(), self.heading_height()))?);
         }
         for (i, r) in self.rows.iter().enumerate() {
-            rows.push(self.row(r, &widths, tallest, LEAST_TEXT, &format!("row {}", i + 1), self.letters)?);
+            rows.push(self.row(r, &widths, tallest, LEAST_TEXT, &format!("row {}", i + 1), (self.letters, self.text_height))?);
         }
         // Rows from here on run down the paper.
         if self.upward {
@@ -227,11 +238,11 @@ impl Table {
             .collect();
         let mut y = 0.0;
         if !self.title.trim().is_empty() {
-            let height = TITLE * self.text_height;
+            let height = self.title_height();
             let letters = Letters { bold: true, ..self.heading() };
             let room =
-                Fit { width: width - 2.0 * PAD, height, least: LEAST_TEXT.min(height), lines: 2, stretch: letters.stretch_of(&self.title) };
-            let set = fit(&self.title, room).ok_or_else(|| too_long("the title", &self.title, room.width))?;
+                Fit { width: width - 2.0 * PAD, height, least: self.least(LEAST_TEXT, height), lines: 2, stretch: letters.stretch_of(&self.title) };
+            let set = fit(&self.title, room).ok_or_else(|| too_long("the title", &self.title, room))?;
             let (x, align) = if self.rules || self.frame { (0.5 * width, Align::Center) } else { (0.0, Align::Left) };
             write(&mut d, letters, text(DVec2::new(x, y - PAD_TEXT * height), &set, align, VAlign::Top));
             y -= set.size().y + 2.0 * PAD_TEXT * height;
@@ -279,6 +290,19 @@ impl Table {
         self.heading.unwrap_or(self.letters)
     }
 
+    fn heading_height(&self) -> f64 {
+        self.heading_height.unwrap_or(self.text_height)
+    }
+
+    fn title_height(&self) -> f64 {
+        self.title_height.unwrap_or(TITLE * self.text_height)
+    }
+
+    /// How small a text `height` high may get to fit.
+    fn least(&self, usual: f64, height: f64) -> f64 {
+        if self.exact { height } else { usual.min(height) }
+    }
+
     /// The room for a drawing in a cell of a column this wide.
     fn room(&self, width: f64) -> DVec2 {
         DVec2::new(width - 2.0 * PAD_DRAWING, self.drawing_height)
@@ -292,16 +316,16 @@ impl Table {
         drawing: f64,
         least: f64,
         what: &str,
-        letters: Letters,
+        (letters, height): (Letters, f64),
     ) -> Result<Row<'a>> {
-        let mut row = Row { height: self.row_height, text: self.text_height, letters, cells: Vec::new() };
+        let mut row = Row { height: self.row_height, text: height, letters, cells: Vec::new() };
         for (cell, width) in cells.iter().zip(widths) {
             match cell {
                 Cell::Text(t) => {
-                    let least = least.min(self.text_height);
+                    let least = self.least(least, height);
                     let stretch = letters.stretch_of(t);
-                    let room = Fit { width: width - 2.0 * PAD, height: self.text_height, least, lines: 1000, stretch };
-                    let set = fit(t, room).ok_or_else(|| too_long(what, t, room.width))?;
+                    let room = Fit { width: width - 2.0 * PAD, height, least, lines: 1000, stretch };
+                    let set = fit(t, room).ok_or_else(|| too_long(what, t, room))?;
                     row.text = row.text.max(set.size().y);
                     row.cells.push(Content::Text(set));
                 }
@@ -313,7 +337,7 @@ impl Table {
                 }
             }
         }
-        row.height = row.height.max(row.text + 2.0 * PAD_TEXT * self.text_height);
+        row.height = row.height.max(row.text + 2.0 * PAD_TEXT * height);
         Ok(row)
     }
 
@@ -324,7 +348,7 @@ impl Table {
         // What a column needs at least, and to have nothing wrapped.
         let needs = |j: usize| {
             let heading = &self.columns[j].heading;
-            let of_heading = high(self.heading(), heading);
+            let of_heading = self.heading_height() * self.heading().stretch_of(heading);
             let mut least = longest_piece(heading) * of_heading;
             let mut most = heading.split('\n').map(line_width).fold(0.0, f64::max) * of_heading;
             for cell in self.rows.iter().filter_map(|r| r.get(j)) {
@@ -387,12 +411,18 @@ impl Table {
 }
 
 /// Text that doesn't fit however small it is written.
-pub(crate) fn too_long(what: &str, text: &str, width: f64) -> crate::error::CoreError {
+/// Says that a text doesn't fit its room.
+pub(crate) fn too_long(what: &str, text: &str, room: Fit) -> crate::error::CoreError {
     let short: String = text.chars().take(40).collect();
     let more = if text.chars().count() > 40 { "..." } else { "" };
+    let (letters, or) = if room.least < room.height {
+        ("even in the smallest letters".to_string(), "")
+    } else {
+        (format!("written {} mm high", tidy(room.height)), ", or a smaller height")
+    };
     bad(format!(
-        "{what}: \"{short}{more}\" is too long for the {} mm there is, even in the smallest letters; shorten it or give it more width",
-        (width * 10.0).round() / 10.0
+        "{what}: \"{short}{more}\" is too long for the {} mm there is, {letters}; shorten it or give it more width{or}",
+        (room.width * 10.0).round() / 10.0
     ))
 }
 
@@ -419,6 +449,10 @@ pub struct LegendStyle {
     /// How it is written, and its title and headings where that is another way.
     pub letters: Letters,
     pub heading: Option<Letters>,
+    /// As for a [`Table`].
+    pub title_height: Option<f64>,
+    pub heading_height: Option<f64>,
+    pub exact: bool,
 }
 
 /// Symbols with what they stand for.
@@ -443,9 +477,10 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
     }
     if counted {
         // Just wide enough for the numbers; descriptions get the rest.
-        let wide = |l: Letters, text: &str| line_width(text) * style.text_height * l.stretch_of(text);
-        let widest = items.iter().map(|i| wide(style.letters, &i.quantity)).fold(0.0, f64::max);
-        let heading = wide(style.heading.unwrap_or(style.letters), &columns[2].heading);
+        let wide = |l: Letters, height: f64, text: &str| line_width(text) * height * l.stretch_of(text);
+        let widest = items.iter().map(|i| wide(style.letters, style.text_height, &i.quantity)).fold(0.0, f64::max);
+        let high = style.heading_height.unwrap_or(style.text_height);
+        let heading = wide(style.heading.unwrap_or(style.letters), high, &columns[2].heading);
         columns[2].width = (widest.max(heading) + 2.0 * PAD).max(3.0);
     }
     let rows = items
@@ -470,14 +505,17 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
         frame: style.rules,
         letters: style.letters,
         heading: style.heading,
+        title_height: style.title_height,
+        heading_height: style.heading_height,
+        exact: style.exact,
         ..Table::default()
     }
     .draw()?;
     if counted && !style.rules && !style.title.trim().is_empty() {
         // Beside the title, over the numbers: without lines there is no row of headings.
-        let height = TITLE * style.text_height;
+        let height = style.title_height.unwrap_or(TITLE * style.text_height);
         let at = DVec2::new(laid.size.x - PAD, -PAD_TEXT * height);
-        let heading = Set { lines: vec!["QTY".into()], height: style.text_height };
+        let heading = Set { lines: vec!["QTY".into()], height: style.heading_height.unwrap_or(style.text_height) };
         write(&mut laid.drawing, style.heading.unwrap_or(style.letters), text(at, &heading, Align::Right, VAlign::Top));
     }
     Ok(laid)

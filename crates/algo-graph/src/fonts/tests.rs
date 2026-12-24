@@ -115,3 +115,93 @@ fn a_font_for_the_whole_set_leaves_what_has_one() {
     let err = chain(&[("title_block_side", json!({ "font": "Arial, Helvetica" }))]).unwrap_err();
     assert!(err.contains("give a family as Windows calls it"), "{err}");
 }
+
+/// What each text of the DXF says with its height in paper millimetres, exactly as they are written.
+fn heights(d: &Drawing) -> BTreeMap<String, f64> {
+    let mut out = Vec::new();
+    write_dxf(&Drawing { plot_scale: 1.0, ..d.clone() }, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut all = BTreeMap::new();
+    let mut now = ("", "", 0.0);
+    for pair in lines.as_chunks::<2>().0 {
+        match pair[0] {
+            "0" => {
+                if ["TEXT", "MTEXT", "ATTRIB"].contains(&now.0) {
+                    all.insert(now.1.to_string(), now.2);
+                }
+                now = (pair[1], "", 0.0);
+            }
+            "1" => now.1 = pair[1],
+            "40" => now.2 = pair[1].parse().unwrap(),
+            _ => {}
+        }
+    }
+    all
+}
+
+fn check_heights(d: &Drawing, wanted: &[(&str, f64)]) {
+    let all = heights(d);
+    for (text, height) in wanted {
+        assert_eq!(all.get(*text), Some(height), "{text}: {all:?}");
+    }
+}
+
+#[test]
+fn every_height_given_is_the_height_written() {
+    let title = json!({
+        "titles": ["HALL"], "scales": ["SCALE 1:50"], "numbers": ["12"], "sheets": ["AV 05"], "text_height_mm": 3.0, "scale_height_mm": 2.0,
+        "number_height_mm": 3.0, "sheet_height_mm": 2.043, "circle_mm": 12.0
+    });
+    check_heights(&chain(&[("title_symbol", title)]).unwrap(), &[("HALL", 3.0), ("SCALE 1:50", 2.0), ("12", 3.0), ("AV 05", 2.043)]);
+    // Bigger than what the circle would take by itself.
+    let mark = json!({ "points": [[0, 0, 0]], "numbers": ["104"], "sheets": ["AV-105"], "number_height_mm": 2.5, "sheet_height_mm": 2.0 });
+    check_heights(&chain(&[("elevation_symbol", mark)]).unwrap(), &[("104", 2.5), ("AV-105", 2.0)]);
+
+    let block = json!({
+        "project": "HALL", "client": "NORTH STUDIO", "number": "AV 05", "sheet": "3 / 12", "notes": ["Check on site."],
+        "revisions": ["A | 2026-03-02 | FIRST | KM"], "sections": ["project", "client", "number", "notes", "revisions", "PHASE=2", "ZONE=B"],
+        "text_heights": ["labels: 1.835", "headings: 2.002", "project: 1.986", "number: 2.043", "notes: 1.511", "revisions: 1.499",
+            "revision_headings: 1.6", "fields: 1.7", "zone: 1.9"]
+    });
+    let column = chain(&[("title_block_side", block)]).unwrap();
+    check_heights(&column, &[
+        ("PROJECT", 1.835), ("DRAWING NO.", 1.835), ("GENERAL NOTES", 2.002), ("HALL", 1.986), ("AV 05", 2.043), ("NORTH STUDIO", 3.0),
+        ("Check on site.", 1.511), ("FIRST", 1.499), ("DESCRIPTION", 1.6), ("2", 1.7), ("B", 1.9),
+    ]);
+
+    let table = json!({
+        "title": "RACK", "headings": ["NO", "ITEM"], "rows": ["1 | AMPLIFIER"], "separator": "|", "width_mm": 60.0, "text_height_mm": 1.986,
+        "heading_height_mm": 1.835, "title_height_mm": 2.043
+    });
+    check_heights(&chain(&[("drawing_table", table)]).unwrap(), &[("RACK", 2.043), ("ITEM", 1.835), ("AMPLIFIER", 1.986)]);
+}
+
+#[test]
+fn text_only_shrinks_where_it_may() {
+    let table = |shrink: bool| {
+        json!({
+            "headings": ["ITEM"], "rows": ["LOUDSPEAKERS"], "separator": "|", "column_widths_mm": [27.0], "text_height_mm": 2.5, "shrink_to_fit": shrink
+        })
+    };
+    let small = heights(&chain(&[("drawing_table", table(true))]).unwrap())["LOUDSPEAKERS"];
+    assert!(small < 2.5, "{small}");
+    let e = chain(&[("drawing_table", table(false))]).err().unwrap();
+    assert!(e.contains("LOUDSPEAKERS") && e.contains("written 2.5 mm high") && e.contains("smaller height"), "{e}");
+
+    let block = |more: Json| {
+        let mut block = json!({ "sections": ["title", "number"], "number": "AV-PLAN-LEVEL-02-105", "sheet": "", "revision": "" });
+        block.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        chain(&[("title_block_side", block)])
+    };
+    let small = heights(&block(json!({})).unwrap())["AV-PLAN-LEVEL-02-105"];
+    assert!(small < 5.0, "{small}");
+    for more in [json!({ "shrink_to_fit": false }), json!({ "text_heights": ["number: 5"] })] {
+        let e = block(more).err().unwrap();
+        assert!(e.contains("AV-PLAN-LEVEL-02-105") && e.contains("written 5 mm high"), "{e}");
+    }
+    for (heights, wanted) in [("nubmer: 3", "no text named `nubmer`"), ("number: big", "needs a number of millimetres"), ("number: 50", "from 0.5 to 20 mm")] {
+        let e = block(json!({ "text_heights": [heights] })).err().unwrap();
+        assert!(e.contains(wanted), "{e}");
+    }
+}

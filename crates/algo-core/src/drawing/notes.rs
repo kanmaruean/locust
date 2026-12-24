@@ -53,8 +53,12 @@ pub struct Note {
     /// Length of an arrow in paper millimetres; a dot is half that across.
     pub arrow: f64,
     pub meets: LeaderMeets,
+    /// Between a leader and the text in paper millimetres, where it is not to go by the text's height.
+    pub gap: Option<f64>,
     /// Colour of the leaders, where that is not the text's.
     pub ink: Ink,
+    /// Thickness of their lines in hundredths of a millimetre, where it is not the layer's.
+    pub lineweight: Option<u16>,
     /// Capital height in paper millimetres.
     pub height: f64,
     pub text: String,
@@ -111,7 +115,7 @@ fn bend(tip: DVec2, end: DVec2, landing: f64, lean: f64, least: f64) -> f64 {
 impl Note {
     /// Between the leaders and the text, in paper millimetres.
     pub(crate) fn gap(&self) -> f64 {
-        if self.meets == LeaderMeets::FirstLine { 0.5 * self.height } else { 0.25 * self.height }
+        self.gap.unwrap_or(if self.meets == LeaderMeets::FirstLine { 0.5 * self.height } else { 0.25 * self.height })
     }
 
     /// The least length of a leader's first piece in paper millimetres. CAD programs leave out an
@@ -278,7 +282,12 @@ pub struct NotesSpec {
     /// Length of arrows in paper millimetres; zero makes them as long as letters are high.
     pub arrow: f64,
     pub meets: LeaderMeets,
+    /// Between a leader and the text, and the least level part before it, in paper millimetres; none
+    /// go by the text's height.
+    pub gap: Option<f64>,
+    pub landing: Option<f64>,
     pub ink: Ink,
+    pub lineweight: Option<u16>,
     /// Longest line in paper millimetres; zero breaks lines only where the text does.
     pub width: f64,
     pub height: f64,
@@ -312,6 +321,11 @@ impl Drawing {
         }
         if spec.arrow != 0.0 && !(0.5..=20.0).contains(&spec.arrow) {
             return Err(bad(format!("arrow_mm must be from 0.5 to 20, or 0 for arrows as long as the text is high; got {}", spec.arrow)));
+        }
+        for (what, v) in [("gap_mm", spec.gap), ("dogleg_mm", spec.landing)] {
+            if let Some(v) = v.filter(|v| !(0.0..=200.0).contains(v)) {
+                return Err(bad(format!("{what} must be from 0 to 200, got {v}")));
+            }
         }
         let counts = if counts.is_empty() { vec![1; points.len()] } else { counts.clone() };
         let total: usize = counts.iter().sum();
@@ -373,21 +387,23 @@ impl Drawing {
                 flush_left: spec.flush_left,
                 lean: spec.lean_deg.to_radians(),
                 // A letter's height.
-                landing: if text.is_empty() { 0.0 } else { *height },
+                landing: spec.landing.unwrap_or(if text.is_empty() { 0.0 } else { *height }),
                 end: spec.end,
                 arrow: if spec.arrow == 0.0 { height.min(3.5) } else { spec.arrow },
                 meets: spec.meets,
+                gap: spec.gap,
                 ink: spec.ink,
+                lineweight: spec.lineweight,
                 height: *height,
                 text,
             });
         }
         match spec.place {
-            NotePlace::Column(x) => self.line_up(notes.iter_mut().collect(), x, spec.leftward, spec.letters)?,
+            NotePlace::Column(x) => self.line_up(notes.iter_mut().collect(), x, spec.leftward, spec)?,
             NotePlace::Columns => {
                 let (left, right) = self.by_side(&mut notes);
-                self.line_up(left, None, Some(true), spec.letters)?;
-                self.line_up(right, None, Some(false), spec.letters)?;
+                self.line_up(left, None, Some(true), spec)?;
+                self.line_up(right, None, Some(false), spec)?;
             }
             _ => {}
         }
@@ -432,7 +448,7 @@ impl Drawing {
 
     /// Put notes under one another beside the drawing (`leftward`: on its left), or with their
     /// leaders ending at `x`.
-    fn line_up(&self, mut notes: Vec<&mut Note>, x: Option<f64>, leftward: Option<bool>, letters: Letters) -> Result<()> {
+    fn line_up(&self, mut notes: Vec<&mut Note>, x: Option<f64>, leftward: Option<bool>, spec: &NotesSpec) -> Result<()> {
         let scale = self.resolved_scale();
         let tips = || notes.iter().flat_map(|n| n.tips.iter().copied());
         let Some((lo, hi)) = tips().map(|p| (p, p)).reduce(|(a, b), (c, d)| (a.min(c), b.max(d))) else {
@@ -465,6 +481,7 @@ impl Drawing {
                     space: n.space(),
                     lean: n.lean,
                     least: n.least(),
+                    landing: spec.landing.unwrap_or(n.height),
                     height: n.height,
                 })
                 .collect(),
@@ -481,7 +498,7 @@ impl Drawing {
         }
         let middle = 0.5 * (lo.y + hi.y);
         // Lines that start below each other do so all down the column.
-        let width = |n: &Note| text_size(&n.text).x * n.height * letters.stretch_of(&n.text);
+        let width = |n: &Note| text_size(&n.text).x * n.height * spec.letters.stretch_of(&n.text);
         let widest = notes.iter().map(|n| width(n)).fold(0.0, f64::max);
         for (n, level) in notes.iter_mut().zip(levels) {
             n.leftward = left;
@@ -489,7 +506,7 @@ impl Drawing {
             n.from = DVec2::new(x, middle);
             n.out = DVec2::new(out + side * further, level - middle / scale);
             // Where the column has the leaders bend.
-            n.landing = n.height + further;
+            n.landing = spec.landing.unwrap_or(n.height) + further;
             n.via.clear();
         }
         Ok(())
@@ -505,6 +522,8 @@ struct Row {
     space: f64,
     lean: f64,
     least: f64,
+    /// The least level part before its text.
+    landing: f64,
     height: f64,
 }
 
@@ -553,7 +572,7 @@ impl Column {
         let end = DVec2::new(self.end, level);
         let mut out = Vec::new();
         for &t in &n.tips {
-            let bend = DVec2::new(bend(t, end, n.height, n.lean, n.least), level);
+            let bend = DVec2::new(bend(t, end, n.landing, n.lean, n.least), level);
             out.extend([(t, bend), (bend, end)]);
         }
         out
@@ -621,7 +640,7 @@ impl Column {
             .map(|level| {
                 let up = |i: usize| {
                     let t = self.notes[i].middle();
-                    (t.y - level).atan2((self.end - self.notes[i].height - t.x).max(1e-6))
+                    (t.y - level).atan2((self.end - self.notes[i].landing - t.x).max(1e-6))
                 };
                 let k = (0..left.len()).max_by(|&a, &b| up(left[a]).total_cmp(&up(left[b])).then(b.cmp(&a))).unwrap_or(0);
                 left.remove(k)

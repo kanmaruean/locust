@@ -72,7 +72,7 @@ pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
 pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
 pub use source::Source;
 pub use svg::write_svg;
-pub use symbols::{Pointer, SectionMark, elevation_symbol, scale_text, symbol_layer, title_symbol};
+pub use symbols::{MarkSizes, Pointer, SectionMark, TitleSizes, elevation_symbol, scale_text, symbol_layer, title_symbol};
 pub use table::{Cell, Column, Laid, LegendItem, LegendStyle, Table, layer_sample, legend};
 pub use template::{KeyPlanAt, Labelled, Section, SideBlock, Template};
 pub use text::{Align, VAlign};
@@ -310,11 +310,15 @@ impl Shape {
         }
     }
 
-    /// The colour of one of the shapes it is [drawn](Self::drawn) with, when its own is `ink`.
-    fn ink_of(&self, part: &Shape, ink: Ink) -> Ink {
+    /// The colour and pen of one of the shapes it is [drawn](Self::drawn) with, when its own are
+    /// `ink` and `pen`.
+    fn look_of(&self, part: &Shape, ink: Ink, pen: Pen) -> (Ink, Pen) {
         match self {
-            Self::Note(n) if n.ink != Ink::ByLayer && !matches!(part, Self::Text { .. }) => n.ink,
-            _ => ink,
+            Self::Note(n) if !matches!(part, Self::Text { .. }) => {
+                let ink = if n.ink == Ink::ByLayer { ink } else { n.ink };
+                (ink, Pen { lineweight: n.lineweight.or(pen.lineweight), ..pen })
+            }
+            _ => (ink, pen),
         }
     }
 
