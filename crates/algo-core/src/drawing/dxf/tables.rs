@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use super::annotations::Style;
 use super::{FIRST_FREE, dxf_text};
+use crate::drawing::layouts::edge_layer;
 use crate::drawing::{Block, Drawing, Layer, Linetype, Shape, host_layer, layer_name};
 
 /// A layer of the file.
 pub(super) struct FileLayer {
     /// As the file has it: `PLAN|WALLS` for one of the external reference `PLAN`.
     pub name: String,
+    /// The name it goes by in the drawing, which viewports freeze it by.
+    pub host: String,
     pub layer: Layer,
     pub handle: u32,
     /// Belongs to an external reference.
@@ -32,6 +35,8 @@ pub(super) struct Tables {
     pub styles: Vec<Style>,
     /// Place in `blocks` by the address of the block an insert points to.
     known: BTreeMap<usize, usize>,
+    /// The layers of the edges of viewports: of those not plotted, and of those that are.
+    edges: [String; 2],
     /// The drawing's own plot scale.
     scale: f64,
 }
@@ -54,6 +59,14 @@ impl Tables {
         }
         t.add(drawing, None);
         drawing.layouts.iter().for_each(|l| t.add(&l.sheet, None));
+        for border in [false, true] {
+            let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border));
+            if used {
+                let layer = edge_layer(border, |n| t.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)).map(|l| &l.layer));
+                t.edges[border as usize].clone_from(&layer.name);
+                t.layer(None, &layer);
+            }
+        }
         // The viewport table entry and three line types come before the layers.
         let mut next = FIRST_FREE + 4;
         for l in &mut t.layers {
@@ -71,7 +84,8 @@ impl Tables {
     fn layer(&mut self, link: Option<&str>, layer: &Layer) {
         let name = file_layer(link, &layer.name);
         if !self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(&name)) {
-            self.layers.push(FileLayer { name, layer: layer.clone(), handle: 0, linked: link.is_some() });
+            let host = host_layer(link, &layer.name);
+            self.layers.push(FileLayer { name, host, layer: layer.clone(), handle: 0, linked: link.is_some() });
         }
     }
 
@@ -114,6 +128,11 @@ impl Tables {
     /// The names a drawing's layers have in the file, in their order.
     pub fn layer_names(&self, drawing: &Drawing) -> Vec<String> {
         drawing.layers.iter().map(|l| file_layer(None, &l.name)).collect()
+    }
+
+    /// The layer the edge of a viewport lies on, plotted or not.
+    pub fn edge(&self, border: bool) -> &str {
+        &self.edges[border as usize]
     }
 
     pub fn block_name(&self, block: &Arc<Block>) -> &str {
