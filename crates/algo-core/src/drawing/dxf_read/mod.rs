@@ -18,6 +18,7 @@ mod letters;
 mod notes;
 mod outlines;
 mod pairs;
+mod preview;
 mod sheets;
 mod tables;
 mod texts;

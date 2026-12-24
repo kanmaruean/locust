@@ -24,9 +24,9 @@ struct Look {
 struct Glyph {
     c: char,
     look: usize,
-    /// How far the next one is, and how much of that is empty behind the letter.
+    /// How far the next one is, and how much of that is empty before and behind the letter.
     wide: f64,
-    empty: f64,
+    empty: [f64; 2],
 }
 
 /// A line of the text itself, before it is wrapped.
@@ -49,7 +49,7 @@ fn letters(look: &Look) -> Letters {
 
 fn glyph(c: char, look: usize, looks: &Look) -> Glyph {
     let (wide, empty) = letter_room(c, letters(looks));
-    Glyph { c, look, wide: wide * looks.height, empty: empty * looks.height }
+    Glyph { c, look, wide: wide * looks.height, empty: empty.map(|e| e * looks.height) }
 }
 
 pub(super) fn runs(text: &StyledText, tokens: Vec<Token>) -> Vec<Run> {
@@ -115,7 +115,8 @@ pub(super) fn runs(text: &StyledText, tokens: Vec<Token>) -> Vec<Run> {
             let line = trimmed(line);
             let side = p.side.unwrap_or(own);
             let indent = if side == Side::Left { p.left + if n == 0 { p.first } else { 0.0 } } else { 0.0 };
-            let mut x = left + indent + share(side) * (room - long(line));
+            // Letters stand at the edge themselves, without what is empty before them.
+            let mut x = left + indent + share(side) * (room - long(line)) - line.first().map_or(0.0, |g| g.empty[0]);
             // What follows a tab stands by itself.
             for piece in line.chunk_by(|a, b| a.look == b.look && a.c != '\t' && b.c != '\t') {
                 let look = &looks[piece[0].look];
@@ -139,12 +140,13 @@ pub(super) fn runs(text: &StyledText, tokens: Vec<Token>) -> Vec<Run> {
     out
 }
 
-/// From the start of the first letter of a line to where the last one ends.
+/// From where the first letter of a line begins to where the last one ends.
 fn length(line: &[Glyph]) -> f64 {
-    line.iter().map(|g| g.wide).sum::<f64>() - line.last().map_or(0.0, |g| g.empty)
+    let ends = line.first().zip(line.last()).map_or(0.0, |(a, b)| a.empty[0] + b.empty[1]);
+    line.iter().map(|g| g.wide).sum::<f64>() - ends
 }
 
-/// A text of one line.
+/// A text of one line. What is empty beside its letters counts here, as in CAD programs.
 fn line(text: &StyledText, tokens: Vec<Token>, look: Look, to: Option<DVec2>, how: [i64; 3]) -> Vec<Run> {
     let said: String = tokens.into_iter().filter_map(|t| if let What::Letter(c) = t.what { Some(c) } else { None }).collect();
     if said.trim().is_empty() {
@@ -152,7 +154,7 @@ fn line(text: &StyledText, tokens: Vec<Token>, look: Look, to: Option<DVec2>, ho
     }
     let (at, angle, align, valign) = stand(text.at, to, how, text.height, text.angle);
     let letters = letters(&look);
-    let wide = length(&said.chars().map(|c| glyph(c, 0, &look)).collect::<Vec<_>>());
+    let wide: f64 = said.chars().map(|c| glyph(c, 0, &look).wide).sum();
     let x = match align {
         Align::Left => 0.0,
         Align::Center => -0.5 * wide,
@@ -193,7 +195,8 @@ fn parted(tokens: Vec<Token>, usual: Look, height: f64) -> (Vec<Look>, Vec<Parag
         match t.what {
             What::Letter(c) => put(p, &mut looks, &now, c.encode_utf8(&mut [0; 4])),
             What::Tab => {
-                let x: f64 = p.left + p.first + p.glyphs.iter().map(|g| g.wide).sum::<f64>();
+                let before = p.glyphs.first().map_or(0.0, |g| g.empty[0]);
+                let x: f64 = p.left + p.first - before + p.glyphs.iter().map(|g| g.wide).sum::<f64>();
                 let stop = p.tabs.iter().copied().find(|t| *t > x + 1e-9);
                 let stop = stop.unwrap_or_else(|| ((x / (TAB * height)).floor() + 1.0) * TAB * height);
                 put(p, &mut looks, &now, "\t");
@@ -251,7 +254,7 @@ fn trimmed(line: &[Glyph]) -> &[Glyph] {
 }
 
 /// Break a paragraph into lines no wider than `width`, unless that is zero. As in CAD programs, a word
-/// too long for a line sticks out, and what is empty behind the last letter of a line doesn't count.
+/// too long for a line sticks out, and what is empty beside the letters at its ends doesn't count.
 fn wrap(p: &Paragraph, width: f64) -> Vec<&[Glyph]> {
     let all = &p.glyphs[..];
     if width <= 0.0 {
@@ -267,7 +270,7 @@ fn wrap(p: &Paragraph, width: f64) -> Vec<&[Glyph]> {
         if i > start && g.c != ' ' && (all[i - 1].c == ' ' || all[i - 1].c == BREAK || !is_thai(g.c) && may_part(all[i - 1].c, g.c)) {
             part = Some(i);
         }
-        if g.c != ' ' && x + g.wide - g.empty > width + near && let Some(at) = part {
+        if g.c != ' ' && x + g.wide - g.empty[1] - all[start].empty[0] > width + near && let Some(at) = part {
             out.push(&all[start..at]);
             (start, part, x, i) = (at, None, p.left, at);
             continue;
