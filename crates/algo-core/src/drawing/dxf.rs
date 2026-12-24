@@ -21,7 +21,7 @@ use images::Pictures;
 use layouts::{Space, Tab};
 use tables::Tables;
 
-use super::{Drawing, Entity, Fill, HATCH_SPACING, Ink, Linetype, Path, Shape, tidy};
+use super::{Drawing, Entity, Fill, HATCH_SPACING, Ink, Linetype, Path, Pen, Shape, tidy};
 use crate::error::{CoreError, Result};
 
 /// The line weights DXF knows, in hundredths of a millimetre.
@@ -86,15 +86,16 @@ struct Dxf<'a, W: Write> {
     owner: u32,
     /// Entities lie on a sheet of paper, not in the model.
     paper: bool,
-    /// The colour of the entity being written.
+    /// The colour, line type and line weight of the entity being written.
     ink: Ink,
+    pen: Pen,
     tables: &'a Tables,
 }
 
 impl<'a, W: Write> Dxf<'a, W> {
     /// For writing the entities of the block `owner` into memory, with handles after `from`'s.
     fn inside(w: &'a mut W, from: &Dxf<'a, impl Write>, owner: u32) -> Self {
-        Self { w, next: from.next, owner, paper: false, ink: Ink::ByLayer, tables: from.tables }
+        Self { w, next: from.next, owner, paper: false, ink: Ink::ByLayer, pen: Pen::default(), tables: from.tables }
     }
 
     fn put(&mut self, code: u16, value: impl Display) -> Result<()> {
@@ -175,10 +176,16 @@ impl<'a, W: Write> Dxf<'a, W> {
             self.put(67, 1)?;
         }
         self.put(8, layer)?;
+        if let Some(l) = self.pen.linetype {
+            self.put(6, l.name())?;
+        }
         match self.ink {
             Ink::ByLayer => {}
             Ink::ByBlock => self.put(62, 0)?,
             Ink::Index(c) => self.put(62, c)?,
+        }
+        if let Some(w) = self.pen.lineweight {
+            self.put(370, nearest_lineweight(w))?;
         }
         classes.iter().try_for_each(|c| self.put(100, c))
     }
@@ -233,10 +240,10 @@ impl<'a, W: Write> Dxf<'a, W> {
     ) -> Result<()> {
         let names = self.tables.layer_names(drawing);
         for e in some {
-            self.ink = e.ink;
+            (self.ink, self.pen) = (e.ink, e.pen);
             self.shape(&names[e.layer], &e.shape, e.scale.unwrap_or(scale), dims)?;
         }
-        self.ink = Ink::ByLayer;
+        (self.ink, self.pen) = (Ink::ByLayer, Pen::default());
         Ok(())
     }
 
@@ -404,7 +411,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let named = tables.layers.len() - !zero as usize;
     let fixed = FIRST_FREE + (2 * named + styles.len()) as u32 + 16;
     let next = tables.fonts.number(tables.pictures.number(fixed));
-    let mut d = Dxf { w: &mut body, next, owner: MODEL, paper: false, ink: Ink::ByLayer, tables: &tables };
+    let mut d = Dxf { w: &mut body, next, owner: MODEL, paper: false, ink: Ink::ByLayer, pen: Pen::default(), tables: &tables };
     d.entities(drawing, scale, &mut dims)?;
     let mut sheets = d.paper_spaces(&drawing.layouts, &mut dims)?;
     if sheets.is_empty() {
@@ -418,7 +425,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     blocks.extend(d.dot_block()?);
     let seed = d.next;
 
-    let mut d = Dxf { w: writer, next: FIRST_FREE, owner: MODEL, paper: false, ink: Ink::ByLayer, tables: &tables };
+    let mut d = Dxf { w: writer, next: FIRST_FREE, owner: MODEL, paper: false, ink: Ink::ByLayer, pen: Pen::default(), tables: &tables };
     d.put(999, "Written by Locust")?;
     d.section("HEADER")?;
     d.put(9, "$ACADVER")?;
@@ -449,6 +456,11 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     {
         d.put(9, name)?;
         d.put(code, value)?;
+    }
+    if tables.linked() {
+        // Layers of external references look as this file says, not as theirs do.
+        d.put(9, "$VISRETAIN")?;
+        d.put(70, 1)?;
     }
     d.put(0, "ENDSEC")?;
 
@@ -530,9 +542,12 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     for file in &tables.layers {
         let l = &file.layer;
         d.record("LAYER", file.handle, T_LAYER, "AcDbLayerTableRecord", &file.name)?;
-        // Frozen; and 16 and 32 for a layer of an external reference that was found.
-        d.put(70, l.frozen as u8 + if file.linked { 48 } else { 0 })?;
-        d.put(62, l.color.max(1))?;
+        // Frozen; and 16 for a layer of an external reference. AutoCAD adds 32 once it has found the
+        // file, which nobody has looked for here.
+        d.put(70, l.frozen as u8 + if file.linked { 16 } else { 0 })?;
+        // A layer that is off has a negative colour.
+        let color = i16::from(l.color.max(1));
+        d.put(62, if l.off { -color } else { color })?;
         d.put(6, l.linetype.name())?;
         if !l.plotted {
             d.put(290, 0)?;

@@ -1,7 +1,7 @@
 //! The layers, blocks and dimension styles a file needs, gathered before anything is written, so
 //! that entities can name them and point to their handles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::annotations::Style;
@@ -9,7 +9,7 @@ use super::fonts::Fonts;
 use super::images::Pictures;
 use super::{FIRST_FREE, dxf_text};
 use crate::drawing::layouts::edge_layer;
-use crate::drawing::{Block, Drawing, Layer, Linetype, Shape, host_layer, layer_name};
+use crate::drawing::{Block, Drawing, Layer, Linetype, Link, Shape, host_layer, layer_name};
 
 /// A layer of the file.
 pub(super) struct FileLayer {
@@ -39,6 +39,13 @@ pub(super) struct Tables {
     pub fonts: Fonts,
     /// Place in `blocks` by the address of the block an insert points to.
     known: BTreeMap<usize, usize>,
+    /// Places in `blocks` by the name a block came with.
+    named: HashMap<String, Vec<usize>>,
+    /// Names of layers and blocks that are taken, in upper case.
+    layer_names: HashSet<String>,
+    block_names: HashSet<String>,
+    /// Blocks inside external references that are done with, by their address.
+    inside: HashSet<(usize, String)>,
     /// The layers of the edges of viewports: of those not plotted, and of those that are.
     edges: [String; 2],
     /// The drawing's own plot scale.
@@ -61,8 +68,8 @@ impl Tables {
         if !drawing.layers.iter().any(|l| l.name == "0") {
             t.layer(None, &Layer::new("0", 7, Linetype::Continuous, 25));
         }
-        t.add(drawing, None);
-        drawing.layouts.iter().for_each(|l| t.add(&l.sheet, None));
+        t.add(drawing);
+        drawing.layouts.iter().for_each(|l| t.add(&l.sheet));
         for border in [false, true] {
             let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border));
             if used {
@@ -86,48 +93,74 @@ impl Tables {
         self.layers.iter().map(|l| l.handle + 1).max().unwrap_or(0).max(FIRST_FREE + 4)
     }
 
-    fn layer(&mut self, link: Option<&str>, layer: &Layer) {
-        let name = file_layer(link, &layer.name);
-        if !self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(&name)) {
-            let host = host_layer(link, &layer.name);
+    /// Add a layer; `link` is the external reference it belongs to, by its names in the file and on
+    /// the drawing.
+    fn layer(&mut self, link: Option<(&str, &str)>, layer: &Layer) {
+        let name = file_layer(link.map(|l| l.0), &layer.name);
+        if self.layer_names.insert(name.to_ascii_uppercase()) {
+            let host = host_layer(link.map(|l| l.1), &layer.name);
             self.layers.push(FileLayer { name, host, layer: layer.clone(), handle: 0, linked: link.is_some() });
         }
     }
 
-    fn add(&mut self, drawing: &Drawing, link: Option<&str>) {
-        drawing.layers.iter().for_each(|l| self.layer(link, l));
+    fn add(&mut self, drawing: &Drawing) {
+        drawing.layers.iter().for_each(|l| self.layer(None, l));
         let usual = drawing.resolved_scale();
         for e in &drawing.entities {
-            if link.is_none() {
-                Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, &mut self.styles);
-            }
+            Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, &mut self.styles);
             if let Shape::Insert(i) = &e.shape {
-                self.block(&i.block, link);
+                self.block(&i.block);
             }
         }
     }
 
-    fn block(&mut self, block: &Arc<Block>, link: Option<&str>) {
-        if link.is_none() && self.known.contains_key(&address(block)) {
+    /// The layers of an external reference, called `name` in the file and `host` on the drawing: all
+    /// that is needed of it, as the rest is in its own file.
+    fn add_linked(&mut self, block: &Arc<Block>, link: &Link, name: &str, host: &str) {
+        if !self.inside.insert((address(block), name.to_string())) {
             return;
         }
-        // Of an external reference only the layers are needed: the rest is in its own file.
-        let inside = if block.link.is_some() { Some(block.name.as_str()) } else { link };
-        self.add(&block.drawing, inside);
-        if link.is_some() {
+        block.drawing.layers.iter().for_each(|l| self.layer(Some((name, host)), &link.shown(l)));
+        for e in &block.drawing.entities {
+            if let Shape::Insert(i) = &e.shape {
+                // One reference inside another brings its layers under its own name.
+                match &i.block.link {
+                    Some(_) => self.add_linked(&i.block, link, &dxf_text(&layer_name(&i.block.name)), &i.block.name),
+                    None => self.add_linked(&i.block, link, name, host),
+                }
+            }
+        }
+    }
+
+    fn block(&mut self, block: &Arc<Block>) {
+        if self.known.contains_key(&address(block)) {
             return;
         }
-        let place = self.blocks.iter().position(|b| *b.block == **block).unwrap_or_else(|| {
+        if block.link.is_none() {
+            self.add(&block.drawing);
+        }
+        let same = self.named.get(&block.name).and_then(|all| all.iter().copied().find(|&i| *self.blocks[i].block == **block));
+        let place = same.unwrap_or_else(|| {
             let wanted = dxf_text(&layer_name(&block.name));
-            let taken = |n: &str| self.blocks.iter().any(|b| b.name.eq_ignore_ascii_case(n));
+            let taken = |n: &str| self.block_names.contains(&n.to_ascii_uppercase());
             let name = std::iter::once(wanted.clone())
                 .chain((2..).map(|k| format!("{wanted}_{k}")))
                 .find(|n| !taken(n))
                 .unwrap_or(wanted);
-            self.blocks.push(FileBlock { name, block: Arc::clone(block) });
+            self.block_names.insert(name.to_ascii_uppercase());
+            self.named.entry(block.name.clone()).or_default().push(self.blocks.len());
+            self.blocks.push(FileBlock { name: name.clone(), block: Arc::clone(block) });
+            if let Some(link) = &block.link {
+                self.add_linked(block, link, &name, &block.name);
+            }
             self.blocks.len() - 1
         });
         self.known.insert(address(block), place);
+    }
+
+    /// Whether the file has external references.
+    pub fn linked(&self) -> bool {
+        self.blocks.iter().any(|b| b.block.link.is_some())
     }
 
     /// The names a drawing's layers have in the file, in their order.

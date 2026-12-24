@@ -8,7 +8,7 @@ use super::annotations::{DimBlock, words};
 use super::{Dxf, tidy};
 use crate::drawing::flat::mean_scale;
 use crate::drawing::text::text_size;
-use crate::drawing::{Align, AttributeDef, Block, Insert, Shape, VAlign};
+use crate::drawing::{Align, AttributeDef, Block, Ink, Insert, Shape, VAlign};
 use crate::error::Result;
 
 /// A block's record and entities, ready to be written.
@@ -45,7 +45,7 @@ impl<W: Write> Dxf<'_, W> {
         let mut path = String::new();
         if let Some(link) = &block.link {
             flags |= EXTERNAL | if link.overlay { OVERLAY } else { 0 };
-            path = words(&link.path, false);
+            path = file_path(&link.path);
         } else {
             let mut inside = Dxf::inside(&mut body, self, record);
             inside.entities(&block.drawing, block.drawing.plot_scale, dims)?;
@@ -97,7 +97,12 @@ impl<W: Write> Dxf<'_, W> {
         let Shape::Text { at, height, text, angle, align, valign } = shown else { return Ok(()) };
         let (at, height, angle) = (*at, height * scale, *angle);
         let h = self.free();
+        let insert = self.ink;
+        if def.ink != Ink::ByBlock {
+            self.ink = def.ink;
+        }
         self.part(kind, h, owner, layer, &["AcDbText"])?;
+        self.ink = insert;
         let column = match align {
             Align::Left => 0,
             Align::Center => 1,
@@ -135,6 +140,17 @@ impl<W: Write> Dxf<'_, W> {
             VAlign::Base => 0,
         })
     }
+}
+
+/// The path of an external reference as AutoCAD writes it: backslashes, and `.\` before one that
+/// starts in the drawing's own folder. Full paths of a Mac and web addresses stay as they are.
+fn file_path(raw: &str) -> String {
+    let raw = raw.trim();
+    let path = if raw.starts_with('/') || raw.contains("://") { raw.to_string() } else { raw.replace('/', "\\") };
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    let from_here = path.contains('\\') && !path.starts_with(['.', '\\', '/']) && !drive;
+    let path = if from_here { format!(".\\{path}") } else { path };
+    super::dxf_text(&path.replace('^', "^ "))
 }
 
 /// A tag as CAD programs take it: upper case, without spaces.

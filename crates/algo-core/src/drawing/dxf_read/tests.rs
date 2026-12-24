@@ -1,0 +1,601 @@
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use super::*;
+use crate::drawing::{
+    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Ink, Insert, Layer, LeaderEnd, LeaderMeets, Linetype, Link, Note, Path, Pen, Shape,
+    VAlign, write_dxf,
+};
+use crate::random::Rng;
+
+/// Group codes and values, one pair a line and the code first, as a DXF file.
+fn pairs(text: &str) -> String {
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.map(|l| l.split_once(' ').unwrap_or((l, ""))).map(|(code, value)| format!("{code}\n{value}\n")).collect()
+}
+
+/// A file with these header variables, table records, blocks and entities.
+fn file(header: &str, tables: &str, blocks: &str, entities: &str) -> String {
+    let sections = [("HEADER", header), ("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)];
+    let all: String = sections.iter().map(|(name, body)| format!("0 SECTION\n2 {name}\n{body}\n0 ENDSEC\n")).collect();
+    pairs(&format!("{all}0 EOF"))
+}
+
+/// A newer file of nothing but these entities.
+fn model(entities: &str) -> DxfImport {
+    read(&file("9 $ACADVER\n1 AC1032\n9 $INSUNITS\n70 4", "", "", entities))
+}
+
+fn read(text: &str) -> DxfImport {
+    read_dxf(text.as_bytes()).unwrap()
+}
+
+/// The same file in the binary form, with two byte codes.
+fn binary(text: &str) -> Vec<u8> {
+    let mut out = b"AutoCAD Binary DXF\r\n\x1a\0".to_vec();
+    let lines: Vec<&str> = text.lines().collect();
+    for pair in lines.as_chunks::<2>().0 {
+        let code: i16 = pair[0].parse().unwrap();
+        out.extend(code.to_le_bytes());
+        match code {
+            10..=59 | 140..=147 | 210..=239 => out.extend(pair[1].parse::<f64>().unwrap().to_le_bytes()),
+            60..=79 | 170..=175 | 370..=379 => out.extend(pair[1].parse::<i16>().unwrap().to_le_bytes()),
+            90..=99 => out.extend(pair[1].parse::<i32>().unwrap().to_le_bytes()),
+            _ => out.extend([pair[1].as_bytes(), b"\0"].concat()),
+        }
+    }
+    out
+}
+
+fn texts(d: &Drawing) -> Vec<String> {
+    let text = |e: &Entity| if let Shape::Text { text, .. } = &e.shape { Some(text.clone()) } else { None };
+    d.flat().entities.iter().filter_map(text).collect()
+}
+
+fn near(a: DVec2, b: DVec2) -> bool {
+    a.distance(b) < 1e-6
+}
+
+/// Length of everything drawn on a layer, and its corners.
+fn measure(d: &Drawing, layer: &str) -> (f64, DVec2, DVec2) {
+    let flat = d.flat();
+    let mut out = (0.0, DVec2::INFINITY, DVec2::NEG_INFINITY);
+    for e in flat.entities.iter().filter(|e| flat.layers[e.layer].name == layer) {
+        for shape in e.shape.drawn(e.scale.unwrap_or(flat.resolved_scale())).iter() {
+            for (points, closed) in shape.outlines(1e-4) {
+                out.0 += points.windows(2).map(|w| w[0].distance(w[1])).sum::<f64>();
+                out.0 += if closed { points[0].distance(points[points.len() - 1]) } else { 0.0 };
+                for p in points {
+                    out = (out.0, out.1.min(p), out.2.max(p));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn simple_shapes_come_in_exactly() {
+    let got = model(
+        "0 LINE\n8 A\n10 1\n20 2\n11 4\n21 6
+         0 CIRCLE\n8 A\n10 5\n20 5\n40 3
+         0 ARC\n8 A\n10 0\n20 0\n40 2\n50 270\n51 90
+         0 ELLIPSE\n8 A\n10 1\n20 1\n11 4\n21 0\n40 0.5\n41 0\n42 6.283185307179586
+         0 LWPOLYLINE\n8 A\n90 2\n70 0\n10 0\n20 0\n42 1\n10 2\n20 0
+         0 SOLID\n8 A\n10 0\n20 0\n11 2\n21 0\n12 0\n22 1\n13 2\n23 1",
+    );
+    let shapes: Vec<&Shape> = got.drawing.entities.iter().map(|e| &e.shape).collect();
+    assert_eq!(shapes[0], &Shape::Line(DVec2::new(1.0, 2.0), DVec2::new(4.0, 6.0)));
+    assert_eq!(shapes[1], &Shape::Circle { center: DVec2::splat(5.0), radius: 3.0 });
+    let Shape::Arc { start, end, .. } = shapes[2] else { panic!("{:?}", shapes[2]) };
+    assert!((end - start - PI).abs() < 1e-9 && near(DVec2::from_angle(*start), -DVec2::Y));
+    assert!(matches!(shapes[3], Shape::Ellipse { ratio, .. } if (ratio - 0.5).abs() < 1e-12));
+    let Shape::Path(p) = shapes[4] else { panic!("{:?}", shapes[4]) };
+    assert_eq!((p.vertices[0].1, p.closed), (1.0, false));
+    // Its corners are stored in zigzag order; the area tells whether they were put right.
+    let area = |s: &Shape| match s {
+        Shape::Solid([a, b, c]) => 0.5 * (*b - *a).perp_dot(*c - *a).abs(),
+        Shape::Fill(f) => f.loops[0].area().abs(),
+        _ => 0.0,
+    };
+    assert!((shapes[5..].iter().map(|s| area(s)).sum::<f64>() - 2.0).abs() < 1e-9);
+    assert!(got.notes.is_empty(), "{:?}", got.notes);
+}
+
+#[test]
+fn mirrored_and_raised_planes_are_seen_from_the_top() {
+    // Seen from below: x runs the other way.
+    let got = model("0 CIRCLE\n8 A\n10 5\n20 2\n30 0\n40 1\n210 0\n220 0\n230 -1\n0 ARC\n8 A\n10 5\n20 2\n40 1\n50 0\n51 90\n210 0\n220 0\n230 -1");
+    let Shape::Circle { center, .. } = got.drawing.entities[0].shape else { panic!() };
+    assert!(near(center, DVec2::new(-5.0, 2.0)));
+    let (length, lo, hi) = measure(&got.drawing, "A");
+    assert!((length - 2.5 * PI).abs() < 1e-2, "{length}");
+    assert!(near(lo.round(), DVec2::new(-6.0, 1.0)) && near(hi.round(), DVec2::new(-4.0, 3.0)));
+}
+
+#[test]
+fn text_and_binary_files_of_all_ages_read_the_same() {
+    let body = "0 LINE\n8 WALLS\n10 0\n20 0\n30 0\n11 4\n21 3\n31 0\n0 TEXT\n8 NOTES\n10 1\n20 1\n30 0\n40 0.25\n1 Bar\n50 30";
+    let of = |version: &str| file(&format!("9 $ACADVER\n1 {version}\n9 $INSUNITS\n70 6"), "", "", body);
+    let new = read(&of("AC1032"));
+    assert_eq!((new.unit, new.unit_known), ("m", true));
+    assert_eq!(measure(&new.drawing, "WALLS").0, 5000.0);
+    for version in ["AC1009", "AC1012", "AC1014", "AC1015", "AC1018", "AC1021", "AC1024", "AC1027"] {
+        assert_eq!(read(&of(version)).drawing, new.drawing, "{version}");
+        if version != "AC1009" {
+            assert_eq!(read_dxf(&binary(&of(version))).unwrap().drawing, new.drawing, "{version} in binary");
+        }
+    }
+    let windows = of("AC1032").replace('\n', "\r\n");
+    assert_eq!(read(&windows).drawing, new.drawing);
+}
+
+#[test]
+fn units_can_be_missing_or_given() {
+    let of = |header: &str| file(header, "", "", "0 LINE\n8 0\n10 0\n20 0\n11 10\n21 0");
+    let size = |text: &str, unit| {
+        let got = read_dxf_with(text.as_bytes(), &DxfOptions { unit, ..DxfOptions::default() }).unwrap();
+        (measure(&got.drawing, "0").0, got.unit_known)
+    };
+    assert_eq!(size(&of(""), None), (10.0, false));
+    assert_eq!(size(&of("9 $INSUNITS\n70 0"), None), (10.0, false));
+    assert_eq!(size(&of("9 $INSUNITS\n70 1"), None), (254.0, true));
+    assert_eq!(size(&of("9 $INSUNITS\n70 1"), Some("m")), (10_000.0, true));
+    let base = read_dxf_with(of("9 $INSBASE\n10 3\n20 4\n30 0\n9 $INSUNITS\n70 5").as_bytes(), &DxfOptions::default()).unwrap().base;
+    assert_eq!(base, DVec2::new(30.0, 40.0));
+}
+
+#[test]
+fn letters_of_every_kind_of_file() {
+    let line = |text: &str| texts(&model(&format!("0 TEXT\n8 0\n10 0\n20 0\n40 1\n1 {text}")).drawing).remove(0);
+    assert_eq!(line(r"\U+0E2B\U+0E49\U+0E2D\U+0E07"), "ห้อง");
+    assert_eq!(line("%%c20 %%p1 45%%d %%uTITLE%%u"), "\u{D8}20 \u{B1}1 45\u{B0} TITLE");
+    let old = |page: &str, bytes: &[u8]| {
+        let text = file(&format!("9 $ACADVER\n1 AC1015\n9 $DWGCODEPAGE\n3 {page}"), "", "", "0 TEXT\n8 0\n10 0\n20 0\n40 1\n1 HERE");
+        let at = text.find("HERE").unwrap();
+        let all = [&text.as_bytes()[..at], bytes, &text.as_bytes()[at + 4..]].concat();
+        texts(&read_dxf(&all).unwrap().drawing).remove(0)
+    };
+    assert_eq!(old("ANSI_874", b"\xCB\xE9\xCD\xA7"), "ห้อง");
+    assert_eq!(old("ANSI_1252", b"Caf\xE9"), "Café");
+    assert_eq!(old("ANSI_1251", b"\xCF\xEB\xE0\xED"), "План");
+}
+
+#[test]
+fn thai_font_files_hold_keyboard_letters() {
+    let style = "0 TABLE\n2 STYLE\n0 STYLE\n2 T\n3 thaiplan.shx\n0 STYLE\n2 L\n3 romans.shx\n0 ENDTAB";
+    let text = |style: &str| format!("0 TEXT\n8 0\n10 0\n20 0\n40 1\n7 {style}\n1 shk,\n");
+    let got = read(&file("9 $ACADVER\n1 AC1032", style, "", &(text("T") + &text("L"))));
+    assert_eq!(texts(&got.drawing), ["ห้าม", "shk,"]);
+    assert!(got.notes.iter().any(|n| n.starts_with("1 text") && n.contains("Kedmanee")), "{:?}", got.notes);
+}
+
+#[test]
+fn paragraphs_lose_their_codes_and_keep_their_lines() {
+    let got = model(r"0 MTEXT
+8 0
+10 0
+20 0
+40 2.5
+41 100
+71 1
+1 {\fArial|b1|i0|c0|p34;Main\Pdoor} \pxqc;\W0.85;\C1;2.4 \S1/2; m \{x\}");
+    assert_eq!(texts(&got.drawing).join("\n"), "Main\ndoor 2.4 1/2 m {x}");
+}
+
+/// A door of 900 on layer 0 and a leaf on `DOORS`, put in a row, mirrored and turned.
+const DOOR: &str = "0 BLOCK\n8 0\n2 DOOR\n70 0\n10 0\n20 0\n3 DOOR\n1\n0 LINE\n8 0\n10 0\n20 0\n11 900\n21 0
+    0 ARC\n8 DOORS\n10 0\n20 0\n40 900\n50 0\n51 90\n0 ENDBLK\n8 0";
+
+#[test]
+fn blocks_are_shared_and_stand_where_they_were_put() {
+    let rows = "0 INSERT\n8 PLAN\n2 DOOR\n10 1000\n20 0\n41 -1\n50 90\n0 INSERT\n8 PLAN\n2 door\n10 0\n20 5000\n70 3\n71 2\n44 2000\n45 -1500";
+    let got = read(&file("", "", DOOR, rows));
+    assert_eq!(got.blocks.len(), 1);
+    let inserts: Vec<&Insert> =
+        got.drawing.entities.iter().filter_map(|e| if let Shape::Insert(i) = &e.shape { Some(i) } else { None }).collect();
+    assert_eq!(inserts.len(), 7);
+    assert!(inserts.iter().all(|i| Arc::ptr_eq(&i.block, &got.blocks[0])));
+    assert!(near(inserts[6].at, DVec2::new(4000.0, 3500.0)));
+    // What lies on layer 0 shows on the layer of the insert.
+    assert!((measure(&got.drawing, "PLAN").0 - 7.0 * 900.0).abs() < 1e-6);
+    assert!((measure(&got.drawing, "DOORS").0 - 7.0 * 900.0 * FRAC_PI_2).abs() < 0.1);
+    // Mirrored, then turned: the leaf points down from the hinge.
+    let flat = got.drawing.flat();
+    let Shape::Line(a, b) = flat.entities[0].shape else { panic!() };
+    assert!(near(a, DVec2::new(1000.0, 0.0)) && near(b, DVec2::new(1000.0, -900.0)), "{a} {b}");
+}
+
+#[test]
+fn attributes_say_what_each_copy_says() {
+    let block = "0 BLOCK\n8 0\n2 TAG\n70 2\n10 0\n20 0\n0 CIRCLE\n8 0\n10 0\n20 0\n40 5\n0 ATTDEF\n8 0\n10 0\n20 0\n40 2\n1 ?\n3 Number\n2 NO\n70 0\n0 ENDBLK";
+    let put = "0 INSERT\n8 0\n66 1\n2 TAG\n10 50\n20 0\n0 ATTRIB\n8 0\n10 50\n20 0\n40 2\n1 D-07\n2 NO\n70 0\n0 SEQEND\n8 0";
+    let got = read(&file("", "", block, put));
+    assert_eq!(texts(&got.drawing), ["D-07"]);
+    let [Entity { shape: Shape::Insert(i), .. }] = &got.drawing.entities[..] else { panic!("{:?}", got.drawing.entities) };
+    assert_eq!((i.block.attributes[0].tag.as_str(), i.block.attributes[0].prompt.as_str()), ("NO", "Number"));
+    assert_eq!(i.values, [("NO".to_string(), "D-07".to_string())]);
+}
+
+#[test]
+fn values_go_to_the_attribute_they_stand_on() {
+    // Two lines of a room's name with one tag, and the inserts say the lower one first.
+    let attribute = |kind: &str, y: f64, text: &str| format!("0 {kind}\n8 0\n10 0\n20 {y}\n40 2\n1 {text}\n2 NAME\n70 0\n");
+    let block = "0 BLOCK\n8 0\n2 ROOM\n70 2\n10 0\n20 0\n0 CIRCLE\n8 0\n10 0\n20 0\n40 9\n".to_string()
+        + &attribute("ATTDEF", 5.0, "?")
+        + &attribute("ATTDEF", -5.0, "?")
+        + "0 ENDBLK";
+    let put = |x: i32| format!("0 INSERT\n8 0\n66 1\n2 ROOM\n10 {x}\n20 0\n");
+    let at = |x: i32, y: i32, text: &str| format!("0 ATTRIB\n8 0\n10 {x}\n20 {y}\n40 2\n1 {text}\n2 NAME\n70 0\n");
+    let end = "0 SEQEND\n8 0\n";
+    let all = [
+        put(100) + &at(100, -5, "room") + &at(100, 5, "Green") + end,
+        // Moved a little by hand: a text of its own, and the other keeps its place.
+        put(200) + &at(203, -4, "low") + &at(200, 5, "High") + end,
+        put(300) + &at(300, -5, "only") + end,
+    ];
+    let got = read(&file("", "", &block, &all.concat()));
+    let placed = |d: &Drawing| {
+        let flat = d.flat();
+        let of = |e: &Entity| if let Shape::Text { at, text, .. } = &e.shape { Some((text.clone(), at.x.round() as i64, at.y.round() as i64)) } else { None };
+        let mut all: Vec<_> = flat.entities.iter().filter_map(of).collect();
+        all.sort();
+        all
+    };
+    let want = [("Green", 100, 5), ("High", 200, 5), ("low", 203, -4), ("only", 300, -5), ("room", 100, -5)].map(|(t, x, y)| (t.to_string(), x, y));
+    assert_eq!(placed(&got.drawing), want);
+    let mut out = Vec::new();
+    write_dxf(&got.drawing, &mut out).unwrap();
+    let back = read_dxf(&out).unwrap();
+    assert_eq!(placed(&back.drawing), want);
+    // Empty and hidden ones come back as they are, not as texts beside their block.
+    assert_eq!(back.drawing.entities.len(), got.drawing.entities.len());
+}
+
+#[test]
+fn odd_block_names_come_through_a_drawing_and_back() {
+    let named = |name: &str, body: &str| format!("0 BLOCK\n8 0\n2 {name}\n70 0\n10 0\n20 0\n{body}\n0 ENDBLK\n");
+    let line = |to: i32| format!("0 LINE\n8 0\n10 0\n20 0\n11 {to}\n21 0");
+    let put = |name: &str| format!("0 INSERT\n8 0\n2 {name}\n10 0\n20 0\n");
+    let names = ["SITE$0$CHAIR", "เก้าอี้ 1", "a|b"];
+    let blocks = named("*U12", &line(7)) + &named("*U13", &line(11)) + &named(names[0], &put("*U12")) + &named(names[1], &put("*U13")) + &named(names[2], &line(13));
+    let got = read(&file("9 $ACADVER\n1 AC1032", "", &blocks, &names.map(put).concat()));
+    let length = |d: &Drawing| measure(d, "0").0;
+    assert_eq!(length(&got.drawing), 31.0);
+
+    let mut out = Vec::new();
+    write_dxf(&got.drawing, &mut out).unwrap();
+    let back = read_dxf(&out).unwrap();
+    assert_eq!(length(&back.drawing), 31.0);
+    let mut seen: Vec<&str> = back.blocks.iter().map(|b| b.name.as_str()).collect();
+    assert!(seen.contains(&names[0]) && seen.contains(&names[1]), "{seen:?}");
+    assert!(seen.iter().all(|n| !n.contains(['*', '|'])), "{seen:?}");
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), back.blocks.len());
+}
+
+#[test]
+fn layers_keep_their_looks() {
+    let layers = "0 TABLE\n2 LAYER
+        0 LAYER\n2 COLD\n70 1\n62 3\n6 DASHED\n370 50
+        0 LAYER\n2 DARK\n70 0\n62 -5\n6 CONTINUOUS
+        0 LAYER\n2 LIT\n70 0\n62 1\n6 CENTER\n0 ENDTAB";
+    let on = |layer: &str, to: i32| format!("0 LINE\n8 {layer}\n10 0\n20 0\n11 {to}\n21 0\n");
+    // A block on each: frozen hides all of it, off only what takes its layer.
+    let block = format!("0 BLOCK\n8 0\n2 B\n70 0\n10 0\n20 0\n{}{}0 ENDBLK", on("0", 10), on("LIT", 100));
+    let all = on("COLD", 1) + &on("DARK", 1) + &on("LIT", 1000) + "0 INSERT\n8 COLD\n2 B\n10 0\n20 0\n0 INSERT\n8 DARK\n2 B\n10 0\n20 0";
+    let got = read(&file("", layers, &block, &all)).drawing;
+    let layer = |name: &str| got.layers.iter().find(|l| l.name == name).unwrap();
+    let cold = layer("COLD");
+    assert!(cold.frozen && !cold.off && cold.color == 3 && cold.lineweight == 50 && cold.linetype == Linetype::Dashed);
+    assert!(layer("DARK").off && !layer("DARK").frozen && layer("DARK").color == 5);
+    assert_eq!(layer("LIT").linetype, Linetype::Center);
+    let shown = ["COLD", "DARK", "LIT"].map(|l| measure(&got, l).0);
+    assert_eq!(shown, [0.0, 0.0, 1100.0]);
+
+    let mut out = Vec::new();
+    write_dxf(&got, &mut out).unwrap();
+    let back = read_dxf(&out).unwrap().drawing;
+    let looks = |d: &Drawing| {
+        let mut all: Vec<_> = d.layers.iter().map(|l| (l.name.clone(), l.color, l.frozen, l.off, l.linetype.name())).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(looks(&back), looks(&got));
+}
+
+#[test]
+fn layers_can_be_picked() {
+    let on = |layer: &str| format!("0 LINE\n8 {layer}\n10 0\n20 0\n11 1\n21 0\n");
+    let text = file("", "", "", &["A-WALL", "A-DOOR", "E-POWER"].map(on).concat());
+    let names = |layers: &[&str], skip: &[&str]| {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        let options = DxfOptions { layers: list(layers), skip_layers: list(skip), ..DxfOptions::default() };
+        let d = read_dxf_with(text.as_bytes(), &options).unwrap().drawing;
+        d.entities.iter().map(|e| d.layers[e.layer].name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&["a-*"], &[]), ["A-WALL", "A-DOOR"]);
+    assert_eq!(names(&[], &["*DOOR", "E-POWER"]), ["A-WALL"]);
+}
+
+#[test]
+fn patterns_fill_what_their_outline_holds() {
+    let square = |lo: f64, hi: f64| {
+        let corners = [(lo, lo), (hi, lo), (hi, hi), (lo, hi)];
+        format!("92 3\n72 0\n73 1\n93 4\n{}", corners.map(|(x, y)| format!("10 {x}\n20 {y}\n")).concat())
+    };
+    let hatch = |name: &str, solid: i32, tail: &str| {
+        format!("0 HATCH\n8 {name}\n10 0\n20 0\n2 {name}\n70 {solid}\n91 2\n{}{}75 0\n76 1\n{tail}\n", square(0.0, 10.0), square(4.0, 6.0))
+    };
+    let lines = "52 0\n41 1\n77 0\n78 1\n53 0\n43 0\n44 0\n45 0\n46 2\n79 0";
+    let got = model(&(hatch("SOLID", 1, "") + &hatch("ROWS", 0, lines)));
+    let fills: Vec<&Fill> =
+        got.drawing.entities.iter().filter_map(|e| if let Shape::Fill(f) = &e.shape { Some(f) } else { None }).collect();
+    assert_eq!(fills.len(), 2, "{:?}", got.drawing.entities);
+    assert!(fills[0].is_solid() && fills[0].loops.len() == 2);
+    // Rows 2 apart across 10, those through the hole less its 2.
+    let drawn: f64 = fills[1].pattern(1e-6).iter().map(|(a, b)| a.distance(*b)).sum();
+    assert!((38.0..=60.0).contains(&drawn), "{drawn}");
+}
+
+/// A solid hatch whose boundary is edges from point to point, all of them in one path.
+fn edged_hatch(layer: &str, loops: &[&[(f64, f64)]]) -> String {
+    let edges = loops.iter().flat_map(|l| (0..l.len()).map(|k| (l[k], l[(k + 1) % l.len()])));
+    let edges: Vec<String> = edges.map(|(a, b)| format!("72 1\n10 {}\n20 {}\n11 {}\n21 {}\n", a.0, a.1, b.0, b.1)).collect();
+    format!("0 HATCH\n8 {layer}\n10 0\n20 0\n2 SOLID\n70 1\n91 1\n92 1\n93 {}\n{}97 0\n75 0\n76 1\n", edges.len(), edges.concat())
+}
+
+/// The corners of a rectangle, its short side first.
+fn upright(x: f64, y: f64, w: f64, h: f64) -> [(f64, f64); 4] {
+    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+}
+
+#[test]
+fn small_things_on_a_big_drawing_keep_their_shape() {
+    // A sofa drawn in metres: a cushion, a round foot, a rounded back.
+    let sofa = [
+        "0 BLOCK\n8 0\n2 SOFA\n70 0\n10 0\n20 0\n".to_string(),
+        edged_hatch("CUSHION", &[&upright(0.0, 0.0, 0.07, 0.2)]),
+        "0 CIRCLE\n8 FOOT\n10 1\n20 1\n40 0.05\n".to_string(),
+        "0 LWPOLYLINE\n8 BACK\n90 2\n70 1\n10 2\n20 0\n42 1\n10 2.1\n20 0\n42 1\n".to_string(),
+        "0 SPLINE\n8 CORD\n70 0\n71 2\n72 6\n73 3\n40 0\n40 0\n40 0\n40 1\n40 1\n40 1\n10 3\n20 0\n10 3.05\n20 0.1\n10 3.1\n20 0\n".to_string(),
+        "0 ENDBLK\n".to_string(),
+    ];
+    let (far, wide) = (500_000.0, 400_000.0);
+    let whole = [
+        "0 LINE\n8 SITE\n10 0\n20 0\n11 700000\n21 0\n".to_string(),
+        edged_hatch("POST", &[&upright(far, wide, 70.0, 200.0)]),
+        edged_hatch("PIN", &[&upright(far, wide, 0.5, 5.0)]),
+        edged_hatch("KERB", &[&[(0.0, 0.0), (0.001, 0.0), (0.002, 0.001), (600_000.0, 0.0), (0.0, 100_000.0)]]),
+        edged_hatch("FRAME", &[&upright(far, wide, 60.0, 90.0), &upright(far + 20.0, wide + 20.0, 10.0, 30.0)]),
+        edged_hatch("NOTHING", &[&[(far, wide), (far, wide), (far, wide)]]),
+        edged_hatch("NOTHING", &[&[(far, wide), (far + 9.0, wide)]]),
+        edged_hatch("NOTHING", &[&[(far, wide), (far + 9.0, wide + 9.0), (far + 5.0, wide + 5.0)]]),
+        format!("0 INSERT\n8 0\n2 SOFA\n10 {far}\n20 0\n41 1000\n42 1000\n"),
+    ];
+    let got = read(&file("", "", &sofa.concat(), &whole.concat()));
+    let flat = got.drawing.flat();
+    let fills = |layer: &str| -> Vec<Vec<f64>> {
+        let on = flat.entities.iter().filter(|e| flat.layers[e.layer].name == layer);
+        on.filter_map(|e| if let Shape::Fill(f) = &e.shape { Some(f.loops.iter().map(|l| l.area().abs()).collect()) } else { None }).collect()
+    };
+    for (layer, areas) in [("POST", vec![14_000.0]), ("PIN", vec![2.5]), ("KERB", vec![3e10]), ("FRAME", vec![5400.0, 300.0]), ("CUSHION", vec![14_000.0])] {
+        let found = fills(layer);
+        assert_eq!((found.len(), found[0].len()), (1, areas.len()), "{layer}: {found:?}");
+        assert!(found[0].iter().zip(&areas).all(|(a, b)| (a - b).abs() < 1e-5 * b), "{layer}: {found:?}");
+    }
+    assert!(fills("NOTHING").is_empty());
+    assert!(got.notes.iter().any(|n| n.contains("HATCH with an empty boundary 3")), "{:?}", got.notes);
+    let around = |d: &Drawing, layer: &str| measure(d, layer).0;
+    assert!((around(&got.drawing, "FOOT") - 100.0 * PI).abs() < 0.1);
+    assert!((around(&got.drawing, "BACK") - 100.0 * PI).abs() < 0.1);
+    // A parabola 100 wide and 50 high.
+    let cord = 50.0 * (5f64.sqrt() + 2f64.asinh() / 2.0);
+    assert!((around(&got.drawing, "CORD") - cord).abs() < 0.1, "{} for {cord}", around(&got.drawing, "CORD"));
+
+    // Taken apart and stretched where it is read, as a tilted block is: its arcs are chords now.
+    let tilted = format!("0 INSERT\n8 0\n2 SOFA\n10 {far}\n20 0\n41 1000\n42 1000\n43 1000\n210 0\n220 0.6\n230 0.8\n");
+    let got = read(&file("", "", &sofa.concat(), &(whole[0].clone() + &tilted)));
+    assert!(got.blocks.len() == 1 && got.drawing.entities.iter().all(|e| !matches!(e.shape, Shape::Insert(_))));
+    // An ellipse of 50 by 40, by Ramanujan's formula.
+    let h = (10.0f64 / 90.0).powi(2);
+    let ellipse = PI * 90.0 * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
+    for layer in ["FOOT", "BACK"] {
+        let long = around(&got.drawing, layer);
+        assert!((long - ellipse).abs() < 0.3, "{layer}: {long} for {ellipse}");
+    }
+}
+
+#[test]
+fn what_cannot_be_shown_is_counted() {
+    let got = model("0 REGION\n8 A\n1 acis\n0 REGION\n8 A\n0 3DSOLID\n8 A\n0 LINE\n8 A\n10 0\n20 0\n11 1\n21 0\n0 WHATNOT\n8 A");
+    assert_eq!(got.drawing.entities.len(), 1);
+    let note = got.notes.iter().find(|n| n.starts_with("left out")).unwrap();
+    assert!(note.contains("REGION 2") && note.contains("3DSOLID 1") && note.contains("WHATNOT 1"), "{note}");
+}
+
+#[test]
+fn blocks_inside_themselves_and_without_end_are_left_out() {
+    let named = |name: &str, inside: &str| format!("0 BLOCK\n8 0\n2 {name}\n70 0\n10 0\n20 0\n0 LINE\n8 0\n10 0\n20 0\n11 1\n21 0\n{inside}0 ENDBLK\n");
+    let put = |name: &str| format!("0 INSERT\n8 0\n2 {name}\n10 0\n20 0\n");
+    let round = named("A", &put("B")) + &named("B", &put("A")) + &named("C", &put("NOWHERE"));
+    let got = read(&file("", "", &round, &["A", "B", "C"].map(put).concat()));
+    assert!(measure(&got.drawing, "0").0 >= 3.0);
+    assert!(!got.notes.is_empty());
+
+    // Each block holds the last one a hundred times: ten of them would be more than any memory holds.
+    let hundred = |name: &str| format!("0 INSERT\n8 0\n2 {name}\n10 0\n20 0\n70 10\n71 10\n44 1\n45 1\n");
+    let mut deep = named("D0", "");
+    for i in 1..=10 {
+        deep += &named(&format!("D{i}"), &hundred(&format!("D{}", i - 1)));
+    }
+    let got = read(&file("", "", &deep, &put("D10")));
+    assert!(got.notes.iter().any(|n| n.contains("skip_layers") || n.contains("million")), "{:?}", got.notes);
+}
+
+#[test]
+fn files_that_are_no_dxf_say_what_to_do() {
+    let error = |bytes: &[u8]| read_dxf(bytes).unwrap_err().to_string();
+    let dwg = error(b"AC1032\0\0\0\0\0binary");
+    assert!(dwg.contains("DWG") && dwg.to_lowercase().contains("save"), "{dwg}");
+    assert!(error(b"").contains("empty"));
+    assert!(error(b"solid part\nfacet normal 0 0 1\n").contains("no DXF file"));
+    let whole = file("", "", DOOR, "0 INSERT\n8 0\n2 DOOR\n10 0\n20 0");
+    let cut = error(&whole.as_bytes()[..whole.len() / 2]);
+    assert!(cut.contains("missing"), "{cut}");
+}
+
+#[test]
+fn damaged_files_never_stop_the_reader() {
+    let style = "0 TABLE\n2 LAYER\n0 LAYER\n2 A\n70 0\n62 3\n6 DASHED\n0 ENDTAB";
+    let entities = "0 INSERT\n8 A\n2 DOOR\n10 0\n20 0\n70 2\n71 2\n44 5\n45 5\n0 SPLINE\n8 A\n70 8\n71 3\n72 8\n73 4\n40 0\n40 0\n40 0\n40 0\n40 1\n40 1\n40 1\n40 1
+        10 0\n20 0\n10 1\n20 2\n10 3\n20 2\n10 4\n20 0\n0 MTEXT\n8 A\n10 0\n20 0\n40 1\n41 20\n1 {\\fArial;One\\PTwo}
+        0 HATCH\n8 A\n2 SOLID\n70 1\n91 1\n92 2\n72 0\n73 1\n93 3\n10 0\n20 0\n10 1\n20 0\n10 1\n20 1\n75 0\n76 1\n0 LWPOLYLINE\n8 A\n90 2\n70 1\n10 0\n20 0\n42 0.5\n10 5\n20 5";
+    let whole = file("9 $ACADVER\n1 AC1032", style, DOOR, entities);
+    assert_eq!(read(&whole).notes, Vec::<String>::new());
+    let mut rng = Rng::new(7);
+    for whole in [whole.clone().into_bytes(), binary(&whole)] {
+        for cut in (0..whole.len()).step_by(3) {
+            let _ = read_dxf(&whole[..cut]);
+        }
+        for _ in 0..2000 {
+            let mut bytes = whole.clone();
+            for _ in 0..=rng.below(3) {
+                let at = rng.below(bytes.len() as u64) as usize;
+                bytes[at] = b"0123456789-.eAZ\n\0\xff"[rng.below(18) as usize];
+            }
+            if let Ok(got) = read_dxf(&bytes) {
+                got.drawing.check().unwrap();
+                got.drawing.flat();
+            }
+        }
+    }
+}
+
+/// Everything Locust can put on a drawing comes back the same from its own files.
+#[test]
+fn locusts_own_files_come_back_the_same() {
+    let v = DVec2::new;
+    let mut lamp = Drawing { plot_scale: 10.0, ..Drawing::default() };
+    let (zero, body) = (lamp.layer(Layer::new("0", 7, Linetype::Continuous, 25)), lamp.layer(Layer::new("BODY", 1, Linetype::Continuous, 25)));
+    lamp.push(body, Shape::Circle { center: v(20.0, 0.0), radius: 20.0 });
+    lamp.push(zero, Shape::Line(DVec2::ZERO, v(40.0, 0.0)));
+    lamp.push(body, Shape::Text { at: v(0.0, 5.0), height: 2.5, text: "โคม".into(), angle: 0.0, align: Align::Left, valign: VAlign::Base });
+    let tag = AttributeDef { default: "?".into(), ..AttributeDef::new("NO", v(20.0, -30.0), 3.0) };
+    let lamp = Arc::new(Block::new("LAMP", v(20.0, 0.0), lamp, vec![tag]));
+
+    let mut d = Drawing { plot_scale: 20.0, ..Drawing::default() };
+    let mut on = |name: &str, shape: Shape| {
+        let layer = d.layer(Layer::new(name, 3, Linetype::Hidden, 35));
+        d.push(layer, shape);
+    };
+    let ring = |r: f64| Path { vertices: vec![(v(-r, 0.0), 1.0), (v(r, 0.0), 1.0)], closed: true };
+    on("LINE", Shape::Line(v(1.0, 2.0), v(300.0, 40.0)));
+    on("CIRCLE", Shape::Circle { center: v(50.0, 60.0), radius: 25.0 });
+    on("ARC", Shape::Arc { center: v(50.0, 60.0), radius: 25.0, start: 5.5, end: 7.5 });
+    on("ELLIPSE", Shape::Ellipse { center: v(9.0, 9.0), major: v(30.0, 40.0), ratio: 0.3, start: 1.0, end: 4.0 });
+    on("PATH", Shape::Path(Path { vertices: vec![(v(0.0, 0.0), 0.4), (v(80.0, 0.0), 0.0), (v(80.0, 50.0), -0.2)], closed: true }));
+    on("SOLID", Shape::Solid([v(0.0, 0.0), v(9.0, 0.0), v(0.0, 7.0)]));
+    on("FILL", Shape::Fill(Fill::solid(vec![ring(30.0), ring(10.0)])));
+    on("TEXT", Shape::Text { at: v(10.0, 20.0), height: 3.5, text: "ห้อง 1\nØ20".into(), angle: 0.4, align: Align::Center, valign: VAlign::Middle });
+    on("DIM", Shape::Dimension(Dimension::Linear {
+        stations: vec![v(0.0, 0.0), v(120.0, 0.0), v(500.0, 0.0)],
+        dir: v(1.0, 0.0),
+        line: v(0.0, -10.0),
+        out: v(0.0, -12.0),
+        times: 1.0,
+        texts: Vec::new(),
+        style: DimStyle { ends: Ends::Tick, decimals: 1, text_height: 2.5 },
+    }));
+    on("LAMPS", Shape::Insert(Insert { scale: v(-2.0, 2.0), angle: 0.7, values: vec![("NO".into(), "L-7".into())], ..Insert::new(Arc::clone(&lamp), v(400.0, 100.0)) }));
+    for turn in [1.0, 2.0, 3.0, 4.0, 5.0] {
+        let values = vec![("NO".to_string(), format!("T-{turn}"))];
+        on("TURNED", Shape::Insert(Insert { angle: turn, values, ..Insert::new(Arc::clone(&lamp), v(1000.0, 100.0 * turn)) }));
+    }
+    let note = Note {
+        tips: vec![v(0.0, 0.0), v(60.0, 20.0)],
+        via: Vec::new(),
+        from: v(100.0, 100.0),
+        out: v(8.0, 0.0),
+        leftward: false,
+        flush_left: false,
+        lean: 1.0,
+        landing: 3.0,
+        end: LeaderEnd::Arrow,
+        arrow: 2.5,
+        meets: LeaderMeets::FirstLine,
+        ink: Ink::Index(5),
+        height: 2.5,
+        text: "two\nlines".into(),
+    };
+    on("NOTE", Shape::Note(Box::new(note.clone())));
+    on("DOT", Shape::Note(Box::new(Note { end: LeaderEnd::Dot, ink: Ink::ByLayer, ..note })));
+    on("SYMBOLS", Shape::Insert(Insert { on_paper: true, ..Insert::new(lamp, v(100.0, 400.0)) }));
+    let bold = d.layers.iter().position(|l| l.name == "TEXT").unwrap();
+    d.layers[bold].letters = crate::drawing::Letters { bold: true, width: 0.85 };
+    let own = d.entities[0].layer;
+    d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70) }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
+
+    let mut out = Vec::new();
+    write_dxf(&d, &mut out).unwrap();
+    let back = read_dxf(&out).unwrap();
+    for layer in &d.layers {
+        let (a, b) = (measure(&d, &layer.name), measure(&back.drawing, &layer.name));
+        assert!((a.0 - b.0).abs() < 1e-3 * a.0.max(1.0), "{}: {} long, {} back", layer.name, a.0, b.0);
+        assert!(a.0 == 0.0 || a.1.distance(b.1).max(a.2.distance(b.2)) < 0.01, "{}: {a:?} and {b:?}", layer.name);
+        let same = back.drawing.layers.iter().find(|l| l.name == layer.name).unwrap();
+        assert_eq!((same.color, same.linetype, same.lineweight, same.letters), (3, Linetype::Hidden, 35, layer.letters));
+    }
+    let sizes = |d: &Drawing| {
+        let mut all: Vec<(String, i64)> = Vec::new();
+        for e in &d.flat().entities {
+            let scale = e.scale.unwrap_or(20.0);
+            for shape in e.shape.drawn(scale).iter() {
+                if let Shape::Text { height, text, .. } = shape {
+                    all.push((text.clone(), (height * scale * 1e3).round() as i64));
+                }
+            }
+        }
+        all.sort();
+        all
+    };
+    assert_eq!(sizes(&d), sizes(&back.drawing));
+    let values = |d: &Drawing| {
+        let of = |e: &Entity| if let Shape::Insert(i) = &e.shape { Some(i.value(&i.block.attributes[0]).to_string()) } else { None };
+        d.entities.iter().filter_map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(values(&d), values(&back.drawing));
+    let last = back.drawing.entities.iter().find(|e| e.ink == Ink::Index(6)).unwrap();
+    assert_eq!(last.pen, Pen { linetype: Some(Linetype::Center), lineweight: Some(70) });
+}
+
+#[test]
+fn a_layer_takes_the_letters_its_texts_agree_on() {
+    let styles = "0 TABLE\n2 STYLE\n0 STYLE\n2 HEADS\n70 0\n41 0.8\n3 arialbd.ttf\n0 STYLE\n2 SLIM\n70 0\n41 0.8\n3 arial.ttf\n0 ENDTAB";
+    let text = |layer: &str, style: &str, width: f64| format!("0 TEXT\n8 {layer}\n10 0\n20 0\n40 1\n1 ROOM\n7 {style}\n41 {width}\n");
+    let note = "0 MTEXT\n8 NOTES\n10 0\n20 0\n40 1\n1 ROOM\n7 SLIM\n";
+    let all = [
+        text("HEADS", "HEADS", 0.8),
+        text("SAME", "SLIM", 0.8001),
+        text("SAME", "SLIM", 0.8),
+        text("MIXED", "SLIM", 0.8),
+        text("MIXED", "SLIM", 1.0),
+        text("NONSENSE", "SLIM", 0.0),
+        note.to_string(),
+    ];
+    let got = read(&file("", styles, "", &all.concat())).drawing;
+    let letters = |name: &str| {
+        let l = got.layers.iter().find(|l| l.name == name).unwrap().letters;
+        (l.bold, l.width)
+    };
+    assert_eq!(["HEADS", "SAME", "MIXED", "NONSENSE", "NOTES"].map(letters), [(true, 0.8), (false, 0.8), (false, 1.0), (false, 1.0), (false, 0.8)]);
+}
+
+#[test]
+fn references_inside_a_file_stay_references() {
+    let block = "0 BLOCK\n8 0\n2 SITE\n70 12\n10 0\n20 0\n1 ..\\plans\\site.dwg\n0 ENDBLK";
+    let got = read(&file("9 $ACADVER\n1 AC1032", "", block, "0 INSERT\n8 0\n2 SITE\n10 5\n20 5"));
+    let link = got.blocks[0].link.as_ref().unwrap();
+    assert_eq!((link.path.as_str(), link.overlay), ("..\\plans\\site.dwg", true));
+    assert_eq!(link, &Link { path: link.path.clone(), overlay: true, ..Link::default() });
+}

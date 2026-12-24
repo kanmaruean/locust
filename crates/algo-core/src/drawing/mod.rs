@@ -15,6 +15,7 @@ mod blocks;
 mod clip;
 mod color;
 mod dxf;
+mod dxf_read;
 mod equipment;
 mod fill;
 mod flat;
@@ -33,6 +34,7 @@ mod symbols;
 mod table;
 mod template;
 mod text;
+mod thai;
 mod view;
 
 use std::borrow::Cow;
@@ -51,8 +53,9 @@ pub use annotate::{
 };
 pub use blocks::{AttributeDef, Block, Insert, Link};
 pub(crate) use blocks::host_layer;
-pub use color::{Ink, index_rgb, nearest_index};
+pub use color::{Ink, Pen, index_rgb, nearest_index};
 pub use dxf::write_dxf;
+pub use dxf_read::{DxfImport, DxfOptions, UNITS, read_dxf, read_dxf_with};
 pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSide, Tags};
 pub use fill::{Fill, PatternLine};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
@@ -117,8 +120,11 @@ pub struct Layer {
     pub linetype: Linetype,
     /// Line thickness on paper in hundredths of a millimetre.
     pub lineweight: u16,
-    /// Shown nowhere.
+    /// Shown nowhere, and neither is any block put on it.
     pub frozen: bool,
+    /// Turned off: what lies on it is not shown, but a block put on it still shows what the block
+    /// has on other layers.
+    pub off: bool,
     /// Shown on screen only when false, such as the edges of viewports.
     pub plotted: bool,
     /// How texts on it are written.
@@ -149,7 +155,8 @@ impl Letters {
 
 impl Layer {
     pub fn new(name: impl Into<String>, color: u8, linetype: Linetype, lineweight: u16) -> Self {
-        Self { name: name.into(), color, linetype, lineweight, frozen: false, plotted: true, letters: Letters::default() }
+        let letters = Letters::default();
+        Self { name: name.into(), color, linetype, lineweight, frozen: false, off: false, plotted: true, letters }
     }
 }
 
@@ -513,6 +520,8 @@ pub struct Entity {
     pub layer: usize,
     pub shape: Shape,
     pub ink: Ink,
+    /// Its own line type and weight, when it has them.
+    pub pen: Pen,
     /// The plot scale its paper sizes are for, where that is not the drawing's: views drawn for
     /// different scales can lie in one model.
     pub scale: Option<f64>,
@@ -521,7 +530,7 @@ pub struct Entity {
 impl Entity {
     /// In its layer's colour, at the drawing's plot scale.
     pub fn new(layer: usize, shape: Shape) -> Self {
-        Self { layer, shape, ink: Ink::ByLayer, scale: None }
+        Self { layer, shape, ink: Ink::ByLayer, pen: Pen::default(), scale: None }
     }
 }
 
@@ -595,9 +604,14 @@ impl Drawing {
     }
 
     fn bounds_at(&self, scale: f64, keep: impl Fn(&Shape) -> bool) -> Option<(DVec2, DVec2)> {
+        // What doesn't show takes no room.
+        let shows = |e: &Entity| {
+            let hidden = |l: &Layer| l.frozen || (l.off && !matches!(e.shape, Shape::Insert(_)));
+            !self.layers.get(e.layer).is_some_and(hidden)
+        };
         self.entities
             .iter()
-            .filter(|e| keep(&e.shape))
+            .filter(|e| keep(&e.shape) && shows(e))
             .filter_map(|e| e.shape.bounds_in(e.scale.unwrap_or(scale), self.stretch(e.layer)))
             .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
     }

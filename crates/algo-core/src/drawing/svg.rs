@@ -5,7 +5,7 @@ use std::io::Write;
 use glam::DVec2;
 
 use super::text::{CAPITAL, lay_lines};
-use super::{Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Shape, bulge_arc, hatch_lines, index_rgb, tidy};
+use super::{Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Shape, bulge_arc, hatch_lines, index_rgb, tidy};
 use crate::error::{CoreError, Result};
 
 /// An AutoCAD colour index on white paper: the named ones a little darker than on screen, black
@@ -99,35 +99,43 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         let image = p.svg(|p| DVec2::new(p.x - lo.x, hi.y - p.y));
         writeln!(w, r#"<g data-layer="{}">{image}</g>"#, escape(&flat.layers[e.layer].name))?;
     }
+    let mut on_layer: Vec<Vec<&Entity>> = vec![Vec::new(); flat.layers.len()];
+    flat.entities.iter().for_each(|e| on_layer[e.layer].push(e));
     for (i, layer) in flat.layers.iter().enumerate().filter(|(_, l)| l.plotted) {
         let name = escape(&layer.name);
-        let pen = |color: &str, dashes: f64| {
-            let dash: Vec<String> = layer.linetype.pattern().iter().map(|x| tidy(x.abs() * dashes).to_string()).collect();
-            let dash = if dash.is_empty() { String::new() } else { format!(r#" stroke-dasharray="{}""#, dash.join(" ")) };
-            let width = tidy(f64::from(layer.lineweight) / 100.0 * scale);
+        let pen = |color: &str, scale: f64, own: Pen| {
+            let linetype = own.linetype.unwrap_or(layer.linetype);
+            let dash: Vec<String> = linetype.pattern().iter().map(|x| tidy(x.abs() * scale).to_string()).collect();
+            let dash = match own.linetype {
+                _ if !dash.is_empty() => format!(r#" stroke-dasharray="{}""#, dash.join(" ")),
+                Some(_) => r#" stroke-dasharray="none""#.to_string(),
+                None => String::new(),
+            };
+            let width = tidy(f64::from(own.lineweight.unwrap_or(layer.lineweight)) / 100.0 * scale);
             (format!(r#"stroke="{color}" stroke-width="{width}""#), dash)
         };
-        let (stroke, dash) = pen(&css_color(layer.color), scale);
+        let (stroke, dash) = pen(&css_color(layer.color), scale, Pen::default());
         writeln!(
             w,
             r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
         )?;
-        let usual = (layer.color, scale);
+        let usual = (layer.color, scale, Pen::default());
         let letters = layer.letters;
-        // Entities in a colour of their own, or drawn for another plot scale, get groups of theirs.
+        // Entities in a colour or with a pen of their own, or drawn for another plot scale, get
+        // groups of theirs.
         let look = |e: &Entity| match e.ink {
-            Ink::Index(c) => (c, e.scale.unwrap_or(scale)),
-            _ => (layer.color, e.scale.unwrap_or(scale)),
+            Ink::Index(c) => (c, e.scale.unwrap_or(scale), e.pen),
+            _ => (layer.color, e.scale.unwrap_or(scale), e.pen),
         };
         let mut open = usual;
-        for e in flat.entities.iter().filter(|e| e.layer == i) {
+        for &e in &on_layer[i] {
             if look(e) != open {
                 if open != usual {
                     writeln!(w, "</g>")?;
                 }
                 open = look(e);
                 if open != usual {
-                    let (stroke, dash) = pen(&css_color(open.0), open.1);
+                    let (stroke, dash) = pen(&css_color(open.0), open.1, open.2);
                     writeln!(w, "<g {stroke}{dash}>")?;
                 }
             }

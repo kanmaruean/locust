@@ -132,7 +132,7 @@ impl Drawing {
                 // Lines keep their width and dashes at any scale; text is made for one.
                 let sized = matches!(placed, Shape::Text { .. });
                 let scale = Some(paper / v.scale).filter(|s| sized && *s != 1.0);
-                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, scale });
+                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen: e.pen, scale });
                 if whole {
                     add(placed);
                 } else {

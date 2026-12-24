@@ -1,6 +1,7 @@
 //! Files passed into a graph's inputs from the command line: `--text NODE.PORT=FILE` for text such
 //! as an EPW weather file for `weather_data`, `--file NODE.PORT=FILE` for any file, such as a mesh
-//! or STEP part for `import_mesh` / `import_step` (a binary file goes in as a base64 `data:` URL),
+//! or STEP part for `import_mesh` / `import_step` or a drawing for `import_dxf` (a binary file goes
+//! in as a base64 `data:` URL),
 //! and the MCP tools' `files` argument, which works like `--file`. The text is set as that input's
 //! literal value for this run only, replacing a wire into the input if there is one; graphs written
 //! back out (by `optimize`) get the input's original value and wire again, so they do not carry the
@@ -16,6 +17,18 @@ use serde_json::Value as JsonValue;
 
 /// Largest text file accepted, in bytes.
 const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest file for an import node accepted, in bytes: DXF files of whole equipment libraries run to
+/// a hundred megabytes and more.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A file's bytes, unless it is bigger than `most`.
+fn read_up_to(path: &Path, most: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    if meta.len() > most {
+        return Err(format!("'{}' is larger than {} MB", path.display(), most / (1024 * 1024)));
+    }
+    fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+}
 
 /// Original values of the inputs that were replaced, to put back into written graphs.
 #[derive(Debug, Default, Clone)]
@@ -102,12 +115,7 @@ pub fn load_files(specs: &[(String, PathBuf)]) -> Result<Vec<(String, String)>, 
 }
 
 pub fn read_file_text(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    if meta.len() > MAX_TEXT_BYTES {
-        return Err(format!("'{}' is larger than {} MB", path.display(), MAX_TEXT_BYTES / (1024 * 1024)));
-    }
-    let bytes = fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    Ok(file_text_of(bytes))
+    Ok(file_text_of(read_up_to(path, MAX_FILE_BYTES)?))
 }
 
 /// A file's bytes as an import node's file text.
@@ -149,11 +157,7 @@ pub fn inject_loaded(doc: &mut GraphDoc, texts: &[(String, String)]) -> Result<I
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    if meta.len() > MAX_TEXT_BYTES {
-        return Err(format!("'{}' is larger than {} MB", path.display(), MAX_TEXT_BYTES / (1024 * 1024)));
-    }
-    let bytes = fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let bytes = read_up_to(path, MAX_TEXT_BYTES)?;
     // Weather files are often Latin-1 (accented site names): keep going with replacement characters.
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

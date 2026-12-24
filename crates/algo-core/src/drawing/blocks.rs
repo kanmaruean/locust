@@ -1,20 +1,21 @@
 //! Named blocks: geometry kept once and put on a drawing any number of times, with attributes
 //! (named texts filled in at each place) and links to drawings in other files.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use glam::{DAffine2, DVec2};
 
 use super::flat::text_under;
 use super::text::text_size;
-use super::{Align, Drawing, Entity, Layer, Linetype, Shape, VAlign};
+use super::{Align, Drawing, Entity, Ink, Layer, Linetype, Shape, VAlign};
 
 /// A block: what it shows, and the point of it that lands where it is inserted.
 ///
 /// Its drawing has layers of its own, matched by name with those of the drawing it is put on; what
 /// lies on layer `0` takes the layer of the insert. Paper sizes in it (text heights, hatch
 /// spacing) are multiplied by the block's own `plot_scale`, fixed when the block is made.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Block {
     pub name: String,
     pub base: DVec2,
@@ -27,12 +28,27 @@ pub struct Block {
 }
 
 /// An external reference: the file a CAD program loads in place of the block.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Link {
-    /// As written to the file: absolute, or relative to where the drawing is saved.
+    /// Absolute, or relative to where the drawing is saved.
     pub path: String,
     /// Left out when the drawing is itself referenced by another.
     pub overlay: bool,
+    /// One colour (an AutoCAD index) for all of it, in place of the file's own.
+    pub color: Option<u8>,
+    /// One line weight for all of it, in hundredths of a millimetre on paper.
+    pub lineweight: Option<u16>,
+}
+
+impl Link {
+    /// A layer of the file as this reference shows it.
+    pub(crate) fn shown(&self, layer: &Layer) -> Layer {
+        Layer {
+            color: self.color.unwrap_or(layer.color),
+            lineweight: self.lineweight.unwrap_or(layer.lineweight),
+            ..layer.clone()
+        }
+    }
 }
 
 /// A named text of a block, given a value where the block is inserted.
@@ -51,6 +67,8 @@ pub struct AttributeDef {
     pub valign: VAlign,
     /// Index into the layers of the block's drawing.
     pub layer: usize,
+    /// Its colour: that of the insert (`ByBlock`) unless it has its own.
+    pub ink: Ink,
     pub invisible: bool,
 }
 
@@ -65,8 +83,22 @@ pub struct Insert {
     pub angle: f64,
     /// Drawn in paper millimetres, `plot_scale` times bigger on the drawing: for symbols.
     pub on_paper: bool,
-    /// Values by tag; an attribute without one shows its default.
+    /// Values by tag; an attribute without one shows its default. Of attributes that share a tag,
+    /// each takes the next value with it.
     pub values: Vec<(String, String)>,
+}
+
+impl PartialEq for Block {
+    /// One and the same block is equal without a look inside: blocks used many times in each other
+    /// would take forever otherwise.
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || self.name == other.name
+                && self.base == other.base
+                && self.link == other.link
+                && self.attributes == other.attributes
+                && self.drawing == other.drawing
+    }
 }
 
 impl Block {
@@ -105,9 +137,15 @@ impl Insert {
             * DAffine2::from_translation(-self.block.base)
     }
 
-    /// What the attribute `tag` says here.
+    /// What one of the block's attributes says here. Several can have the same tag, such as the lines
+    /// of a room's name: the second of them has the second value with that tag, or the first when
+    /// there are fewer.
     pub fn value<'a>(&'a self, def: &'a AttributeDef) -> &'a str {
-        self.values.iter().find(|(t, _)| t.eq_ignore_ascii_case(&def.tag)).map_or(&def.default, |(_, v)| v)
+        let same = |tag: &str| tag.eq_ignore_ascii_case(&def.tag);
+        let before = self.block.attributes.iter().take_while(|a| !std::ptr::eq(*a, def));
+        let turn = before.filter(|a| same(&a.tag)).count();
+        let own = || self.values.iter().filter(|(tag, _)| same(tag)).map(|(_, value)| value);
+        own().nth(turn).or_else(|| own().next()).unwrap_or(&def.default)
     }
 
     /// The attributes that show.
@@ -122,7 +160,8 @@ impl Insert {
     }
 
     /// Lower and upper corners. Exact at quarter turns; at other angles the corners of the block's
-    /// box are turned, which can come out a little bigger.
+    /// box are turned, which can come out a little bigger. A file that is only referenced, with
+    /// nothing to show, is where it is put.
     pub(crate) fn bounds(&self, plot_scale: f64) -> Option<(DVec2, DVec2)> {
         let m = self.transform(plot_scale);
         let inside = &self.block.drawing;
@@ -138,6 +177,7 @@ impl Insert {
             .map(|p| m.transform_point2(p))
             .map(|p| (p, p))
             .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+            .or_else(|| self.block.link.as_ref().map(|_| (self.at, self.at)))
     }
 }
 
@@ -154,6 +194,7 @@ impl AttributeDef {
             align: Align::Left,
             valign: VAlign::Base,
             layer: 0,
+            ink: Ink::ByBlock,
             invisible: false,
         }
     }
@@ -190,21 +231,21 @@ impl Drawing {
 
     /// Every block used on the drawing and its sheets, those inside other blocks first, each once.
     pub fn blocks(&self) -> Vec<Arc<Block>> {
-        fn add(d: &Drawing, out: &mut Vec<Arc<Block>>) {
+        fn add(d: &Drawing, seen: &mut HashSet<*const Block>, out: &mut Vec<Arc<Block>>) {
             for e in &d.entities {
                 if let Shape::Insert(i) = &e.shape
-                    && !out.iter().any(|b| Arc::ptr_eq(b, &i.block))
+                    && seen.insert(Arc::as_ptr(&i.block))
                 {
-                    add(&i.block.drawing, out);
+                    add(&i.block.drawing, seen, out);
                     if !out.iter().any(|b| **b == *i.block) {
                         out.push(Arc::clone(&i.block));
                     }
                 }
             }
         }
-        let mut out = Vec::new();
-        add(self, &mut out);
-        self.layouts.iter().for_each(|l| add(&l.sheet, &mut out));
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
+        add(self, &mut seen, &mut out);
+        self.layouts.iter().for_each(|l| add(&l.sheet, &mut seen, &mut out));
         out
     }
 

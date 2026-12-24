@@ -201,22 +201,25 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         };
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
         let letters = layer.letters;
-        let thick = f64::from(layer.lineweight) / 25.0 * w.min(h) / 800.0;
-        let pattern: Vec<f64> = layer.linetype.pattern().iter().map(|x| x * scale * zoom).collect();
+        let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight)) / 25.0 * w.min(h) / 800.0;
+        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * scale * zoom).collect();
         for shape in e.shape.drawn(scale).iter() {
             match shape {
                 Shape::Solid(p) => canvas.solid(p.map(at), color),
                 Shape::Text { at: p, height, text, angle, align, valign } => {
                     let h = height * scale;
+                    let thai = text.chars().any(|c| ('\u{0E01}'..='\u{0E5B}').contains(&c));
                     // Letters of 7 pixels and more show every dot of the pixel font; smaller ones
-                    // would lose some.
-                    if *angle == 0.0 && (7.0..10.0).contains(&(h * zoom)) && letters.width == 1.0 {
+                    // would lose some. It has no Thai.
+                    if *angle == 0.0 && (7.0..10.0).contains(&(h * zoom)) && letters.width == 1.0 && !thai {
                         for (start, line) in lay_lines(text, *align, *valign) {
                             canvas.text(at(*p + DVec2::new(0.0, start.y + 1.0) * h), h * zoom, line, *align, color);
                         }
                     } else {
                         let turn = DVec2::from_angle(*angle) * h;
-                        let thick = (if letters.bold { 0.18 } else { 0.12 } * h * zoom).max(1.0);
+                        // Thai has rings and marks that a thick pen would fill.
+                        let pen = if thai { 0.085 } else { 0.12 } * if letters.bold { 1.5 } else { 1.0 };
+                        let thick = (pen * h * zoom).max(1.0);
                         let wide = DVec2::new(letters.stretch(), 1.0);
                         for (a, b) in strokes(text, *align, *valign) {
                             canvas.line(at(*p + turn.rotate(a * wide)), at(*p + turn.rotate(b * wide)), thick, color, &[], 0.0);

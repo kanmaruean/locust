@@ -206,7 +206,7 @@ fn site() -> (Drawing, DVec2) {
     let seats = plan.layer(Layer::new("SEATS", 8, Linetype::Continuous, 13));
     plan.push(walls, Shape::Path(rectangle(DVec2::ZERO, at(40_000.0, 24_000.0))));
     plan.push(seats, Shape::Insert(Insert::new(seat, at(8_000.0, 6_000.0))));
-    let link = Link { path: "plan.dwg".into(), overlay: false };
+    let link = Link { path: "plan.dwg".into(), ..Link::default() };
     let plan = Arc::new(Block::new("PLAN", DVec2::ZERO, plan, Vec::new()).linked(link));
     let mut d = Drawing { plot_scale: 200.0, ..Drawing::default() };
     let under = d.layer(Layer::new("UNDERLAY", 8, Linetype::Continuous, 25));

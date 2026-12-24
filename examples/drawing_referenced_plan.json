@@ -1,0 +1,37 @@
+{
+  "version": "0.1",
+  "name": "drawing_referenced_plan",
+  "description": "Loudspeakers laid out over an architect's floor plan that stays in a file of its own. `import_dxf` reads a DXF copy of the made-up hall, and `drawing_xref` puts it under the layout in grey: the DXF written holds only the path to the DWG, which CAD programs load by themselves. The speakers are blocks with a number each, and the seats are hidden in the key plan alone. Run with the copy: locust eval examples/drawing_referenced_plan.json --file plan.file=examples/files/hall_plan.dxf -o hall_sound.dxf",
+  "nodes": [
+    { "id": "plan", "op": "import_dxf" },
+    { "id": "reference", "op": "drawing_xref", "inputs": { "path": "../plans/hall_plan.dwg", "name": "HALL", "color": 8, "lineweight_mm": 0.13 } },
+    { "id": "cabinet", "op": "brep_box", "inputs": { "center": [0.0, 0.0, 0.0], "size_x": 700.0, "size_y": 450.0, "size_z": 900.0 } },
+    { "id": "speaker", "op": "equipment_blocks", "inputs": { "name": "SPEAKER", "views": ["top"], "layer": "SOUND", "color": 5, "lineweight_mm": 0.5, "plot_scale": 100.0, "tags": ["NO"] } },
+    { "id": "speakers", "op": "insert_blocks", "inputs": { "points": [[18400.0, 3000.0, 0.0], [18400.0, 11000.0, 0.0], [13600.0, 1100.0, 0.0], [13600.0, 12900.0, 0.0]], "angles_deg": [-90.0, -90.0, 180.0, 0.0], "values": ["NO=S1", "NO=S2", "NO=S3", "NO=S4"] } },
+    { "id": "layers", "op": "merge_lists" },
+    { "id": "model", "op": "drawing_model", "inputs": { "apart": false, "plot_scales": 100.0 } },
+    { "id": "sheet", "op": "drawing_layout", "inputs": {
+      "name": "S-01",
+      "corners": [[25.0, 90.0, 0.0], [30.0, 20.0, 0.0]],
+      "widths_mm": [380.0, 80.0],
+      "heights_mm": [190.0, 60.0],
+      "look_at": [12000.0, 7000.0, 0.0],
+      "scales": [100.0, 400.0],
+      "frozen_layers": ["", "HALL|A-SEATS, HALL|A-NAMES, HALL|A-GRID, SOUND*"],
+      "borders": [false, true]
+    } },
+    { "id": "title", "op": "title_block", "inputs": { "title": "Sound system, plan", "project": "Riverside Hall", "number": "S-01" } }
+  ],
+  "wires": [
+    { "from": "plan.drawing", "to": "reference.drawing" },
+    { "from": "plan.base", "to": "reference.base" },
+    { "from": "cabinet.brep", "to": "speaker.geometry" },
+    { "from": "speaker.top", "to": "speakers.block" },
+    { "from": "reference.drawing", "to": "layers.a" },
+    { "from": "speakers.drawing", "to": "layers.b" },
+    { "from": "layers.list", "to": "model.drawings" },
+    { "from": "model.drawing", "to": "sheet.drawing" },
+    { "from": "title.title_block", "to": "sheet.title_block" }
+  ],
+  "outputs": ["sheet.drawing", "plan.report"]
+}

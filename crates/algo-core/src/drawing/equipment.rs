@@ -328,8 +328,11 @@ impl Drawing {
             insert.angle = angle + own.angle * flip.x;
             insert.at = p + DVec2::from_angle(angle).rotate(own.at * flip * scale);
             insert.on_paper |= put.on_paper;
-            for (tag, value) in read_values(&nth(&put.values, i, String::new()), &own.block)? {
-                match insert.values.iter_mut().find(|v| v.0.eq_ignore_ascii_case(&tag)) {
+            let given = read_values(&nth(&put.values, i, String::new()), &own.block)?;
+            for (n, (tag, value)) in given.iter().cloned().enumerate() {
+                // A tag given twice is that of two attributes.
+                let turn = given[..n].iter().filter(|v| v.0 == tag).count();
+                match insert.values.iter_mut().filter(|v| v.0.eq_ignore_ascii_case(&tag)).nth(turn) {
                     Some(v) => v.1 = value,
                     None => insert.values.push((tag, value)),
                 }

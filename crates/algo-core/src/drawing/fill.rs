@@ -166,9 +166,11 @@ impl PatternLine {
         }
         let mut out = Vec::new();
         for r in found {
-            let start = self.base.dot(along) + (r.number * every) as f64 * step.dot(along);
-            let mut x = start + ((r.from - start) / period).floor() * period;
-            while x < r.to {
+            let start = self.base.dot(along) + r.number as f64 * every as f64 * step.dot(along);
+            let first = start + ((r.from - start) / period).floor() * period;
+            // Counted, not walked: far from the origin a small step can get lost in rounding.
+            for n in 0..((r.to - first) / period).ceil().max(0.0) as usize {
+                let mut x = first + n as f64 * period;
                 for d in &self.dashes {
                     let end = x + d.abs();
                     if *d >= 0.0 && end >= r.from && x <= r.to {

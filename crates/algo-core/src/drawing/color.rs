@@ -12,6 +12,14 @@ pub enum Ink {
     Index(u8),
 }
 
+/// What the lines of an entity look like where that is not as its layer says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pen {
+    pub linetype: Option<super::Linetype>,
+    /// Thickness on paper in hundredths of a millimetre.
+    pub lineweight: Option<u16>,
+}
+
 /// The screen colour of an index, as red, green and blue. 7 is white (black on paper).
 pub fn index_rgb(index: u8) -> [u8; 3] {
     match index {

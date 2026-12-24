@@ -162,14 +162,13 @@ pub(super) fn fill_in(shape: &mut Shape, words: &[(&str, &str)]) {
         Shape::Text { text, .. } | Shape::Leader { text, .. } => fill(text),
         Shape::Note(n) => fill(&mut n.text),
         Shape::Insert(i) => {
-            // An attribute that says so by itself needs a value of its own here.
-            for a in &i.block.attributes {
-                let own = i.values.iter().any(|(tag, _)| tag.eq_ignore_ascii_case(&a.tag));
-                if !own && words.iter().any(|(sign, _)| a.default.contains(sign)) {
-                    i.values.push((a.tag.clone(), a.default.clone()));
-                }
+            // An attribute that says so by itself needs a value of its own here, and then the others
+            // with its tag do too.
+            let mut own: Vec<(String, String)> = i.block.attributes.iter().map(|a| (a.tag.clone(), i.value(a).to_string())).collect();
+            if own.iter().any(|(_, value)| words.iter().any(|(sign, _)| value.contains(sign))) {
+                own.iter_mut().for_each(|(_, value)| fill(value));
+                i.values = own;
             }
-            i.values.iter_mut().for_each(|(_, value)| fill(value));
         }
         _ => {}
     }
@@ -200,16 +199,18 @@ impl Drawing {
     /// Every layer of the model by its name in a file, those of blocks (`PLAN|WALLS` for one of
     /// the external reference `PLAN`) after its own.
     pub fn all_layers(&self) -> Vec<Layer> {
-        fn add(d: &Drawing, link: Option<&str>, seen: &mut BTreeSet<(*const Block, String)>, out: &mut Drawing) {
+        fn add(d: &Drawing, link: Option<&Block>, seen: &mut BTreeSet<(*const Block, String)>, out: &mut Drawing) {
+            let name = link.map(|b| b.name.as_str());
             for l in &d.layers {
                 if link.is_none() || l.name != "0" {
-                    out.layer(Layer { name: host_layer(link, &l.name), ..l.clone() });
+                    let shown = link.and_then(|b| b.link.as_ref()).map_or_else(|| l.clone(), |k| k.shown(l));
+                    out.layer(Layer { name: host_layer(name, &l.name), ..shown });
                 }
             }
             for e in &d.entities {
                 if let Shape::Insert(i) = &e.shape {
-                    let link = if i.block.link.is_some() { Some(i.block.name.as_str()) } else { link };
-                    if seen.insert((Arc::as_ptr(&i.block), link.unwrap_or_default().to_string())) {
+                    let link = if i.block.link.is_some() { Some(&*i.block) } else { link };
+                    if seen.insert((Arc::as_ptr(&i.block), link.map_or(String::new(), |b| b.name.clone()))) {
                         add(&i.block.drawing, link, seen, out);
                     }
                 }
