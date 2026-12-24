@@ -1,7 +1,7 @@
 //! The tables of a DXF file: layers, line types, text and dimension styles, and the settings of its
 //! header.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::letters::Letters;
 use super::pairs::{Item, Pair, Sections, items};
@@ -55,6 +55,8 @@ pub(super) struct Tables<'a> {
     /// For the nameless blocks CAD programs make of a dynamic block, the handle of the block they
     /// show.
     pub shows: HashMap<String, String>,
+    /// Blocks, by name in upper case, that are shown only at the scales they were made for.
+    pub annotative: HashSet<String>,
     colors: BTreeMap<i64, u8>,
 }
 
@@ -106,7 +108,8 @@ fn odd_font(file: &str) -> Option<String> {
 fn is_bold(style: &Item, file: &str) -> bool {
     const BOLD: i64 = 1 << 25;
     let file = file.to_lowercase();
-    style.flags(1071) & BOLD != 0 || file.ends_with("bd.ttf") || file.ends_with("bold.ttf")
+    let noted = |p: &Pair| p.code == 1071 && p.whole().is_some_and(|n| n & BOLD != 0);
+    style.extra.iter().any(noted) || file.ends_with("bd.ttf") || file.ends_with("bold.ttf")
 }
 
 /// How wide letters are, as a part of their usual width: in hundredths, so that styles made from it
@@ -203,6 +206,9 @@ impl<'a> Tables<'a> {
         let Some(handle) = i.text(5) else { return };
         let handle = letters.name(handle).to_uppercase();
         let name = letters.name(i.text(2).unwrap_or(b""));
+        if i.is_annotative() {
+            self.annotative.insert(name.to_uppercase());
+        }
         let mut under = b"".as_slice();
         for p in i.extra {
             match p.code {
