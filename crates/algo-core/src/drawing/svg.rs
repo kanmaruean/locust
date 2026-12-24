@@ -5,10 +5,12 @@ use std::io::Write;
 
 use glam::DVec2;
 
+use super::font::is_thai;
+use super::glyphs::letter_room;
 use super::sheet::PAPER_EDGE;
 use super::text::lay_lines;
 use super::{
-    Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Picture, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
+    Align, Drawing, Entity, Font, HATCH_SPACING, Ink, Letters, Path, Pen, Picture, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
     color::plotted_rgb,
 };
 use crate::error::{CoreError, Result};
@@ -261,6 +263,16 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             }
                             if letters.is_bold() {
                                 turned += r#" font-weight="bold""#;
+                            }
+                            // SVG leaves out spaces at the start and one of two, but pieces of a line keep them.
+                            if line.starts_with(' ') || line.contains("  ") {
+                                turned += r#" xml:space="preserve""#;
+                            }
+                            // Few programs have the fonts of CAD programs: whatever they take is as wide.
+                            if letters.font.is_some_and(Font::is_shx) && !is_thai(line) {
+                                let plain = Letters { width: 1.0, ..letters };
+                                let long: f64 = line.chars().map(|c| letter_room(c, plain).0).sum();
+                                turned += &format!(r#" textLength="{}" lengthAdjust="spacingAndGlyphs""#, tidy(long * h));
                             }
                             writeln!(
                                 w,

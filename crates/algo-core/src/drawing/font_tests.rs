@@ -156,6 +156,13 @@ fn svg_names_the_family_and_sizes_it_by_its_capitals() {
     let text = svg(&says(&[("A", in_font("Arial Narrow")), ("B", in_font("romans.shx"))]));
     assert!(text.contains("font-family=\"'Arial Narrow', 'Liberation Sans Narrow', Arial, Helvetica, sans-serif\" text-anchor"), "{text}");
     assert!(text.contains("font-family=\"RomanS, Arial, Helvetica, sans-serif\""), "{text}");
+    // Another font in place of it is as wide, near enough: a `B` as wide as it is high.
+    let [_, wide] = text.split("textLength=\"").collect::<Vec<_>>()[..] else { panic!("{text}") };
+    let wide: f64 = wide.split('"').next().unwrap().parse().unwrap();
+    assert!((wide - 2.5).abs() < 0.05 && text.contains(r#"lengthAdjust="spacingAndGlyphs">B<"#), "{text}");
+    // Spaces that begin a piece of a line are there.
+    let text = svg(&says(&[(" A", in_font("")), ("A  B", in_font("")), ("A B", in_font(""))]));
+    assert_eq!(text.matches(r#"xml:space="preserve""#).count(), 2, "{text}");
 }
 
 #[test]
