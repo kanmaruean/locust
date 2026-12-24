@@ -240,8 +240,9 @@ impl NodeOp for DrawingCurvesNode {
                 port("color", ValueType::Int, ParamAccess::Item, Some(json!(7)), "AutoCAD colour index, 1 to 255 (1 red, 2 yellow, 3 green, 4 cyan, 5 blue, 6 magenta, 7 black/white, 8 grey)"),
                 port("linetype", ValueType::Text, ParamAccess::Item, Some(json!("continuous")), "`continuous`, `hidden`, `dashed` or `center`"),
                 port("lineweight_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.25)), "Line thickness on paper, 0 to 2.11 mm"),
-                port("fill", ValueType::Text, ParamAccess::Item, Some(json!("none")), "Fill closed curves, in the layer's colour and under the lines: `none`, `solid`, `lines` (at 45 degrees) or `cross` (both ways). Each curve is filled whole, those inside others too"),
-                port("fill_spacing", ValueType::Number, ParamAccess::Item, Some(json!(25.0)), "Distance between the lines of the fill in mm at real size, so 25 is 0.5 mm on paper at 1:50"),
+                port("fill", ValueType::Text, ParamAccess::Item, Some(json!("none")), "Fill closed curves, in the layer's colour and under the lines: `none`, `solid`, `lines` (at 45 degrees) or `cross` (both ways). Each curve is filled whole, those inside others too. With `fill_from`, the name of a pattern there"),
+                port("fill_spacing", ValueType::Number, ParamAccess::Item, Some(json!(25.0)), "Distance between the lines of the fill in mm at real size, so 25 is 0.5 mm on paper at 1:50. 0 leaves a pattern of `fill_from` as it is"),
+                optional_port("fill_from", ValueType::Drawing, ParamAccess::Item, "A drawing with hatches, such as `drawing` of `import_dxf`: `fill` can then name one of its patterns (`GRAVEL`), and the DXF gets it under that name"),
                 view,
                 direction,
             ],
@@ -250,12 +251,12 @@ impl NodeOp for DrawingCurvesNode {
     }
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
-        per_branch(
+        per_branch_with(
             inputs,
             &["curves", "layer", "color", "linetype", "lineweight_mm", "view", "fill", "fill_spacing"],
-            &["direction"],
+            &["direction", "fill_from"],
             &["drawing"],
-            |b, direction| {
+            |b, optional| {
                 let curves: Vec<&Polyline> = b[0].iter().map(Value::as_curve).collect::<Result<_, _>>()?;
                 let color = whole(single_item(b[2], "color")?, "color")?;
                 let color = u8::try_from(color)
@@ -272,21 +273,35 @@ impl NodeOp for DrawingCurvesNode {
                 }
                 let layer = single_item(b[1], "layer")?.as_text()?;
                 let layer = Layer::new(layer, color, linetype, (weight * 100.0).round() as u16);
-                let mut drawing = curves_drawing(&curves, &frame(b[5], direction)?, layer);
+                let mut drawing = curves_drawing(&curves, &frame(b[5], optional[0])?, layer);
                 let fill = single_item(b[6], "fill")?.as_text()?.trim();
                 if !matches!(fill, "" | "none") {
                     let spacing = number(b[7], "fill_spacing")?;
-                    if !(spacing > 0.0 && spacing.is_finite()) {
+                    let patterns = match optional[1] {
+                        [] => Vec::new(),
+                        d => single_item(d, "fill_from")?.as_drawing()?.patterns(),
+                    };
+                    let own = patterns.iter().find(|p| p.name.eq_ignore_ascii_case(fill));
+                    if !(spacing.is_finite() && (spacing > 0.0 || own.is_some() && spacing == 0.0)) {
                         return Err(bad(format!("fill_spacing must be more than 0, got {spacing}")));
                     }
                     if let Some(open) = curves.iter().position(|c| !c.is_closed()) {
                         return Err(bad(format!("curve {} (counted from 1) is open, and only closed curves can be filled: close it, or put open curves on the drawing with another `drawing_curves`", open + 1)));
                     }
-                    match fill {
-                        "solid" => drawing.fill_paths(Fill::solid),
-                        "lines" => drawing.fill_paths(|l| Fill::lines(l, spacing)),
-                        "cross" => drawing.fill_paths(|l| Fill::cross(l, spacing)),
-                        other => return Err(bad(format!("unknown fill '{other}'; use none, solid, lines or cross"))),
+                    match (own, fill) {
+                        (Some(pattern), _) => drawing.fill_paths(|l| pattern.like(l, spacing)),
+                        (_, "solid") => drawing.fill_paths(Fill::solid),
+                        (_, "lines") => drawing.fill_paths(|l| Fill::lines(l, spacing)),
+                        (_, "cross") => drawing.fill_paths(|l| Fill::cross(l, spacing)),
+                        (_, other) => {
+                            let names: Vec<&str> = patterns.iter().map(|p| p.name.as_str()).collect();
+                            let more = match (optional[1], &names[..]) {
+                                ([], _) => " (or wire a drawing with other patterns to `fill_from`)".into(),
+                                (_, []) => ", as `fill_from` has no patterns".into(),
+                                (_, names) => format!(", or a pattern of `fill_from`: {}", names.join(", ")),
+                            };
+                            return Err(bad(format!("unknown fill '{other}'; use none, solid, lines or cross{more}")));
+                        }
                     }
                 }
                 Ok(vec![vec![Value::Drawing(drawing)]])
@@ -470,6 +485,22 @@ mod tests {
         let hatch = &file[file.find("AcDbHatch").unwrap()..];
         let times: f64 = hatch.split("\n 41\n").nth(1).unwrap().lines().next().unwrap().trim().parse().unwrap();
         assert!(hatch.contains("ANSI37") && (times - 20.0 / 3.175).abs() < 1e-6, "{times}");
+
+        // A pattern of another drawing, by its name there: as it is, and twice as wide.
+        let like = |inputs: serde_json::Value| json!({ "version": "0.1", "nodes": [
+            { "id": "tray", "op": "rectangle", "inputs": { "width": 400.0, "depth": 100.0 } },
+            { "id": "other", "op": "drawing_curves", "inputs": { "fill": "cross", "fill_spacing": 20.0 } },
+            { "id": "d", "op": "drawing_curves", "inputs": inputs }
+        ], "wires": [
+            { "from": "tray.curve", "to": "other.curves" }, { "from": "tray.curve", "to": "d.curves" }, { "from": "other.drawing", "to": "d.fill_from" }
+        ], "outputs": ["d.drawing"] });
+        for (spacing, apart) in [(0.0, 20.0), (40.0, 40.0)] {
+            let d = run(like(json!({ "fill": "ansi37", "fill_spacing": spacing }))).collect_drawing().unwrap();
+            let Shape::Fill(f) = &d.entities[0].shape else { panic!("{:?}", d.entities[0]) };
+            assert_eq!((f.name.as_str(), f.lines.len()), ("ANSI37", 2));
+            assert!(f.lines.iter().all(|l| (l.step.length() - apart).abs() < 1e-9));
+        }
+        assert!(fails(like(json!({ "fill": "GRAVEL" }))).contains("or a pattern of `fill_from`: ANSI37"));
 
         assert!(fails(graph(json!({ "fill": "dots" }))).contains("none, solid, lines or cross"));
         assert!(fails(graph(json!({ "fill": "lines", "fill_spacing": 0.0 }))).contains("fill_spacing"));

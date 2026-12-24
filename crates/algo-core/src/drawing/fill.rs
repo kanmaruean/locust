@@ -57,6 +57,21 @@ impl Fill {
         Self { name: "ANSI37".into(), loops, lines: vec![one, other] }
     }
 
+    /// The pattern of this fill inside other `loops`. Its lines are `spacing` apart, or as they are
+    /// when that is 0.
+    pub fn like(&self, loops: Vec<Path>, spacing: f64) -> Self {
+        let apart = |l: &PatternLine| l.step.dot(DVec2::from_angle(l.angle).perp()).abs();
+        let own = self.lines.first().map_or(0.0, apart);
+        let k = if spacing > 0.0 && own > 0.0 { spacing / own } else { 1.0 };
+        let lines = self.lines.iter().map(|l| PatternLine {
+            base: l.base * k,
+            step: l.step * k,
+            dashes: l.dashes.iter().map(|d| d * k).collect(),
+            ..*l
+        });
+        Self { name: self.name.clone(), loops, lines: lines.collect() }
+    }
+
     pub fn is_solid(&self) -> bool {
         self.lines.is_empty()
     }
@@ -68,6 +83,22 @@ impl Fill {
 }
 
 impl Drawing {
+    /// The first fill of each pattern on the drawing, its blocks and its sheets.
+    pub fn patterns(&self) -> Vec<Fill> {
+        let blocks = self.blocks();
+        let all = std::iter::once(self).chain(self.layouts.iter().map(|l| &l.sheet)).chain(blocks.iter().map(|b| &b.drawing));
+        let mut out: Vec<Fill> = Vec::new();
+        for e in all.flat_map(|d| &d.entities) {
+            if let Shape::Fill(f) = &e.shape
+                && !f.is_solid()
+                && !out.iter().any(|o| o.name.eq_ignore_ascii_case(&f.name))
+            {
+                out.push(Fill { loops: Vec::new(), ..f.clone() });
+            }
+        }
+        out
+    }
+
     /// Fill what each closed path goes round, on the path's layer and under all lines. Paths that
     /// overlap are each filled whole.
     pub fn fill_paths(&mut self, fill: impl Fn(Vec<Path>) -> Fill) {

@@ -40,6 +40,7 @@ impl NodeOp for DrawingLayersNode {
                 optional_port("move", ValueType::Text, ParamAccess::List, "One line per layer: `LAYER=NEW LAYER`. `*` in the first stands for any letters (`AV-*=E-DEVICES`), and the first line that fits counts. With `like`, the new layer must be one of its layers or of the drawing's"),
                 optional_port("lineweight_mm", ValueType::Number, ParamAccess::Item, "Line thickness on paper of every layer that `like` doesn't have, 0 to 2.11 mm (many offices use 0.05 for all). Unwired: they keep theirs"),
                 port("keep_look", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "What looked different before keeps its colour, line type and thickness as its own, such as 0.25 mm conduits on a layer of 0.05 mm, or red devices on a blue layer"),
+                port("add_all", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Add the layers of `like` that nothing lies on too: whoever opens the DXF then has the office's whole set to draw on, and sheets can freeze any of them"),
             ],
             outputs: vec![
                 out_port("drawing", ValueType::Drawing, "The drawing on its new layers"),
@@ -50,7 +51,7 @@ impl NodeOp for DrawingLayersNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let optional = ["like", "move", "lineweight_mm"];
-        per_branch_with(inputs, &["drawing", "keep_look"], &optional, &["drawing", "layers"], |b, optional| {
+        per_branch_with(inputs, &["drawing", "keep_look", "add_all"], &optional, &["drawing", "layers"], |b, optional| {
             let like = match optional[0] {
                 [] => Vec::new(),
                 d => single_item(d, "like")?.as_drawing()?.layer_table(),
@@ -69,6 +70,7 @@ impl NodeOp for DrawingLayersNode {
                 moves: lines.map(move_of).collect::<Result<_, _>>()?,
                 lineweight,
                 keep_look: flag(b[1], "keep_look")?,
+                add_all: flag(b[2], "add_all")?,
             };
             let drawing = single_item(b[0], "drawing")?.as_drawing()?.relayered(&by)?;
             let layers = drawing.layer_table().iter().map(|l| Value::Text(described(l))).collect();
