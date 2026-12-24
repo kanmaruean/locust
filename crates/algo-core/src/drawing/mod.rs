@@ -718,6 +718,10 @@ mod annotate_tests;
 #[cfg(test)]
 mod block_tests;
 #[cfg(test)]
+mod image_tests;
+#[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod template_tests;
 #[cfg(test)]
 mod tests;

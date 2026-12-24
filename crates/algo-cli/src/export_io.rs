@@ -553,6 +553,72 @@ mod tests {
         assert!(Picture::of(&out, Some("C")).is_err());
     }
 
+    /// Two pictures, a small PNG each, that a DXF calls by these paths.
+    fn with_pictures(a: &str, b: &str) -> EvalOutput {
+        let one = "data:;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGOoBwAAgQCA05RTSgAAAABJRU5ErkJggg==";
+        let graph = serde_json::json!({
+            "version": "0.1",
+            "nodes": [
+                { "id": "a", "op": "drawing_image", "inputs": { "file": one, "path": a } },
+                { "id": "b", "op": "drawing_image", "inputs": { "file": one, "path": b, "position": [60.0, 0.0, 0.0] } }
+            ],
+            "wires": [], "outputs": ["a.drawing", "b.drawing"]
+        });
+        eval(&graph.to_string())
+    }
+
+    /// An empty folder for one test.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("locust_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn pictures_are_written_next_to_a_dxf() {
+        let dir = folder("pictures_next");
+        let out = with_pictures("logo.png", r"shared\mark.png");
+        let note = after_export(&out, ExportKind::Dxf, &dir.join("sheet.dxf"), None).unwrap();
+        assert!(note.contains(r"next to it: logo.png, shared\mark.png"), "{note}");
+        let logo = fs::read(dir.join("logo.png")).unwrap();
+        assert!(logo.starts_with(b"\x89PNG") && fs::read(dir.join("shared").join("mark.png")).unwrap() == logo);
+        // The same again is fine; a different file by that name is left alone.
+        assert_eq!(after_export(&out, ExportKind::Dxf, &dir.join("sheet.dxf"), None).unwrap(), note);
+        fs::write(dir.join("logo.png"), "mine").unwrap();
+        let note = after_export(&out, ExportKind::Dxf, &dir.join("sheet.dxf"), None).unwrap();
+        assert!(note.contains("logo.png was not written, as another file has that name"), "{note}");
+        assert_eq!(fs::read(dir.join("logo.png")).unwrap(), b"mine");
+        // Formats that hold their pictures bring no files.
+        assert_eq!(after_export(&out, ExportKind::Svg, &dir.join("sheet.svg"), None), None);
+        // A download names what to put next to it.
+        assert!(after_download(&out, ExportKind::Dxf).unwrap().contains(r"logo.png, shared\mark.png"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_are_never_written_outside_the_dxfs_folder() {
+        let dir = folder("pictures_outside");
+        let inner = dir.join("drawings");
+        fs::create_dir(&inner).unwrap();
+        let out = with_pictures("../logo.png", r"..\..\mark.png");
+        let note = after_export(&out, ExportKind::Dxf, &inner.join("sheet.dxf"), None).unwrap();
+        assert!(note.contains("nothing was written") && note.contains(r"../logo.png, ..\..\mark.png"), "{note}");
+        let left = |d: &Path| fs::read_dir(d).unwrap().count();
+        assert_eq!((left(&dir), left(&inner)), (1, 0));
+        // Nor through a link that leads out.
+        #[cfg(unix)]
+        {
+            let away = dir.join("away");
+            fs::create_dir(&away).unwrap();
+            std::os::unix::fs::symlink(&away, inner.join("link")).unwrap();
+            let note = after_export(&with_pictures("link/a.png", "b.png"), ExportKind::Dxf, &inner.join("sheet.dxf"), None).unwrap();
+            assert!(note.contains("a link out of the DXF's folder") && inner.join("b.png").exists(), "{note}");
+            assert_eq!(left(&away), 0);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn building_frames_export_to_ifc() {
         let graph = r#"{

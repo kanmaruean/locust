@@ -593,3 +593,158 @@ impl NodeOp for TitleBlockSideNode {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use algo_core::drawing::{Drawing, Entity, Shape, write_dxf};
+    use base64::Engine;
+
+    use super::*;
+    use crate::{GraphDoc, default_registry, evaluate};
+
+    /// The outputs of one node, by name.
+    fn run(op: &str, inputs: serde_json::Value) -> Result<impl Fn(&str) -> Value, String> {
+        let meta = default_registry().get(op).unwrap().meta();
+        let outs: Vec<String> = meta.outputs.iter().map(|o| format!("n.{}", o.name)).collect();
+        let doc = json!({ "version": "0.1", "nodes": [{ "id": "n", "op": op, "inputs": inputs }], "wires": [], "outputs": outs });
+        let doc: GraphDoc = serde_json::from_value(doc).unwrap();
+        let out = evaluate(&doc, &default_registry()).map_err(|e| e.to_string())?;
+        Ok(move |name: &str| out.values[&("n".to_string(), name.to_string())].iter_items().next().unwrap().clone())
+    }
+
+    fn error(op: &str, inputs: serde_json::Value) -> String {
+        run(op, inputs).err().expect("this has to be refused")
+    }
+
+    const LOGO: &[u8] = include_bytes!("../../../examples/files/heron_reed_logo.png");
+
+    fn logo() -> String {
+        format!("data:;base64,{}", base64::engine::general_purpose::STANDARD.encode(LOGO))
+    }
+
+    fn texts(d: &Drawing) -> String {
+        let of = |e: &Entity| if let Shape::Text { text, .. } = &e.shape { Some(text.clone()) } else { None };
+        d.flat().entities.iter().filter_map(of).collect::<Vec<_>>().join("\n")
+    }
+
+    fn size(d: &Drawing) -> [f64; 2] {
+        let (lo, hi) = d.bounds().unwrap();
+        [hi.x - lo.x, hi.y - lo.y]
+    }
+
+    fn close(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+    }
+
+    #[test]
+    fn a_picture_keeps_its_proportions() {
+        // 480 x 200 pixels.
+        let by = |more: serde_json::Value| {
+            let mut inputs = json!({ "file": logo(), "path": "logo.png" });
+            inputs.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            run("drawing_image", inputs).unwrap()("drawing").as_drawing().unwrap().clone()
+        };
+        assert!(close(size(&by(json!({ "width_mm": 48.0 }))), [48.0, 20.0]));
+        assert!(close(size(&by(json!({ "height_mm": 10.0 }))), [24.0, 10.0]));
+        assert!(close(size(&by(json!({ "width_mm": 48.0, "angle_deg": 90.0 }))), [20.0, 48.0]));
+        assert!(close(size(&by(json!({ "width_mm": 24.0, "height_mm": 24.0 }))), [24.0, 10.0]), "fits in both, never stretched");
+        assert!(error("drawing_image", json!({ "file": logo(), "fade": 120.0 })).contains("fade must be from 0 to 100"));
+        assert!(error("drawing_image", json!({ "file": "data:;base64,R0lGODlh" })).contains("PNG or JPEG"));
+        let none = error("drawing_image", json!({}));
+        assert!(none.contains("file"), "{none}");
+    }
+
+    #[test]
+    fn tables_come_from_rows_of_text() {
+        let table = run("drawing_table", json!({
+            "rows": ["REV | NOTE", "A | First issue", "B | Rack moved, \"as built\""], "heading_row": true, "empty_rows": 2,
+            "width_mm": 80.0, "column_widths_mm": [12.0, 0.0], "heading_at": "bottom", "top_left": [10.0, 200.0, 0.0]
+        })).unwrap();
+        let drawing = table("drawing").as_drawing().unwrap().clone();
+        for word in ["REV", "First issue", "Rack moved, \"as built\""] {
+            assert!(texts(&drawing).contains(word), "{}", texts(&drawing));
+        }
+        let [w, h] = [table("width_mm"), table("height_mm")].map(|v| v.as_number().unwrap());
+        assert!((w - 80.0).abs() < 1e-9 && close(size(&drawing), [w, h]));
+        let under = table("bottom_left").as_point().unwrap();
+        assert!(close([under.x, under.y], [10.0, 200.0 - h]), "where the next one goes");
+
+        let comma = run("drawing_table", json!({ "rows": ["\"a, b\",2"], "separator": "," })).unwrap();
+        assert!(texts(comma("drawing").as_drawing().unwrap()).contains("a, b"));
+        let e = error("drawing_table", json!({ "rows": ["a | <2>"] }));
+        assert!(e.contains("<2>") && e.contains("`drawings` has 0"), "{e}");
+        let e = error("drawing_table", json!({ "rows": ["a"], "headings": ["A"], "heading_row": true }));
+        assert!(e.contains("not both"), "{e}");
+        assert!(error("drawing_table", json!({ "rows": ["a"], "align": ["middle"] })).contains("left, center or right"));
+    }
+
+    #[test]
+    fn titles_come_with_boxes_in_any_order() {
+        let inputs = json!({
+            "sections": ["title", "PHASE=2 | ZONE=B", "space", "CHECKED: J. Doe", "number"], "title": "Rack elevations",
+            "number": "AV-7", "scale": "1:20", "labels": ["title: ชื่อแบบ / TITLE"], "width_mm": 70.0
+        });
+        let block = run("title_block_side", inputs).unwrap();
+        let drawing = block("drawing").as_drawing().unwrap().clone();
+        let words = texts(&drawing);
+        for word in ["PHASE", "ZONE", "J. Doe", "ชื่อแบบ / TITLE", "Rack elevations", "AV-7"] {
+            assert!(words.contains(word), "no {word} in {words}");
+        }
+        assert!(!words.contains("SCALE"), "only the sections asked for");
+        assert_eq!(block("key_plan_width_mm").as_number().unwrap(), 0.0);
+        let [w, h] = [block("area_width_mm"), block("area_height_mm")].map(|v| v.as_number().unwrap());
+        assert!(close([w, h], [420.0 - 20.0 - 70.0, 277.0]), "{w} {h}");
+
+        let e = error("title_block_side", json!({ "sections": ["titel"] }));
+        assert!(e.contains("unknown section 'titel'") && e.contains("PHASE=2 | ZONE=B"), "{e}");
+        assert!(error("title_block_side", json!({ "paper": "A9" })).contains("unknown paper 'A9'"));
+        assert!(error("title_block_side", json!({ "key_plan_at": "left" })).contains("top_right"));
+        assert!(error("title_block_side", json!({ "labels": ["owner: X"] })).contains("owner"));
+    }
+
+    /// The example is a whole sheet: two views, the template with one border, one picture file.
+    #[test]
+    fn the_template_example_is_a_sheet() {
+        let mut graph: serde_json::Value = serde_json::from_str(include_str!("../../../examples/drawing_sheet_template.json")).unwrap();
+        for node in graph["nodes"].as_array_mut().unwrap() {
+            if node["op"] == "drawing_image" {
+                node["inputs"]["file"] = json!(logo());
+            }
+        }
+        let doc: GraphDoc = serde_json::from_value(graph).unwrap();
+        let out = evaluate(&doc, &default_registry()).unwrap();
+        let drawing = out.collect_drawing().unwrap();
+        assert_eq!(drawing.layouts.len(), 1);
+        assert_eq!(drawing.layouts[0].viewports.iter().map(|v| v.scale).collect::<Vec<_>>(), [50.0, 200.0]);
+        assert_eq!(drawing.pictures().unwrap().len(), 1);
+        let words = texts(&drawing.layouts[0].sheet);
+        for word in ["AS SHOWN", "Lecture Hall 2", "ผังลำโพงเพดาน", "Ceiling speaker 6.5\"", "CONTAINMENT", "FOR APPROVAL"] {
+            assert!(words.contains(word), "no {word}");
+        }
+        let mut file = Vec::new();
+        write_dxf(&drawing, &mut file).unwrap();
+        let again = evaluate(&doc, &default_registry()).unwrap().collect_drawing().unwrap();
+        let mut same = Vec::new();
+        write_dxf(&again, &mut same).unwrap();
+        assert!(file == same, "the same graph gives the same file");
+    }
+
+    #[test]
+    fn legends_match_symbols_with_words() {
+        let circle = json!([{ "id": "c", "op": "polygon", "inputs": { "radius": 2.0, "sides": 24 } }, { "id": "s", "op": "drawing_curves", "inputs": { "layer": "AV-DEVICE" } }]);
+        let legend = |inputs: serde_json::Value, to: &str| {
+            let mut nodes = circle.as_array().unwrap().clone();
+            nodes.push(json!({ "id": "n", "op": "drawing_legend", "inputs": inputs }));
+            let doc = json!({ "version": "0.1", "nodes": nodes, "wires": [{ "from": "c.curve", "to": "s.curves" }, { "from": "s.drawing", "to": format!("n.{to}") }], "outputs": ["n.drawing"] });
+            let doc: GraphDoc = serde_json::from_value(doc).unwrap();
+            evaluate(&doc, &default_registry()).map(|o| texts(&o.collect_drawing().unwrap())).map_err(|e| e.to_string())
+        };
+        let words = legend(json!({ "descriptions": ["Wall speaker"], "quantities": [8] }), "symbols").unwrap();
+        assert!(words.contains("Wall speaker") && words.contains('8') && words.contains("QTY"), "{words}");
+        assert!(legend(json!({ "descriptions": ["a", "b"] }), "symbols").unwrap_err().contains("1 symbols and 2 descriptions"));
+        let words = legend(json!({ "layer_descriptions": ["AV-DEVICE: Devices"] }), "layers_of").unwrap();
+        assert!(words.contains("Devices"), "{words}");
+        let e = legend(json!({ "layer_descriptions": ["AV-RACK: Racks"] }), "layers_of").unwrap_err();
+        assert!(e.contains("no layer `AV-RACK`") && e.contains("AV-DEVICE"), "{e}");
+    }
+}

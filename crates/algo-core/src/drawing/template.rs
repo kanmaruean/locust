@@ -137,7 +137,7 @@ const LABELS: [(&str, &str); 15] = [
 
 /// A sheet's template: sizes in paper millimetres, and what it says. `<PAPER>` in any text becomes
 /// the paper's name; `<SCALE>` and `<SHEET>` stay for [`super::Layout::new`] to fill in, with room
-/// for `AS SHOWN`, what a sheet of several scales says.
+/// for `AS SHOWN`, what a sheet of several scales says, and for a short name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideBlock {
     pub paper: Paper,
@@ -254,9 +254,9 @@ impl Default for SideBlock {
     }
 }
 
-/// What stands for `<SCALE>` while the room for it is worked out: as wide as `AS SHOWN`, in one
-/// piece.
-const SCALE_ROOM: &str = "AS_SHOWN";
+/// What stands for the signs a sheet fills in while the room for them is worked out, each in one
+/// piece: `<SCALE>` is as wide as `AS SHOWN`, `<SHEET>` as a short name such as `A-101`.
+const ROOM_FOR: [(&str, &str); 2] = [("<SCALE>", "AS_SHOWN"), ("<SHEET>", "A_101")];
 
 /// Clear space beside what is in the column.
 const INSET: f64 = 2.0;
@@ -830,7 +830,7 @@ impl SideBlock {
                 let x = (BESIDE * width).max(INSET + wide + LABEL_CLEAR);
                 let (height, lines) = (f.height, f.lines);
                 let room = Fit { width: width - x - INSET, height, least: LEAST_TEXT, lines, stretch: letters.stretch() };
-                let set = fit_scale(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
+                let set = fit_signs(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
                 out.push(Filled { label, tag: f.tag, set, height, left, width, bold: f.bold, beside: Some(x) });
                 left += width;
                 continue;
@@ -843,7 +843,7 @@ impl SideBlock {
                 stretch: letters.stretch(),
             };
             // Names and dates read best on one line, longer texts in big letters.
-            let set = if all > f.share { one_line_first(&f.text, room) } else { fit_scale(&f.text, room) };
+            let set = if all > f.share { one_line_first(&f.text, room) } else { fit_signs(&f.text, room) };
             let set = set.ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
             let label = set_label(&f.label, LABEL, width, self.letters(false))?;
             out.push(Filled { label, tag: f.tag, set, height: f.height, left, width, bold: f.bold, beside: None });
@@ -941,11 +941,12 @@ fn set_label(label: &str, height: f64, width: f64, letters: Letters) -> Result<S
     fit(label, room).ok_or_else(|| too_long("a label", label, room.width))
 }
 
-/// [`fit`] for a text that may hold `<SCALE>`, with room for the longest it can become.
-fn fit_scale(text: &str, room: Fit) -> Option<Set> {
-    let mut set = fit(&text.replace("<SCALE>", SCALE_ROOM), room)?;
-    if text.contains("<SCALE>") {
-        set.lines.iter_mut().for_each(|l| *l = l.replace(SCALE_ROOM, "<SCALE>"));
+/// [`fit`] for a text that may hold signs a sheet fills in, with [`ROOM_FOR`] them.
+fn fit_signs(text: &str, room: Fit) -> Option<Set> {
+    let signs = || ROOM_FOR.into_iter().filter(|(sign, _)| text.contains(sign));
+    let mut set = fit(&signs().fold(text.to_string(), |t, (sign, word)| t.replace(sign, word)), room)?;
+    for line in &mut set.lines {
+        *line = signs().fold(std::mem::take(line), |t, (sign, word)| t.replace(word, sign));
     }
     Some(set)
 }
@@ -953,8 +954,8 @@ fn fit_scale(text: &str, room: Fit) -> Option<Set> {
 /// Set a text on one line if it fits in somewhat smaller letters, else on more.
 fn one_line_first(text: &str, room: Fit) -> Option<Set> {
     let one = Fit { lines: 1, least: room.least.max(0.75 * room.height), ..room };
-    let one = if text.contains('\n') { None } else { fit_scale(text, one) };
-    one.or_else(|| fit_scale(text, room))
+    let one = if text.contains('\n') { None } else { fit_signs(text, one) };
+    one.or_else(|| fit_signs(text, room))
 }
 
 /// The block of the frame and the boxes while it is made.
