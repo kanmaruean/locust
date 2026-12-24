@@ -733,10 +733,10 @@ function openFileButton(ep, label) {
     type: 'button',
     class: 'gset',
     'data-ctl': `${ep}#file`,
-    title: 'Open an OBJ, STL or STEP file',
+    title: 'Open an OBJ, STL, STEP or DXF file',
     text: label,
     onclick: () => {
-      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21' });
+      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21,.dxf' });
       picker.addEventListener('change', () => {
         const file = picker.files && picker.files[0];
         if (!file) return;

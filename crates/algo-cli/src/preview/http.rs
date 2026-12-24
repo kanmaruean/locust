@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Largest request body accepted, in bytes (a graph with inline script or text inputs).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// The path that takes the files of import nodes, and the largest body it accepts: such a file as
+/// text in a `data:` URL, which is a third longer.
+const FILES_PATH: &str = "/api/file";
+const MAX_FILE_BODY_BYTES: usize = (crate::text_inputs::MAX_FILE_BYTES / 3 * 4) as usize + 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -162,11 +166,12 @@ where
             .map_err(|_| ReadError::Bad(400, format!("bad Content-Length '{raw}'")))?,
         None => 0,
     };
-    if length > MAX_BODY_BYTES {
-        return Err(ReadError::Bad(413, format!("request body is larger than {} MB", MAX_BODY_BYTES >> 20)));
+    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+    let most = if path == FILES_PATH { MAX_FILE_BODY_BYTES } else { MAX_BODY_BYTES };
+    if length > most {
+        return Err(ReadError::Bad(413, format!("request body is larger than {} MB", most >> 20)));
     }
 
-    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
     let query = query_str
         .split('&')
         .filter(|kv| !kv.is_empty())
@@ -322,8 +327,13 @@ mod tests {
     fn rejects_bad_requests() {
         assert!(matches!(read_request(&b""[..]), Err(ReadError::Closed)));
         assert!(matches!(read_request(&b"GET\r\n\r\n"[..]), Err(ReadError::Bad(400, _))));
-        let huge = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
-        assert!(matches!(read_request(huge.as_bytes()), Err(ReadError::Bad(413, _))));
+        // Files of import nodes may be bigger than graphs. A body that never comes is another error.
+        let of = |path: &str, length: usize| {
+            read_request(format!("POST {path} HTTP/1.1\r\nContent-Length: {length}\r\n\r\n").as_bytes())
+        };
+        assert!(matches!(of("/", MAX_BODY_BYTES + 1), Err(ReadError::Bad(413, _))));
+        assert!(matches!(of(FILES_PATH, MAX_BODY_BYTES + 1), Err(ReadError::Io)));
+        assert!(matches!(of(FILES_PATH, MAX_FILE_BODY_BYTES + 1), Err(ReadError::Bad(413, _))));
         let long_head = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD_BYTES));
         assert!(matches!(read_request(long_head.as_bytes()), Err(ReadError::Bad(431, _))));
         let chunked = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
