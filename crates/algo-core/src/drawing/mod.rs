@@ -20,6 +20,7 @@ mod equipment;
 mod fill;
 mod flat;
 mod image;
+mod layers;
 mod layouts;
 mod merge;
 mod model_space;
@@ -60,6 +61,7 @@ pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSi
 pub use fill::{Fill, PatternLine};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
 pub use image::{Image, Picture};
+pub use layers::Relayer;
 pub use layouts::{Layout, Viewport, matches_name};
 pub use model_space::{join_sheets, model_space};
 pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};

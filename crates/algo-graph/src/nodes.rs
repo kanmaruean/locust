@@ -181,6 +181,7 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(crate::dxf::DrawingXrefNode);
     reg.register(crate::layouts::DrawingModelNode);
     reg.register(crate::layouts::DrawingLayoutNode);
+    reg.register(crate::layers::DrawingLayersNode);
     reg.register(crate::annotate::DrawingDimensionsNode);
     reg.register(crate::annotate::DrawingRadiusDimensionsNode);
     reg.register(crate::annotate::DrawingAngleDimensionsNode);
