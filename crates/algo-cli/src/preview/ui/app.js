@@ -687,7 +687,7 @@ function fieldRow(node, idx, port, ctx) {
     if (filePort) line.append(openFileButton(ep, 'Change'));
   } else if (filePort && !from) {
     line.append(openFileButton(ep, 'Open file'));
-    tip.push('Open an OBJ, STL or STEP file from this computer; saving keeps the file out of the graph.');
+    tip.push('Open a file from this computer; saving keeps it out of the graph.');
   } else if (from) {
     if (!ctx.dot) note(`← ${from}`); // on the canvas the wire shows it
     tip.push(`Comes from ${from}.`);
@@ -723,7 +723,7 @@ function fieldRow(node, idx, port, ctx) {
 // contents.
 function isFilePort(node, port) {
   if (S.prefix) return false;
-  return !!port.opens_file || port.name === 'file' && port.value_type === 'text' && /^import_/.test(node.op);
+  return !!port.opens_file || port.name === 'file' && port.value_type === 'text' && /^(import_|drawing_image$)/.test(node.op);
 }
 
 // A button that opens a file from this computer into an import node's input: the window keeps it
@@ -733,10 +733,10 @@ function openFileButton(ep, label) {
     type: 'button',
     class: 'gset',
     'data-ctl': `${ep}#file`,
-    title: 'Open an OBJ, STL or STEP file',
+    title: 'Open a file from this computer',
     text: label,
     onclick: () => {
-      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21' });
+      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21,.png,.jpg,.jpeg' });
       picker.addEventListener('change', () => {
         const file = picker.files && picker.files[0];
         if (!file) return;

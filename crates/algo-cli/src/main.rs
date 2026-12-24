@@ -14,7 +14,7 @@ use algo_graph::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, after_export, export_eval_output};
 
 #[derive(Parser)]
 #[command(
@@ -588,7 +588,7 @@ fn main() -> ExitCode {
                 match export_eval_output(&eval_output, &out_path, kind, step.into()) {
                     Ok(written) => {
                         step_written = written;
-                        note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
+                        note = after_export(&eval_output, kind, &out_path);
                         exported_path = Some(out_path.display().to_string());
                     }
                     Err(e) => {

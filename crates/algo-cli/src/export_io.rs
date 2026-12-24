@@ -1,8 +1,9 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
-use algo_core::drawing::{Drawing, render_drawing_png, write_dxf, write_svg};
+use algo_core::drawing::{Drawing, Image, render_drawing_png, write_dxf, write_svg};
 use algo_core::export::{write_glb, write_mesh_step_faceted, write_obj, write_stl_binary};
 use algo_core::ifc::write_ifc;
 use algo_core::{RenderOptions, render_mesh_png, write_step};
@@ -170,6 +171,91 @@ pub fn ifc_left_out(eval_output: &EvalOutput) -> Option<String> {
     (!left.is_empty()).then(|| {
         format!("an IFC file holds only the parts of building_ nodes; left out: {}", left.join(", "))
     })
+}
+
+/// What else to know about a file just written to `path`: what an IFC file leaves out, and the
+/// pictures a DXF only names, which are written next to it here.
+pub fn after_export(eval_output: &EvalOutput, kind: ExportKind, path: &Path) -> Option<String> {
+    match kind {
+        ExportKind::Ifc => ifc_left_out(eval_output),
+        ExportKind::Dxf => write_pictures(&pictures(eval_output), path),
+        _ => None,
+    }
+}
+
+/// The same for a file handed out as bytes, which can't bring its pictures along.
+pub fn after_download(eval_output: &EvalOutput, kind: ExportKind) -> Option<String> {
+    match kind {
+        ExportKind::Ifc => ifc_left_out(eval_output),
+        ExportKind::Dxf => {
+            let paths: Vec<String> = pictures(eval_output).iter().map(|p| p.path.clone()).collect();
+            (!paths.is_empty()).then(|| {
+                format!(
+                    "the DXF only names its pictures; for a CAD program to show them, put them where it looks, seen from the DXF's folder: {}",
+                    paths.join(", ")
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+fn pictures(eval_output: &EvalOutput) -> Vec<Arc<Image>> {
+    eval_output.collect_drawing().ok().and_then(|d| d.pictures().ok()).unwrap_or_default()
+}
+
+/// Write each picture where the DXF at `dxf` looks for it, if that is in the DXF's own folder.
+/// Never touches a file that is there already. Says what was done, when there are pictures.
+fn write_pictures(pictures: &[Arc<Image>], dxf: &Path) -> Option<String> {
+    let folder = dxf.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let (mut there, mut elsewhere, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    for p in pictures {
+        let path = p.path.as_str();
+        match p.beside_drawing().map(|parts| write_beside(folder, &parts, &p.file)) {
+            None => elsewhere.push(path),
+            Some(Ok(true)) => there.push(path),
+            Some(Ok(false)) => problems.push(format!(
+                "{path} was not written, as another file has that name there, and the drawing would show that one: move it, or give the picture another `path`"
+            )),
+            Some(Err(e)) => problems.push(format!("{path} could not be written: {e}")),
+        }
+    }
+    let mut notes = Vec::new();
+    if !there.is_empty() {
+        notes.push(format!("the DXF only names its pictures, whose files are next to it: {}; keep them together", there.join(", ")));
+    }
+    if !elsewhere.is_empty() {
+        notes.push(format!(
+            "the DXF looks for pictures outside its own folder, where nothing was written; seen from the DXF, they have to be at {}",
+            elsewhere.join(", ")
+        ));
+    }
+    notes.extend(problems);
+    (!notes.is_empty()).then(|| notes.join(". "))
+}
+
+/// Write a file inside `folder`, making the folders between; false when a different file is there.
+fn write_beside(folder: &Path, parts: &[&str], bytes: &[u8]) -> io::Result<bool> {
+    let home = folder.canonicalize()?;
+    let mut place = home.clone();
+    let Some((name, folders)) = parts.split_last() else { return Ok(false) };
+    for f in folders {
+        place.push(f);
+        if !place.exists() {
+            fs::create_dir(&place)?;
+        }
+        // A link may lead anywhere.
+        place = place.canonicalize()?;
+        if !place.starts_with(&home) {
+            return Err(io::Error::other(format!("`{f}` is a link out of the DXF's folder")));
+        }
+    }
+    place.push(name);
+    match OpenOptions::new().write(true).create_new(true).open(&place) {
+        Ok(mut file) => file.write_all(bytes).map(|_| true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(fs::read(&place)? == bytes),
+        Err(e) => Err(e),
+    }
 }
 
 /// The geometry one export writes: a drawing for DXF and SVG, a building for IFC, exact solids for
