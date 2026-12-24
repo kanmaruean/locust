@@ -249,6 +249,60 @@ fn things_are_drawn_in_the_order_a_file_notes() {
 }
 
 #[test]
+fn inserts_show_the_part_a_file_clips_them_to() {
+    let block = "0 BLOCK\n2 HALL\n70 0\n10 5\n20 5\n0 LINE\n8 0\n10 0\n20 7\n11 40\n21 7\n0 ENDBLK\n";
+    let put = |own: &str| format!("0 INSERT\n5 {own}0\n102 {{ACAD_XDICTIONARY\n360 {own}1\n102 }}\n8 0\n2 HALL\n10 100\n20 50\n41 2\n42 2\n50 90\n");
+    // From the drawing to the block, and from the drawing to a plane that starts at 90, 50.
+    let matrices = "40 0\n40 0.5\n40 0\n40 -20\n40 -0.5\n40 0\n40 0\n40 55\n40 0\n40 0\n40 1\n40 0\n\
+                    40 1\n40 0\n40 0\n40 -90\n40 0\n40 1\n40 0\n40 -50\n40 0\n40 0\n40 1\n40 0\n";
+    let filter = |own: &str, points: &str, front: &str, on: u8| {
+        let dictionary = |n: u8, name: &str| format!("0 DICTIONARY\n5 {own}{n}\n330 0\n100 AcDbDictionary\n3 OTHER\n360 99\n3 {name}\n360 {own}{}\n", n + 1);
+        let edge = format!("100 AcDbFilter\n100 AcDbSpatialFilter\n{points}210 0\n220 0\n230 1\n11 90\n21 50\n31 0\n71 {on}\n{front}73 0\n{matrices}");
+        format!("{}{}0 SPATIAL_FILTER\n5 {own}3\n330 {own}2\n{edge}", dictionary(1, "ACAD_FILTER"), dictionary(2, "SPATIAL"))
+    };
+    let two = "70 2\n10 0\n20 0\n10 10\n20 20\n";
+    let three = "70 3\n10 0\n20 0\n10 10\n20 0\n10 0\n20 20\n";
+    let bent = "70 4\n10 0\n20 0\n10 10\n20 0\n10 2\n20 2\n10 0\n20 20\n";
+    let objects = [
+        filter("A", two, "72 0\n", 1),
+        filter("B", three, "72 1\n40 12.5\n", 1),
+        filter("C", two, "72 0\n", 0),
+        filter("D", bent, "72 0\n", 1),
+        filter("E", "70 1\n10 0\n20 0\n", "72 0\n", 1),
+    ];
+    let model = ["A", "B", "C", "D", "E"].map(put).concat() + "0 INSERT\n5 F0\n8 0\n2 HALL\n10 0\n20 0";
+    let text = file("", "", &block.trim_end().replace("ENDBLK\n", "ENDBLK"), &model);
+    let text = text.replace("0\nEOF\n", &pairs(&format!("0 SECTION\n2 OBJECTS\n{}0 ENDSEC\n0 EOF", objects.concat())));
+    let got = read(&text);
+    let edges: Vec<Option<Vec<DVec2>>> = got.drawing.entities.iter().map(|e| match &e.shape {
+        Shape::Insert(i) => i.clip.clone(),
+        other => panic!("{other:?}"),
+    }).collect();
+    let v = DVec2::new;
+    // Two points are a rectangle in the plane, and a turned one in the block.
+    assert_eq!(edges[0], Some(vec![v(5.0, 10.0), v(5.0, 5.0), v(15.0, 5.0), v(15.0, 10.0)]));
+    assert_eq!(edges[1], Some(vec![v(5.0, 10.0), v(5.0, 5.0), v(15.0, 10.0)]));
+    assert_eq!(edges[3].as_ref().map(Vec::len), Some(4));
+    assert_eq!((&edges[2], &edges[4], &edges[5]), (&None, &None, &None));
+    let told = |what: &str| got.notes.iter().any(|n| n.starts_with("1 insert") && n.contains(what));
+    assert!(told("bends inwards") && told("broken numbers"), "{:?}", got.notes);
+    // The line of the block, from 0 to 40, shows from 5 to 15: 20 mm on the drawing.
+    let first = Drawing { entities: got.drawing.entities[..1].to_vec(), ..got.drawing.clone() };
+    let Shape::Line(a, b) = first.flat().entities[0].shape else { panic!("{:?}", first.flat().entities) };
+    assert!((a.distance(b) - 20.0).abs() < 1e-9, "{a} to {b}");
+    // Written and read again it is the same.
+    let mut out = Vec::new();
+    write_dxf(&got.drawing, &mut out).unwrap();
+    let again = read_dxf(&out).unwrap();
+    for (e, edge) in again.drawing.entities.iter().zip(&edges) {
+        let Shape::Insert(i) = &e.shape else { panic!("{:?}", e.shape) };
+        assert_eq!(i.clip.is_some(), edge.is_some());
+        let far = i.clip.iter().flatten().zip(edge.iter().flatten()).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+        assert!(far < 1e-9, "{:?} and {edge:?}", i.clip);
+    }
+}
+
+#[test]
 fn attributes_say_what_each_copy_says() {
     let block = "0 BLOCK\n8 0\n2 TAG\n70 2\n10 0\n20 0\n0 CIRCLE\n8 0\n10 0\n20 0\n40 5\n0 ATTDEF\n8 0\n10 0\n20 0\n40 2\n1 ?\n3 Number\n2 NO\n70 0\n0 ENDBLK";
     let put = "0 INSERT\n8 0\n66 1\n2 TAG\n10 50\n20 0\n0 ATTRIB\n8 0\n10 50\n20 0\n40 2\n1 D-07\n2 NO\n70 0\n0 SEQEND\n8 0";

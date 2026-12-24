@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 use glam::{DAffine2, DAffine3, DMat2, DMat3, DVec2, DVec3};
 
+use super::clips::{Clips, clips};
 use super::curves::chorded;
 use super::exact::PictureFile;
 use super::letters::Letters;
 use super::notes::Notes;
-use super::pairs::{Item, Pair, Sections, items};
+use super::pairs::{Item, Pair, Sections, handle, items};
 use super::tables::Tables;
 use super::texts::Written;
 use super::DxfOptions;
+use crate::drawing::clip::Window;
 use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
     AttributeDef, Block, Drawing, Entity, Fill, Image, Ink, Insert, Letters as Lettering, Link, Pen, Shape, matches_name,
@@ -55,17 +57,20 @@ pub(super) struct File<'a, 'f> {
     /// The places in which the entities of blocks are drawn, where a file notes them: by the names of
     /// the blocks in upper case and the handles of the entities.
     drawn: HashMap<String, HashMap<u64, u64>>,
-}
-
-/// A handle, which files write with the digits of 16.
-pub(super) fn handle(raw: &[u8]) -> Option<u64> {
-    u64::from_str_radix(std::str::from_utf8(raw.trim_ascii()).ok()?, 16).ok()
+    clips: Clips,
 }
 
 impl<'a, 'f> File<'a, 'f> {
     pub fn of(sections: &'f Sections<'a>, letters: &Letters, tables: &Tables) -> Self {
-        let drawn = orders(sections, letters, tables);
-        let mut out = Self { blocks: HashMap::new(), order: Vec::new(), model: items(&sections.entities), sheets: HashMap::new(), drawn };
+        let objects = items(&sections.objects);
+        let mut out = Self {
+            blocks: HashMap::new(),
+            order: Vec::new(),
+            model: items(&sections.entities),
+            sheets: HashMap::new(),
+            drawn: orders(&objects, letters, tables),
+            clips: clips(&objects),
+        };
         // What is on the sheet open in the file is among the model's.
         let (paper, mut model): (Vec<_>, Vec<_>) = std::mem::take(&mut out.model).into_iter().partition(|i| i.flags(67) == 1);
         out.sort("*MODEL_SPACE", &mut model);
@@ -114,9 +119,9 @@ impl<'a, 'f> File<'a, 'f> {
     }
 }
 
-fn orders(sections: &Sections, letters: &Letters, tables: &Tables) -> HashMap<String, HashMap<u64, u64>> {
+fn orders(objects: &[Item], letters: &Letters, tables: &Tables) -> HashMap<String, HashMap<u64, u64>> {
     let mut out: HashMap<String, HashMap<u64, u64>> = HashMap::new();
-    for o in items(&sections.objects).iter().filter(|o| o.kind == "SORTENTSTABLE") {
+    for o in objects.iter().filter(|o| o.kind == "SORTENTSTABLE") {
         // The owner of the table itself comes before its own part, that of the entities in it.
         let own = o.pairs.iter().position(|p| p.code == 100).map_or(&[][..], |n| &o.pairs[n..]);
         let record = own.iter().find(|p| p.code == 330).map(|p| letters.name(p.text()).to_uppercase());
@@ -725,7 +730,11 @@ impl<'a, 'f> Build<'a, 'f> {
         let places = (0..rows).flat_map(|r| (0..columns).map(move |c| DVec3::new(c as f64, r as f64, 0.0)));
 
         let plain = axes == DMat3::IDENTITY && place.host.is_none();
+        let clip = self.clip(i);
         let Some((scale, angle)) = self.level(&whole, [sx, sy], angle, plain) else {
+            if clip.is_some() {
+                self.notes.count("# clipped inserts that are tilted show their whole block");
+            }
             for at in places {
                 if self.work == 0 {
                     break;
@@ -739,7 +748,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let Some((block, shown)) = self.block(&key) else {
             return self.loose_attributes(i.parts.iter(), place, target);
         };
-        let mut insert = Insert { scale, angle, ..Insert::new(block, whole.translation.truncate()) };
+        let mut insert = Insert { scale, angle, clip, ..Insert::new(block, whole.translation.truncate()) };
         let moved = if self.exact {
             self.exact_values(i, place, &mut insert, target);
             Vec::new()
@@ -756,6 +765,19 @@ impl<'a, 'f> Build<'a, 'f> {
             target.shown += shown;
         }
         self.loose_attributes(moved.into_iter(), place, target);
+    }
+
+    /// The part of its block that an insert shows, if the file clips it.
+    fn clip(&mut self, i: &Item<'a, 'f>) -> Option<Vec<DVec2>> {
+        let Some(edge) = self.file.clips.get(&i.dictionary()?)? else {
+            self.notes.count("# inserts show their whole block: the edges they are clipped at have broken numbers");
+            return None;
+        };
+        let edge: Vec<DVec2> = edge.iter().map(|p| *p * self.unit).collect();
+        if Window::outline(&edge).is_none() {
+            self.notes.count("# inserts are clipped by an outline that bends inwards: a DXF keeps that, but pictures show the whole block");
+        }
+        Some(edge)
     }
 
     /// Scale and angle of an insert that lies flat, for the drawing's own millimetres; `None` when
