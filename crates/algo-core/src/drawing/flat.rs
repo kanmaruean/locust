@@ -9,6 +9,7 @@ use std::rc::Rc;
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 
 use super::annotate::readable;
+use super::clip::Window;
 use super::{
     Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Letters, Path, PatternLine, Pen, Shape, VAlign, host_layer,
 };
@@ -303,6 +304,7 @@ impl Flattening<'_> {
             let pen = pen.in_block(host.pen, (layer != host.layer).then_some(under));
             (layer, ink, Pen { lineweight: one_weight.or(pen.lineweight), ..pen })
         };
+        let before = self.out.entities.len();
         for e in &block.drawing.entities {
             let Some(spot) = spots[e.layer] else { continue };
             let (layer, ink, pen) = look(e.ink, e.pen, spot);
@@ -336,6 +338,14 @@ impl Flattening<'_> {
             let own_letters = self.own_letters(&shape, block.letters_of(def), layer);
             let text = Entity { layer, shape, ink, pen, scale: Some(own * times), letters: own_letters };
             if def.styled.is_some() { text.taken_apart(&mut self.out.entities) } else { self.out.entities.push(text) }
+        }
+        let corners = |c: &Vec<DVec2>| c.iter().map(|p| m.transform_point2(*p)).collect::<Vec<_>>();
+        if let Some(window) = insert.clip.as_ref().and_then(|c| Window::outline(&corners(c))) {
+            for e in self.out.entities.split_off(before) {
+                let letters = self.out.letters_of(&e);
+                let seen = window.cut_in(&e.shape, e.scale.unwrap_or(1.0), letters);
+                self.out.entities.extend(seen.into_iter().map(|shape| Entity { shape, ..e }));
+            }
         }
     }
 }

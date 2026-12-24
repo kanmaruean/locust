@@ -280,3 +280,16 @@ fn the_example_reads_its_plan() {
     let texts = view.entities.iter().filter_map(|e| if let Shape::Text { text, .. } = &e.shape { Some(text.as_str()) } else { None });
     assert_eq!(texts.filter(|t| ["S1", "S2", "S3", "S4", "ห้องประชุม"].contains(t)).count(), 5);
 }
+
+#[test]
+fn a_reference_shows_only_its_clip() {
+    let (whole, _) = referenced(json!({ "path": "plan.dwg" })).unwrap();
+    let (part, _) = referenced(json!({ "path": "plan.dwg", "clip": [[1000.0, 1000.0, 0.0], [2500.0, 3000.0, 0.0]] })).unwrap();
+    let count = |d: &Drawing| d.display().lines.len();
+    assert!(count(&part) < count(&whole) && count(&part) > 0, "one of two chairs, and no walls");
+    let mut file = Vec::new();
+    write_dxf(&part, &mut file).unwrap();
+    assert!(String::from_utf8(file).unwrap().contains("SPATIAL_FILTER"));
+    let err = referenced(json!({ "path": "plan.dwg", "clip": [[1000.0, 1000.0, 0.0]] })).unwrap_err();
+    assert!(err.contains("`clip`") && err.contains("opposite corners"), "{err}");
+}

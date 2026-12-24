@@ -57,7 +57,7 @@ use text::text_size;
 pub use annotate::{
     Along, DimStyle, Dimension, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, check_text_height, size_text,
 };
-pub use blocks::{AttributeDef, Block, Insert, Link};
+pub use blocks::{AttributeDef, Block, Insert, Link, clip_outline};
 pub(crate) use blocks::host_layer;
 pub use color::{Ink, Pen, index_rgb, nearest_index};
 pub use dxf::write_dxf;
@@ -822,3 +822,5 @@ mod layout_tests;
 mod template_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod xref_tests;

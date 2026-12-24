@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use glam::{DAffine2, DVec2};
 
+use super::clip::Window;
 use super::flat::text_under;
 use super::text::text_size;
-use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Pen, Shape, StyledText, VAlign};
+use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Pen, Shape, StyledText, VAlign, bad};
+use crate::error::Result;
 
 /// A block: what it shows, and the point of it that lands where it is inserted.
 ///
@@ -97,6 +99,9 @@ pub struct Insert {
     /// are, and what they are like, in the block's coordinates. Numbers past the block's are of
     /// attributes it doesn't have, and none stands for one that is not there.
     pub own: Vec<(usize, Option<AttributeDef>)>,
+    /// The part of the block that shows, as the corners of an outline in the block's coordinates.
+    /// One that bends inwards is only written to DXF: pictures show the whole block.
+    pub clip: Option<Vec<DVec2>>,
 }
 
 impl PartialEq for Block {
@@ -140,10 +145,26 @@ pub(crate) fn host_layer(link: Option<&str>, layer: &str) -> String {
     }
 }
 
+/// The outline for [`Insert::clip`] that goes through `points`: two opposite corners of an upright
+/// rectangle, or all corners of an outline that nowhere bends inwards.
+pub fn clip_outline(points: &[DVec2]) -> Result<Vec<DVec2>> {
+    let outline = match *points {
+        [a, b] => vec![a, DVec2::new(b.x, a.y), b, DVec2::new(a.x, b.y)],
+        _ => points.to_vec(),
+    };
+    if Window::outline(&outline).is_none() {
+        return Err(bad(format!(
+            "{} can't be the edge of what shows: give two opposite corners of a rectangle, or at least three corners of an outline in order that nowhere bends inwards",
+            if points.len() == 1 { "1 point".into() } else { format!("{} points", points.len()) }
+        )));
+    }
+    Ok(outline)
+}
+
 impl Insert {
     /// The block as it is, with its base point at `at`.
     pub fn new(block: Arc<Block>, at: DVec2) -> Self {
-        Self { block, at, scale: DVec2::ONE, angle: 0.0, on_paper: false, values: Vec::new(), own: Vec::new() }
+        Self { block, at, scale: DVec2::ONE, angle: 0.0, on_paper: false, values: Vec::new(), own: Vec::new(), clip: None }
     }
 
     /// From the block's coordinates to the drawing's, at the drawing's plot scale.
@@ -187,10 +208,16 @@ impl Insert {
             let text = a.text(value, &DAffine2::IDENTITY, false);
             text.bounds_in(inside.plot_scale, self.block.letters_of(a))
         });
+        let clip = self.clip.as_ref().and_then(|c| Some((c.iter().copied().reduce(DVec2::min)?, c.iter().copied().reduce(DVec2::max)?)));
+        let shows = |(lo, hi): (DVec2, DVec2)| match clip {
+            Some((from, to)) => Some((lo.max(from), hi.min(to))).filter(|(lo, hi)| lo.cmple(*hi).all()),
+            None => Some((lo, hi)),
+        };
         self.block
             .corners
             .into_iter()
             .chain(texts)
+            .filter_map(shows)
             .flat_map(|(lo, hi)| [lo, hi, DVec2::new(lo.x, hi.y), DVec2::new(hi.x, lo.y)])
             .map(|p| m.transform_point2(p))
             .map(|p| (p, p))

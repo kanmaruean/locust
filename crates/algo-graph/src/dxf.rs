@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use algo_core::drawing::{
-    Block, DxfImport, DxfOptions, Insert, Layer, Linetype, Link, Shape, layer_name, read_dxf_with,
+    Block, DxfImport, DxfOptions, Insert, Layer, Linetype, Link, Shape, clip_outline, layer_name, read_dxf_with,
 };
 use algo_core::import::file_bytes;
 use algo_core::{CoreError, DataTree, Drawing, Value, ValueType};
@@ -150,6 +150,7 @@ impl NodeOp for DrawingXrefNode {
                 port("color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "Show all of it in one colour (AutoCAD index: 8 grey, 9 light grey, 250 to 255 greys), to stand back behind your own work; 0 keeps the colours of the file"),
                 optional_port("lineweight_mm", ValueType::Number, ParamAccess::Item, "Draw all its lines this thick on paper, 0 to 2.11 mm (0.09 for a faint plan). Unwired: as in the file"),
                 optional_port("base", ValueType::Point, ParamAccess::Item, "The point of the file that lands on each point, set in the file itself (INSBASE in CAD): the `base` of `import_dxf`. Unwired: its origin"),
+                optional_port("clip", ValueType::Point, ParamAccess::List, "Show only this part of the file (XCLIP in CAD): two opposite corners of a rectangle, or the corners of an outline that nowhere bends inwards, in the file's own coordinates. The same for every point"),
             ],
             outputs: vec![
                 out_port("drawing", ValueType::Drawing, "The reference in place"),
@@ -160,7 +161,7 @@ impl NodeOp for DrawingXrefNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let ports = ["path", "name", "points", "angle_deg", "scale", "overlay", "layer", "color"];
-        per_branch_with(inputs, &ports, &["drawing", "lineweight_mm", "base"], &["drawing", "layers"], |b, optional| {
+        per_branch_with(inputs, &ports, &["drawing", "lineweight_mm", "base", "clip"], &["drawing", "layers"], |b, optional| {
             let text = |slice, label| -> Result<String, CoreError> { Ok(single_item(slice, label)?.as_text()?.trim().to_string()) };
             let path = text(b[0], "path")?;
             if path.is_empty() || path.chars().any(char::is_control) {
@@ -192,6 +193,10 @@ impl NodeOp for DrawingXrefNode {
                 [] => Drawing::default(),
                 d => Drawing { layouts: Vec::new(), ..single_item(d, "drawing")?.as_drawing()?.clone() },
             };
+            let clip = match optional[3] {
+                [] => None,
+                p => Some(clip_outline(&points(p)?.iter().map(|p| p.truncate()).collect::<Vec<_>>()).map_err(|e| bad(format!("`clip`: {e}")))?),
+            };
             let at = points(b[2])?;
             let (angles, scales) = (numbers(b[3])?, numbers(b[4])?);
             for (port, n) in [("angle_deg", angles.len()), ("scale", scales.len())] {
@@ -210,7 +215,7 @@ impl NodeOp for DrawingXrefNode {
             let layer = out.layer(Layer::new(layer_name(&layer), color.unwrap_or(7), Linetype::Continuous, lineweight.unwrap_or(25)));
             for (i, p) in at.iter().enumerate() {
                 let nth = |list: &[f64]| list.get(i).or(list.last()).copied().unwrap_or_default();
-                let insert = Insert { scale: DVec2::splat(nth(&scales)), angle: nth(&angles).to_radians(), ..Insert::new(Arc::clone(&block), p.truncate()) };
+                let insert = Insert { scale: DVec2::splat(nth(&scales)), angle: nth(&angles).to_radians(), clip: clip.clone(), ..Insert::new(Arc::clone(&block), p.truncate()) };
                 out.push(layer, Shape::Insert(insert));
             }
             let layers = out.all_layers().into_iter().map(|l| Value::Text(l.name)).collect();

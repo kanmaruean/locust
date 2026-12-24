@@ -63,6 +63,7 @@ impl<W: Write> Dxf<'_, W> {
     }
 
     pub(super) fn insert(&mut self, layer: &str, insert: &Insert, scale: f64) -> Result<()> {
+        self.dictionary = self.clip(insert, scale);
         let owner = self.entity("INSERT", layer, "AcDbBlockReference")?;
         let attributes: Vec<_> = insert.attributes().filter(|_| insert.block.link.is_none()).collect();
         if !attributes.is_empty() {
