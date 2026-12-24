@@ -7,7 +7,7 @@ use std::f64::consts::{PI, TAU};
 use glam::{DMat4, DVec2, DVec3, DVec4};
 
 use super::file::{Arg, Entity};
-use super::{Reader, Res};
+use super::{MAX_DEPTH, Reader, Res};
 
 /// Points closer than this, in mm, are one point.
 pub(super) const SAME: f64 = 1e-4;
@@ -473,10 +473,15 @@ impl Reader<'_> {
         let mut same = e.flag(3, true);
         let mut curve = self.file.get(e.need(2)?)?;
         // An edge ends at its vertices, so what trims its curve says nothing new.
+        let mut steps = 0;
         while matches!(
             curve.kind,
             "IFCTRIMMEDCURVE" | "IFCSURFACECURVE" | "IFCSEAMCURVE" | "IFCINTERSECTIONCURVE"
         ) {
+            steps += 1;
+            if steps > MAX_DEPTH {
+                return Err("curves are nested in a circle".into());
+            }
             same ^= curve.kind == "IFCTRIMMEDCURVE" && !curve.flag(3, true);
             curve = self.file.get(curve.need(0)?)?;
         }

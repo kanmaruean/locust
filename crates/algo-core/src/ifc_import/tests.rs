@@ -450,6 +450,33 @@ fn broken_files_end_in_an_error_or_a_note() {
         ),
         &IfcOptions::default(),
     );
+    // Cyclic oriented edges and trimmed curves on a curved face stop cleanly rather than looping.
+    let cyclic_edge = format!(
+        "{PROXY}#10=IFCADVANCEDBREP(#11);\n#11=IFCCLOSEDSHELL((#12));\n\
+         #12=IFCADVANCEDFACE((#13),#14,.T.);\n#13=IFCFACEOUTERBOUND(#15,.T.);\n\
+         #14=IFCPLANE(#3);\n#15=IFCEDGELOOP((#16));\n#16=IFCORIENTEDEDGE(*,*,#16,.T.);\n"
+    );
+    let _ = read_ifc(
+        &file(MM, &cyclic_edge),
+        &IfcOptions {
+            exact: true,
+            ..Default::default()
+        },
+    );
+    let cyclic_curve = format!(
+        "{PROXY}#10=IFCADVANCEDBREP(#11);\n#11=IFCCLOSEDSHELL((#12));\n\
+         #12=IFCADVANCEDFACE((#13),#14,.T.);\n#13=IFCFACEOUTERBOUND(#15,.T.);\n\
+         #14=IFCPLANE(#3);\n#15=IFCEDGELOOP((#16));\n#16=IFCORIENTEDEDGE(*,*,#17,.T.);\n\
+         #17=IFCEDGECURVE(#18,#18,#19,.T.);\n#18=IFCVERTEXPOINT(#4);\n\
+         #19=IFCTRIMMEDCURVE(#19,(IFCPARAMETERVALUE(0.)),(IFCPARAMETERVALUE(1.)),.T.,.PARAMETER.);\n"
+    );
+    let _ = read_ifc(
+        &file(MM, &cyclic_curve),
+        &IfcOptions {
+            exact: true,
+            ..Default::default()
+        },
+    );
 }
 
 #[test]

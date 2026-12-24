@@ -12,7 +12,7 @@ use super::curves::{Path, SAME, de_boor, knot_list};
 use super::faces::{Triangles, fill_face, fill_with};
 use super::file::Entity;
 use super::profiles::signed_area;
-use super::{Reader, Res};
+use super::{MAX_DEPTH, Reader, Res};
 use crate::geometry::Mesh;
 
 /// Most pieces a face is divided into along each of its two directions, before what is still off
@@ -816,8 +816,12 @@ impl Reader<'_> {
             }
             "IFCEDGELOOP" => {
                 for id in e.refs(0) {
-                    let (mut id, mut along) = (id, true);
+                    let (mut id, mut along, mut steps) = (id, true, 0);
                     while self.file.kind(id) == "IFCORIENTEDEDGE" {
+                        steps += 1;
+                        if steps > MAX_DEPTH {
+                            return Err("edges are nested in a circle".into());
+                        }
                         let oriented = self.file.get(id)?;
                         along ^= !oriented.flag(3, true);
                         id = oriented.need(2)?;

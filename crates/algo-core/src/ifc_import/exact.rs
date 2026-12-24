@@ -9,7 +9,7 @@ use glam::{DMat4, DVec3, Vec4Swizzles};
 
 use super::curves::SAME;
 use super::file::Entity;
-use super::{Piece, Reader, Res};
+use super::{MAX_DEPTH, Piece, Reader, Res};
 use crate::brep::Brep;
 use crate::geometry::Mesh;
 use crate::step_import::read_step_solids;
@@ -115,6 +115,7 @@ impl Step<'_, '_> {
 
     /// Curve `id`, moved by `m` (a turn and a shift).
     fn curve(&mut self, id: u64, m: &DMat4) -> Res<usize> {
+        let _guard = self.reader.deeper()?;
         let reader = self.reader;
         let e = reader.file.get(id)?;
         let poles = |step: &mut Self, ids: Vec<u64>| -> Res<Vec<usize>> {
@@ -336,10 +337,15 @@ impl Step<'_, '_> {
         let mut same = e.flag(3, true);
         let mut curve = e.need(2)?;
         // A trimmed curve that runs against the curve it is part of turns the edge with it.
+        let mut steps = 0;
         while matches!(
             self.reader.file.kind(curve),
-            "IFCTRIMMEDCURVE" | "IFCSURFACECURVE" | "IFCSEAMCURVE"
+            "IFCTRIMMEDCURVE" | "IFCSURFACECURVE" | "IFCSEAMCURVE" | "IFCINTERSECTIONCURVE"
         ) {
+            steps += 1;
+            if steps > MAX_DEPTH {
+                return Err("curves are nested in a circle".into());
+            }
             let c = self.reader.file.get(curve)?;
             same ^= c.kind == "IFCTRIMMEDCURVE" && !c.flag(3, true);
             curve = c.need(0)?;
