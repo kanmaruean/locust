@@ -421,7 +421,10 @@ A block is something drawn once and put on drawings many times: a loudspeaker, a
 - **More text than the plot from CAD shows?** Try `annotative: false`. AutoCAD shows annotative texts, dimensions and blocks only in views of the scales they were made for; Locust shows them all. `report` counts them.
 - `layers` and `skip_layers` pick layers (`*FURNITURE*`), which also makes big files quicker.
 - Thai stored in Thai SHX fonts (`thai*.shx`, as keys of a Thai keyboard) or as Western letters is read as Thai.
-- Dimensions, tables and multileaders come in as the lines and text they show. 3D solids, regions and pictures are left out and counted; paper sheets come with `dxf_sheet`. True colours take the nearest of the 255 indices, white stays white on paper. Dashes are sized for the paper; the file's `LTSCALE` is ignored. Attributes turned upside down in the file are shown readable.
+- Dimensions and tables come in as the lines and text they show, multileaders as notes with leaders. 3D solids, regions and pictures are left out and counted; paper sheets come with `dxf_sheet`. True colours take the nearest of the 255 indices, white stays white on paper, and a colour gradient is one colour between its two.
+- Texts and attributes of the model and of blocks keep the file's style, font, bold words, width and column, also through `dxf_block`; attributes stand as the file has them, mirrored ones too.
+- Dashes have the file's own pattern. On a sheet from `dxf_sheet` they are as long as in the CAD program (pattern x the line's own scale x the sheet's `LTSCALE`); on Locust's own sheets they are sized for the paper.
+- Clipped blocks and references (`XCLIP`) come in clipped. An outline that bends inwards is only kept in the DXF: pictures show the whole block.
 
 **`drawing_xref`** references a DWG that stays in its own file, as an architect's plan under a layout. The DXF holds only the path; CAD programs load the plan themselves.
 
@@ -484,7 +487,7 @@ Wires: `tpl.drawing` to `page.sheet`, `tpl.paper` to `page.paper`, the model to 
 
 - **Read `report` first.** It lists the sheets, the blocks with their places on the paper, pictures to give, and what was left out.
 - **The same viewports as in the file:** wire `corners`, `widths_mm`, `heights_mm`, `scales`, `look_at`, `turns_deg`, `frozen_layers` and `border_layers` to the ports of the same names. A `?` after a frozen layer's name lets a model without that layer pass.
-- **Keep the template, drop that one sheet's content:** `clear` takes pairs of opposite corners in mm on the paper, and what lies wholly inside goes (pictures stay, as watermarks do). `skip_blocks` (`Elevation*`) and `skip_layers` leave out by name.
+- **Keep the template, drop that one sheet's content:** `clear` takes pairs of opposite corners in mm on the paper, and what lies wholly inside goes (pictures stay, as watermarks do). Of a block that only reaches into the part, such as a title block, the texts inside go and the lines stay: that empties a row of its revision table. `skip_blocks` (`Elevation*`) and `skip_layers` leave out by name.
 - **Pictures** are named in the DXF by the path the file has for them. To see them in Locust too, wire `drawing_image` nodes with the picture files to `pictures`; they are found by file name.
 - The new DXF keeps the file's plot style table, plotter, `LTSCALE` and the place of the sheet on the paper, so it plots with the same pens.
 - **The template's layers win:** a layer of the same name in the model looks as the template has it.
@@ -506,7 +509,8 @@ Wires: `tpl.drawing` to `page.sheet`, `tpl.paper` to `page.paper`, the model to 
 
 - **Fonts.** `font` on `drawing_notes`, the dimension nodes, `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_table`, `drawing_legend` and `title_block_side` takes a font as Windows names it (`Arial`, `Arial Narrow Bold`) or an `.shx` file (`romans.shx`). `heading_font` is for headings and the words over boxes. `drawing_font` gives every text of a finished drawing that has no font of its own one, blocks and sheets included. DXF gets a text style per font, SVG its name; whoever opens the file needs the font. Text height is always the height of capitals, as in CAD.
 - **Exact sizes.** A text height given is the one written, to any number of decimals. Where text would be made smaller to fit, `shrink_to_fit: false` (`drawing_table`, `drawing_legend`, `title_block_side`) stops that and names the text that doesn't fit.
-  - `title_symbol`: `text_height_mm` for the title, `scale_height_mm`, `number_height_mm`, `sheet_height_mm`, `circle_mm`; 0 keeps a size in proportion. `elevation_symbol` and `section_symbol` have the last three.
+  - `title_symbol`: `text_height_mm` for the title, `scale_height_mm`, `number_height_mm`, `sheet_height_mm`, `circle_mm`; 0 keeps a size in proportion. `elevation_symbol` and `section_symbol` have the last three. All three take `circle_lineweight_mm` for a circle thicker than the other lines.
+  - `drawing_notes`: `letter_width` for narrow letters (0.85 is common) and `color` for the text, both apart from the leaders' `leader_color`.
   - `title_block_side`: `text_heights`, a list such as `["labels: 1.835", "project: 2.5", "number: 3.5"]`; a wrong name lists all of them.
   - `drawing_notes`: `arrow_mm`, `gap_mm` (between leader and text, 0 allowed), `dogleg_mm` (the level piece before the text; with `elbow_angle_deg` the least), `leader_color`, `leader_lineweight_mm` (0.05 is the thinnest usual one).
 - **Dimension styles.** Read any DXF saved from the office's program with `import_dxf`; `dimension_styles` lists its styles. Wire its `drawing`, **straight from that node**, to `style_from` of `drawing_dimensions`, `drawing_radius_dimensions` or `drawing_angle_dimensions` and give the name in `style`. Text height and font, arrows or ticks, offsets, gaps, where the text stands, rounding, what stands before and after the size (`7200MM`), colours and line weights then come from the style, and the DXF has that style, its text style and its arrow block under their own names.
