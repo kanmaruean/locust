@@ -22,20 +22,20 @@ pub(super) const DOT_ACROSS: f64 = 0.25;
 
 impl<W: Write> Dxf<'_, W> {
     pub(super) fn note(&mut self, layer: &str, note: &Note, scale: f64) -> Result<()> {
-        let laid = note.laid_out(scale);
+        let laid = note.laid_out(scale, self.letters);
         let leaders: Vec<&Vec<DVec2>> = laid.leaders.iter().filter(|l| l.len() > 1).collect();
         let text = (!note.text.is_empty()).then(|| self.free());
         let handles: Vec<u32> = leaders.iter().map(|_| self.free()).collect();
         if let Some(text) = text {
             self.tied("MTEXT", text, &handles, self.owner, layer, &["AcDbMText"])?;
-            self.mtext(layer, laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?;
+            self.mtext(laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?;
         }
 
         let usual = self.ink;
         if note.ink != Ink::ByLayer {
             self.ink = note.ink;
         }
-        let style = self.tables.style_name(&Shape::Note(Box::new(note.clone())), scale);
+        let style = self.tables.style_name(&Shape::Note(Box::new(note.clone())), scale, self.letters);
         for (points, h) in leaders.into_iter().zip(handles) {
             self.part("LEADER", h, self.owner, layer, &["AcDbLeader"])?;
             self.put(3, &style)?;

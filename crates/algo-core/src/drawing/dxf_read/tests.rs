@@ -568,7 +568,7 @@ fn locusts_own_files_come_back_the_same() {
     on("DOT", Shape::Note(Box::new(Note { end: LeaderEnd::Dot, ink: Ink::ByLayer, ..note })));
     on("SYMBOLS", Shape::Insert(Insert { on_paper: true, ..Insert::new(lamp, v(100.0, 400.0)) }));
     let bold = d.layers.iter().position(|l| l.name == "TEXT").unwrap();
-    d.layers[bold].letters = crate::drawing::Letters { bold: true, width: 0.85 };
+    d.layers[bold].letters = crate::drawing::Letters { font: None, bold: true, width: 0.85 };
     let own = d.entities[0].layer;
     d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70) }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
 

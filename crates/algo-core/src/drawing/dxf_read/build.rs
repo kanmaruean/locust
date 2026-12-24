@@ -14,7 +14,8 @@ use super::texts::Written;
 use super::DxfOptions;
 use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
-    AttributeDef, Block, Drawing, Entity, Fill, Ink, Insert, Link, Pen, Shape, matches_name, standard_scale,
+    AttributeDef, Block, Drawing, Entity, Fill, Ink, Insert, Letters as Lettering, Link, Pen, Shape, matches_name,
+    standard_scale,
 };
 
 /// Blocks inside blocks followed this deep.
@@ -96,6 +97,8 @@ pub(super) struct Look {
     layer: usize,
     ink: Ink,
     pen: Pen,
+    /// How a text is written, where that is not the way of its layer.
+    letters: Option<Lettering>,
 }
 
 impl Look {
@@ -286,7 +289,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let (ink, pen) = self.tables.look(i, &self.letters);
         let zero = self.tables.layers[layer].name == "0";
         let look = match place.host {
-            None => Look { layer, ink, pen },
+            None => Look { layer, ink, pen, letters: None },
             Some((host, host_ink, host_pen)) => {
                 let layer = if zero { host } else { layer };
                 let ink = match (ink, host_ink) {
@@ -295,7 +298,7 @@ impl<'a, 'f> Build<'a, 'f> {
                     (ink, _) => ink,
                 };
                 let pen = if zero && pen == Pen::default() { host_pen } else { pen };
-                Look { layer, ink, pen }
+                Look { layer, ink, pen, letters: None }
             }
         };
         if i.flags(60) == 1 {
@@ -341,7 +344,7 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         target.shown += 1;
         let layer = self.local(target, look.layer);
-        target.drawing.entities.push(Entity { ink: look.ink, pen: look.pen, scale, ..Entity::new(layer, shape) });
+        target.drawing.entities.push(Entity { ink: look.ink, pen: look.pen, scale, letters: look.letters, ..Entity::new(layer, shape) });
     }
 
     /// Put a shape drawn in millimetres on the drawing.
@@ -452,10 +455,16 @@ impl<'a, 'f> Build<'a, 'f> {
         }
     }
 
-    pub fn write(&mut self, t: Written, i: &Item, place: &Place, look: Look, target: &mut Target) {
+    pub fn write(&mut self, t: Written, i: &Item<'a, 'f>, place: &Place, look: Look, target: &mut Target) {
         self.note_letters(&t);
         let height = t.at.z;
+        let look = Look { letters: self.own_letters(i, &t, look.layer), ..look };
         self.add_flat(target, look, i, place, height, vec![t.shape()]);
+    }
+
+    /// How a text is written, where that is not the way of the layer it goes on.
+    fn own_letters(&self, i: &Item<'a, 'f>, t: &Written, layer: usize) -> Option<Lettering> {
+        Some(self.lettering(i, t.stored)).filter(|l| *l != self.tables.layers[layer].letters)
     }
 
     /// An attribute's definition: part of a block, or in the model its tag, as CAD programs show it.
@@ -479,6 +488,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let m = self.plane(i, place, t.at.z);
         let default = t.text.clone();
         let Shape::Text { at, height, angle, align, valign, .. } = t.shape().transformed(&m, 0.0) else { return };
+        let letters = self.own_letters(i, &t, look.layer);
         let layer = self.local(target, look.layer);
         let height = height * mean_scale(&m.matrix2) / self.plot;
         if !(at.is_finite() && at.abs().max_element() < FARTHEST && height.is_finite()) {
@@ -492,6 +502,7 @@ impl<'a, 'f> Build<'a, 'f> {
             valign,
             layer,
             ink: look.ink,
+            letters,
             invisible: flags & INVISIBLE != 0,
             ..AttributeDef::new(tag, at, height)
         });

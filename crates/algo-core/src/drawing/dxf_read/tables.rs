@@ -5,14 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::letters::Letters;
 use super::pairs::{Item, Pair, Sections, items};
-use crate::drawing::{Ink, Layer, Letters as Lettering, Linetype, Pen, nearest_index};
-
-/// Fonts AutoCAD comes with that show Latin letters as what they are.
-const USUAL_FONTS: [&str; 32] = [
-    "txt", "simplex", "complex", "monotxt", "romans", "romanc", "romand", "romant", "italic", "italicc", "italict", "scriptc",
-    "scripts", "gothice", "gothicg", "gothici", "isocp", "isocp2", "isocp3", "isoct", "isoct2", "isoct3", "iso3098b", "bold",
-    "ltypeshp", "extfont", "extfont2", "bigfont", "whgtxt", "gbcbig", "chineset", "standard",
-];
+use crate::drawing::font::{CAD_FONTS, is_bold_file};
+use crate::drawing::{Font, Ink, Layer, Letters as Lettering, Linetype, Pen, nearest_index};
 
 /// A text style.
 #[derive(Debug, Clone, Default)]
@@ -21,7 +15,7 @@ pub(super) struct Style {
     pub odd_font: Option<String>,
     /// Its font draws the letters of a Thai keyboard's keys.
     pub thai_keys: bool,
-    /// How bold and wide it is.
+    /// Its font, and how bold and wide it is.
     pub lettering: Lettering,
 }
 
@@ -100,16 +94,34 @@ fn odd_font(file: &str) -> Option<String> {
         return None;
     }
     let stem = lower.strip_suffix(".shx").unwrap_or(&lower);
-    (!USUAL_FONTS.contains(&stem)).then(|| format!("{}.shx", name.get(..stem.len()).unwrap_or(name)))
+    (!CAD_FONTS.contains(&stem)).then(|| format!("{}.shx", name.get(..stem.len()).unwrap_or(name)))
 }
 
 /// Whether a text style's font is a bold one, by what CAD programs note next to it or by the name of
 /// its file (`arialbd.ttf`).
 fn is_bold(style: &Item, file: &str) -> bool {
     const BOLD: i64 = 1 << 25;
-    let file = file.to_lowercase();
     let noted = |p: &Pair| p.code == 1071 && p.whole().is_some_and(|n| n & BOLD != 0);
-    style.extra.iter().any(noted) || file.ends_with("bd.ttf") || file.ends_with("bold.ttf")
+    style.extra.iter().any(noted) || is_bold_file(file)
+}
+
+/// A text style's font: the family CAD programs note next to it, which they go by themselves, or the
+/// one its file has. None for the usual font as Locust writes it: Arial without a note, and in files
+/// with Thai texts one of two others, in styles with names of Locust's.
+fn font(style: &Item, name: &str, file: &str, letters: &Letters) -> Option<Font> {
+    let own = name == "STANDARD" || ["BOLD", "NARROW-", "WIDE-"].iter().any(|start| name.starts_with(start));
+    if own && ["micross.ttf", "tahomabd.ttf"].contains(&file) {
+        return None;
+    }
+    let mut under = b"".as_slice();
+    let family = style.extra.iter().find_map(|p| {
+        if p.code == 1001 {
+            under = p.text().trim_ascii();
+        }
+        (p.code == 1000 && under == b"ACAD").then(|| letters.name(p.text()))
+    });
+    let named = |name: &str| Font::named(name).ok().flatten();
+    family.and_then(|f| named(&f)).or_else(|| named(file).filter(|f| f.name() != "Arial"))
 }
 
 /// How wide letters are, as a part of their usual width: in hundredths, so that styles made from it
@@ -135,8 +147,13 @@ impl<'a> Tables<'a> {
                     let fonts = [3, 4].map(|c| i.text(c).map(|f| letters.name(f)).unwrap_or_default());
                     let odd_font = fonts.iter().find_map(|f| odd_font(f));
                     let thai_keys = odd_font.as_ref().is_some_and(|f| f.to_lowercase().starts_with("thai"));
-                    let lettering = Lettering { bold: is_bold(i, &fonts[0]), width: letter_width(i.real(41)) };
-                    t.styles.insert(letters.name(i.text(2).unwrap_or(b"")).to_uppercase(), Style { odd_font, thai_keys, lettering });
+                    let name = letters.name(i.text(2).unwrap_or(b"")).to_uppercase();
+                    let lettering = Lettering {
+                        font: font(i, &name, &fonts[0], letters),
+                        bold: is_bold(i, &fonts[0]),
+                        width: letter_width(i.real(41)),
+                    };
+                    t.styles.insert(name, Style { odd_font, thai_keys, lettering });
                 }
                 "DIMSTYLE" => {
                     let name = letters.name(i.text(2).unwrap_or(b"")).to_uppercase();

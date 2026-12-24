@@ -76,7 +76,7 @@ impl Drawing {
                 let finest = self.layouts.iter().flat_map(|l| &l.viewports).map(|v| v.scale).fold(f64::INFINITY, f64::min);
                 let model = self.flat_without(&|l| v.hides(l), Some(FINE * finest));
                 let usual = model.resolved_scale();
-                let bounds = |e: &Entity| e.shape.bounds_in(e.scale.unwrap_or(usual), model.stretch(e.layer));
+                let bounds = |e: &Entity| e.shape.bounds_in(e.scale.unwrap_or(usual), model.letters_of(e));
                 let corners = model.entities.iter().map(bounds).collect();
                 seen.push(Seen { frozen: &v.frozen, model, corners });
                 seen.len() - 1
@@ -90,11 +90,14 @@ impl Drawing {
             out.push(edge, rectangle(lo, hi));
         }
         let map: Vec<usize> = (0..sheet.layers.len()).map(|i| out.layer(layer(i))).collect();
-        out.entities.extend(rest.into_iter().map(|e| {
+        let rest = rest.into_iter().map(|e| {
             // Lines of blocks keep their width, whatever scale those are put on the paper at.
             let sized = e.shape.on_paper() || matches!(e.shape, Shape::Hatch(_));
-            Entity { layer: map[e.layer], scale: e.scale.filter(|_| sized), ..e.clone() }
-        }));
+            let letters = sheet.letters_on(e, &out.layers[map[e.layer]]);
+            Entity { layer: map[e.layer], scale: e.scale.filter(|_| sized), letters, ..e.clone() }
+        });
+        let rest: Vec<Entity> = rest.collect();
+        out.entities.extend(rest);
         out
     }
 
@@ -120,7 +123,8 @@ impl Drawing {
             let layer = *layers[e.layer].get_or_insert_with(|| self.layer(model.layers[e.layer].clone()));
             let whole = corners(lo, hi).iter().all(|p| window.holds(to_paper.transform_point2(*p)));
             let paper = e.scale.unwrap_or(usual);
-            for part in e.shape.drawn(paper).iter() {
+            let letters = model.letters_of(e);
+            for part in e.shape.drawn_in(paper, letters).iter() {
                 let placed = match part {
                     // The lines of a hatch start from the model's origin and turn with it.
                     Shape::Hatch(loops) => {
@@ -132,11 +136,12 @@ impl Drawing {
                 // Lines keep their width and dashes at any scale; text is made for one.
                 let sized = matches!(placed, Shape::Text { .. });
                 let scale = Some(paper / v.scale).filter(|s| sized && *s != 1.0);
-                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen: e.pen, scale });
+                let own = Some(letters).filter(|l| sized && *l != self.layers[layer].letters);
+                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen: e.pen, scale, letters: own });
                 if whole {
                     add(placed);
                 } else {
-                    window.cut_in(&placed, paper / v.scale, model.stretch(e.layer)).into_iter().for_each(&mut add);
+                    window.cut_in(&placed, paper / v.scale, letters).into_iter().for_each(&mut add);
                 }
             }
         }

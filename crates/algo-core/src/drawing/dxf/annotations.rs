@@ -6,7 +6,8 @@ use std::io::Write;
 use glam::DVec2;
 
 use super::notes::{DOT, DOT_ACROSS};
-use super::{Dxf, STYLE_STANDARD, dxf_text};
+use super::fonts::{Fonts, style_name};
+use super::{Dxf, dxf_text};
 use crate::drawing::annotate::{Drawn, Measure, leader_line};
 use crate::drawing::text::text_size;
 use crate::drawing::{Align, DimStyle, Dimension, Ends, LeaderEnd, LeaderMeets, Letters, Note, Shape, VAlign};
@@ -32,6 +33,7 @@ pub(super) struct Style {
     /// The plot scale its sizes are for, and whether it is not the drawing's.
     scale: f64,
     other: bool,
+    letters: Letters,
     note: Option<NoteLook>,
 }
 
@@ -55,8 +57,8 @@ impl NoteLook {
 }
 
 impl Style {
-    /// The style of a shape drawn at `scale`, on a drawing of scale `usual`.
-    pub(super) fn of(shape: &Shape, scale: f64, usual: f64) -> Option<Self> {
+    /// The style of a shape in `letters`, drawn at `scale` on a drawing of scale `usual`.
+    pub(super) fn of(shape: &Shape, scale: f64, usual: f64, letters: Letters) -> Option<Self> {
         let mut note = None;
         let (look, level, times) = match shape {
             Shape::Dimension(d) => (d.style(), matches!(d, Dimension::Round { .. }), d.times()),
@@ -70,12 +72,17 @@ impl Style {
             }
             _ => return None,
         };
-        Some(Self { look, level, times, scale, other: scale != usual, note })
+        let letters = match shape {
+            Shape::Dimension(d) => letters.for_text(&d.own_texts()),
+            // Their text is an entity of its own, with its own style.
+            _ => Letters::default(),
+        };
+        Some(Self { look, level, times, scale, other: scale != usual, letters, note })
     }
 
     /// Add the style a shape needs to `out`, once.
-    pub(super) fn add(shape: &Shape, scale: f64, usual: f64, out: &mut Vec<Self>) {
-        let Some(s) = Self::of(shape, scale, usual) else { return };
+    pub(super) fn add(shape: &Shape, scale: f64, usual: f64, letters: Letters, out: &mut Vec<Self>) {
+        let Some(s) = Self::of(shape, scale, usual, letters) else { return };
         // New dimensions start with the first style, which must measure as is.
         for s in [Self { times: 1.0, ..s }, s] {
             if !out.contains(&s) {
@@ -104,6 +111,11 @@ impl Style {
             d.put(70, v)?;
         }
         Ok(())
+    }
+
+    /// See to it that the file has the text style it writes with.
+    pub(super) fn register(&self, fonts: &Fonts) {
+        fonts.style(self.letters);
     }
 
     /// Whether new dimensions can start with it: not when it is one for notes alone.
@@ -140,7 +152,8 @@ impl Style {
             let (end, above) = (if n.dot { "DOT" } else { "ARROW" }, if n.above { "-ABOVE" } else { "" });
             return format!("LOCUST-NOTE-{}MM-{end}-{}MM{above}{scale}", self.look.text_height, n.size).replace('.', "_");
         }
-        format!("LOCUST-{kind}-{}-{}MM{times}{scale}", self.look.decimals, self.look.text_height).replace('.', "_")
+        let letters = if self.letters == Letters::default() { String::new() } else { format!("-{}", style_name(self.letters)) };
+        format!("LOCUST-{kind}-{}-{}MM{times}{scale}{letters}", self.look.decimals, self.look.text_height).replace('.', "_")
     }
 }
 
@@ -205,7 +218,7 @@ impl<W: Write> Dxf<'_, W> {
         ] {
             self.put(code, v)?;
         }
-        self.handle(340, STYLE_STANDARD)?;
+        self.handle(340, self.tables.fonts.handle(style.letters))?;
         if style.has_dot() { self.handle(341, DOT) } else { Ok(()) }
     }
 
@@ -225,13 +238,13 @@ impl<W: Write> Dxf<'_, W> {
         };
         if text.contains('\n') {
             self.entity("MTEXT", layer, "AcDbMText")?;
-            return self.mtext(layer, at, h, text, angle, (align, valign));
+            return self.mtext(at, h, text, angle, (align, valign));
         }
         self.entity("TEXT", layer, "AcDbText")?;
         // The lower left corner, which programs work out again from the text's own anchor.
-        let letters = self.tables.fonts.on(layer);
-        let size = text_size(text) * h;
-        let left = -0.5 * f64::from(column) * size.x * letters.stretch();
+        let width = text_size(text).x * h * self.letters.stretch_of(text);
+        let letters = self.letters.for_text(text);
+        let left = -0.5 * f64::from(column) * width;
         let down = match valign {
             VAlign::Top => h,
             VAlign::Middle => 0.5 * h,
@@ -245,7 +258,9 @@ impl<W: Write> Dxf<'_, W> {
         }
         if letters != Letters::default() {
             self.num(41, letters.width)?;
-            self.put(7, self.tables.fonts.style(layer))?;
+            self.put(7, self.tables.fonts.style_for(letters, text))?;
+        } else {
+            self.tables.fonts.style_for(letters, text);
         }
         self.put(72, column)?;
         self.at3(11, at.extend(0.0))?;
@@ -258,7 +273,7 @@ impl<W: Write> Dxf<'_, W> {
     }
 
     /// What an `MTEXT` says, after its start.
-    pub(super) fn mtext(&mut self, layer: &str, at: DVec2, h: f64, text: &str, angle: f64, (align, valign): (Align, VAlign)) -> Result<()> {
+    pub(super) fn mtext(&mut self, at: DVec2, h: f64, text: &str, angle: f64, (align, valign): (Align, VAlign)) -> Result<()> {
         let column = match align {
             Align::Left => 0,
             Align::Center => 1,
@@ -286,7 +301,7 @@ impl<W: Write> Dxf<'_, W> {
             piece += &next;
         }
         self.put(1, piece)?;
-        self.put(7, self.tables.fonts.style(layer))?;
+        self.put(7, self.tables.fonts.style_for(self.letters.for_text(text), text))?;
         self.num(50, angle.to_degrees())?;
         self.put(73, 1)?;
         self.num(44, 1.0)
@@ -305,7 +320,7 @@ impl<W: Write> Dxf<'_, W> {
         let Shape::Leader { tip, out, height, text } = shape else { return Ok(()) };
         let (points, at, align) = leader_line(*tip, *out, *height, scale);
         self.entity("LEADER", layer, "AcDbLeader")?;
-        self.put(3, self.tables.style_name(shape, scale))?;
+        self.put(3, self.tables.style_name(shape, scale, self.letters))?;
         // With an arrowhead, straight, its text not tied to it.
         for (code, v) in [(71, 1), (72, 0), (73, 3), (74, 0), (75, 0)] {
             self.put(code, v)?;
@@ -322,8 +337,8 @@ impl<W: Write> Dxf<'_, W> {
     /// The `DIMENSION` entities of `dim`, and the blocks they show.
     pub(super) fn dimensions(&mut self, layer: &str, dim: &Dimension, scale: f64, blocks: &mut Vec<DimBlock>) -> Result<()> {
         let shape = Shape::Dimension(dim.clone());
-        let style = self.tables.style_name(&shape, scale);
-        for drawn in dim.drawn(scale) {
+        let style = self.tables.style_name(&shape, scale, self.letters);
+        for drawn in dim.drawn(scale, self.letters) {
             let record = self.free();
             let (begin, end) = (self.free(), self.free());
             let name = format!("*D{}", blocks.len() + 1);
