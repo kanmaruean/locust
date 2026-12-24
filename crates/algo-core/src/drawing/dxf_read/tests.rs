@@ -248,6 +248,66 @@ fn things_are_drawn_in_the_order_a_file_notes() {
     assert_eq!(kinds(&sheet.drawing), "#/\\o?");
 }
 
+/// A multileader from a tip over a bend, with a level piece of 8 to the left or right, its words, how
+/// it meets them, and a picture of it.
+fn multileader(tip: [f64; 2], bend: [f64; 2], way: f64, words: &str, meets: i64, seen: &str, scale: &str) -> String {
+    let [(tx, ty), (bx, by)] = [tip, bend].map(|p| (p[0], p[1]));
+    let (at, place) = if words.is_empty() { (0.0, 1) } else { (bx + way * 9.0, if way > 0.0 { 1 } else { 3 }) };
+    let y = if words.is_empty() { 0.0 } else { by + 1.0 };
+    let seen = if seen.is_empty() { String::new() } else { format!("160 {}\n310 {}\n310 {}\n", seen.len() / 2, &seen[..100], &seen[100..]) };
+    format!(
+        "0 MULTILEADER\n5 77\n100 AcDbEntity\n8 0\n{seen}100 AcDbMLeader\n270 2\n300 CONTEXT_DATA{{\n40 {scale}\n10 {bx}\n20 {by}\n30 0\n41 2\n140 3\n145 1\n\
+         174 {meets}\n175 {meets}\n290 1\n304 {words}\n11 0\n21 0\n31 1\n340 0\n12 {at}\n22 {y}\n32 0\n13 1\n23 0\n33 0\n43 0\n45 1\n170 1\n171 {place}\n296 0\n\
+         302 LEADER{{\n290 1\n291 1\n10 {bx}\n20 {by}\n30 0\n11 {way}\n21 0\n31 0\n90 0\n40 8\n304 LEADER_LINE{{\n10 {tx}\n20 {ty}\n30 0\n91 0\n305 }}\n271 0\n303 }}\n301 }}\n\
+         170 1\n91 -1023410175\n171 9\n291 1\n41 8\n42 3\n92 -1023410171\n"
+    )
+}
+
+#[test]
+fn multileaders_are_notes_and_get_lost_words_from_their_picture() {
+    let texts = [("(2X) LAMPS", [20.0, 99.0]), ("BY OTHERS", [22.0, 95.0])];
+    let picture = super::preview::tests::picture;
+    let under = picture(&[[8.0, 40.0], [33.0, 40.0]], &[("HALL", [8.0, 42.0])], 2.0);
+    let lost = picture(&[[60.0, 70.0], [60.0, 100.0]], &texts, 2.0);
+    let all = [
+        multileader([0.0, 0.0], [20.0, 30.0], 1.0, r"{\C1;TWO}\PLINES", 1, "", "1"),
+        multileader([0.0, 0.0], [0.0, 40.0], 1.0, "HALL", 6, &under, "1"),
+        multileader([0.0, 0.0], [0.0, 40.0], 1.0, "HALL", 6, "", "1"),
+        multileader([60.0, 70.0], [60.0, 100.0], -1.0, "", 1, &lost, "1"),
+        multileader([60.0, 70.0], [60.0, 100.0], -1.0, "", 1, &lost, "-9.2E+226"),
+        multileader([60.0, 70.0], [60.0, 100.0], -1.0, "", 1, "", "1"),
+        // Its first piece is shorter than two arrows.
+        multileader([0.0, 0.0], [0.0, 5.0], 1.0, "NEAR", 1, "", "1"),
+    ];
+    let got = model(&all.concat());
+    let note = |n: usize| match &got.drawing.entities[n].shape {
+        Shape::Note(note) => (note, note.given.as_ref().unwrap()),
+        other => panic!("{n}: {other:?}"),
+    };
+    let v = DVec2::new;
+    let (first, given) = note(0);
+    assert_eq!(given.leaders, [vec![v(0.0, 0.0), v(20.0, 30.0), v(28.0, 30.0)]]);
+    let text = given.text.as_ref().unwrap();
+    assert_eq!((text.raw.as_str(), text.at, text.height), (r"{\C1;TWO}\PLINES", v(29.0, 31.0), 2.0));
+    assert_eq!((first.end, first.arrow, first.ink, first.lineweight), (LeaderEnd::Arrow, 3.0, Ink::Index(1), Some(9)));
+    assert_eq!(got.drawing.entities[0].ink, Ink::Index(5));
+    // The line under the words: as long as in the picture, or as the words.
+    assert_eq!(note(1).1.leaders[0].last(), Some(&v(33.0, 40.0)));
+    let far = note(2).1.leaders[0].last().unwrap();
+    assert!(far.y == 40.0 && (15.0..18.0).contains(&far.x), "{far}");
+    // Words the file lost, ending together one gap before the leader.
+    let text = note(3).1.text.as_ref().unwrap();
+    assert_eq!((text.words().as_str(), text.at.y), ("(2X) LAMPS\nBY OTHERS", 101.0));
+    assert!(text.raw.starts_with(r"\fArial|b1|i0|"), "{}", text.raw);
+    // Drawn from the picture: a line and a text of its own.
+    let rest = &got.drawing.entities[4..];
+    assert!(matches!(&rest[0].shape, Shape::Path(p) if p.vertices.len() == 2), "{:?}", rest[0].shape);
+    assert!(matches!(&rest[1].shape, Shape::Styled(t) if t.words() == "(2X) LAMPS\nBY OTHERS"), "{:?}", rest[1].shape);
+    assert!(note(6).1.text.is_none() && note(7).0.end == LeaderEnd::Plain);
+    let told = |what: &str| got.notes.iter().any(|n| n.contains(what));
+    assert!(told("1 multileaders lack words") && told("1 multileaders have no words") && told("1 multileaders have broken"), "{:?}", got.notes);
+}
+
 #[test]
 fn inserts_show_the_part_a_file_clips_them_to() {
     let block = "0 BLOCK\n2 HALL\n70 0\n10 5\n20 5\n0 LINE\n8 0\n10 0\n20 7\n11 40\n21 7\n0 ENDBLK\n";

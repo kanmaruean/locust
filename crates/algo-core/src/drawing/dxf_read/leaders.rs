@@ -1,12 +1,14 @@
 //! Leaders, old and new: lines from an arrow to a text or a block.
 
+use std::sync::Arc;
+
 use glam::{DAffine3, DVec2, DVec3};
 
 use super::build::{Build, Look, Place, Target, plane_axes};
 use super::curves::{chord_tolerance, size, through};
 use super::pairs::{Item, Pair};
-use crate::drawing::{Fill, Path, Shape, nearest_index};
-use crate::drawing::Ink;
+use super::preview::{Preview, Stand, preview};
+use crate::drawing::{Fill, Form, Ink, LeaderEnd, Note, Path, Shape, StyledText, TextStyle, nearest_index};
 
 /// The end of a leader, from the name of the block that draws it.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +85,26 @@ impl<'a, 'f> Build<'a, 'f> {
         }
     }
 
+    /// Put leaders and their text on the drawing as one note; the leaders start at their arrows. False
+    /// for leaders no note has: those that end in a block, and those of which only some have arrows.
+    fn note(&mut self, leaders: Vec<Vec<DVec2>>, head: &Head, arrow: f64, pen: (Option<Ink>, Option<u16>), text: Option<StyledText>, look: Look, target: &mut Target) -> bool {
+        let long_enough = |l: &Vec<DVec2>| l[0].distance(l[1]) >= 2.0 * arrow * head.length() - 1e-9;
+        let with = if arrow > 0.0 { leaders.iter().filter(|l| long_enough(l)).count() } else { 0 };
+        let (end, arrow) = match head {
+            _ if with == 0 => (LeaderEnd::Plain, arrow),
+            _ if with < leaders.len() => return false,
+            Head::Arrow => (LeaderEnd::Arrow, arrow),
+            // The dot of a note is half as wide as its arrow is long.
+            Head::Dot(r) => (LeaderEnd::Dot, 4.0 * r * arrow),
+            Head::Block(_) => return false,
+            Head::None => (LeaderEnd::Plain, arrow),
+        };
+        let (ink, lineweight) = pen;
+        let note = Note { ink: ink.unwrap_or(Ink::ByLayer), lineweight, ..Note::as_given(leaders, text, end, arrow) };
+        self.put(target, look, Shape::Note(Box::new(note)), Some(1.0));
+        true
+    }
+
     /// `LEADER`. Its text is an entity of its own.
     pub fn leader(&mut self, i: &Item<'a, 'f>, place: &Place, look: Look, target: &mut Target) {
         let style = self.letters.name(i.text(3).unwrap_or(b"")).to_uppercase();
@@ -105,7 +127,11 @@ impl<'a, 'f> Build<'a, 'f> {
         let scale = sizes.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
         let head = if i.whole(71) == Some(0) { Head::None } else { self.head(sizes.head.as_deref()) };
         let arrow = sizes.arrow.unwrap_or(0.0) * scale;
-        self.arrow_line(&i.points(10), i.whole(72) == Some(1), &head, arrow, place, look, target);
+        let (points, curved) = (i.points(10), i.whole(72) == Some(1));
+        let (line, size) = on_drawing(&points, arrow, place);
+        if curved || line.len() < 2 || !self.note(vec![line], &head, size, (None, None), None, look, target) {
+            self.arrow_line(&points, curved, &head, arrow, place, look, target);
+        }
     }
 
     /// `MULTILEADER`: lines, arrows, and a text or a block, all in one.
@@ -124,12 +150,21 @@ impl<'a, 'f> Build<'a, 'f> {
         let context = &i.pairs[from + 1..to];
         let first = context.iter().position(|p| p.code == 302).unwrap_or(context.len());
         let content = part(&context[..first]);
+        let seen = preview(i);
+        if is_nonsense(context) || content.real(41).is_some_and(|h| h < 0.0) {
+            return match seen {
+                Some(seen) => self.seen_note(&seen, &content, place, look, target),
+                None => self.notes.left_out("MULTILEADER with broken numbers"),
+            };
+        }
         let arrow = content.real(140).or(own.real(42)).unwrap_or(0.0);
         let curved = own.whole(170) == Some(2);
         let head = self.head(own.text(342));
-        let line_look = look.colored(raw_color(own.whole(91)));
+        let leader_ink = raw_color(own.whole(91));
         let shown = own.whole(170) != Some(0);
 
+        // The corners of each leader, from its arrow.
+        let mut leaders: Vec<Vec<DVec3>> = Vec::new();
         let starts: Vec<usize> = context.iter().enumerate().filter(|(_, p)| p.code == 302).map(|(n, _)| n).collect();
         for (n, &s) in starts.iter().enumerate().filter(|_| shown) {
             let leader = &context[s..starts.get(n + 1).copied().unwrap_or(context.len())];
@@ -151,25 +186,33 @@ impl<'a, 'f> Build<'a, 'f> {
                 if let (Some(end), Some(way)) = (end, landing) {
                     points.push(end + way * length);
                 }
-                self.arrow_line(&points, curved, &head, arrow, place, line_look, target);
+                leaders.push(points);
             }
         }
 
-        let axes = plane_axes(content.point(11).unwrap_or(DVec3::Z)).transpose();
-        if content.flags(290) == 1
-            && let Some(p) = content.point(12)
+        let text = self.content_text(&content, &own, seen.as_ref(), &leaders, place);
+        if let (Some(t), Some(first)) = (&text, leaders.first_mut())
+            && !curved
+            && let Some(end) = under_text(t, first, &content, seen.as_ref(), place)
         {
-            let angle = content.point(13).map_or(0.0, |d| (axes * d).truncate().to_angle());
-            let scale = content.real(40).unwrap_or(1.0);
-            let raw = self.joined(content.pairs, &[304]);
-            let width = content.real(43).map(|w| w * scale);
-            let anchor = content.whole(171).unwrap_or(1);
-            let text = self.wrapped(&content, &raw, axes * p, content.real(41), width, angle, anchor);
-            if let Some(t) = text {
-                self.note_letters(&t);
-                let m = self.normal_plane(content.point(11).unwrap_or(DVec3::Z), place, t.at.z);
-                self.add_moved(target, look.colored(raw_color(own.whole(92))), t.shape(), &m);
-            }
+            first.push(end);
+        }
+        let on = |points: &Vec<DVec3>| on_drawing(points, arrow, place);
+        let mut lines: Vec<Vec<DVec2>> = leaders.iter().map(|l| on(l).0).collect();
+        lines.retain(|l| l.len() > 1);
+        let weight = own.whole(171).and_then(|w| u16::try_from(w).ok());
+        // A note has the colour of its text, and that of its leaders where it is another.
+        let ink = raw_color(own.whole(92));
+        let is_whole = !curved && !lines.is_empty() && content.flags(296) == 0;
+        let size = on(&Vec::new()).1;
+        if is_whole && self.note(lines, &head, size, (leader_ink.or(Some(look.ink)), weight), text.clone(), look.colored(ink), target) {
+            return;
+        }
+        for points in &leaders {
+            self.arrow_line(points, curved, &head, arrow, place, look.colored(leader_ink), target);
+        }
+        if let Some(t) = text {
+            self.add(target, look.colored(ink), Shape::Styled(Box::new(t)));
         }
         if content.flags(296) == 1
             && let (Some(p), Some(handle)) = (content.point(15), content.text(341))
@@ -189,6 +232,124 @@ impl<'a, 'f> Build<'a, 'f> {
             self.explode_with(&name, &Place { at, ..*place }, look, &values, target);
         }
     }
+    /// The text of a multileader. Files converted from DWG can lack some of its words, or all of them,
+    /// and then the picture of it in the file has them.
+    fn content_text(&mut self, content: &Item<'a, 'f>, own: &Item<'a, '_>, seen: Option<&Preview>, leaders: &[Vec<DVec3>], place: &Place) -> Option<StyledText> {
+        let is_text = content.flags(290) == 1;
+        let style = self.content_style(content, own);
+        let scale = content.real(40).filter(|k| *k > 0.0).unwrap_or(1.0);
+        let form = |width: f64, place: i64| Form::Paragraph {
+            width: width.max(0.0) * scale,
+            place: place.clamp(1, 9),
+            spacing: (content.whole(170).unwrap_or(1).clamp(1, 2), content.real(45).filter(|k| *k > 0.0).unwrap_or(1.0)),
+            tall: None,
+        };
+        let angle = content.point(13).map_or(0.0, |d| d.truncate().to_angle());
+        let height = content.real(41).filter(|h| *h > 0.0).unwrap_or(1.0);
+        let at = content.point(12).unwrap_or(DVec3::ZERO);
+        let raw = self.joined(content.pairs, &[304]);
+        let mut text = self.styled(at.truncate(), height, angle, style, &raw, form(content.real(43).unwrap_or(0.0), content.whole(171).unwrap_or(1)));
+
+        let letters = |t: &str| t.chars().filter(|c| !c.is_whitespace() && !c.is_control()).count();
+        let has = if is_text { letters(&text.words()) } else { 0 };
+        if let Some(seen) = seen.filter(|s| s.texts.iter().map(|t| letters(&t.words)).sum::<usize>() > has) {
+            self.notes.count("# multileaders lack words in the file, as conversion from DWG can lose them: they are taken from the picture of them in the file");
+            text.raw = seen.paragraph(text.style.letters().width);
+            text.stored = Default::default();
+            text.height = seen.texts[0].height;
+            let mut stands = Stand { at: text.at, place: content.whole(171).unwrap_or(1) };
+            if has == 0 {
+                let end = leaders.first().and_then(|l| Some((*l.last()?, l.iter().rev().nth(1)?.x > l.last()?.x)));
+                stands = seen.stand(end.is_some_and(|e| e.1))?;
+                text.angle = seen.texts[0].way.truncate().to_angle();
+                // The exact place, as far from the leader as it is to be.
+                if let Some((end, leftward)) = end {
+                    let gap = content.real(145).unwrap_or(0.0);
+                    let x = end.x + if leftward { -gap } else { gap };
+                    if stands.place == if leftward { 3 } else { 1 } && text.angle == 0.0 && (stands.at.x - x).abs() < 0.3 * text.height {
+                        stands.at.x = x;
+                    }
+                }
+            }
+            (text.at, text.form) = (stands.at, form(0.0, stands.place));
+        } else if has == 0 {
+            if is_text {
+                self.notes.count("# multileaders have no words in the file, only their leaders");
+            }
+            return None;
+        }
+        self.note_stored(text.stored);
+        Some(text.transformed(&self.normal_plane(content.point(11).unwrap_or(DVec3::Z), place, at.z)))
+    }
+
+    fn content_style(&self, content: &Item<'a, 'f>, own: &Item<'a, '_>) -> Arc<TextStyle> {
+        let known = |h: Option<&[u8]>| self.tables.style_handles.get(&self.letters.name(h?).to_uppercase()).cloned();
+        known(content.text(340)).or_else(|| known(own.text(343))).unwrap_or_else(|| self.text_style(content))
+    }
+
+    /// A multileader with broken numbers as the picture of it shows it.
+    fn seen_note(&mut self, seen: &Preview, content: &Item<'a, 'f>, place: &Place, look: Look, target: &mut Target) {
+        self.notes.count("# multileaders have broken numbers in the file and are drawn from the picture of them in it: lines, arrows and a text of their own");
+        let on = |l: &[DVec3]| -> Vec<(DVec2, f64)> { l.iter().map(|p| (place.at.transform_point3(*p).truncate(), 0.0)).collect() };
+        for (area, color) in &seen.filled {
+            let path = Path { vertices: on(area), closed: true };
+            self.add(target, look.colored(raw_color(*color)), Shape::Fill(Fill::solid(vec![path])));
+        }
+        for (line, color) in seen.joined() {
+            self.add(target, look.colored(raw_color(color)), Shape::Path(Path { vertices: on(&line), closed: false }));
+        }
+        let (Some(first), Some(stands)) = (seen.texts.first(), seen.stand(false)) else { return };
+        let style = self.content_style(content, content);
+        let form = Form::Paragraph { width: 0.0, place: stands.place, spacing: (1, 1.0), tall: None };
+        let text = StyledText {
+            at: stands.at,
+            height: first.height,
+            angle: first.way.truncate().to_angle(),
+            raw: seen.paragraph(style.letters().width),
+            style,
+            stored: Default::default(),
+            form,
+        };
+        let m = self.normal_plane(DVec3::Z, place, first.at.z);
+        self.add(target, look.colored(raw_color(first.color)), Shape::Styled(Box::new(text.transformed(&m))));
+    }
+}
+
+/// Points and a length as they are on the drawing, points that lie on each other as one.
+fn on_drawing(points: &[DVec3], length: f64, place: &Place) -> (Vec<DVec2>, f64) {
+    let mut line: Vec<DVec2> = points.iter().map(|p| place.at.transform_point3(*p).truncate()).collect();
+    line.dedup();
+    (line, length * place.at.matrix3.determinant().abs().cbrt())
+}
+
+/// Where a leader ends that runs on as a line under the text, for those that do.
+fn under_text(text: &StyledText, leader: &[DVec3], content: &Item, seen: Option<&Preview>, place: &Place) -> Option<DVec3> {
+    let [.., before, end] = leader else { return None };
+    let way = (*end - *before).normalize_or_zero();
+    // How the text's left side meets a leader that comes from there, and its right side.
+    let meets = content.whole(if way.x > 0.0 { 174 } else { 175 })?;
+    if !matches!(meets, 5 | 6 | 8) || way.y.abs() > 1e-6 {
+        return None;
+    }
+    let near = |p: DVec3| p.distance(*end) < 1e-3 * text.height;
+    let on = |l: &(Vec<DVec3>, Option<i64>)| Some((*l.0.first()?, *l.0.last()?));
+    let ends = seen.into_iter().flat_map(|s| &s.lines).filter_map(on);
+    let past = |p: DVec3| ((p - *end).dot(way) > 0.0).then_some(p);
+    if let Some(p) = ends.into_iter().find_map(|(a, b)| if near(a) { past(b) } else if near(b) { past(a) } else { None }) {
+        return Some(p);
+    }
+    let (lo, hi) = text.bounds()?;
+    let wide = (hi.x - lo.x) / place.at.matrix3.determinant().abs().cbrt();
+    Some(*end + way * (wide + 2.0 * content.real(145).unwrap_or(0.0)))
+}
+
+/// Numbers past this come from files that were not read rightly by the program that wrote them.
+const NONSENSE: f64 = 1e13;
+
+/// Whether sizes or places of a multileader can't be.
+fn is_nonsense(context: &[Pair]) -> bool {
+    let counts = |p: &&Pair| matches!(p.code, 10..=13 | 20..=23 | 40 | 41 | 43 | 140 | 145);
+    context.iter().filter(counts).filter_map(Pair::real).any(|x| !(x.abs() < NONSENSE))
 }
 
 /// The values of a block's attributes, in the block's order: each follows its number.
@@ -206,7 +367,7 @@ fn attribute_values<'a>(pairs: &[Pair<'a>]) -> Vec<&'a [u8]> {
 }
 
 /// A colour as multileaders keep it: its kind in the first byte. `None` for that of the entity.
-fn raw_color(raw: Option<i64>) -> Option<Ink> {
+pub(super) fn raw_color(raw: Option<i64>) -> Option<Ink> {
     let [kind, r, g, b] = (raw? as u32).to_be_bytes();
     match kind {
         0xC0 => Some(Ink::ByLayer),

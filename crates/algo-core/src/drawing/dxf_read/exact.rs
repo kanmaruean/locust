@@ -21,7 +21,7 @@ pub(super) struct PictureFile {
 }
 
 impl<'a, 'f> Build<'a, 'f> {
-    fn text_style(&self, i: &Item<'a, 'f>) -> Arc<TextStyle> {
+    pub fn text_style(&self, i: &Item<'a, 'f>) -> Arc<TextStyle> {
         let name = self.letters.name(i.text(7).unwrap_or(b"Standard"));
         let known = self.tables.text_styles.get(&name.to_uppercase()).cloned();
         known.unwrap_or_else(|| Arc::new(TextStyle { name, font: "txt".into(), width: 1.0, ..TextStyle::default() }))

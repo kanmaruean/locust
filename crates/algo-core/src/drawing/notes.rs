@@ -74,6 +74,33 @@ pub struct Given {
     pub text: Option<StyledText>,
 }
 
+impl Note {
+    /// Leaders and a text as a file has them, sized with the drawing: the text's own size is its own,
+    /// and an arrow is `arrow` long.
+    pub(crate) fn as_given(leaders: Vec<Vec<DVec2>>, text: Option<StyledText>, end: LeaderEnd, arrow: f64) -> Self {
+        let from = leaders.first().and_then(|l| l.last().copied()).unwrap_or_default();
+        Self {
+            tips: leaders.iter().filter_map(|l| l.first().copied()).collect(),
+            via: Vec::new(),
+            from,
+            out: DVec2::ZERO,
+            leftward: leaders.first().is_some_and(|l| l.len() > 1 && l[l.len() - 1].x < l[l.len() - 2].x),
+            flush_left: false,
+            lean: 0.0,
+            landing: 0.0,
+            end,
+            arrow,
+            meets: LeaderMeets::FirstLine,
+            gap: None,
+            ink: Ink::ByLayer,
+            lineweight: None,
+            height: text.as_ref().map_or(arrow, |t| t.height),
+            text: text.as_ref().map(StyledText::words).unwrap_or_default(),
+            given: Some(Box::new(Given { leaders, text })),
+        }
+    }
+}
+
 impl Given {
     fn transformed(&self, m: &DAffine2) -> Self {
         let on = |l: &Vec<DVec2>| l.iter().map(|p| m.transform_point2(*p)).collect();

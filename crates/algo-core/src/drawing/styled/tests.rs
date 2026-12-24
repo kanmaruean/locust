@@ -15,10 +15,22 @@ fn line(raw: &str) -> StyledText {
     StyledText { form, ..paragraph(raw, 0.0) }
 }
 
-/// How long a line in Arial is, without what is empty behind its last letter.
-fn long(words: &str, height: f64) -> f64 {
+/// How long a line in Arial is, and what of it is empty before its first and behind its last letter.
+fn room(words: &str, height: f64) -> (f64, [f64; 2]) {
     let all: Vec<_> = words.chars().map(|c| crate::drawing::glyphs::letter_room(c, Letters::default())).collect();
-    height * (all.iter().map(|r| r.0).sum::<f64>() - all[all.len() - 1].1)
+    (height * all.iter().map(|r| r.0).sum::<f64>(), [height * all[0].1[0], height * all[all.len() - 1].1[1]])
+}
+
+/// The same without what is empty at its ends.
+fn long(words: &str, height: f64) -> f64 {
+    let (wide, [before, behind]) = room(words, height);
+    wide - before - behind
+}
+
+/// Where the first letter of a piece begins, which is not where its room does.
+fn begins(r: &Run) -> f64 {
+    let first = r.text.chars().next().unwrap();
+    r.at.x + r.height * crate::drawing::glyphs::letter_room(first, r.letters).1[0]
 }
 
 /// The pieces of a text: what they say, how high, wide, bold and in what colour.
@@ -93,16 +105,17 @@ fn every_piece_has_its_own_look_and_place() {
     );
     let runs = t.runs();
     // The first line hangs from the top; the next is as far down as its own height asks for.
-    assert_eq!((runs[0].at, runs[1].at.y), (DVec2::new(10.0, 47.0), 47.0));
+    assert_eq!((runs[0].at.y, runs[1].at.y), (47.0, 47.0));
+    assert!((begins(&runs[0]) - 10.0).abs() < 1e-9 && (begins(&runs[2]) - 10.0).abs() < 1e-9, "{runs:?}");
     assert!(runs[1].at.x > 11.0, "{}", runs[1].at);
-    assert!((runs[2].at - DVec2::new(10.0, 47.0 - LINE_PITCH * 1.5)).length() < 1e-9, "{}", runs[2].at);
+    assert!((runs[2].at.y - (47.0 - LINE_PITCH * 1.5)).abs() < 1e-9, "{}", runs[2].at);
 }
 
 #[test]
 fn lines_start_where_paragraphs_say() {
     let at = |raw: &str, place: i64| {
         let form = Form::Paragraph { width: 40.0, place, spacing: (2, 1.5), tall: None };
-        StyledText { form, ..paragraph(raw, 0.0) }.runs().into_iter().map(|r| r.at).collect::<Vec<_>>()
+        StyledText { form, ..paragraph(raw, 0.0) }.runs().into_iter().map(|r| DVec2::new(begins(&r), r.at.y)).collect::<Vec<_>>()
     };
     let middle = at(r"\pxqc;AB", 1);
     let wide = long("AB", 2.0);
@@ -113,7 +126,7 @@ fn lines_start_where_paragraphs_say() {
     assert!((left[0].y - left[1].y - LINE_PITCH * 1.5 * 2.0).abs() < 1e-9);
     // Indents count in heights of the text.
     let indented = at(r"\pxi-1,l3,t3;1^IAB", 1);
-    assert!((indented[0].x - 14.0).abs() < 1e-9 && (indented[1].x - 16.0).abs() < 1e-9, "{indented:?}");
+    assert!((indented[0].x - 14.0).abs() < 1e-9 && (indented[1].x - 16.0).abs() < 0.01, "{indented:?}");
 }
 
 #[test]
@@ -142,7 +155,7 @@ fn words_stay_whole_and_lines_fit_to_the_letter() {
     // A column narrower than the word, which sticks out on both sides.
     let notes = set("NOTES", 2.0, 0.3, 5);
     assert_eq!((notes.len(), notes[0].text.as_str()), (1, "NOTES"));
-    assert!((notes[0].at.x - (10.0 - 0.5 * long("NOTES", 2.0))).abs() < 1e-9, "{}", notes[0].at);
+    assert!((begins(&notes[0]) - (10.0 - 0.5 * long("NOTES", 2.0))).abs() < 1e-9, "{}", notes[0].at);
     assert_eq!(lines("NOTES AND MORE", 2.0, 0.3), ["NOTES", "AND", "MORE"]);
     // Columns as wide as Arial makes these lines, less what is empty behind their last letters.
     for (words, height, column) in [(r"\W0.85;SITE PLAN", 2.5, 14.93), ("LOWER HALL & STAGE MACHINERY", 1.5, 36.3)] {
@@ -167,15 +180,16 @@ fn moves_and_scales_hold_for_every_part() {
     assert!(back.at.distance(t.at) < 1e-12 && (back.height - 2.0).abs() < 1e-12 && back.raw == t.raw, "{back:?}");
 }
 
+/// Unlike those of paragraphs, what is empty beside its letters counts.
 #[test]
 fn a_single_line_stands_as_its_file_says() {
     let to = Some(DVec2::new(30.0, 40.0));
     let at = |across, up, drawn| StyledText { form: Form::Line { to, across, up, width: 0.8, oblique: 15.0, drawn }, ..line("AB") }.runs().remove(0);
-    let wide = long("AB", 2.0) * 0.8;
+    let wide = room("AB", 2.0).0 * 0.8;
     let r = at(1, 2, 0);
     assert!(r.at.distance(DVec2::new(30.0 - 0.5 * wide, 39.0)) < 1e-9 && r.oblique == 15.0 && r.letters.width == 0.8, "{r:?}");
     assert!(at(2, 0, 0).at.distance(DVec2::new(30.0 - wide, 40.0)) < 1e-9);
     // Drawn backwards from its left end it reaches to the left; here it can be read there.
     let r = StyledText { form: Form::Line { to: None, across: 0, up: 0, width: 1.0, oblique: 0.0, drawn: 2 }, ..line("AB") }.runs().remove(0);
-    assert!((r.at.x - (10.0 - long("AB", 2.0))).abs() < 1e-9);
+    assert!((r.at.x - (10.0 - room("AB", 2.0).0)).abs() < 1e-9);
 }

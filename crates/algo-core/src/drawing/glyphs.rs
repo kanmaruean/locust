@@ -281,21 +281,21 @@ fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed
     out
 }
 
-/// The room a letter takes on a line, and how much of it is empty on the right of the letter, in
+/// The room a letter takes on a line, and how much of it is empty before and behind the letter, in
 /// capital heights and by the font's own widths.
-pub(crate) fn letter_room(c: char, letters: Letters) -> (f64, f64) {
+pub(crate) fn letter_room(c: char, letters: Letters) -> (f64, [f64; 2]) {
     let mut own = [0; 4];
     let word = &*c.encode_utf8(&mut own);
     if is_thai(c) {
-        return (advance(c) * letters.stretch_of(word), 0.0);
+        return (advance(c) * letters.stretch_of(word), [0.0; 2]);
     }
     let bold = letters.is_bold();
     let font = &FONTS.latin[usize::from(bold)];
     let wide = letters.stretch_of(word) / Letters { bold, ..Letters::default() }.stretch();
-    font.run(word).into_iter().fold((0.0, 0.0), |(before, _), (glyph, off, room)| {
-        let ends = font.glyph(glyph).loops.iter().flatten().map(|c| off.x + c[1].x).reduce(f64::max);
-        (before + room * wide, ends.map_or(0.0, |x| (room - x) * wide))
-    })
+    let Some(&(glyph, off, room)) = font.run(word).first() else { return (0.0, [0.0; 2]) };
+    let xs = || font.glyph(glyph).loops.iter().flatten().map(|c| off.x + c[1].x);
+    let empty = xs().reduce(f64::min).zip(xs().reduce(f64::max)).map_or([0.0; 2], |(from, to)| [from, room - to]);
+    (room * wide, empty.map(|e| e * wide))
 }
 
 /// The outlines of a text's letters, each a few closed loops around what is inked (a loop the

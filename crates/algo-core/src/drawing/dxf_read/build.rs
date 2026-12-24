@@ -424,7 +424,7 @@ impl<'a, 'f> Build<'a, 'f> {
     }
 
     /// Put a shape on the drawing, unless it is nothing or nonsense.
-    fn put(&mut self, target: &mut Target, look: Look, shape: Shape, scale: Option<f64>) {
+    pub fn put(&mut self, target: &mut Target, look: Look, shape: Shape, scale: Option<f64>) {
         let sound = |(lo, hi): (DVec2, DVec2)| lo.is_finite() && hi.is_finite() && lo.abs().max(hi.abs()).max_element() < FARTHEST;
         if !shape.bounds(1.0).is_none_or(sound) {
             self.notes.count("# shapes with impossible coordinates are left out");
