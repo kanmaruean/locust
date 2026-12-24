@@ -150,3 +150,22 @@ fn a_drawing_with_a_view_of_its_own_takes_no_other() {
     let err = eval(nodes, &wires, &["put.drawing"]).map(|_| ()).unwrap_err();
     assert!(err.contains("is not seen from top; leave `view` out"), "{err}");
 }
+
+/// Lines on layer 0 of a block and in its colour take that of the layer it is put on; what the
+/// block draws on a layer of its own stays as it was.
+#[test]
+fn blocks_put_on_a_new_layer_can_have_its_colour() {
+    let put = |color: i64| {
+        let nodes = json!([
+            cabinet(),
+            { "id": "block", "op": "equipment_blocks", "inputs": { "name": "CAB", "views": ["top"], "color": 3 } },
+            { "id": "put", "op": "insert_blocks", "inputs": { "points": [[0.0, 0.0, 0.0]], "layer": "AV-RACK", "color": color } }
+        ]);
+        eval(nodes, &[("box.brep", "block.geometry"), ("block.top", "put.block")], &["put.drawing"]).map(|o| o.collect_drawing().unwrap())
+    };
+    for (given, shown) in [(0, 3), (1, 1), (5, 5)] {
+        let d = put(given).unwrap();
+        assert_eq!(d.layers.iter().map(|l| (l.name.as_str(), l.color)).collect::<Vec<_>>(), [("AV-RACK", shown)]);
+    }
+    assert!(put(256).unwrap_err().contains("color must be from 1 to 255"));
+}
