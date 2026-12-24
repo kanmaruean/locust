@@ -218,7 +218,12 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                     } else {
                         let turn = DVec2::from_angle(*angle) * h;
                         // Thai has rings and marks that a thick pen would fill.
-                        let pen = if thai { 0.085 } else { 0.12 } * if letters.bold { 1.5 } else { 1.0 };
+                        let pen = match (thai, letters.bold) {
+                            (false, false) => 0.12,
+                            (false, true) => 0.18,
+                            (true, false) => 0.085,
+                            (true, true) => 0.11,
+                        };
                         let thick = (pen * h * zoom).max(1.0);
                         let wide = DVec2::new(letters.stretch(), 1.0);
                         for (a, b) in strokes(text, *align, *valign) {
