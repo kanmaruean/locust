@@ -59,12 +59,25 @@ impl Drawing {
         let mut out = Drawing { plot_scale: 1.0, page: Some((DVec2::ZERO, paper)), ..Drawing::default() };
         let edge = out.layer(Layer::new(PAPER_EDGE, 8, Linetype::Continuous, 0));
         out.push(edge, rectangle(DVec2::ZERO, paper));
+        // A layer both the model and the paper have is the model's, as in a file.
+        let sheet = layout.sheet.flat();
+        let layer = |i: usize| {
+            let l = &sheet.layers[i];
+            self.layers.iter().find(|m| m.name.eq_ignore_ascii_case(&l.name)).unwrap_or(l).clone()
+        };
+        let (pictures, rest) = sheet.pictures_apart();
+        // Pictures on the paper lie under the views, as a watermark does.
+        for e in pictures {
+            let layer = out.layer(layer(e.layer));
+            out.entities.push(Entity { layer, ..e.clone() });
+        }
         for v in &layout.viewports {
             let known = seen.iter().position(|s| s.frozen == v.frozen).unwrap_or_else(|| {
                 let finest = self.layouts.iter().flat_map(|l| &l.viewports).map(|v| v.scale).fold(f64::INFINITY, f64::min);
                 let model = self.flat_without(&|l| v.hides(l), Some(FINE * finest));
                 let usual = model.resolved_scale();
-                let corners = model.entities.iter().map(|e| e.shape.bounds(e.scale.unwrap_or(usual))).collect();
+                let bounds = |e: &Entity| e.shape.bounds_in(e.scale.unwrap_or(usual), model.stretch(e.layer));
+                let corners = model.entities.iter().map(bounds).collect();
                 seen.push(Seen { frozen: &v.frozen, model, corners });
                 seen.len() - 1
             });
@@ -76,11 +89,8 @@ impl Drawing {
             let (lo, hi) = v.corners();
             out.push(edge, rectangle(lo, hi));
         }
-        // A layer both the model and the paper have is the model's, as in a file.
-        let sheet = layout.sheet.flat();
-        let layers = sheet.layers.iter().map(|l| self.layers.iter().find(|m| m.name.eq_ignore_ascii_case(&l.name)).unwrap_or(l));
-        let map: Vec<usize> = layers.map(|l| out.layer(l.clone())).collect();
-        out.entities.extend(sheet.entities.iter().map(|e| {
+        let map: Vec<usize> = (0..sheet.layers.len()).map(|i| out.layer(layer(i))).collect();
+        out.entities.extend(rest.into_iter().map(|e| {
             // Lines of blocks keep their width, whatever scale those are put on the paper at.
             let sized = e.shape.on_paper() || matches!(e.shape, Shape::Hatch(_));
             Entity { layer: map[e.layer], scale: e.scale.filter(|_| sized), ..e.clone() }
@@ -126,7 +136,7 @@ impl Drawing {
                 if whole {
                     add(placed);
                 } else {
-                    window.cut(&placed, paper / v.scale).into_iter().for_each(&mut add);
+                    window.cut_in(&placed, paper / v.scale, model.stretch(e.layer)).into_iter().for_each(&mut add);
                 }
             }
         }

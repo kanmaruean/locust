@@ -25,6 +25,7 @@ pub mod registry;
 pub mod schema;
 pub mod script;
 pub mod symbols;
+pub mod template;
 pub mod vectors;
 pub mod walls_slabs;
 

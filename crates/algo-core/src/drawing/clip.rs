@@ -2,12 +2,11 @@
 //! arcs, and hatches and fills stay regions.
 
 use std::f64::consts::TAU;
-use std::sync::Arc;
 
-use glam::{DMat2, DVec2};
+use glam::DVec2;
 
 use super::text::{advance, lay_lines};
-use super::{Align, Fill, Image, Path, Picture, Shape, VAlign, bulge_arc};
+use super::{Align, Fill, Path, Picture, Shape, VAlign, bulge_arc};
 
 /// Points this far over an edge count as on it, in the drawing's millimetres: less than files are
 /// written with.
@@ -186,16 +185,17 @@ impl Window {
         out.into_iter().map(|vertices| Path { vertices, closed: false }).collect()
     }
 
-    fn loops(&self, loops: &[Path]) -> Vec<Path> {
+    /// Regions cut off at the edges.
+    pub(super) fn loops(&self, loops: &[Path]) -> Vec<Path> {
         let cut = |l: &Path| self.sides.iter().try_fold(l.clone(), |l, side| loop_inside(*side, &l));
         loops.iter().filter_map(cut).collect()
     }
 
     /// The letters of a text that are whole inside, line by line.
-    fn text(&self, shape: &Shape, scale: f64) -> Vec<Shape> {
+    fn text(&self, shape: &Shape, scale: f64, stretch: f64) -> Vec<Shape> {
         let Shape::Text { at, height, text, angle, align, valign } = shape else { return Vec::new() };
         let turn = DVec2::from_angle(*angle) * height * scale;
-        let place = |x: f64, y: f64| *at + turn.rotate(DVec2::new(x, y));
+        let place = |x: f64, y: f64| *at + turn.rotate(DVec2::new(x * stretch, y));
         let mut out = Vec::new();
         for (start, line) in lay_lines(text, *align, *valign) {
             let mut x = start.x;
@@ -225,44 +225,21 @@ impl Window {
         out
     }
 
-    /// The part of a picture inside, with the pixels it has there.
+    /// The picture with only the part inside shown.
     fn picture(&self, p: &Picture) -> Option<Picture> {
-        let corners = p.corners();
-        let lo = corners.into_iter().fold(DVec2::splat(f64::INFINITY), DVec2::min).max(self.lo);
-        let hi = corners.into_iter().fold(DVec2::splat(f64::NEG_INFINITY), DVec2::max).min(self.hi);
-        let [w, h] = p.image.pixels.map(|n| n as usize);
-        let frame = DMat2::from_cols(p.across, p.up);
-        if (hi - lo).min_element() <= 0.0 || frame.determinant() == 0.0 || p.image.rgba.len() != 4 * w * h {
-            return None;
-        }
-        // As many pixels for a millimetre as it had.
-        let fine = (w as f64 / p.across.length()).max(h as f64 / p.up.length());
-        let count = |length: f64| ((length * fine).round() as usize).clamp(1, 4 * w.max(h));
-        let (columns, rows) = (count(hi.x - lo.x), count(hi.y - lo.y));
-        let back = frame.inverse();
-        let mut rgba = Vec::with_capacity(4 * columns * rows);
-        for row in 0..rows {
-            for column in 0..columns {
-                let part = DVec2::new((column as f64 + 0.5) / columns as f64, 1.0 - (row as f64 + 0.5) / rows as f64);
-                let at = back * (lo + (hi - lo) * part - p.at);
-                let (x, y) = ((at.x * w as f64).floor(), ((1.0 - at.y) * h as f64).floor());
-                let on = x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64;
-                let i = 4 * (y.max(0.0) as usize * w + x.max(0.0) as usize);
-                rgba.extend_from_slice(if on { &p.image.rgba[i..i + 4] } else { &[255, 255, 255, 0] });
-            }
-        }
-        let mut file = Vec::new();
-        let mut encoder = png::Encoder::new(&mut file, columns as u32, rows as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header().and_then(|mut w| w.write_image_data(&rgba)).ok()?;
-        let image = Image { file, pixels: [columns as u32, rows as u32], rgba, ..(*p.image).clone() };
-        Some(Picture { image: Arc::new(image), at: lo, across: DVec2::X * (hi.x - lo.x), up: DVec2::Y * (hi.y - lo.y), ..*p })
+        let cut = Picture { window: Some([self.lo, self.hi]), ..p.clone() };
+        (!cut.outline().is_empty()).then_some(cut)
     }
 
     /// The parts of a shape inside. `scale` is what its paper sizes are multiplied by. Dimensions,
     /// notes and inserts must be taken apart first.
+    #[cfg(test)]
     pub(super) fn cut(&self, shape: &Shape, scale: f64) -> Vec<Shape> {
+        self.cut_in(shape, scale, 1.0)
+    }
+
+    /// The same for letters `stretch` times as wide as plain ones.
+    pub(super) fn cut_in(&self, shape: &Shape, scale: f64, stretch: f64) -> Vec<Shape> {
         match shape {
             Shape::Line(a, b) => line_inside(&self.sides, *a, *b)
                 .map(|(s, t)| Shape::Line(a.lerp(*b, s), a.lerp(*b, t)))
@@ -301,7 +278,7 @@ impl Window {
                 let corners = Path { vertices: p.map(|p| (p, 0.0)).to_vec(), closed: true };
                 some(self.loops(&[corners])).map(|loops| Shape::Fill(Fill::solid(loops))).into_iter().collect()
             }
-            Shape::Text { .. } => self.text(shape, scale),
+            Shape::Text { .. } => self.text(shape, scale, stretch),
             Shape::Image(p) => self.picture(p).map(Shape::Image).into_iter().collect(),
             Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Insert(_) => vec![shape.clone()],
         }

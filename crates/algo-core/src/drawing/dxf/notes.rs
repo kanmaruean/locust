@@ -28,7 +28,7 @@ impl<W: Write> Dxf<'_, W> {
         let handles: Vec<u32> = leaders.iter().map(|_| self.free()).collect();
         if let Some(text) = text {
             self.tied("MTEXT", text, &handles, self.owner, layer, &["AcDbMText"])?;
-            self.mtext(laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?;
+            self.mtext(layer, laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?;
         }
 
         let usual = self.ink;

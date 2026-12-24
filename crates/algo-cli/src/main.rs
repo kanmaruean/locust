@@ -14,7 +14,7 @@ use algo_graph::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out, sheet_note};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, after_export, export_eval_output};
 
 #[derive(Parser)]
 #[command(
@@ -43,7 +43,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, DXF) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -59,7 +59,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, DXF) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -91,7 +91,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, DXF) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -131,7 +131,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, DXF) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -184,7 +184,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw. Saving keeps the file out of the graph.
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, DXF) into a node input for every run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, DXF, PNG, JPEG) into a node input for every run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Saving keeps the file out of the graph.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -597,8 +597,7 @@ fn main() -> ExitCode {
                 match export_eval_output(&eval_output, &out_path, kind, step.into(), sheet.as_deref()) {
                     Ok(written) => {
                         step_written = written;
-                        note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
-                        note = note.or(sheet_note(kind, sheet.as_deref()));
+                        note = after_export(&eval_output, kind, &out_path, sheet.as_deref());
                         exported_path = Some(out_path.display().to_string());
                     }
                     Err(e) => {

@@ -138,10 +138,14 @@ impl<'a, W: Write> Dxf<'a, W> {
             border: false,
         };
         let main = self.viewport(&whole, 1)?;
+        // Pictures next: what comes later covers them, and a watermark lies under the views.
+        let scale = layout.sheet.resolved_scale();
+        let (pictures, rest) = layout.sheet.pictures_apart();
+        self.entities_of(&layout.sheet, pictures, scale, dims)?;
         for (i, v) in layout.viewports.iter().enumerate() {
             self.viewport(v, i + 2)?;
         }
-        self.entities(&layout.sheet, layout.sheet.resolved_scale(), dims)?;
+        self.entities_of(&layout.sheet, rest, scale, dims)?;
         Ok(main)
     }
 

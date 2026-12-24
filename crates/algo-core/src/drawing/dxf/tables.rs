@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::annotations::Style;
+use super::fonts::Fonts;
+use super::images::Pictures;
 use super::{FIRST_FREE, dxf_text};
 use crate::drawing::layouts::edge_layer;
 use crate::drawing::{Block, Drawing, Layer, Linetype, Link, Shape, host_layer, layer_name};
@@ -33,6 +35,8 @@ pub(super) struct Tables {
     pub layers: Vec<FileLayer>,
     pub blocks: Vec<FileBlock>,
     pub styles: Vec<Style>,
+    pub pictures: Pictures,
+    pub fonts: Fonts,
     /// Place in `blocks` by the address of the block an insert points to.
     known: BTreeMap<usize, usize>,
     /// Places in `blocks` by the name a block came with.
@@ -80,6 +84,7 @@ impl Tables {
             l.handle = if l.name == "0" { 0x10 } else { next };
             next += (l.name != "0") as u32;
         }
+        t.fonts = Fonts::of(&t.layers);
         t
     }
 
