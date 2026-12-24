@@ -44,6 +44,7 @@ fn spec(points: &[(f64, f64)], place: NotePlace) -> NotesSpec {
         ink: Ink::ByLayer,
         width: 0.0,
         height: 2.5,
+        letters: Letters::default(),
     }
 }
 

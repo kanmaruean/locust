@@ -161,7 +161,7 @@ fn tables_say_what_does_not_fit() {
     assert!(table(columns(&[("A", 20.0)]), &[&["1", "2"]]).contains("row 1 of the table has 2 cells, but the table has 1 column"));
     let e = table(columns(&[("A", 8.0)]), &[&["Unbreakableword"]]);
     assert!(e.contains("Unbreakableword") && e.contains("row 1"), "{e}");
-    let odd = Table { letter_width: 0.853, columns: columns(&[("A", 9.0)]), ..Table::default() };
+    let odd = Table { letters: Letters { width: 0.853, ..Letters::default() }, columns: columns(&[("A", 9.0)]), ..Table::default() };
     assert!(odd.draw().unwrap_err().to_string().contains("whole hundredths"));
 }
 
@@ -171,7 +171,7 @@ fn legends_list_symbols_and_the_look_of_layers() {
     let cable = Layer::new("CABLE", 5, Linetype::Dashed, 35);
     let item = |symbol, text: &str, n: &str| LegendItem { symbol: Some(symbol), description: text.into(), quantity: n.into() };
     let items = vec![item(symbol(5.0), "Loudspeaker", "4"), item(layer_sample(&cable, 9.0, 0.0), "Cable", ""), item(layer_sample(&duct, 9.0, 1.5), "Duct", "")];
-    let style = LegendStyle { title: "LEGEND".into(), width: 60.0, symbol: at(12.0, 6.0), text_height: 2.0, rules: true, letter_width: 1.0 };
+    let style = LegendStyle { title: "LEGEND".into(), width: 60.0, symbol: at(12.0, 6.0), text_height: 2.0, rules: true, letters: Letters::default(), heading: None };
     let laid = legend(items, &style).unwrap();
     assert!((laid.size.x - 60.0).abs() < 1e-9);
     check_apart(&laid.drawing, at(0.0, -laid.size.y), at(60.0, 0.0));

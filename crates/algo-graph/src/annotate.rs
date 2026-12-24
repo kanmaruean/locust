@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::drawing::{bad, flag, number, texts};
 use crate::finish::{per_branch_with, points};
+use crate::fonts::{font_port, letters};
 use crate::lists::whole;
 use crate::nodes::single_item;
 use crate::registry::{NodeMeta, NodeOp, ParamAccess, PortSpec, optional_port, out_port, port};
@@ -46,6 +47,15 @@ fn drawing_of(slice: &[Value]) -> Result<Drawing, CoreError> {
     Ok(single_item(slice, "drawing")?.as_drawing()?.clone())
 }
 
+/// Write what was added to a drawing after its first `before` entities in the font a port names.
+fn in_font(drawing: &mut Drawing, before: usize, font: &[Value]) -> Result<(), CoreError> {
+    let own = letters(font, "font")?;
+    if own.font.is_some() {
+        drawing.entities[before..].iter_mut().for_each(|e| e.letters = Some(own));
+    }
+    Ok(())
+}
+
 /// One of a few words, whatever its case.
 fn choice<T: Copy>(slice: &[Value], port: &str, options: &[(&str, T)]) -> Result<T, CoreError> {
     let text = single_item(slice, port)?.as_text()?.trim().to_ascii_lowercase();
@@ -75,6 +85,7 @@ impl NodeOp for DrawingDimensionsNode {
                 optional_port("texts", ValueType::Text, ParamAccess::List, "Text in place of the size, one per dimension from left to right or bottom to top, the total last; `<>` stands for the size (`<> TYP.`). Empty keeps the size"),
                 decimals,
                 height,
+                font_port(),
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
         }
@@ -83,11 +94,12 @@ impl NodeOp for DrawingDimensionsNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch_with(
             inputs,
-            &["drawing", "along", "sizes", "side", "offset_mm", "ends", "decimals", "text_height_mm"],
+            &["drawing", "along", "sizes", "side", "offset_mm", "ends", "decimals", "text_height_mm", "font"],
             &["points", "line_at", "texts"],
             &["drawing"],
             |b, optional| {
                 let mut drawing = drawing_of(b[0])?;
+                let before = drawing.entities.len();
                 let ends = choice(b[5], "ends", &[("arrow", Ends::Arrow), ("tick", Ends::Tick)])?;
                 let points = points(optional[0])?;
                 if points.len() == 1 {
@@ -116,6 +128,7 @@ impl NodeOp for DrawingDimensionsNode {
                     texts: texts(optional[2])?,
                     style: style(ends, b[6], b[7])?,
                 })?;
+                in_font(&mut drawing, before, b[8])?;
                 Ok(vec![vec![Value::Drawing(drawing)]])
             },
         )
@@ -139,6 +152,7 @@ impl NodeOp for DrawingRadiusDimensionsNode {
                 optional_port("texts", ValueType::Text, ParamAccess::List, "Text in place of the size, one per circle; `<>` stands for the size (`<> H7`). Empty keeps the size"),
                 decimals,
                 height,
+                font_port(),
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
         }
@@ -147,11 +161,12 @@ impl NodeOp for DrawingRadiusDimensionsNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch_with(
             inputs,
-            &["drawing", "kind", "angle_deg", "offset_mm", "decimals", "text_height_mm"],
+            &["drawing", "kind", "angle_deg", "offset_mm", "decimals", "text_height_mm", "font"],
             &["points", "texts"],
             &["drawing"],
             |b, optional| {
                 let mut drawing = drawing_of(b[0])?;
+                let before = drawing.entities.len();
                 let numbers = |v: &[Value]| v.iter().map(Value::as_number).collect::<Result<Vec<f64>, _>>();
                 drawing.add_round(&RoundSpec {
                     points: points(optional[0])?,
@@ -165,6 +180,7 @@ impl NodeOp for DrawingRadiusDimensionsNode {
                     texts: texts(optional[1])?,
                     style: style(Ends::Arrow, b[4], b[5])?,
                 })?;
+                in_font(&mut drawing, before, b[6])?;
                 Ok(vec![vec![Value::Drawing(drawing)]])
             },
         )
@@ -188,6 +204,7 @@ impl NodeOp for DrawingAngleDimensionsNode {
                 optional_port("texts", ValueType::Text, ParamAccess::List, TEXTS),
                 decimals,
                 height,
+                font_port(),
             ],
             outputs: vec![out_port("drawing", ValueType::Drawing, "The drawing with its dimensions")],
         }
@@ -196,11 +213,12 @@ impl NodeOp for DrawingAngleDimensionsNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch_with(
             inputs,
-            &["drawing", "vertex", "from", "to", "radius_mm", "decimals", "text_height_mm"],
+            &["drawing", "vertex", "from", "to", "radius_mm", "decimals", "text_height_mm", "font"],
             &["texts"],
             &["drawing"],
             |b, optional| {
                 let mut drawing = drawing_of(b[0])?;
+                let before = drawing.entities.len();
                 let corners: Vec<Vec<DVec3>> = b[1..4].iter().map(|v| points(v)).collect::<Result<_, _>>()?;
                 let count = corners.iter().map(Vec::len).max().unwrap_or(0);
                 if corners.iter().any(Vec::is_empty) {
@@ -216,6 +234,7 @@ impl NodeOp for DrawingAngleDimensionsNode {
                     let text = texts.get(i).map_or("", String::as_str);
                     drawing.add_angle([at(0), at(1), at(2)], number(b[4], "radius_mm")?, text, style)?;
                 }
+                in_font(&mut drawing, before, b[7])?;
                 Ok(vec![vec![Value::Drawing(drawing)]])
             },
         )
@@ -236,6 +255,7 @@ impl NodeOp for DrawingNotesNode {
                 port("arrow", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Draw an arrow to the point with the text at its end; off centres the text on the point"),
                 port("offset_mm", ValueType::Vector, ParamAccess::List, Some(json!([12.0, 12.0, 0.0])), "From the point to the end of its arrow on paper, right and up, one per note (the last repeats)"),
                 port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.5)), "Height of capitals on paper in mm"),
+                font_port(),
                 port("width_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Wrap the text into lines no wider than this on paper; 0 breaks lines only where the text does"),
                 port("align", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "How the lines of a text line up: `auto` at the end near its leader, so at their ends for a text left of its points; `left` at their beginnings on either side"),
                 port("side", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "`left` or `right` of the points; `auto` goes by where `offset_mm`, `text_at` or `column_x` puts the text, and puts a column on the right. With `column` also `both`: a column on each side, every note in the one nearer to its points"),
@@ -258,13 +278,14 @@ impl NodeOp for DrawingNotesNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let ports = [
             "drawing", "points", "texts", "arrow", "offset_mm", "text_height_mm", "width_mm", "ends", "leader_meets", "side",
-            "elbow_angle_deg", "column", "align", "bare_leaders", "arrow_mm", "leader_color",
+            "elbow_angle_deg", "column", "align", "bare_leaders", "arrow_mm", "leader_color", "font",
         ];
         let optional = ["elbow_at", "text_at", "tips_per_note", "column_x"];
         per_branch_with(inputs, &ports, &optional, &["drawing"], |b, optional| {
             let mut drawing = drawing_of(b[0])?;
             let (points, texts) = (points(b[1])?, texts(b[2])?);
             let (width, height) = (number(b[6], "width_mm")?, number(b[5], "text_height_mm")?);
+            let font = letters(b[16], "font")?;
             let end = choice(b[7], "ends", &[("arrow", LeaderEnd::Arrow), ("dot", LeaderEnd::Dot), ("none", LeaderEnd::Plain)])?;
             let meets = [
                 ("first_line", LeaderMeets::FirstLine), ("underline", LeaderMeets::Underline), ("between", LeaderMeets::Between),
@@ -290,12 +311,12 @@ impl NodeOp for DrawingNotesNode {
                 if placed {
                     return Err(bad("with `arrow` off a text is centred on its point, which leaves no use for `column`, `column_x`, `text_at`, `elbow_at` and `tips_per_note`: leave them out, or set `ends` to `none` for leaders without arrows"));
                 }
-                let texts = texts.iter().map(|t| note_text(t, width, height)).collect::<Result<Vec<_>, _>>()?;
-                return write_notes(drawing, &points, &texts, None, height);
+                let texts = texts.iter().map(|t| note_text(t, width, height, font)).collect::<Result<Vec<_>, _>>()?;
+                return write_notes(drawing, &points, &texts, None, height, b[16]);
             }
             let offsets: Vec<DVec2> = b[4].iter().map(|v| Ok(v.as_vector()?.truncate())).collect::<Result<_, CoreError>>()?;
             if !bent {
-                return write_notes(drawing, &points, &texts, Some(&offsets), height);
+                return write_notes(drawing, &points, &texts, Some(&offsets), height, b[16]);
             }
             let [elbows, text_at] = [optional[0], optional[1]].map(crate::finish::points);
             let place = match (text_at?, column) {
@@ -332,6 +353,7 @@ impl NodeOp for DrawingNotesNode {
                 ink,
                 width,
                 height,
+                letters: font,
             })?;
             Ok(vec![vec![Value::Drawing(drawing)]])
         })
@@ -345,7 +367,9 @@ fn write_notes(
     texts: &[String],
     offsets: Option<&[DVec2]>,
     height: f64,
+    font: &[Value],
 ) -> Result<Vec<Vec<Value>>, CoreError> {
+    let before = drawing.entities.len();
     if texts.len() > points.len() {
         return Err(bad(format!("{} texts for {} point(s); give one per point at most", texts.len(), points.len())));
     }
@@ -354,6 +378,7 @@ fn write_notes(
         let out = offsets.map(|o| o.get(i).or(o.last()).copied().unwrap_or(DVec2::splat(12.0)));
         drawing.add_note(p, text, out, height)?;
     }
+    in_font(&mut drawing, before, font)?;
     Ok(vec![vec![Value::Drawing(drawing)]])
 }
 

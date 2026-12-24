@@ -1,11 +1,11 @@
 //! The fonts texts are written in: what CAD programs and Windows call them, and how high and wide
 //! their letters are. Locust has no font files: what is said here was measured from them.
 
-use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 use super::text::{CAPITAL, line_width};
-use super::{Letters, bad};
+use super::{Block, Drawing, Letters, Shape, bad};
 use crate::error::Result;
 
 /// A font: a family as Windows calls it (`Arial Narrow`), or the file of one (`romans.shx`,
@@ -210,6 +210,23 @@ fn simplex_width(line: &str) -> f64 {
 }
 
 impl Letters {
+    /// The letters of a font by its name, with ` Bold` after it for bold ones: `Arial Narrow Bold`.
+    pub fn named(name: &str) -> Result<Self> {
+        let name = name.trim();
+        // The one family of Windows whose own name ends so.
+        let whole = name.eq_ignore_ascii_case("Arial Rounded MT Bold");
+        let end = name.len().saturating_sub(" bold".len());
+        match name.get(end..) {
+            Some(last) if !whole && last.eq_ignore_ascii_case(" bold") => Ok(Self { bold: true, ..Self::of(Font::named(&name[..end])?) }),
+            _ => Ok(Self::of(Font::named(name)?)),
+        }
+    }
+
+    /// What a text in these letters says of them itself on a layer for `usual` ones.
+    pub(crate) fn unless(self, usual: Self) -> Option<Self> {
+        Some(self).filter(|l| *l != usual)
+    }
+
     /// Plain letters of a font.
     pub fn of(font: Option<Font>) -> Self {
         Self { font, ..Self::default() }
@@ -300,5 +317,48 @@ impl Letters {
             _ => "",
         };
         format!("'{stem}', {}{usual}", like.replace(&format!("'{stem}', "), ""))
+    }
+}
+
+/// Blocks in another font, by the address of the first.
+type Changed = HashMap<*const Block, Arc<Block>>;
+
+impl Drawing {
+    /// The drawing, its sheets and its blocks with every text that has no font of its own in `usual`.
+    /// External references stay as they are: what they show is in another file.
+    pub fn with_font(&self, usual: Letters) -> Drawing {
+        self.in_font(usual, &mut Changed::new())
+    }
+
+    fn in_font(&self, usual: Letters, known: &mut Changed) -> Drawing {
+        let mut out = self.clone();
+        let change = |l: &mut Letters| {
+            if l.font.is_none() {
+                *l = Letters { font: usual.font, bold: l.bold || usual.bold, width: l.width };
+            }
+        };
+        out.layers.iter_mut().for_each(|l| change(&mut l.letters));
+        for e in &mut out.entities {
+            if let Some(l) = &mut e.letters {
+                change(l);
+            }
+            if let Shape::Insert(i) = &mut e.shape
+                && i.block.link.is_none()
+            {
+                let key = Arc::as_ptr(&i.block);
+                if !known.contains_key(&key) {
+                    let old = &*i.block;
+                    let mut attributes = old.attributes.clone();
+                    attributes.iter_mut().filter_map(|a| a.letters.as_mut()).for_each(change);
+                    let block = Block::new(old.name.clone(), old.base, old.drawing.in_font(usual, known), attributes);
+                    known.insert(key, Arc::new(block));
+                }
+                i.block = Arc::clone(&known[&key]);
+            }
+        }
+        for l in &mut out.layouts {
+            l.sheet = l.sheet.in_font(usual, known);
+        }
+        out
     }
 }

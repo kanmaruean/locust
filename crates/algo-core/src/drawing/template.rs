@@ -11,7 +11,7 @@ use std::sync::Arc;
 use glam::DVec2;
 
 use super::sheet::rectangle;
-use super::table::{Cell, Column, LEAST_TEXT, Laid, Table, check_letters, place, text, text_layer, too_long};
+use super::table::{Cell, Column, LEAST_TEXT, Laid, Table, check_letters, place, text, text_layer, too_long, write};
 use super::text::{Fit, LINE_PITCH, Set, fit, line_width};
 use super::{Align, AttributeDef, Block, Drawing, Insert, Layer, Letters, Linetype, Paper, Shape, VAlign, bad, tidy};
 use crate::error::Result;
@@ -199,8 +199,9 @@ pub struct SideBlock {
     pub double_frame: bool,
     /// Of the lines between the boxes, in hundredths of a millimetre.
     pub lineweight: u16,
-    /// Width of the letters, as in [`Letters`].
-    pub letter_width: f64,
+    /// How it is written, and its labels and headings where that is another way.
+    pub letters: Letters,
+    pub heading: Option<Letters>,
 }
 
 /// A template drawn, and the rectangles left for viewports: lower left corner and size.
@@ -255,7 +256,8 @@ impl Default for SideBlock {
             centered: false,
             double_frame: false,
             lineweight: 25,
-            letter_width: 1.0,
+            letters: Letters::default(),
+            heading: None,
         }
     }
 }
@@ -402,7 +404,7 @@ impl SideBlock {
         block.drawing.push(inner, rectangle(lo, hi));
         block.drawing.push(inner, Shape::Line(DVec2::new(left, lo.y), DVec2::new(left, hi.y)));
         let mut over = Drawing { plot_scale: 1.0, ..Drawing::default() };
-        let words = text_layer(&mut over, self.letters(false));
+        text_layer(&mut over, self.letters(false));
         let mut key_plan = self.corner_plan(&mut block, (lo, DVec2::new(left, hi.y)))?;
         let hi_x = hi.x;
         let mut y = hi.y;
@@ -447,7 +449,7 @@ impl SideBlock {
                             if let Some(x) = f.beside {
                                 let line = corner - DVec2::new(0.0, BESIDE_PAD + f.height);
                                 let label = text(line + DVec2::new(INSET, 0.0), &f.label, Align::Left, VAlign::Base);
-                                block.drawing.push(block.words, label);
+                                write(&mut block.drawing, block.heading[0], label);
                                 block.lines(&f.tag, &prompt, &f.set, line + DVec2::new(x, 0.0), (Align::Left, f.bold));
                                 continue;
                             }
@@ -465,9 +467,9 @@ impl SideBlock {
                     for (k, note) in notes.iter().enumerate() {
                         if *indent > 0.0 {
                             let number = Set { lines: vec![format!("{}.", k + 1)], height: note.height };
-                            over.push(words, text(at, &number, Align::Left, VAlign::Top));
+                            write(&mut over, self.letters(false), text(at, &number, Align::Left, VAlign::Top));
                         }
-                        over.push(words, text(at + DVec2::new(*indent, 0.0), note, Align::Left, VAlign::Top));
+                        write(&mut over, self.letters(false), text(at + DVec2::new(*indent, 0.0), note, Align::Left, VAlign::Top));
                         at.y -= note.size().y + note.height;
                     }
                 }
@@ -536,7 +538,7 @@ impl SideBlock {
         if self.double_frame && self.margin.min(self.left_margin) < DOUBLE + 1.0 {
             return Err(bad(format!("the outer line of a double frame needs margins of {} mm at least", tidy(DOUBLE + 1.0))));
         }
-        check_letters(self.letter_width)?;
+        check_letters(self.letters.width)?;
         if !(self.width >= 40.0 && self.width <= 0.6 * inner.x) {
             return Err(bad(format!(
                 "the column can be 40 to {} mm wide on {} paper, got {}",
@@ -592,7 +594,13 @@ impl SideBlock {
     }
 
     fn letters(&self, bold: bool) -> Letters {
-        Letters { font: None, bold, width: self.letter_width }
+        Letters { bold: bold || self.letters.bold, ..self.letters }
+    }
+
+    /// The letters of labels and headings.
+    fn heading(&self, bold: bool) -> Letters {
+        let own = self.heading.unwrap_or(self.letters);
+        Letters { bold: bold || own.bold, ..own }
     }
 
     fn align(&self) -> Align {
@@ -650,7 +658,7 @@ impl SideBlock {
 
     /// The heading of a section over the whole width.
     fn put_heading(&self, block: &mut Boxes, name: &str, top: DVec2) -> Result<()> {
-        let set = set_label(self.label_text(name), HEADING, self.width, self.letters(true))?;
+        let set = set_label(self.label_text(name), HEADING, self.width, self.heading(true))?;
         block.label(top + DVec2::new(self.anchor(self.width), -OVER_LABEL), &set, (self.align(), true));
         Ok(())
     }
@@ -667,7 +675,7 @@ impl SideBlock {
             if right { hi.x - CORNER - size.x } else { lo.x + CORNER },
             if top { hi.y - CORNER - size.y } else { lo.y + CORNER + under },
         );
-        let caption = set_label(self.label_text("key_plan"), CAPTION, size.x, self.letters(false))?;
+        let caption = set_label(self.label_text("key_plan"), CAPTION, size.x, self.heading(false))?;
         block.label(at + DVec2::new(0.5 * size.x, -UNDER_PLAN), &caption, (Align::Center, false));
         Ok(Some((at, size)))
     }
@@ -708,7 +716,7 @@ impl SideBlock {
                 let all = self.filled_in(self.company.trim());
                 let (name, address) = all.split_once('\n').unwrap_or((&all, ""));
                 let set = |text: &str, height: f64, lines: usize, bold: bool| {
-                    let stretch = self.letters(bold).stretch();
+                    let stretch = self.letters(bold).stretch_of(text);
                     fit(text, Fit { width: wide, height, least: LEAST_TEXT, lines, stretch })
                         .ok_or_else(|| too_long("the company", text, wide))
                 };
@@ -745,16 +753,16 @@ impl SideBlock {
             Section::Notes => {
                 let notes: Vec<&str> = self.notes.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
                 let indent = if notes.len() > 1 {
-                    (line_width(&format!("{}.", notes.len())) + 0.8) * notes_height
+                    (line_width(&format!("{}.", notes.len())) + 0.8) * notes_height * self.letters.stretch().max(1.0)
                 } else {
                     0.0
                 };
-                let stretch = self.letters(false).stretch();
-                let room = Fit { width: wide - indent, height: notes_height, least: LEAST_TEXT, lines: 1000, stretch };
                 let sets = notes
                     .iter()
                     .map(|n| {
                         let n = self.filled_in(n);
+                        let stretch = self.letters(false).stretch_of(&n);
+                        let room = Fit { width: wide - indent, height: notes_height, least: LEAST_TEXT, lines: 1000, stretch };
                         fit(&n, room).ok_or_else(|| too_long("a general note", &n, room.width))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -794,9 +802,9 @@ impl SideBlock {
                 Ok((table.size.y, Part::Revisions(table)))
             }
             Section::Status => {
-                let stretch = self.letters(true).stretch();
-                let room = Fit { width: wide - 2.0 * STAMP_PAD, height: 5.0, least: 2.5, lines: 2, stretch };
                 let status = self.filled_in(&self.status);
+                let stretch = self.letters(true).stretch_of(&status);
+                let room = Fit { width: wide - 2.0 * STAMP_PAD, height: 5.0, least: 2.5, lines: 2, stretch };
                 let set = one_line_first(&status, room).ok_or_else(|| too_long("the status", &status, room.width))?;
                 Ok((set.size().y + 2.0 * STAMP_PAD + 2.0 * INSET, Part::Status(set)))
             }
@@ -831,11 +839,11 @@ impl SideBlock {
             let width = self.width * f.share / all;
             let letters = self.letters(f.bold);
             if f.beside {
-                let label = set_label(&f.label, f.height, width, self.letters(false))?;
-                let wide = line_width(&f.label) * label.height * self.letters(false).stretch();
+                let label = set_label(&f.label, f.height, width, self.heading(false))?;
+                let wide = line_width(&f.label) * label.height * self.heading(false).stretch_of(&f.label);
                 let x = (BESIDE * width).max(INSET + wide + LABEL_CLEAR);
                 let (height, lines) = (f.height, f.lines);
-                let room = Fit { width: width - x - INSET, height, least: LEAST_TEXT, lines, stretch: letters.stretch() };
+                let room = Fit { width: width - x - INSET, height, least: LEAST_TEXT, lines, stretch: letters.stretch_of(&f.text) };
                 let set = fit_signs(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
                 out.push(Filled { label, tag: f.tag, set, height, left, width, bold: f.bold, beside: Some(x) });
                 left += width;
@@ -846,12 +854,12 @@ impl SideBlock {
                 height: f.height,
                 least: LEAST_TEXT,
                 lines: f.lines,
-                stretch: letters.stretch(),
+                stretch: letters.stretch_of(&f.text),
             };
             // Names and dates read best on one line, longer texts in big letters.
             let set = if all > f.share { one_line_first(&f.text, room) } else { fit_signs(&f.text, room) };
             let set = set.ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
-            let label = set_label(&f.label, LABEL, width, self.letters(false))?;
+            let label = set_label(&f.label, LABEL, width, self.heading(false))?;
             out.push(Filled { label, tag: f.tag, set, height: f.height, left, width, bold: f.bold, beside: None });
             left += width;
         }
@@ -894,7 +902,8 @@ impl SideBlock {
         rows.resize(rows.len().max(self.revision_rows), Vec::new());
         Table {
             title: self.label_text("revisions").to_string(),
-            letter_width: self.letter_width,
+            letters: self.letters,
+            heading: self.heading,
             columns,
             rows,
             width: self.width,
@@ -943,7 +952,7 @@ const STAMP_PAD: f64 = 2.0;
 
 fn set_label(label: &str, height: f64, width: f64, letters: Letters) -> Result<Set> {
     let room =
-        Fit { width: width - INSET - LABEL_CLEAR, height, least: LEAST_LABEL, lines: 1, stretch: letters.stretch() };
+        Fit { width: width - INSET - LABEL_CLEAR, height, least: LEAST_LABEL, lines: 1, stretch: letters.stretch_of(label) };
     fit(label, room).ok_or_else(|| too_long("a label", label, room.width))
 }
 
@@ -971,9 +980,10 @@ struct Boxes {
     values: Vec<(String, String)>,
     border: usize,
     thin: usize,
-    words: usize,
-    bold: usize,
     status: usize,
+    /// Letters of the texts, and of labels and headings: plain, and bold.
+    letters: [Letters; 2],
+    heading: [Letters; 2],
 }
 
 impl Boxes {
@@ -981,25 +991,24 @@ impl Boxes {
         let mut drawing = Drawing { plot_scale: 1.0, ..Drawing::default() };
         let border = drawing.layer(Layer::new("BORDER", 7, Linetype::Continuous, of.frame_lineweight));
         let thin = drawing.layer(of.thin());
-        let words = text_layer(&mut drawing, of.letters(false));
-        let bold = text_layer(&mut drawing, of.letters(true));
-        let stamp = Layer { letters: of.letters(true), ..Layer::new("STATUS", of.status_color, Linetype::Continuous, 50) };
-        let status = drawing.layer(stamp);
-        Self { drawing, attributes: Vec::new(), values: Vec::new(), border, thin, words, bold, status }
+        let letters = [false, true].map(|b| of.letters(b));
+        for l in letters {
+            text_layer(&mut drawing, l);
+        }
+        let usual = Letters { font: None, ..letters[1] };
+        let status = drawing.layer(Layer { letters: usual, ..Layer::new("STATUS", of.status_color, Linetype::Continuous, 50) });
+        let heading = [false, true].map(|b| of.heading(b));
+        Self { drawing, attributes: Vec::new(), values: Vec::new(), border, thin, status, letters, heading }
     }
 
     fn rule(&mut self, a: DVec2, b: DVec2) {
         self.drawing.push(self.thin, Shape::Line(a, b));
     }
 
-    fn words(&self, bold: bool) -> usize {
-        if bold { self.bold } else { self.words }
-    }
-
     /// Fixed words, `at` their top.
     fn label(&mut self, at: DVec2, label: &Set, (align, bold): (Align, bool)) {
         if label.lines.iter().any(|l| !l.is_empty()) {
-            self.drawing.push(self.words(bold), text(at, label, align, VAlign::Top));
+            write(&mut self.drawing, self.heading[bold as usize], text(at, label, align, VAlign::Top));
         }
     }
 
@@ -1016,13 +1025,14 @@ impl Boxes {
             k => format!("{tag}_X{k}"),
         });
         let tag = others.into_iter().find(free).unwrap_or_default();
-        let layer = self.words(bold);
+        let layer = text_layer(&mut self.drawing, self.letters[bold as usize]);
         for (i, line) in set.lines.iter().enumerate() {
             let down = i as f64 * LINE_PITCH * set.height;
             self.attribute(AttributeDef {
                 prompt: if i == 0 { prompt.to_string() } else { format!("{prompt}, line {}", i + 1) },
                 align,
                 layer,
+                letters: self.letters[bold as usize].unless(self.drawing.layers[layer].letters),
                 ..AttributeDef::new(name(&tag, i), at - DVec2::new(0.0, down), set.height)
             }, line);
         }
@@ -1036,6 +1046,7 @@ impl Boxes {
                 prompt: "Status".into(),
                 align: Align::Center,
                 layer: self.status,
+                letters: self.letters[1].unless(self.drawing.layers[self.status].letters),
                 ..AttributeDef::new(format!("STATUS{more}"), middle + DVec2::new(0.0, up), set.height)
             }, line);
         }
