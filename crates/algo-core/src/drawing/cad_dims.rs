@@ -340,6 +340,20 @@ pub(super) fn round(center: DVec2, radius: f64, diameter: bool, u: DVec2, reach:
     let elbow = center + u * reach.max(radius + 2.0 * o.arrow());
     let mut parts = Parts::default();
     let (line_look, text_look) = (o.look(176, Some(371)), o.look(178, None));
+    // Inside the circle too, from the centre or right across, if the style wants its line there.
+    if s.is_on(172) {
+        let far = center - u * radius;
+        let other = o.head(true);
+        let from = match diameter {
+            false => center,
+            true if other.lets_through() => far,
+            true => far + u * o.arrow().min(radius),
+        };
+        parts.add(line_look, Shape::Line(from, tip));
+        if diameter {
+            parts.add_some(line_look, o.mark(&other, far, -u, u.perp()));
+        }
+    }
     // Along the line, or level after a bend.
     let level = s.is_on(74);
     let over = s.whole(77) != 0;

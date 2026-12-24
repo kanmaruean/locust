@@ -122,6 +122,22 @@ fn texts_and_lines_follow_where_the_style_says() {
 }
 
 #[test]
+fn round_sizes_have_a_line_inside_the_circle_where_the_style_wants_it() {
+    let lines = |style: &CadStyle, diameter: bool| {
+        let cad = DimStyle::from_cad(style, false).unwrap().cad.unwrap();
+        let one = cad_dims::round(DVec2::ZERO, 1200.0, diameter, DVec2::X, 1500.0, "", cad, 60.0);
+        let line = |s: &Shape| if let Shape::Line(a, b) = s { Some([a.x, b.x].map(f64::round)) } else { None };
+        (one.parts.iter().filter_map(line).collect::<Vec<_>>(), one.parts.iter().filter(|s| matches!(s, Shape::Insert(_))).count())
+    };
+    let (across, ticks) = lines(&office(&[]), true);
+    assert_eq!((across.len(), across[0], across[1][0], ticks), (2, [-1200.0, 1200.0], 1200.0, 2));
+    let (out, ticks) = lines(&office(&[]), false);
+    assert_eq!((out[0], out[1][0], ticks), ([0.0, 1200.0], 1200.0, 1));
+    let (only, ticks) = lines(&office(&[(172, 0.0)]), true);
+    assert_eq!((only.len(), only[0][0], ticks), (1, 1200.0, 1));
+}
+
+#[test]
 fn numbers_are_written_as_the_style_has_them() {
     let s = office(&[]);
     assert_eq!([s.length(7200.0, ""), s.length(0.52, "R"), s.length(12.0, "Ø")], ["7200MM", "R.5MM", "Ø12MM"]);
