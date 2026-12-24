@@ -71,8 +71,9 @@ impl Drawing {
                 out.layer(l.clone());
             });
         }
-        let (pictures, rest) = sheet.pictures_apart();
-        // Pictures on the paper lie under the views, as a watermark does.
+        let (pictures, rest) = sheet.pictures_behind();
+        // Pictures on the paper lie under the views, as a watermark does. Those of files lie over
+        // them, as everything on the paper does when CAD programs plot it.
         for e in pictures {
             let layer = out.layer(layer(e.layer));
             out.entities.push(Entity { layer, ..e.clone() });

@@ -8,7 +8,7 @@ use glam::DVec2;
 use super::sheet::PAPER_EDGE;
 use super::text::lay_lines;
 use super::{
-    Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
+    Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Picture, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
     color::plotted_rgb,
 };
 use crate::error::{CoreError, Result};
@@ -94,21 +94,27 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     )?;
     writeln!(w, r##"<rect width="100%" height="100%" fill="#ffffff"/>"##)?;
     let flat = drawing.flat();
-    // Pictures lie behind everything, whichever layer they are on. The file of each is there once,
-    // however often it is placed.
+    // The file of each picture is there once, however often it is placed.
     let mut files: Vec<String> = Vec::new();
-    for e in flat.back_to_front().filter(|e| flat.layers[e.layer].plotted) {
-        let Shape::Image(p) = &e.shape else { break };
+    let mut picture = |w: &mut W, p: &Picture| -> Result<Option<String>> {
         if p.image.is_missing() {
-            continue;
+            return Ok(None);
         }
         let name = p.image.svg_name();
         if !files.contains(&name) {
             writeln!(w, "<defs>{}</defs>", p.image.svg())?;
             files.push(name);
         }
-        let image = p.svg(|p| DVec2::new(p.x - lo.x, hi.y - p.y));
-        writeln!(w, r#"<g data-layer="{}">{image}</g>"#, escape(&flat.layers[e.layer].name))?;
+        Ok(Some(p.svg(|p| DVec2::new(p.x - lo.x, hi.y - p.y))))
+    };
+    // Pictures lie behind everything, whichever layer they are on. On a sheet those that came with a
+    // file stay where they are.
+    let in_place = |p: &Picture| plotted && p.look.is_some();
+    for e in flat.entities.iter().filter(|e| flat.layers[e.layer].plotted) {
+        let Shape::Image(p) = &e.shape else { continue };
+        if !in_place(p) && let Some(image) = picture(w, p)? {
+            writeln!(w, r#"<g data-layer="{}">{image}</g>"#, escape(&flat.layers[e.layer].name))?;
+        }
     }
     // One group per layer; on sheets one per run of a layer, so that what covers something still does.
     let mut groups: Vec<(usize, Vec<&Entity>)> = Vec::new();
@@ -224,7 +230,11 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             writeln!(w, r#"<path d="{d}"/>"#)?;
                         }
                     }
-                    Shape::Image(_) => {}
+                    Shape::Image(p) => {
+                        if in_place(p) && let Some(image) = picture(w, p)? {
+                            writeln!(w, "{image}")?;
+                        }
+                    }
                     Shape::Insert(_) => unreachable!("taken apart above"),
                     Shape::Text { at: p, height, text, angle, align, valign } => {
                         let h = height * scale;
