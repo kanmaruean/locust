@@ -3,11 +3,11 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use glam::{DVec2, DVec3};
+use glam::{DAffine2, DVec2, DVec3};
 
 use super::annotate::arrow;
 use super::text::{LINE_PITCH, line_width, text_size, wrap};
-use super::{Align, Drawing, Entity, Fill, Ink, Layer, Letters, Linetype, Path, Shape, VAlign, bad, check_text_height};
+use super::{Align, Drawing, Entity, Fill, Ink, Layer, Letters, Linetype, Path, Shape, StyledText, VAlign, bad, check_text_height};
 use crate::error::Result;
 
 /// What a leader has at its tip.
@@ -62,6 +62,23 @@ pub struct Note {
     /// Capital height in paper millimetres.
     pub height: f64,
     pub text: String,
+    /// Leaders and text as a file has them, in place of those the fields above would give.
+    pub given: Option<Box<Given>>,
+}
+
+/// The leaders and the text of a note that came with a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Given {
+    /// The corners of each leader, from its tip.
+    pub leaders: Vec<Vec<DVec2>>,
+    pub text: Option<StyledText>,
+}
+
+impl Given {
+    fn transformed(&self, m: &DAffine2) -> Self {
+        let on = |l: &Vec<DVec2>| l.iter().map(|p| m.transform_point2(*p)).collect();
+        Self { leaders: self.leaders.iter().map(on).collect(), text: self.text.as_ref().map(|t| t.transformed(m)) }
+    }
 }
 
 /// A note at a plot scale.
@@ -146,6 +163,11 @@ impl Note {
     }
 
     pub(crate) fn laid_out(&self, scale: f64, letters: Letters) -> Laid {
+        if let Some(g) = &self.given {
+            let end = g.leaders.first().and_then(|l| l.last().copied()).unwrap_or(self.from);
+            let (align, valign) = (Align::Left, VAlign::Top);
+            return Laid { leaders: g.leaders.clone(), end, text_at: end, align, valign, under: 0.0, width: 0.0 };
+        }
         let side = if self.leftward { -1.0 } else { 1.0 };
         let gap = self.gap() * scale;
         let wide = self.height * scale * letters.stretch_of(&self.text);
@@ -218,7 +240,9 @@ impl Note {
         if laid.under != 0.0 {
             out.push(Shape::Line(laid.end, laid.end + DVec2::X * laid.under));
         }
-        if !self.text.is_empty() {
+        if let Some(g) = &self.given {
+            out.extend(g.text.iter().flat_map(StyledText::runs).map(|r| r.shape(scale)));
+        } else if !self.text.is_empty() {
             let (at, align, valign) = (laid.text_at, laid.align, laid.valign);
             out.push(Shape::Text { at, height: self.height, text: self.text.clone(), angle: 0.0, align, valign });
         }
@@ -232,12 +256,14 @@ impl Note {
 
     pub(crate) fn moved(&self, by: DVec2) -> Self {
         let on = |p: &[DVec2]| p.iter().map(|p| *p + by).collect();
-        Self { tips: on(&self.tips), via: on(&self.via), from: self.from + by, ..self.clone() }
+        let given = self.given.as_ref().map(|g| Box::new(g.transformed(&DAffine2::from_translation(by))));
+        Self { tips: on(&self.tips), via: on(&self.via), from: self.from + by, given, ..self.clone() }
     }
 
     pub(crate) fn scaled(&self, k: f64) -> Self {
         let on = |p: &[DVec2]| p.iter().map(|p| *p * k).collect();
-        Self { tips: on(&self.tips), via: on(&self.via), from: self.from * k, ..self.clone() }
+        let given = self.given.as_ref().map(|g| Box::new(g.transformed(&DAffine2::from_scale(DVec2::splat(k)))));
+        Self { tips: on(&self.tips), via: on(&self.via), from: self.from * k, given, ..self.clone() }
     }
 }
 
@@ -396,6 +422,7 @@ impl Drawing {
                 lineweight: spec.lineweight,
                 height: *height,
                 text,
+                given: None,
             });
         }
         match spec.place {

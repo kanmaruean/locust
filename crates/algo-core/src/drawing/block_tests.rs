@@ -252,7 +252,7 @@ fn patterns_keep_step_inside_their_region() {
     let square = |side: f64| Path { vertices: [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)].map(|(x, y)| (DVec2::new(x, y), 0.0)).to_vec(), closed: true };
     // Bricks: every other row starts half a brick on.
     let line = PatternLine { angle: 0.0, base: DVec2::new(0.0, 1.0), step: DVec2::new(5.0, 2.0), dashes: vec![6.0, -4.0] };
-    let fill = Fill { name: "BRICK".into(), loops: vec![square(20.0)], lines: vec![line] };
+    let fill = Fill { name: "BRICK".into(), loops: vec![square(20.0)], lines: vec![line], size: None };
     let dashes = fill.pattern(1e-3);
     assert_eq!(dashes.iter().filter(|d| d.0.y == 1.0).map(|d| (d.0.x, d.1.x)).collect::<Vec<_>>(), [(0.0, 6.0), (10.0, 16.0)]);
     assert_eq!(dashes.iter().filter(|d| d.0.y == 3.0).map(|d| (d.0.x, d.1.x)).collect::<Vec<_>>(), [(0.0, 1.0), (5.0, 11.0), (15.0, 20.0)]);

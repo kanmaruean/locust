@@ -256,7 +256,7 @@ fn a_template_says_what_does_not_fit() {
 fn a_sheet_gets_one_border_and_its_scale() {
     let template = block().draw().unwrap().drawing;
     let paper = Paper::from_name("A3").unwrap();
-    let view = |scale: f64| Viewport { at: at(20.0, 20.0), size: at(100.0, 100.0), look_at: DVec2::ZERO, scale, turn: 0.0, frozen: vec![], border: false };
+    let view = |scale: f64| Viewport { at: at(20.0, 20.0), size: at(100.0, 100.0), look_at: DVec2::ZERO, scale, turn: 0.0, frozen: vec![], border: false, edge: None };
     let borders = |l: &Layout| {
         let wide = |e: &&Entity| e.shape.bounds(1.0).is_some_and(|(lo, hi)| (hi - lo).x > 390.0 && !matches!(e.shape, Shape::Image(_)));
         l.sheet.flat().entities.iter().filter(wide).count()
@@ -310,7 +310,7 @@ fn thai_and_bold_letters_get_a_font_that_has_them() {
     assert_eq!(fonts(&says("แปลน", bold)), ["micross.ttf", "tahomabd.ttf"]);
     // Thai that is only on the last sheet counts too.
     let mut d = says("Plan", plain);
-    let view = Viewport { at: at(20.0, 20.0), size: at(50.0, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
+    let view = Viewport { at: at(20.0, 20.0), size: at(50.0, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false, edge: None };
     for (name, words) in [("S1", "Plan"), ("S2", "แปลน")] {
         let sheet = Layout::new(name, Paper::from_name("A4").unwrap(), None, &[&says(words, plain)], vec![view.clone()]).unwrap();
         d.add_layout(sheet).unwrap();
@@ -344,7 +344,7 @@ fn narrow_letters_at_a_viewports_edge_are_cut_where_they_stand() {
     let (_, hi) = d.bounds().unwrap();
     // One window ends just past the narrow text, the other just past its tenth letter.
     for (width, want) in [(2.0 * hi.x + 1.0, 20), (hi.x + 0.1, 10)] {
-        let view = Viewport { at: at(20.0, 20.0), size: at(width, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
+        let view = Viewport { at: at(20.0, 20.0), size: at(width, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false, edge: None };
         d.layouts.clear();
         d.add_layout(Layout::new("S", Paper::from_name("A4").unwrap(), None, &[], vec![view]).unwrap()).unwrap();
         let shown = d.sheet_view(0).unwrap();
@@ -376,7 +376,7 @@ fn a_logo_can_be_a_picture_or_a_drawing() {
         let image = Arc::new(Image::read("logo.png", file).unwrap());
         let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
         let layer = d.layer(Layer::new("LOGO", 7, Linetype::Continuous, 0));
-        d.push(layer, Shape::Image(Picture { image, at: DVec2::ZERO, across: at(40.0, 0.0), up: at(0.0, 20.0), fade: 0, window: None }));
+        d.push(layer, Shape::Image(Picture { image, at: DVec2::ZERO, across: at(40.0, 0.0), up: at(0.0, 20.0), fade: 0, window: None, look: None }));
         d
     };
     let t = SideBlock { logos: vec![picture.clone(), symbol(20.0)], watermark: Some(picture), ..block() }.draw().unwrap().drawing;

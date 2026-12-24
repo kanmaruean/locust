@@ -219,7 +219,8 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
             i => index_rgb(i),
         };
         let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight).max(THINNEST)) / 100.0 * pens;
-        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * scale * zoom).collect();
+        let longer = scale * zoom * e.pen.dashes.unwrap_or(1.0);
+        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * longer).collect();
         let letters = flat.letters_of(e);
         for shape in e.shape.drawn_in(scale, letters).iter() {
             match shape {
@@ -232,7 +233,9 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                         canvas.solid(&letter, color);
                     }
                 }
-                Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
+                Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Styled(_) | Shape::Wide(_) => {
+                    unreachable!("drawn as lines and text above")
+                }
                 Shape::Image(p) => p.paint(&mut canvas.rgb, [canvas.w, canvas.h], at),
                 Shape::Hatch(loops) => {
                     let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);

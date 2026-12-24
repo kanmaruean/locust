@@ -22,6 +22,7 @@ fn note(tips: &[(f64, f64)], from: (f64, f64), out: (f64, f64)) -> Note {
         lineweight: None,
         height: 2.0,
         text: "SPEAKER\nON WALL".into(),
+        given: None,
     }
 }
 
@@ -323,6 +324,7 @@ fn notes_keep_their_size_and_colours_on_sheets_and_in_viewports() {
         turn: 0.0,
         frozen: Vec::new(),
         border: false,
+        edge: None,
     };
     let a3 = Paper::from_name("A3").unwrap();
     // The point of the first lies at (60, 40), and at twice the scale off the edge of its viewport.

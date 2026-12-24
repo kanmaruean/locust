@@ -9,7 +9,10 @@ use crate::error::Result;
 const BINARY: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\0";
 
 /// Sections that hold nothing Locust shows; they can be most of a file.
-const SKIPPED: [&[u8]; 4] = [b"CLASSES", b"OBJECTS", b"THUMBNAILIMAGE", b"ACDSDATA"];
+const SKIPPED: [&[u8]; 3] = [b"CLASSES", b"THUMBNAILIMAGE", b"ACDSDATA"];
+
+/// The only objects of use: sheets, picture files, and the order things are drawn in.
+const OBJECTS: [&[u8]; 3] = [b"LAYOUT", b"IMAGEDEF", b"SORTENTSTABLE"];
 
 /// A value as the file has it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +64,7 @@ pub(super) struct Sections<'a> {
     pub tables: Vec<Pair<'a>>,
     pub blocks: Vec<Pair<'a>>,
     pub entities: Vec<Pair<'a>>,
+    pub objects: Vec<Pair<'a>>,
 }
 
 /// Something with a kind and values: an entity, a table entry, the start of a block.
@@ -105,6 +109,18 @@ impl<'a> Item<'a, '_> {
     pub fn point(&self, code: i32) -> Option<DVec3> {
         let x = self.real(code)?;
         Some(DVec3::new(x, self.real(code + 10).unwrap_or(0.0), self.real(code + 20).unwrap_or(0.0)))
+    }
+
+    /// The handle of what it belongs to: the block record of a sheet, or of the model. What programs
+    /// note in brackets before it is something else.
+    pub fn owner(&self) -> Option<&'a [u8]> {
+        let mut inside = false;
+        self.pairs.iter().find_map(|p| {
+            if p.code == 102 {
+                inside = p.text().trim_ascii().starts_with(b"{");
+            }
+            (p.code == 330 && !inside).then(|| p.text().trim_ascii())
+        })
     }
 
     /// Whether CAD programs show it only in views of the scales it was made for: they note a version
@@ -218,16 +234,24 @@ fn sections<'a>(mut source: impl Source<'a>) -> Result<Sections<'a>> {
             b"TABLES" => &mut out.tables,
             b"BLOCKS" => &mut out.blocks,
             b"ENTITIES" => &mut out.entities,
+            b"OBJECTS" => &mut out.objects,
             _ => &mut skipped,
         };
-        let skip = SKIPPED.contains(&name);
+        let objects = name == b"OBJECTS";
+        let mut skip = SKIPPED.contains(&name) || objects;
         drawn |= name == b"ENTITIES";
         loop {
             match source.next()? {
                 None => return Err(cut_short(&format!(" in the middle of its {} section", String::from_utf8_lossy(name)))),
                 Some(p) if p.code == 0 && p.text().trim_ascii() == b"ENDSEC" => break,
-                Some(p) if p.code == 999 || skip => {}
-                Some(p) => kept.push(p),
+                Some(p) => {
+                    if objects && p.code == 0 {
+                        skip = !OBJECTS.contains(&p.text().trim_ascii());
+                    }
+                    if p.code != 999 && !skip {
+                        kept.push(p);
+                    }
+                }
             }
         }
     }

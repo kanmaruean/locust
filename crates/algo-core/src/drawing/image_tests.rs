@@ -35,7 +35,7 @@ fn placed(image: &Arc<Image>, fade: u8) -> Drawing {
     let layer = d.layer(Layer::new("LOGO", 7, Linetype::Continuous, 25));
     // Lines drawn before the picture and after it both show over it.
     d.push(layer, Shape::Line(at(-10.0, 15.0), at(50.0, 15.0)));
-    let picture = Picture { image: Arc::clone(image), at: at(30.0, 5.0), across: at(0.0, 20.0), up: at(-20.0, 0.0), fade, window: None };
+    let picture = Picture { image: Arc::clone(image), at: at(30.0, 5.0), across: at(0.0, 20.0), up: at(-20.0, 0.0), fade, window: None, look: None };
     d.push(layer, Shape::Image(picture));
     d
 }
@@ -283,7 +283,7 @@ fn a_watermark_lies_under_the_views_of_a_sheet() {
     let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
     let layer = d.layer(Layer::new("PLAN", 7, Linetype::Continuous, 25));
     d.push(layer, Shape::Line(at(0.0, 0.0), at(50.0, 0.0)));
-    let viewport = Viewport { at: at(20.0, 20.0), size: at(100.0, 80.0), look_at: at(25.0, 0.0), scale: 1.0, turn: 0.0, frozen: vec![], border: true };
+    let viewport = Viewport { at: at(20.0, 20.0), size: at(100.0, 80.0), look_at: at(25.0, 0.0), scale: 1.0, turn: 0.0, frozen: vec![], border: true, edge: None };
     let paper = Paper::from_name("A4").unwrap();
     d.add_layout(Layout::new("S1", paper, None, &[&placed(&four("logo.png"), 80)], vec![viewport]).unwrap()).unwrap();
     let text = dxf(&d);

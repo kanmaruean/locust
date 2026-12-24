@@ -2,11 +2,12 @@
 //! header.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use super::letters::Letters;
 use super::pairs::{Item, Pair, Sections, items};
 use crate::drawing::font::{CAD_FONTS, is_bold_file};
-use crate::drawing::{Font, Ink, Layer, Letters as Lettering, Linetype, Pen, nearest_index};
+use crate::drawing::{Font, Ink, Layer, Letters as Lettering, Linetype, Pen, TextStyle, nearest_index};
 
 /// A text style.
 #[derive(Debug, Clone, Default)]
@@ -43,12 +44,23 @@ pub(super) struct Tables<'a> {
     pub foreign: Vec<Foreign>,
     linetypes: HashMap<String, Linetype>,
     pub styles: HashMap<String, Style>,
+    /// The same as the file has them, by name in upper case and by handle.
+    pub text_styles: HashMap<String, Arc<TextStyle>>,
+    pub style_handles: HashMap<String, Arc<TextStyle>>,
+    /// Layer names by handle.
+    pub layer_handles: HashMap<String, String>,
+    /// Line types and weights stay the file's own.
+    exact: bool,
+    /// How much of what is behind shows through what lies on a layer, from 0 to 1, by its place.
+    pub see_through: HashMap<usize, f64>,
     pub dimstyles: HashMap<String, DimSizes>,
     /// Block names by the handle of their record.
     pub block_names: HashMap<String, String>,
     /// For the nameless blocks CAD programs make of a dynamic block, the handle of the block they
     /// show.
     pub shows: HashMap<String, String>,
+    /// The same where the file has the name of that block.
+    pub true_names: HashMap<String, String>,
     /// Blocks, by name in upper case, that are shown only at the scales they were made for.
     pub annotative: HashSet<String>,
     colors: BTreeMap<i64, u8>,
@@ -124,6 +136,13 @@ fn font(style: &Item, name: &str, file: &str, letters: &Letters) -> Option<Font>
     family.and_then(|f| named(&f)).or_else(|| named(file).filter(|f| f.name() != "Arial"))
 }
 
+/// Transparency as files keep it, from 0 to 1: a kind in the first byte, 2 for a value of its own,
+/// and in the last one how solid it is.
+pub(super) fn seen_through(raw: i64) -> Option<f64> {
+    let [kind, _, _, solid] = (raw as u32).to_be_bytes();
+    (kind == 2).then(|| 1.0 - f64::from(solid) / 255.0)
+}
+
 /// How wide letters are, as a part of their usual width: in hundredths, so that styles made from it
 /// have names of their own.
 pub(super) fn letter_width(k: Option<f64>) -> f64 {
@@ -131,14 +150,17 @@ pub(super) fn letter_width(k: Option<f64>) -> f64 {
 }
 
 impl<'a> Tables<'a> {
-    pub fn of(sections: &Sections<'a>, letters: &Letters) -> Self {
-        let mut t = Self { header: header(&sections.header), ..Self::default() };
+    /// With `exact`, line types and weights stay the file's own.
+    pub fn of(sections: &Sections<'a>, letters: &Letters, exact: bool) -> Self {
+        let mut t = Self { header: header(&sections.header), exact, ..Self::default() };
         let all = items(&sections.tables);
         // Layers name line types, which can come after them.
         for i in all.iter().filter(|i| i.kind == "LTYPE") {
             let name = letters.name(i.text(2).unwrap_or(b""));
             let dashes: Vec<f64> = i.pairs.iter().filter(|p| p.code == 49).filter_map(Pair::real).collect();
-            t.linetypes.insert(name.to_uppercase(), nearest_linetype(&name, &dashes));
+            let about = letters.name(i.text(3).unwrap_or(b""));
+            let own = Linetype::own(&name, &about, &dashes).filter(|_| exact);
+            t.linetypes.insert(name.to_uppercase(), own.unwrap_or_else(|| nearest_linetype(&name, &dashes)));
         }
         for i in &all {
             match i.kind {
@@ -153,6 +175,7 @@ impl<'a> Tables<'a> {
                         bold: is_bold(i, &fonts[0]),
                         width: letter_width(i.real(41)),
                     };
+                    t.text_style(i, name.clone(), fonts, letters);
                     t.styles.insert(name, Style { odd_font, thai_keys, lettering });
                 }
                 "DIMSTYLE" => {
@@ -182,18 +205,60 @@ impl<'a> Tables<'a> {
             lineweight: i.whole(370).and_then(|w| u16::try_from(w).ok()).filter(|w| *w <= 211).unwrap_or(25),
             frozen: i.flags(70) & 1 == 1,
             off: i.whole(62).is_some_and(|c| c < 0),
+            usual_weight: self.exact && i.whole(370).is_none_or(|w| w < 0),
             plotted: i.whole(290) != Some(0) && !name.eq_ignore_ascii_case("DEFPOINTS"),
             ..Layer::new(name.clone(), color, Linetype::Continuous, 25)
         };
+        if let Some(handle) = i.text(5) {
+            self.layer_handles.insert(letters.name(handle).to_uppercase(), name.clone());
+        }
         match name.split_once('|') {
             Some((reference, own)) if i.flags(70) & 16 == 16 => {
                 let layer = Layer { name: own.to_string(), ..layer };
                 self.foreign.push(Foreign { reference: reference.to_uppercase(), layer });
             }
             _ => {
-                self.place(layer);
+                let place = self.place(layer);
+                let mut under = b"".as_slice();
+                for p in i.extra {
+                    match p.code {
+                        1001 => under = p.text().trim_ascii(),
+                        1071 if under == b"AcCmTransparency" => {
+                            self.see_through.extend(p.whole().and_then(seen_through).filter(|t| *t > 0.0).map(|t| (place, t)));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
+    }
+
+    fn text_style(&mut self, i: &Item<'a, '_>, key: String, fonts: [String; 2], letters: &Letters) {
+        let mut under = b"".as_slice();
+        let mut family = None;
+        for p in i.extra {
+            match p.code {
+                1001 => under = p.text().trim_ascii(),
+                1000 if under == b"ACAD" => family = Some((letters.name(p.text()), 0)),
+                1071 if under == b"ACAD" => family = Some((family.map_or(String::new(), |f| f.0), p.whole().unwrap_or(0))),
+                _ => {}
+            }
+        }
+        let [font, big_font] = fonts;
+        let style = Arc::new(TextStyle {
+            name: letters.name(i.text(2).unwrap_or(b"")),
+            font,
+            big_font,
+            family,
+            height: i.real(40).unwrap_or(0.0).max(0.0),
+            width: i.real(41).filter(|w| *w > 0.0).unwrap_or(1.0),
+            oblique: i.real(50).unwrap_or(0.0),
+            flags: [i.flags(70), i.flags(71)],
+        });
+        if let Some(handle) = i.text(5) {
+            self.style_handles.insert(letters.name(handle).to_uppercase(), Arc::clone(&style));
+        }
+        self.text_styles.insert(key, style);
     }
 
     /// The place of a layer, added when there is none of its name.
@@ -233,6 +298,9 @@ impl<'a> Tables<'a> {
                 1005 if under == b"AcDbBlockRepBTag" => {
                     self.shows.insert(name.to_uppercase(), letters.name(p.text()).to_uppercase());
                 }
+                1000 if under == b"AcDbDynamicBlockTrueName" => {
+                    self.true_names.insert(name.to_uppercase(), letters.name(p.text()));
+                }
                 _ => {}
             }
         }
@@ -256,6 +324,11 @@ impl<'a> Tables<'a> {
         let pen = Pen {
             linetype: i.text(6).and_then(|l| self.linetype(&letters.name(l))),
             lineweight: i.whole(370).and_then(|w| u16::try_from(w).ok()).filter(|w| *w <= 211),
+            // -3 stands for the CAD program's usual one, and -1 and -2 for that of the layer or block.
+            usual_weight: self.exact && i.whole(370) == Some(-3),
+            linetype_by_block: i.text(6).is_some_and(|l| l.trim_ascii().eq_ignore_ascii_case(b"BYBLOCK")),
+            weight_by_block: i.whole(370) == Some(-2),
+            dashes: None,
         };
         (ink, pen)
     }

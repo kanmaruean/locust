@@ -10,12 +10,14 @@
 
 mod build;
 mod curves;
+mod exact;
 mod hatch;
 mod leaders;
 mod letters;
 mod notes;
 mod outlines;
 mod pairs;
+mod sheets;
 mod tables;
 mod texts;
 
@@ -27,7 +29,9 @@ use super::{Block, Drawing};
 use crate::error::{CoreError, Result};
 use build::{Build, File};
 use letters::Letters;
+pub(super) use letters::{coded, key_for_thai, thai_from_keys, thai_in_western};
 use pairs::Pair;
+pub use sheets::{DxfSheet, SheetOptions, read_dxf_sheet};
 use tables::Tables;
 
 /// What was read from a file.
@@ -107,6 +111,22 @@ fn cannot(why: impl std::fmt::Display) -> CoreError {
     CoreError::InvalidParameter(format!("cannot read the DXF file: {why}"))
 }
 
+/// What the letters of a file are, all its tables, and which release it is for.
+fn opened<'a>(sections: &pairs::Sections<'a>, exact: bool) -> (Letters, Tables<'a>, String) {
+    let version = String::from_utf8_lossy(tables::header_text(sections, b"$ACADVER")).to_uppercase();
+    let page = String::from_utf8_lossy(tables::header_text(sections, b"$DWGCODEPAGE")).into_owned();
+    let all = [&sections.tables, &sections.blocks, &sections.entities, &sections.objects];
+    let letters = Letters::of(&version, &page, all.into_iter().flatten().map(Pair::text));
+    let tables = Tables::of(sections, &letters, exact);
+    let named = VERSIONS.iter().find(|v| v.0 == version).map_or("2018", |v| v.1);
+    let version = match version.as_str() {
+        "" => "an unknown version".to_string(),
+        v if v > "AC1032" => format!("AutoCAD ({v})"),
+        v => format!("AutoCAD {named} ({v})"),
+    };
+    (letters, tables, version)
+}
+
 /// Read a DXF file in its own unit, taking millimetres where it names none.
 pub fn read_dxf(bytes: &[u8]) -> Result<DxfImport> {
     read_dxf_with(bytes, &DxfOptions::default())
@@ -118,11 +138,7 @@ pub fn read_dxf_with(bytes: &[u8], options: &DxfOptions) -> Result<DxfImport> {
         return Err(CoreError::InvalidParameter(format!("scale must be a number above 0, got {}", options.scale)));
     }
     let sections = pairs::read(bytes)?;
-    let version = String::from_utf8_lossy(tables::header_text(&sections, b"$ACADVER")).to_uppercase();
-    let page = String::from_utf8_lossy(tables::header_text(&sections, b"$DWGCODEPAGE")).into_owned();
-    let all = [&sections.tables, &sections.blocks, &sections.entities];
-    let letters = Letters::of(&version, &page, all.into_iter().flatten().map(Pair::text));
-    let tables = Tables::of(&sections, &letters);
+    let (letters, tables, version) = opened(&sections, false);
 
     let given = tables.number("$INSUNITS").and_then(|n| UNITS.iter().find(|u| u.0 == n as i64));
     let asked = options.unit.and_then(|name| UNITS.iter().find(|u| u.1 == name));
@@ -132,12 +148,6 @@ pub fn read_dxf_with(bytes: &[u8], options: &DxfOptions) -> Result<DxfImport> {
     let file = File::of(&sections, &letters);
     let mut build = Build::new(&file, letters, tables, mm_per_unit * options.scale, options);
     let (drawing, blocks) = build.all();
-    let named = VERSIONS.iter().find(|v| v.0 == version).map_or("2018", |v| v.1);
-    let version = match version.as_str() {
-        "" => "an unknown version".to_string(),
-        v if v > "AC1032" => format!("AutoCAD ({v})"),
-        v => format!("AutoCAD {named} ({v})"),
-    };
     let base = if base.is_finite() { base } else { DVec2::ZERO };
     Ok(DxfImport { drawing, blocks, notes: build.notes.lines(), version, unit, mm_per_unit, unit_known: given.is_some(), base })
 }

@@ -21,10 +21,12 @@ pub(super) struct Fonts {
     rest: Cell<u32>,
     /// A text in the usual font has Thai letters.
     thai: Cell<bool>,
+    /// Names that text styles from files have.
+    taken: Vec<String>,
 }
 
 impl Fonts {
-    pub fn of(layers: &[FileLayer]) -> Self {
+    pub fn of(layers: &[FileLayer], taken: Vec<String>) -> Self {
         let mut kinds: Vec<Letters> = Vec::new();
         for l in layers.iter().filter(|l| !l.linked && l.layer.letters != Letters::default()) {
             let letters = l.layer.letters.for_text("");
@@ -32,7 +34,7 @@ impl Fonts {
                 kinds.push(letters);
             }
         }
-        Self { of_layers: kinds.len(), kinds: RefCell::new(kinds), ..Self::default() }
+        Self { of_layers: kinds.len(), kinds: RefCell::new(kinds), taken, ..Self::default() }
     }
 
     /// Take handles for the styles of layers from `first` on; returns the next free one.
@@ -68,7 +70,8 @@ impl Fonts {
         let name = style_name(letters);
         let kinds = self.kinds.borrow();
         let before = kinds.iter().take_while(|k| **k != letters).filter(|k| style_name(**k) == name).count();
-        if before == 0 { name } else { format!("{name}_{}", before + 1) }
+        let all = std::iter::once(name.clone()).chain((2..).map(|k| format!("{name}_{k}")));
+        all.filter(|n| !self.taken.iter().any(|t| t.eq_ignore_ascii_case(n))).nth(before).unwrap_or(name)
     }
 
     pub fn handle(&self, letters: Letters) -> u32 {
@@ -113,7 +116,7 @@ impl<W: Write> Dxf<'_, W> {
         let written = |body: &[u8]| body.windows(6).any(|w| w.starts_with(b"\\U+0E") && w[5] < b'8');
         let chosen = kinds.iter().any(|k| k.font.is_some());
         let thai = fonts.thai.get() || !chosen && bodies.into_iter().any(written);
-        self.table("STYLE", T_STYLE, 1 + kinds.len())?;
+        self.table("STYLE", T_STYLE, 1 + kinds.len() + self.tables.own.len())?;
         for letters in std::iter::once(Letters::default()).chain(kinds) {
             self.record("STYLE", fonts.handle(letters), T_STYLE, "AcDbTextStyleTableRecord", &fonts.name(letters))?;
             self.put(70, 0)?;
@@ -138,6 +141,7 @@ impl<W: Write> Dxf<'_, W> {
                 self.put(1071, letters.font.map_or(34, Font::class) | (letters.bold as u32) << 25)?;
             }
         }
+        self.own_styles()?;
         self.put(0, "ENDTAB")
     }
 }

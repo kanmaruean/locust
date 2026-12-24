@@ -210,7 +210,7 @@ fn texts_of_blocks_and_sheets_keep_the_font_they_were_made_with() {
     other.layer(Layer { letters: in_font("Verdana"), ..Layer::new("WORDS", 7, Linetype::Continuous, 25) });
     other.add_moved(&d, DVec2::new(5.0, 0.0));
     has_all(&other);
-    let view = Viewport { at: DVec2::new(40.0, 40.0), size: DVec2::splat(60.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
+    let view = Viewport { at: DVec2::new(40.0, 40.0), size: DVec2::splat(60.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false, edge: None };
     let sheet = Layout::new("S1", Paper::from_name("A4").unwrap(), None, &[&says(&[("on the sheet", narrow)])], vec![view]).unwrap();
     d.add_layout(sheet).unwrap();
     let file = dxf(&d);

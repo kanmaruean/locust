@@ -64,7 +64,7 @@ impl<W: Write> Dxf<'_, W> {
 
     pub(super) fn insert(&mut self, layer: &str, insert: &Insert, scale: f64) -> Result<()> {
         let owner = self.entity("INSERT", layer, "AcDbBlockReference")?;
-        let attributes = if insert.block.link.is_some() { &[][..] } else { &insert.block.attributes[..] };
+        let attributes: Vec<_> = insert.attributes().filter(|_| insert.block.link.is_none()).collect();
         if !attributes.is_empty() {
             self.put(66, 1)?;
         }
@@ -83,11 +83,12 @@ impl<W: Write> Dxf<'_, W> {
         let m = insert.transform(scale);
         let height = insert.block.drawing.plot_scale * mean_scale(&m.matrix2);
         let names = self.tables.layer_names(&insert.block.drawing);
-        for a in attributes {
+        for (a, value) in attributes {
             self.letters = insert.block.letters_of(a);
             // What lies on layer 0 of the block goes where the insert lies.
-            let own = names.get(a.layer).filter(|n| *n != "0").map_or(layer, |n| n);
-            self.attribute("ATTRIB", own, a, owner, &insert.written(a, &m), height)?;
+            // One that came with a file says itself where it lies.
+            let own = names.get(a.layer).filter(|n| *n != "0" || a.styled.is_some()).map_or(layer, |n| n);
+            self.attribute("ATTRIB", own, a, owner, &a.text(value, &m, true), height)?;
         }
         let h = self.free();
         self.part("SEQEND", h, owner, layer, &[])
@@ -96,6 +97,14 @@ impl<W: Write> Dxf<'_, W> {
     /// An attribute's definition in a block, or its value at an insert, shown as the text `shown`
     /// `scale` times bigger than on paper.
     fn attribute(&mut self, kind: &str, layer: &str, def: &AttributeDef, owner: u32, shown: &Shape, scale: f64) -> Result<()> {
+        if let Shape::Styled(t) = shown {
+            let h = self.free();
+            let insert = (self.ink, self.pen);
+            (self.ink, self.pen) = (def.ink, def.pen.unwrap_or(self.pen));
+            self.part(kind, h, owner, layer, &["AcDbText"])?;
+            (self.ink, self.pen) = insert;
+            return self.styled_attribute(kind == "ATTDEF", def, t, &tag(&def.tag));
+        }
         let Shape::Text { at, height, text, angle, align, valign } = shown else { return Ok(()) };
         let (at, height, angle) = (*at, height * scale, *angle);
         let h = self.free();

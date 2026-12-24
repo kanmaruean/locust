@@ -79,7 +79,13 @@ impl Work<'_> {
             let letters = d.letters_on(e, is);
             let mut new = Entity { layer: place[e.layer], letters, ..e.clone() };
             if let Shape::Insert(i) = &mut new.shape {
-                i.block = self.block(&i.block);
+                let new = self.block(&i.block);
+                for a in i.own.iter_mut().filter_map(|o| o.1.as_mut()) {
+                    let was = &i.block.drawing.layers[a.layer];
+                    let name = self.layer(was, true).name;
+                    a.layer = new.drawing.layers.iter().position(|l| l.name.eq_ignore_ascii_case(&name)).unwrap_or(0);
+                }
+                i.block = new;
             }
             if self.by.keep_look && !(in_block && was.name == "0") {
                 if e.ink == Ink::ByLayer && was.color != is.color {
@@ -88,6 +94,7 @@ impl Work<'_> {
                 new.pen = Pen {
                     linetype: e.pen.linetype.or((was.linetype != is.linetype).then_some(was.linetype)),
                     lineweight: e.pen.lineweight.or((was.lineweight != is.lineweight).then_some(was.lineweight)),
+                    ..e.pen
                 };
             }
             new
@@ -156,6 +163,9 @@ impl Drawing {
                         view.frozen.push(to.clone());
                     }
                 }
+                if let Some((_, to)) = view.edge.as_ref().and_then(|e| gone.iter().find(|(from, _)| from.eq_ignore_ascii_case(e))) {
+                    view.edge = Some(to.clone());
+                }
                 view.frozen.retain(|name| !gone.iter().any(|(from, to)| from.eq_ignore_ascii_case(name) && !to.eq_ignore_ascii_case(name)));
             }
         }
@@ -217,9 +227,9 @@ mod tests {
         line(&mut sheet, Layer::new("BORDER", 7, Linetype::Continuous, 70));
         let view = Viewport {
             at: DVec2::ZERO, size: DVec2::splat(100.0), look_at: DVec2::ZERO, scale: 50.0, turn: 0.0,
-            frozen: vec!["CONDUIT".into(), "PLAN|*".into()], border: false,
+            frozen: vec!["CONDUIT".into(), "PLAN|*".into()], border: false, edge: None,
         };
-        d.layouts = vec![Layout { name: "AV-01".into(), paper: Paper::from_name("A3").unwrap(), sheet, viewports: vec![view] }];
+        d.layouts = vec![Layout { name: "AV-01".into(), paper: Paper::from_name("A3").unwrap(), sheet, viewports: vec![view], plotting: None }];
         d
     }
 
@@ -296,8 +306,8 @@ mod tests {
         let by = Relayer { like: &like, moves: vec![("CONDUIT".into(), "OFFICE".into()), ("VISIBLE".into(), "OFFICE".into())], keep_look: true, ..Relayer::default() };
         let d = set().relayered(&by).unwrap();
         assert_eq!(d.entities[0].ink, Ink::ByLayer, "red on red");
-        assert_eq!(d.entities[0].pen, Pen { linetype: Some(Linetype::Dashed), lineweight: Some(25) });
-        assert_eq!((d.entities[1].ink, d.entities[1].pen), (Ink::Index(7), Pen { linetype: None, lineweight: Some(35) }));
+        assert_eq!(d.entities[0].pen, Pen { linetype: Some(Linetype::Dashed), lineweight: Some(25), ..Pen::default() });
+        assert_eq!((d.entities[1].ink, d.entities[1].pen), (Ink::Index(7), Pen { linetype: None, lineweight: Some(35), ..Pen::default() }));
     }
 
     #[test]

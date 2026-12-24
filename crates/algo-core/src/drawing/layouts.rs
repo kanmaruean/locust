@@ -22,6 +22,46 @@ pub struct Layout {
     /// lower left corner, at a plot scale of 1.
     pub sheet: Drawing,
     pub viewports: Vec<Viewport>,
+    /// How it is plotted, when it was made from the sheet of a file.
+    pub plotting: Option<Arc<Plotting>>,
+}
+
+/// What the file a sheet comes from says about plotting it and about dashes, for a file that has to
+/// plot alike.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plotting {
+    /// The plotter and the paper in it, by the names it has for them.
+    pub device: [String; 2],
+    /// The table of pens it is plotted with, such as `office.ctb`.
+    pub styles: String,
+    /// Whether that table and the thickness of lines count, and whether thickness grows with the
+    /// scale of the plot.
+    pub with_styles: bool,
+    pub with_weights: bool,
+    pub scaled_weights: bool,
+    /// Whether the thickness of lines is seen on screen.
+    pub weights_on_screen: bool,
+    /// How much longer all dashes are than line types have them (`LTSCALE`).
+    pub dashes: f64,
+    /// Whether they are that long on paper (`PSLTSCALE`), and not in the model.
+    pub dashes_on_paper: bool,
+    /// How the file has the sheet lie on its paper, for things to keep their numbers there.
+    pub page: Option<PageSetup>,
+}
+
+/// Where a sheet of a file lies on its paper: CAD programs count from wherever they like.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSetup {
+    /// The paper's lower left corner, in the coordinates of the file's sheet.
+    pub corner: DVec2,
+    /// What the plotter can't reach on the left, below, on the right and above, in millimetres.
+    pub margins: [f64; 4],
+    /// Where the plot starts from there.
+    pub origin: DVec2,
+    /// The file's marks for how it is plotted: centred on the paper, with its line weights, and so on.
+    pub flags: i64,
+    /// The part of the sheet that is plotted, when not all of it is.
+    pub window: Option<[DVec2; 2]>,
 }
 
 /// A window in a sheet through which the model is seen.
@@ -41,6 +81,20 @@ pub struct Viewport {
     pub frozen: Vec<String>,
     /// Whether its edge is drawn when the sheet is plotted.
     pub border: bool,
+    /// The layer its edge lies on, by name. None for Locust's own, or when the sheet has no such
+    /// layer.
+    pub edge: Option<String>,
+}
+
+impl Layout {
+    /// The paper's lower left corner in the coordinates the sheet has in a file.
+    pub(crate) fn corner(&self) -> DVec2 {
+        self.page_setup().map_or(DVec2::ZERO, |p| p.corner)
+    }
+
+    pub(crate) fn page_setup(&self) -> Option<&PageSetup> {
+        self.plotting.as_ref()?.page.as_ref()
+    }
 }
 
 impl Viewport {
@@ -66,6 +120,13 @@ impl Viewport {
             && self.look_at.is_finite()
             && self.turn.is_finite()
             && [self.scale, self.size.x, self.size.y].iter().all(|x| x.is_finite() && *x > 0.0)
+    }
+}
+
+impl Viewport {
+    /// The layer its edge lies on, of those `taken` finds by name.
+    pub(crate) fn edge_layer<'a>(&self, taken: impl Fn(&str) -> Option<&'a Layer>) -> Layer {
+        self.edge.as_deref().and_then(&taken).cloned().unwrap_or_else(|| edge_layer(self.border, taken))
     }
 }
 
@@ -115,7 +176,8 @@ impl Layout {
             sheet.add_moved(&filled(&on_paper(d, &paper)?), DVec2::ZERO);
         }
         sheet.square_ends = Default::default();
-        Ok(Self { name: name.trim().to_string(), paper, sheet, viewports })
+        let plotting = title_block.into_iter().chain(drawings.iter().copied()).find_map(|d| d.plotting.clone());
+        Ok(Self { name: name.trim().to_string(), paper, sheet, viewports, plotting })
     }
 }
 
@@ -133,6 +195,12 @@ fn on_paper(d: &Drawing, paper: &Paper) -> Result<Drawing> {
         }
         let k = 1.0 / d.resolved_scale();
         let mut out = Drawing { plot_scale: 1.0, ..Drawing::default() };
+        if d.plotting.is_some() {
+            // Edges of viewports can lie on layers of a file with nothing else on them.
+            d.layers.iter().filter(|l| l.name != PAPER_EDGE).for_each(|l| {
+                out.layer(l.clone());
+            });
+        }
         for e in &d.entities {
             // The paper's edge is not drawn on the paper itself.
             if d.layers[e.layer].name != PAPER_EDGE {
@@ -163,6 +231,7 @@ pub(super) fn fill_in(shape: &mut Shape, words: &[(&str, &str)]) {
     match shape {
         Shape::Text { text, .. } | Shape::Leader { text, .. } => fill(text),
         Shape::Note(n) => fill(&mut n.text),
+        Shape::Styled(t) => fill(&mut t.raw),
         Shape::Insert(i) => {
             // An attribute that says so by itself needs a value of its own here, and then the others
             // with its tag do too.
@@ -253,7 +322,7 @@ impl Drawing {
     /// Add a sheet, whose name must be new and whose viewports must lie on its paper. A drawing
     /// with no plot scale yet takes that of the sheet's first viewport, so its text and dimensions
     /// have their size on paper there.
-    pub fn add_layout(&mut self, layout: Layout) -> Result<()> {
+    pub fn add_layout(&mut self, mut layout: Layout) -> Result<()> {
         let name = &layout.name;
         if name.is_empty() || name.eq_ignore_ascii_case("model") {
             return Err(bad(format!("a sheet can't be called '{name}'; give it a name such as its drawing number")));
@@ -284,7 +353,8 @@ impl Drawing {
         if layout.viewports.iter().any(|v| !v.frozen.is_empty()) {
             let layers = self.all_layers();
             for (i, v) in layout.viewports.iter().enumerate() {
-                if let Some(f) = v.frozen.iter().find(|f| !layers.iter().any(|l| matches_name(f, &l.name))) {
+                let must = v.frozen.iter().filter(|f| !f.ends_with('?'));
+                if let Some(f) = must.into_iter().find(|f| !layers.iter().any(|l| matches_name(f, &l.name))) {
                     let mut names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
                     names.sort_unstable();
                     let more = names.len().saturating_sub(60);
@@ -299,6 +369,10 @@ impl Drawing {
         }
         if let (true, Some(first)) = (self.plot_scale <= 0.0, layout.viewports.first()) {
             self.plot_scale = first.scale;
+        }
+        // `NAME?` freezes the layer when there is one.
+        for f in layout.viewports.iter_mut().flat_map(|v| &mut v.frozen) {
+            f.truncate(f.trim_end_matches('?').len());
         }
         self.layouts.push(layout);
         Ok(())

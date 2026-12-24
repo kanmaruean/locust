@@ -24,11 +24,15 @@ impl<W: Write> Dxf<'_, W> {
     pub(super) fn note(&mut self, layer: &str, note: &Note, scale: f64) -> Result<()> {
         let laid = note.laid_out(scale, self.letters);
         let leaders: Vec<&Vec<DVec2>> = laid.leaders.iter().filter(|l| l.len() > 1).collect();
-        let text = (!note.text.is_empty()).then(|| self.free());
+        let styled = note.given.as_ref().and_then(|g| g.text.as_ref());
+        let text = (styled.is_some() || note.given.is_none() && !note.text.is_empty()).then(|| self.free());
         let handles: Vec<u32> = leaders.iter().map(|_| self.free()).collect();
         if let Some(text) = text {
             self.tied("MTEXT", text, &handles, self.owner, layer, &["AcDbMText"])?;
-            self.mtext(laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?;
+            match styled {
+                Some(t) => self.styled_paragraph(t)?,
+                None => self.mtext(laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?,
+            }
         }
 
         let usual = (self.ink, self.pen);

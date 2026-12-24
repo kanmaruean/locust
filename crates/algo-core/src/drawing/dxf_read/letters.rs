@@ -168,6 +168,26 @@ impl Letters {
         out + rest
     }
 
+    /// A text as the file has it, codes and all, with letters written as `\U+0E01` in place.
+    pub fn raw(&self, raw: &[u8]) -> String {
+        let text = self.bytes(raw);
+        if !text.contains("\\U+") && !text.contains("\\M+") {
+            return text;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(c) = rest.chars().next() {
+            let (n, coded) = coded(rest).map_or((c.len_utf8(), None), |(c, n)| (n, Some(c)));
+            // What would start a code of its own stays written as it is.
+            match coded.filter(|c| !"\\{}^%".contains(*c)) {
+                Some(c) => out.push(c),
+                None => out.push_str(&rest[..n]),
+            }
+            rest = &rest[n..];
+        }
+        out
+    }
+
     /// One line of text, its signs in place of their codes.
     pub fn line(&self, raw: &[u8]) -> String {
         let text = self.bytes(raw);
@@ -299,7 +319,7 @@ impl Letters {
 
 /// A letter written as `\U+0E01` or `\M+18140`, and how many bytes that takes. The second kind, two
 /// bytes of a Chinese, Japanese or Korean page, gives a box.
-fn coded(text: &str) -> Option<(char, usize)> {
+pub(in crate::drawing) fn coded(text: &str) -> Option<(char, usize)> {
     let hex = |digits: Option<&str>| digits.filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|d| u32::from_str_radix(d, 16).ok());
     if text.starts_with("\\U+") {
         let first = hex(text.get(3..7))?;
@@ -342,7 +362,7 @@ fn reads_as_thai(run: &[char]) -> bool {
 /// Thai that a file holds as Western letters: `ËéÍ§` for `ห้อง`. Drawings made on Thai Windows with
 /// Thai SHX fonts, then saved in a Western code page or by a newer CAD program, come like this: the
 /// font alone made Thai of the letters. `None` when the text doesn't read as Thai that way.
-pub(super) fn thai_in_western(text: &str) -> Option<String> {
+pub(in crate::drawing) fn thai_in_western(text: &str) -> Option<String> {
     let as_thai = |c: char| match c as u32 {
         n @ (0xA1..=0xDA | 0xDF..=0xFB) => char::from_u32(n - 0xA0 + 0x0E00),
         _ => None,
@@ -384,9 +404,16 @@ const THAI_KEYS: &str = "+.\u{0E52}\u{0E53}\u{0E54}\u{0E3F}\u{0E07}\u{0E56}\u{0E
 /// Thai that a file holds as the keys it was typed with: `shk,` for `ห้าม`. Old Thai SHX fonts
 /// draw the Thai letter of each key. `None` when the text doesn't read as Thai that way, such as
 /// a plain number.
-pub(super) fn thai_from_keys(text: &str) -> Option<String> {
+pub(in crate::drawing) fn thai_from_keys(text: &str) -> Option<String> {
     let typed = text.is_ascii() && text.bytes().any(|b| b.is_ascii_alphabetic());
     let on_keys = |c: char| (c as usize).checked_sub(33).and_then(|k| THAI_KEYS.chars().nth(k)).unwrap_or(c);
     let thai: Vec<char> = text.chars().map(on_keys).collect();
     (typed && thai.split(|c| c.is_whitespace()).all(reads_as_thai)).then(|| thai.into_iter().collect())
+}
+
+/// The key of a Thai letter, for texts in fonts that draw the letter of each key.
+pub(in crate::drawing) fn key_for_thai(c: char) -> Option<char> {
+    let thai = ('\u{0E01}'..='\u{0E5B}').contains(&c);
+    let key = THAI_KEYS.chars().position(|k| k == c).filter(|_| thai)?;
+    char::from_u32(33 + key as u32)
 }

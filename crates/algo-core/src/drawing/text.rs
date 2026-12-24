@@ -92,7 +92,7 @@ fn parts_thai(before: Option<char>, after: char) -> bool {
 /// Whether a line may end between two letters of a word, as in scripts written without spaces.
 /// Thai words can't be told apart without a dictionary, so this only keeps syllables' signs with
 /// their letters; a zero-width space between words says where to break instead.
-fn may_part(a: char, b: char) -> bool {
+pub(super) fn may_part(a: char, b: char) -> bool {
     let wide = |c: char| ('\u{2E80}'..='\u{D7FF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c);
     if is_thai(a) && is_thai(b) {
         return parts_thai(Some(a), b);

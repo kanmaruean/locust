@@ -1,11 +1,12 @@
 //! From a file's entities and blocks to a drawing's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use glam::{DAffine2, DAffine3, DMat2, DMat3, DVec2, DVec3};
 
 use super::curves::chorded;
+use super::exact::PictureFile;
 use super::letters::Letters;
 use super::notes::Notes;
 use super::pairs::{Item, Pair, Sections, items};
@@ -14,7 +15,7 @@ use super::texts::Written;
 use super::DxfOptions;
 use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
-    AttributeDef, Block, Drawing, Entity, Fill, Ink, Insert, Letters as Lettering, Link, Pen, Shape, matches_name,
+    AttributeDef, Block, Drawing, Entity, Fill, Image, Ink, Insert, Letters as Lettering, Link, Pen, Shape, matches_name,
     standard_scale,
 };
 
@@ -48,12 +49,14 @@ pub(super) struct File<'a, 'f> {
     blocks: HashMap<String, RawBlock<'a, 'f>>,
     /// Those names in the file's order.
     order: Vec<String>,
-    model: Vec<Item<'a, 'f>>,
+    pub model: Vec<Item<'a, 'f>>,
+    /// What lies on the sheets that have blocks of their own, by the names of those in upper case.
+    pub sheets: HashMap<String, Vec<Item<'a, 'f>>>,
 }
 
 impl<'a, 'f> File<'a, 'f> {
     pub fn of(sections: &'f Sections<'a>, letters: &Letters) -> Self {
-        let mut out = Self { blocks: HashMap::new(), order: Vec::new(), model: items(&sections.entities) };
+        let mut out = Self { blocks: HashMap::new(), order: Vec::new(), model: items(&sections.entities), sheets: HashMap::new() };
         let mut open: Option<RawBlock> = None;
         for i in items(&sections.blocks) {
             match i.kind {
@@ -67,7 +70,9 @@ impl<'a, 'f> File<'a, 'f> {
                     let key = b.name.to_uppercase();
                     // The model and the sheets are blocks too.
                     let space = ["*MODEL_SPACE", "*PAPER_SPACE", "$MODEL_SPACE", "$PAPER_SPACE"].iter().any(|s| key.starts_with(s));
-                    if !space && !key.is_empty() && !out.blocks.contains_key(&key) {
+                    if space {
+                        out.sheets.insert(key, b.items);
+                    } else if !key.is_empty() && !out.blocks.contains_key(&key) {
                         out.order.push(key.clone());
                         out.blocks.insert(key, b);
                     }
@@ -94,9 +99,9 @@ pub(super) struct Place {
 /// How an entity looks.
 #[derive(Clone, Copy)]
 pub(super) struct Look {
-    layer: usize,
-    ink: Ink,
-    pen: Pen,
+    pub layer: usize,
+    pub ink: Ink,
+    pub pen: Pen,
     /// How a text is written, where that is not the way of its layer.
     letters: Option<Lettering>,
 }
@@ -110,7 +115,7 @@ impl Look {
 
 /// A drawing being made.
 pub(super) struct Target {
-    drawing: Drawing,
+    pub drawing: Drawing,
     /// Where the file's layers are in it.
     layers: Vec<Option<usize>>,
     attributes: Vec<AttributeDef>,
@@ -128,6 +133,15 @@ pub(super) struct Build<'a, 'f> {
     /// The plot scale of the drawing and its blocks.
     pub plot: f64,
     options: &'f DxfOptions,
+    /// Things stay as the file has them, to be written again: texts with their formatting, line types,
+    /// widths of polylines, leaders.
+    pub exact: bool,
+    /// The picture files the drawing names, by handle, those that were given, and those in use.
+    pub picture_files: HashMap<String, PictureFile>,
+    pub pictures: Vec<Arc<Image>>,
+    pub images: HashMap<String, Arc<Image>>,
+    /// The layers the attributes of each block's inserts lie on, by its name in upper case.
+    pub attribute_layers: HashMap<String, BTreeSet<usize>>,
     pub notes: Notes,
     /// Blocks made, with the shapes they show; none for those that can't be.
     done: HashMap<String, Option<(Arc<Block>, usize)>>,
@@ -183,25 +197,41 @@ fn reach(items: &[Item]) -> Option<(DVec2, DVec2)> {
 }
 
 impl<'a, 'f> Build<'a, 'f> {
+    /// For the model of a file and its blocks.
     pub fn new(file: &'f File<'a, 'f>, letters: Letters, tables: Tables<'a>, unit: f64, options: &'f DxfOptions) -> Self {
+        let mut b = Self::plain(file, letters, tables, unit, options);
+        let model = file.model.iter().filter(|i| i.flags(67) != 1);
+        b.letter_layers(model.chain(file.order.iter().flat_map(|key| &file.blocks[key].items)));
+        b.plot = b.plot_scale();
+        b
+    }
+
+    /// For anything of a file, at a plot scale of 1.
+    pub fn plain(file: &'f File<'a, 'f>, letters: Letters, tables: Tables<'a>, unit: f64, options: &'f DxfOptions) -> Self {
         let mut notes = Notes::default();
         letters.note.iter().for_each(|n| notes.say(n.clone()));
-        let mut b = Self {
+        Self {
             file,
             letters,
             tables,
             unit,
             plot: 1.0,
             options,
+            exact: false,
+            picture_files: HashMap::new(),
+            pictures: Vec::new(),
+            images: HashMap::new(),
+            attribute_layers: HashMap::new(),
             notes,
             done: HashMap::new(),
             open: Vec::new(),
             work: MAX_WORK,
-        };
-        let model = file.model.iter().filter(|i| i.flags(67) != 1);
-        b.letter_layers(model.chain(file.order.iter().flat_map(|key| &file.blocks[key].items)));
-        b.plot = b.plot_scale();
-        b
+        }
+    }
+
+    /// The entities of all blocks.
+    pub fn in_blocks(&self) -> impl Iterator<Item = &'f Item<'a, 'f>> + use<'a, 'f> {
+        self.file.blocks.values().flat_map(|b| &b.items)
     }
 
     /// The scale the file was drawn to be plotted at: what its dimensions are sized for, where that
@@ -256,7 +286,7 @@ impl<'a, 'f> Build<'a, 'f> {
         (model.drawing, blocks)
     }
 
-    fn target(&self, is_block: bool) -> Target {
+    pub fn target(&self, is_block: bool) -> Target {
         let drawing = Drawing { plot_scale: self.plot, ..Drawing::default() };
         Target { drawing, layers: Vec::new(), attributes: Vec::new(), shown: 0, is_block }
     }
@@ -273,7 +303,7 @@ impl<'a, 'f> Build<'a, 'f> {
         (self.options.layers.is_empty() || among(&self.options.layers)) && !among(&self.options.skip_layers)
     }
 
-    fn local(&self, target: &mut Target, layer: usize) -> usize {
+    pub fn local(&self, target: &mut Target, layer: usize) -> usize {
         if target.layers.len() <= layer {
             target.layers.resize(layer + 1, None);
         }
@@ -284,10 +314,17 @@ impl<'a, 'f> Build<'a, 'f> {
     }
 
     /// How an entity looks, and whether it is to be seen at all.
-    fn look(&mut self, i: &Item<'a, 'f>, place: &Place, target: &Target) -> Option<Look> {
+    pub fn look(&mut self, i: &Item<'a, 'f>, place: &Place, target: &Target) -> Option<Look> {
         let layer = self.tables.layer_named(self.letters.name(i.text(8).unwrap_or(b"0")));
         let (ink, pen) = self.tables.look(i, &self.letters);
         let zero = self.tables.layers[layer].name == "0";
+        let pen = if self.exact {
+            // Dashes are as long as the file makes them all, times what it says of this one.
+            let own = |k: Option<f64>| k.filter(|k| *k > 0.0).unwrap_or(1.0);
+            Pen { dashes: Some(own(self.tables.number("$LTSCALE")) * own(i.real(48))), ..pen }
+        } else {
+            pen
+        };
         let look = match place.host {
             None => Look { layer, ink, pen, letters: None },
             Some((host, host_ink, host_pen)) => {
@@ -297,7 +334,11 @@ impl<'a, 'f> Build<'a, 'f> {
                     (Ink::ByBlock, ink) => ink,
                     (ink, _) => ink,
                 };
-                let pen = if zero && pen == Pen::default() { host_pen } else { pen };
+                let pen = if zero && (Pen { dashes: None, ..pen }) == Pen::default() {
+                    host_pen
+                } else {
+                    pen.in_block(host_pen, (layer != host).then(|| Pen::of(&self.tables.layers[host])))
+                };
                 Look { layer, ink, pen, letters: None }
             }
         };
@@ -410,7 +451,7 @@ impl<'a, 'f> Build<'a, 'f> {
     }
 
     /// Put one entity of the file on the drawing.
-    fn entity(&mut self, i: &Item<'a, 'f>, place: &Place, target: &mut Target) {
+    pub fn entity(&mut self, i: &Item<'a, 'f>, place: &Place, target: &mut Target) {
         if self.work == 0 {
             self.notes.count("# entities are left out: the file's blocks inside blocks make too many");
             return;
@@ -421,6 +462,7 @@ impl<'a, 'f> Build<'a, 'f> {
             "LINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE" | "SPLINE" | "HELIX" | "SOLID" | "TRACE"
             | "3DFACE" | "POINT" | "MLINE" | "MESH" => self.outline(i, place, look, target),
             "HATCH" => self.hatch(i, place, look, target),
+            "TEXT" | "ATTRIB" | "MTEXT" if self.exact && self.write_styled(i, place, look, target) => {}
             "TEXT" | "ATTRIB" => {
                 if let Some(t) = self.text(i) {
                     self.write(t, i, place, look, target);
@@ -432,6 +474,7 @@ impl<'a, 'f> Build<'a, 'f> {
                 }
             }
             "ATTDEF" => self.attribute(i, place, look, target),
+            "IMAGE" if self.exact => self.picture(i, place, look, target),
             "INSERT" => self.insert(i, place, look, target),
             "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
                 self.notes.count("# dimensions came in as the lines and text they show");
@@ -473,6 +516,15 @@ impl<'a, 'f> Build<'a, 'f> {
         const INVISIBLE: i64 = 1;
         let tag = self.letters.name(i.text(2).unwrap_or(b""));
         let flags = i.flags(70);
+        if self.exact && (flags & CONSTANT != 0 || place.host.is_none() && target.is_block) {
+            if flags & CONSTANT == 0 {
+                let layer = self.local(target, look.layer);
+                target.attributes.extend(self.styled_attribute(i, place, layer, look));
+            } else if flags & INVISIBLE == 0 {
+                self.write_styled(i, place, look, target);
+            }
+            return;
+        }
         let Some(mut t) = self.text_of(i, true) else { return };
         if flags & CONSTANT != 0 {
             return if flags & INVISIBLE == 0 && !t.text.trim().is_empty() { self.write(t, i, place, look, target) };
@@ -527,6 +579,9 @@ impl<'a, 'f> Build<'a, 'f> {
             for i in &raw.items {
                 self.entity(i, &place, &mut target);
             }
+            for layer in self.attribute_layers.get(key).cloned().unwrap_or_default() {
+                self.local(&mut target, layer);
+            }
         }
         self.open.pop();
         let block = Block::new(self.shown_name(key, &raw.name), raw.base.truncate() * self.unit, target.drawing, target.attributes);
@@ -563,9 +618,10 @@ impl<'a, 'f> Build<'a, 'f> {
 
     /// A block's name. Nameless ones (`*U12`), which CAD programs clear away and count anew as they
     /// like, get a proper one; those of dynamic blocks are told by the block they come from.
-    fn shown_name(&self, key: &str, name: &str) -> String {
+    pub fn shown_name(&self, key: &str, name: &str) -> String {
         let Some(number) = name.strip_prefix('*') else { return name.to_string() };
-        let name = match self.tables.shows.get(key).and_then(|h| self.tables.block_names.get(h)) {
+        let known = self.tables.shows.get(key).and_then(|h| self.tables.block_names.get(h)).or(self.tables.true_names.get(key));
+        let name = match known {
             Some(of) if !of.starts_with('*') => format!("{of}_{number}"),
             _ => number.to_string(),
         };
@@ -638,7 +694,12 @@ impl<'a, 'f> Build<'a, 'f> {
             return self.loose_attributes(i.parts.iter(), place, target);
         };
         let mut insert = Insert { scale, angle, ..Insert::new(block, whole.translation.truncate()) };
-        let moved = self.values(i, place, &mut insert);
+        let moved = if self.exact {
+            self.exact_values(i, place, &mut insert, target);
+            Vec::new()
+        } else {
+            self.values(i, place, &mut insert)
+        };
         for at in places {
             if target.shown + shown > MAX_SHOWN {
                 self.notes.count("# inserts are left out: their blocks inside blocks show more than three million shapes (`skip_layers` can leave out what isn't needed)");
@@ -680,6 +741,7 @@ impl<'a, 'f> Build<'a, 'f> {
             insert.values.push((def.tag.clone(), String::new()));
         }
         // Turned with the block, or so that it can be read, as Locust and people do.
+        let at = |s: &Shape| if let Shape::Text { at, .. } = s { *at } else { DVec2::ZERO };
         let places: Vec<[Shape; 2]> =
             block.attributes.iter().map(|def| [false, true].map(|readable| def.text("", &m, readable))).collect();
         let texts: Vec<_> = i.parts.iter().filter_map(|a| {
@@ -689,7 +751,8 @@ impl<'a, 'f> Build<'a, 'f> {
             Some((a, tag, t.shape().transformed(&plane, 0.0), mean_scale(&plane.matrix2), t.text))
         }).collect();
         let tags: Vec<String> = block.attributes.iter().map(|d| d.tag.to_uppercase()).collect();
-        let found = matched(&texts.iter().map(|t| (t.1.as_str(), &t.2)).collect::<Vec<_>>(), &tags, &places);
+        let stand: Vec<[DVec2; 2]> = places.iter().map(|p| p.each_ref().map(at)).collect();
+        let found = matched(&texts.iter().map(|t| (t.1.as_str(), at(&t.2))).collect::<Vec<_>>(), &tags, &stand);
         for ((a, _, here, size, text), n) in texts.into_iter().zip(found) {
             let Some(n) = n else {
                 moved.push(a);
@@ -732,15 +795,14 @@ impl<'a, 'f> Build<'a, 'f> {
 
 /// Which of a block's attributes each text of an insert is the value of: one with its tag, and where
 /// several have that tag, the one it stands nearest to. Each is given once.
-fn matched(texts: &[(&str, &Shape)], tags: &[String], places: &[[Shape; 2]]) -> Vec<Option<usize>> {
+pub(super) fn matched(texts: &[(&str, DVec2)], tags: &[String], places: &[[DVec2; 2]]) -> Vec<Option<usize>> {
     const MOST_COMPARED: usize = 100_000;
     let mut with: HashMap<&str, Vec<usize>> = HashMap::new();
     tags.iter().enumerate().for_each(|(n, tag)| with.entry(tag).or_default().push(n));
-    let at = |s: &Shape| if let Shape::Text { at, .. } = s { *at } else { DVec2::ZERO };
     let mut pairs = Vec::new();
     for (k, (tag, text)) in texts.iter().enumerate() {
         for &n in with.get(tag).into_iter().flatten() {
-            let off = places[n].iter().map(|p| at(p).distance(at(text))).fold(f64::INFINITY, f64::min);
+            let off = places[n].iter().map(|p| p.distance(*text)).fold(f64::INFINITY, f64::min);
             // By their order alone in files that have more than people can have made.
             pairs.push((if pairs.len() < MOST_COMPARED { off } else { f64::INFINITY }, k, n));
         }

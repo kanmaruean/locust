@@ -13,11 +13,42 @@ pub enum Ink {
 }
 
 /// What the lines of an entity look like where that is not as its layer says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Pen {
     pub linetype: Option<super::Linetype>,
     /// Thickness on paper in hundredths of a millimetre.
     pub lineweight: Option<u16>,
+    /// Its thickness is left to the CAD program, as [`super::Layer::usual_weight`] says.
+    pub usual_weight: bool,
+    /// Its line type is that of the insert its block is put on the drawing with, and so is its thickness.
+    pub linetype_by_block: bool,
+    pub weight_by_block: bool,
+    /// How much longer its dashes are than its line type has them, where a file says so.
+    pub dashes: Option<f64>,
+}
+
+impl Pen {
+    /// What the entities of a layer have when they say nothing else.
+    pub(super) fn of(layer: &super::Layer) -> Self {
+        let (linetype, lineweight) = (Some(layer.linetype), Some(layer.lineweight));
+        Self { linetype, lineweight, usual_weight: layer.usual_weight, ..Self::default() }
+    }
+
+    /// What it is in a block put on the drawing with the pen `host`; `layer` is that of the insert's
+    /// layer, where the entity lies on another.
+    pub(super) fn in_block(self, host: Self, layer: Option<Self>) -> Self {
+        let mut out = Self { linetype_by_block: false, weight_by_block: false, ..self };
+        if self.linetype_by_block {
+            out.linetype = host.linetype.or(layer.and_then(|l| l.linetype));
+            out.linetype_by_block = host.linetype_by_block;
+        }
+        if self.weight_by_block {
+            out.lineweight = host.lineweight.or(layer.and_then(|l| l.lineweight));
+            out.usual_weight = host.usual_weight || host.lineweight.is_none() && layer.is_some_and(|l| l.usual_weight);
+            out.weight_by_block = host.weight_by_block;
+        }
+        out
+    }
 }
 
 /// The screen colour of an index, as red, green and blue. 7 is white (black on paper).

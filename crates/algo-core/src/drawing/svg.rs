@@ -98,6 +98,9 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     let mut files: Vec<String> = Vec::new();
     for e in flat.back_to_front().filter(|e| flat.layers[e.layer].plotted) {
         let Shape::Image(p) = &e.shape else { break };
+        if p.image.is_missing() {
+            continue;
+        }
         let name = p.image.svg_name();
         if !files.contains(&name) {
             writeln!(w, "<defs>{}</defs>", p.image.svg())?;
@@ -112,7 +115,8 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         let name = escape(&layer.name);
         let pen = |color: &str, scale: f64, own: Pen| {
             let linetype = own.linetype.unwrap_or(layer.linetype);
-            let dash: Vec<String> = linetype.pattern().iter().map(|x| tidy(x.abs() * scale).to_string()).collect();
+            let longer = scale * own.dashes.unwrap_or(1.0);
+            let dash: Vec<String> = linetype.pattern().iter().map(|x| tidy(x.abs() * longer).to_string()).collect();
             let dash = match own.linetype {
                 _ if !dash.is_empty() => format!(r#" stroke-dasharray="{}""#, dash.join(" ")),
                 Some(_) => r#" stroke-dasharray="none""#.to_string(),
@@ -247,7 +251,9 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             )?;
                         }
                     }
-                    Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
+                    Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Styled(_) | Shape::Wide(_) => {
+                        unreachable!("drawn as lines and text above")
+                    }
                     Shape::Curve(_) => {
                         for (pts, closed) in shape.outlines(0.0) {
                             let p = Path { vertices: pts.into_iter().map(|p| (p, 0.0)).collect(), closed };

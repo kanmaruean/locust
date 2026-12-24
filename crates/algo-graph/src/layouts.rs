@@ -88,6 +88,7 @@ impl NodeOp for DrawingLayoutNode {
                 port("turns_deg", ValueType::Number, ParamAccess::List, Some(json!(0.0)), "How far the drawing is turned in each viewport, counterclockwise (the last repeats)"),
                 port("frozen_layers", ValueType::Text, ParamAccess::List, Some(json!("")), "Layers hidden in each viewport, one text per viewport with commas between names (the last repeats). `*` stands for any letters: `*-TEXT, DIMENSIONS`, or `PLAN|*` for all of the external reference PLAN. Hiding the layer a block is put on hides the whole block"),
                 port("borders", ValueType::Bool, ParamAccess::List, Some(json!(false)), "Plot the edge of each viewport (the last repeats)"),
+                optional_port("border_layers", ValueType::Text, ParamAccess::List, "The layer of the sheet the edge of each viewport lies on, as `dxf_sheet` gives them (the last repeats). Whether that layer is plotted then counts, not `borders`"),
                 optional_port("title_block", ValueType::Drawing, ParamAccess::Item, "From a `title_block` node, or a drawing of your own in paper millimetres; goes in the lower right corner, with a border round the sheet as `drawing_sheet` draws it. A whole template from `title_block_side` brings its own border and goes corner to corner"),
                 optional_port("sheet", ValueType::Drawing, ParamAccess::List, "What is on the paper: drawings in mm from its lower left corner, laid over each other. A framed `drawing_sheet` of the same `paper` works too. `<SCALE>`, `<PAPER>` and `<SHEET>` in their texts, and in the title block's, are filled in; with viewports of different scales the scale is `AS SHOWN`"),
             ],
@@ -97,13 +98,14 @@ impl NodeOp for DrawingLayoutNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let ports = ["drawing", "name", "paper", "widths_mm", "heights_mm", "scales", "turns_deg", "frozen_layers", "borders"];
-        per_branch_with(inputs, &ports, &["corners", "look_at", "title_block", "sheet"], &["drawing"], |b, optional| {
+        per_branch_with(inputs, &ports, &["corners", "look_at", "title_block", "sheet", "border_layers"], &["drawing"], |b, optional| {
             let mut drawing = single_item(b[0], "drawing")?.as_drawing()?.clone();
             let corners: Vec<DVec2> = points(optional[0])?.iter().map(|p| p.truncate()).collect();
             let look_at: Vec<DVec2> = points(optional[1])?.iter().map(|p| p.truncate()).collect();
             let (widths, heights) = (numbers(b[3])?, numbers(b[4])?);
             let (scales, turns) = (numbers(b[5])?, numbers(b[6])?);
             let frozen = texts(b[7])?;
+            let edges = texts(optional[4])?;
             let borders: Vec<bool> = b[8].iter().map(Value::as_bool).collect::<Result<_, _>>()?;
             for (name, given) in [
                 ("widths_mm", widths.len()),
@@ -113,6 +115,7 @@ impl NodeOp for DrawingLayoutNode {
                 ("turns_deg", turns.len()),
                 ("frozen_layers", frozen.len()),
                 ("borders", borders.len()),
+                ("border_layers", edges.len()),
             ] {
                 if given > corners.len().max(1) {
                     return Err(bad(format!("{given} `{name}` for {} viewport(s): each viewport needs a corner in `corners`", corners.len())));
@@ -124,6 +127,7 @@ impl NodeOp for DrawingLayoutNode {
                 let taken = |n: &String| drawing.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n));
                 name = (1..).map(|k| format!("Sheet {k}")).find(|n| !taken(n)).unwrap_or_default();
             }
+            let sheet: Vec<&Drawing> = optional[3].iter().map(Value::as_drawing).collect::<Result<_, _>>()?;
             let mut viewports = Vec::new();
             for (i, &at) in corners.iter().enumerate() {
                 let of = |list: &[f64]| nth(list, i).unwrap_or(0.0);
@@ -140,6 +144,12 @@ impl NodeOp for DrawingLayoutNode {
                     )));
                 }
                 let layers = frozen.get(i).or(frozen.last()).map_or("", String::as_str);
+                let edge = edges.get(i).or(edges.last()).map(|l| l.trim()).filter(|l| !l.is_empty());
+                let on = |name: &str| {
+                    let found = sheet.iter().flat_map(|d| &d.layers).find(|l| l.name.eq_ignore_ascii_case(name));
+                    found.ok_or_else(|| bad(format!("viewport {}: the drawing in `sheet` has no layer '{name}' for `border_layers`", i + 1)))
+                };
+                let edge = edge.map(on).transpose()?;
                 let mut viewport = Viewport {
                     at,
                     size,
@@ -147,7 +157,8 @@ impl NodeOp for DrawingLayoutNode {
                     scale,
                     turn: of(&turns).to_radians(),
                     frozen: layers.split(',').map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
-                    border: nth(&borders, i).unwrap_or(false),
+                    border: edge.map_or(nth(&borders, i).unwrap_or(false), |l| l.plotted && !l.frozen && !l.off),
+                    edge: edge.map(|l| l.name.clone()),
                 };
                 drawing.aim(&mut viewport, nth(&look_at, i));
                 viewports.push(viewport);
@@ -156,7 +167,6 @@ impl NodeOp for DrawingLayoutNode {
                 [] => None,
                 t => Some(single_item(t, "title_block")?.as_drawing()?),
             };
-            let sheet: Vec<&Drawing> = optional[3].iter().map(Value::as_drawing).collect::<Result<_, _>>()?;
             drawing.add_layout(Layout::new(&name, paper, title_block, &sheet, viewports)?)?;
             Ok(vec![vec![Value::Drawing(drawing)]])
         })

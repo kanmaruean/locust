@@ -7,9 +7,10 @@ use std::sync::Arc;
 use super::annotations::Style;
 use super::fonts::Fonts;
 use super::images::Pictures;
-use super::{FIRST_FREE, dxf_text};
+use super::own::{OwnLineTypes, OwnStyles};
+use super::{FIRST_FREE, dxf_text, tidy};
 use crate::drawing::layouts::edge_layer;
-use crate::drawing::{Block, Drawing, Layer, Letters, Linetype, Link, Shape, host_layer, layer_name};
+use crate::drawing::{Block, Drawing, Layer, Letters, Linetype, Link, Pen, Plotting, Shape, Viewport, host_layer, layer_name};
 
 /// A layer of the file.
 pub(super) struct FileLayer {
@@ -27,6 +28,8 @@ pub(super) struct FileLayer {
 pub(super) struct FileBlock {
     pub name: String,
     pub block: Arc<Block>,
+    /// Only used on sheets, not in the model.
+    pub on_paper: bool,
 }
 
 #[derive(Default)]
@@ -37,6 +40,13 @@ pub(super) struct Tables {
     pub styles: Vec<Style>,
     pub pictures: Pictures,
     pub fonts: Fonts,
+    /// Line types and text styles that came with files.
+    pub lines: OwnLineTypes,
+    pub own: OwnStyles,
+    /// What the first sheet that came with a file says about plotting.
+    pub plotting: Option<Arc<Plotting>>,
+    /// The sheets are being looked at.
+    on_paper: bool,
     /// Place in `blocks` by the address of the block an insert points to.
     known: BTreeMap<usize, usize>,
     /// Places in `blocks` by the name a block came with.
@@ -65,13 +75,19 @@ fn file_layer(link: Option<&str>, name: &str) -> String {
 impl Tables {
     pub fn of(drawing: &Drawing) -> Self {
         let mut t = Self { scale: drawing.resolved_scale(), ..Self::default() };
+        // What came with a file keeps its layers and the names of its line types and blocks.
+        t.on_paper = true;
+        drawing.layouts.iter().filter(|l| l.plotting.is_some()).for_each(|l| t.add(&l.sheet));
+        t.on_paper = false;
         if !drawing.layers.iter().any(|l| l.name == "0") {
             t.layer(None, &Layer::new("0", 7, Linetype::Continuous, 25));
         }
         t.add(drawing);
-        drawing.layouts.iter().for_each(|l| t.add(&l.sheet));
+        t.on_paper = true;
+        drawing.layouts.iter().filter(|l| l.plotting.is_none()).for_each(|l| t.add(&l.sheet));
+        t.plotting = drawing.layouts.iter().find_map(|l| l.plotting.clone());
         for border in [false, true] {
-            let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border));
+            let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border && v.edge.is_none()));
             if used {
                 let layer = edge_layer(border, |n| t.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)).map(|l| &l.layer));
                 t.edges[border as usize].clone_from(&layer.name);
@@ -84,7 +100,7 @@ impl Tables {
             l.handle = if l.name == "0" { 0x10 } else { next };
             next += (l.name != "0") as u32;
         }
-        t.fonts = Fonts::of(&t.layers);
+        t.fonts = Fonts::of(&t.layers, t.own.names());
         t
     }
 
@@ -99,6 +115,7 @@ impl Tables {
         let name = file_layer(link.map(|l| l.0), &layer.name);
         if self.layer_names.insert(name.to_ascii_uppercase()) {
             let host = host_layer(link.map(|l| l.1), &layer.name);
+            self.lines.add(layer.linetype);
             self.layers.push(FileLayer { name, host, layer: layer.clone(), handle: 0, linked: link.is_some() });
         }
     }
@@ -108,6 +125,8 @@ impl Tables {
         let usual = drawing.resolved_scale();
         for e in &drawing.entities {
             Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, drawing.letters_of(e), &mut self.styles);
+            e.pen.linetype.into_iter().for_each(|l| self.lines.add(l));
+            self.own.add(&e.shape);
             if let Shape::Insert(i) = &e.shape {
                 self.block(&i.block);
             }
@@ -149,13 +168,29 @@ impl Tables {
                 .unwrap_or(wanted);
             self.block_names.insert(name.to_ascii_uppercase());
             self.named.entry(block.name.clone()).or_default().push(self.blocks.len());
-            self.blocks.push(FileBlock { name: name.clone(), block: Arc::clone(block) });
+            self.blocks.push(FileBlock { name: name.clone(), block: Arc::clone(block), on_paper: self.on_paper });
             if let Some(link) = &block.link {
                 self.add_linked(block, link, &name, &block.name);
             }
             self.blocks.len() - 1
         });
         self.known.insert(address(block), place);
+    }
+
+    /// The dash scale of an entity on a layer (group 48), when it needs one: `at` is how many units
+    /// of the drawing its dashes count for one.
+    pub fn dashes_of(&self, layer: &str, pen: Pen, at: f64) -> Option<f64> {
+        let own = pen.dashes.unwrap_or(1.0);
+        let k = match &self.plotting {
+            None => own,
+            Some(p) if p.dashes_on_paper => own / p.dashes,
+            Some(p) => own * at / p.dashes,
+        };
+        let dashed = || {
+            let by_layer = || self.layers.iter().find(|l| l.name == layer).map(|l| l.layer.linetype);
+            pen.linetype.or_else(by_layer).is_some_and(|l| !l.pattern().is_empty())
+        };
+        (tidy(k) != 1.0 && k.is_finite() && k > 0.0 && (pen.dashes.is_some() || dashed())).then_some(k)
     }
 
     /// Whether the file has external references.
@@ -169,8 +204,9 @@ impl Tables {
     }
 
     /// The layer the edge of a viewport lies on, plotted or not.
-    pub fn edge(&self, border: bool) -> &str {
-        &self.edges[border as usize]
+    pub fn edge(&self, v: &Viewport) -> &str {
+        let own = v.edge.as_ref().and_then(|e| self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(e)));
+        own.map_or(&self.edges[v.border as usize], |l| &l.name)
     }
 
     pub fn block_name(&self, block: &Arc<Block>) -> &str {

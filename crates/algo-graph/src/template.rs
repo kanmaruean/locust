@@ -155,6 +155,7 @@ impl NodeOp for DrawingImageNode {
                 across: across * size.x,
                 up: across.perp() * size.y,
                 window: None,
+                look: None,
                 fade: fade.round() as u8,
             }));
             Ok(vec![vec![Value::Drawing(d)], vec![Value::Number(size.x)], vec![Value::Number(size.y)]])

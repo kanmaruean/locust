@@ -7,7 +7,6 @@ use glam::DVec2;
 
 use super::clip::Window;
 use super::fill::hatch_pattern;
-use super::layouts::edge_layer;
 use super::sheet::{PAPER_EDGE, rectangle};
 use super::{Drawing, Entity, Fill, HATCH_SPACING, Layer, Layout, Linetype, Shape, Viewport, bad};
 use crate::error::Result;
@@ -59,12 +58,19 @@ impl Drawing {
         let mut out = Drawing { plot_scale: 1.0, page: Some((DVec2::ZERO, paper)), ..Drawing::default() };
         let edge = out.layer(Layer::new(PAPER_EDGE, 8, Linetype::Continuous, 0));
         out.push(edge, rectangle(DVec2::ZERO, paper));
-        // A layer both the model and the paper have is the model's, as in a file.
+        // A layer both the model and the paper have is the model's, as in a file; but a sheet that came
+        // with a file keeps its layers.
         let sheet = layout.sheet.flat();
+        let kept = layout.plotting.is_some();
         let layer = |i: usize| {
             let l = &sheet.layers[i];
-            self.layers.iter().find(|m| m.name.eq_ignore_ascii_case(&l.name)).unwrap_or(l).clone()
+            self.layers.iter().find(|m| !kept && m.name.eq_ignore_ascii_case(&l.name)).unwrap_or(l).clone()
         };
+        if kept {
+            sheet.layers.iter().for_each(|l| {
+                out.layer(l.clone());
+            });
+        }
         let (pictures, rest) = sheet.pictures_apart();
         // Pictures on the paper lie under the views, as a watermark does.
         for e in pictures {
@@ -81,10 +87,11 @@ impl Drawing {
                 seen.push(Seen { frozen: &v.frozen, model, corners });
                 seen.len() - 1
             });
-            out.look_through(v, &seen[known]);
+            let in_model = layout.plotting.as_ref().is_some_and(|p| !p.dashes_on_paper);
+            out.look_through(v, &seen[known], in_model);
         }
         for v in layout.viewports.iter().filter(|v| v.border) {
-            let edge = edge_layer(true, |n| self.layers.iter().chain(&sheet.layers).find(|l| l.name.eq_ignore_ascii_case(n)));
+            let edge = v.edge_layer(|n| sheet.layers.iter().chain(&self.layers).find(|l| l.name.eq_ignore_ascii_case(n)));
             let edge = out.layer(edge);
             let (lo, hi) = v.corners();
             out.push(edge, rectangle(lo, hi));
@@ -101,8 +108,8 @@ impl Drawing {
         out
     }
 
-    /// Add what is seen through a viewport.
-    fn look_through(&mut self, v: &Viewport, seen: &Seen) {
+    /// Add what is seen through a viewport, dashes as long as they are `in_model` or on paper.
+    fn look_through(&mut self, v: &Viewport, seen: &Seen, in_model: bool) {
         let model = &*seen.model;
         let usual = model.resolved_scale();
         let to_paper = v.transform();
@@ -129,15 +136,19 @@ impl Drawing {
                     // The lines of a hatch start from the model's origin and turn with it.
                     Shape::Hatch(loops) => {
                         let lines = vec![hatch_pattern(HATCH_SPACING * paper)];
-                        Shape::Fill(Fill { name: "ANSI31".into(), loops: loops.clone(), lines }).transformed(&to_paper, FINE)
+                        Shape::Fill(Fill { name: "ANSI31".into(), loops: loops.clone(), lines, size: None }).transformed(&to_paper, FINE)
                     }
                     part => part.transformed(&to_paper, FINE),
                 };
                 // Lines keep their width and dashes at any scale; text is made for one.
                 let sized = matches!(placed, Shape::Text { .. });
                 let scale = Some(paper / v.scale).filter(|s| sized && *s != 1.0);
+                let mut pen = e.pen;
+                if in_model && paper != v.scale {
+                    pen.dashes = Some(pen.dashes.unwrap_or(1.0) * paper / v.scale);
+                }
                 let own = Some(letters).filter(|l| sized && *l != self.layers[layer].letters);
-                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen: e.pen, scale, letters: own });
+                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen, scale, letters: own });
                 if whole {
                     add(placed);
                 } else {

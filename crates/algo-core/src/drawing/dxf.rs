@@ -8,6 +8,7 @@ mod fonts;
 mod images;
 mod layouts;
 mod notes;
+mod own;
 mod tables;
 
 use std::fmt::Display;
@@ -89,6 +90,9 @@ struct Dxf<'a, W: Write> {
     /// The colour, line type and line weight of the entity being written.
     ink: Ink,
     pen: Pen,
+    /// How many units of the drawing the dashes of the entity count for one: its plot scale, where
+    /// dashes are sized in the model.
+    dashes: f64,
     /// How its texts are written.
     letters: Letters,
     tables: &'a Tables,
@@ -98,13 +102,13 @@ impl<'a, W: Write> Dxf<'a, W> {
     /// For writing entities of model space, with handles from `next` on.
     fn new(w: &'a mut W, next: u32, tables: &'a Tables) -> Self {
         let (ink, pen, letters) = (Ink::ByLayer, Pen::default(), Letters::default());
-        Self { w, next, owner: MODEL, paper: false, ink, pen, letters, tables }
+        Self { w, next, owner: MODEL, paper: false, ink, pen, dashes: 1.0, letters, tables }
     }
 
     /// For writing the entities of the block `owner` into memory, with handles after `from`'s and in
     /// the same letters.
     fn inside(w: &'a mut W, from: &Dxf<'a, impl Write>, owner: u32) -> Self {
-        Self { owner, letters: from.letters, ..Self::new(w, from.next, from.tables) }
+        Self { owner, dashes: from.dashes, letters: from.letters, ..Self::new(w, from.next, from.tables) }
     }
 
     fn put(&mut self, code: u16, value: impl Display) -> Result<()> {
@@ -185,16 +189,25 @@ impl<'a, W: Write> Dxf<'a, W> {
             self.put(67, 1)?;
         }
         self.put(8, layer)?;
-        if let Some(l) = self.pen.linetype {
-            self.put(6, l.name())?;
+        if self.pen.linetype_by_block {
+            self.put(6, "BYBLOCK")?;
+        } else if let Some(l) = self.pen.linetype {
+            self.put(6, self.tables.lines.name(l))?;
         }
         match self.ink {
             Ink::ByLayer => {}
             Ink::ByBlock => self.put(62, 0)?,
             Ink::Index(c) => self.put(62, c)?,
         }
-        if let Some(w) = self.pen.lineweight {
+        if self.pen.weight_by_block {
+            self.put(370, -2)?;
+        } else if self.pen.usual_weight {
+            self.put(370, -3)?;
+        } else if let Some(w) = self.pen.lineweight {
             self.put(370, nearest_lineweight(w))?;
+        }
+        if let Some(k) = self.tables.dashes_of(layer, self.pen, self.dashes) {
+            self.num(48, k)?;
         }
         classes.iter().try_for_each(|c| self.put(100, c))
     }
@@ -250,7 +263,12 @@ impl<'a, W: Write> Dxf<'a, W> {
         let names = self.tables.layer_names(drawing);
         for e in some {
             (self.ink, self.pen, self.letters) = (e.ink, e.pen, drawing.letters_of(e));
-            self.shape(&names[e.layer], &e.shape, e.scale.unwrap_or(scale), dims)?;
+            let scale = e.scale.unwrap_or(scale);
+            // Blocks are drawn once for all places, and what is on paper is sized there.
+            if self.owner == MODEL {
+                self.dashes = scale;
+            }
+            self.shape(&names[e.layer], &e.shape, scale, dims)?;
         }
         (self.ink, self.pen, self.letters) = (Ink::ByLayer, Pen::default(), Letters::default());
         Ok(())
@@ -300,6 +318,8 @@ impl<'a, W: Write> Dxf<'a, W> {
             Shape::Dimension(d) => self.dimensions(layer, d, scale, blocks),
             Shape::Leader { .. } => self.leader(layer, shape, scale),
             Shape::Note(n) => self.note(layer, n, scale),
+            Shape::Styled(t) => self.styled(layer, t),
+            Shape::Wide(w) => self.wide(layer, w),
             Shape::Curve(c) => {
                 let pts = c.points();
                 let z = pts[0].z;
@@ -363,6 +383,7 @@ impl<'a, W: Write> Dxf<'a, W> {
                 }
                 _ => (0.0, 1.0),
             };
+            let (angle, times) = fill.size.map_or((angle, times), |s| (s.angle.to_degrees(), s.scale));
             self.num(52, tidy(angle))?;
             self.num(41, times)?;
             self.put(77, 0)?;
@@ -419,7 +440,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let zero = drawing.layers.iter().any(|l| l.name == "0");
     let named = tables.layers.len() - !zero as usize;
     let fixed = FIRST_FREE + (2 * named + styles.len()) as u32 + 16;
-    let next = tables.fonts.number(tables.pictures.number(fixed));
+    let next = tables.own.number(tables.lines.number(tables.fonts.number(tables.pictures.number(fixed))));
     let mut d = Dxf::new(&mut body, next, &tables);
     d.entities(drawing, scale, &mut dims)?;
     let mut sheets = d.paper_spaces(&drawing.layouts, &mut dims)?;
@@ -428,6 +449,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     }
     let mut blocks: Vec<Definition> = Vec::new();
     for b in &tables.blocks {
+        d.dashes = if b.on_paper { 1.0 } else { scale };
         blocks.push(d.definition(&b.name, &b.block, &mut dims)?);
     }
     blocks.extend(dims.into_iter().map(Definition::from));
@@ -450,7 +472,11 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.put(9, "$EXTMAX")?;
     d.at3(10, hi.extend(0.0))?;
     // Dashes are sized for the plot scale, or on the sheets, where every viewport shows them alike.
-    let dashes = if first.is_some() { 1.0 } else { scale };
+    // A sheet that came with a file brings its way of sizing them.
+    let plotting = tables.plotting.as_deref();
+    let dashes = plotting.map_or(if first.is_some() { 1.0 } else { scale }, |p| p.dashes);
+    let on_paper = plotting.map_or(first.is_some(), |p| p.dashes_on_paper);
+    let on_screen = plotting.is_none_or(|p| p.weights_on_screen);
     for (name, code, value) in [("$LTSCALE", 40, dashes), ("$DIMSCALE", 40, scale), ("$TEXTSIZE", 40, 2.5 * scale)] {
         d.put(9, name)?;
         d.num(code, value)?;
@@ -463,10 +489,15 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     }
     // Millimetres, metric patterns, line weights shown, dashes sized in model units without sheets.
     for (name, code, value) in
-        [("$INSUNITS", 70, 4), ("$MEASUREMENT", 70, 1), ("$LWDISPLAY", 290, 1), ("$PSLTSCALE", 70, first.is_some() as u8), ("$LUNITS", 70, 2)]
+        [("$INSUNITS", 70, 4), ("$MEASUREMENT", 70, 1), ("$LWDISPLAY", 290, on_screen as u8), ("$PSLTSCALE", 70, on_paper as u8), ("$LUNITS", 70, 2)]
     {
         d.put(9, name)?;
         d.put(code, value)?;
+    }
+    if let Some(p) = plotting {
+        // Pens by colour (`.ctb`), or by name (`.stb`).
+        d.put(9, "$PSTYLEMODE")?;
+        d.put(290, !p.styles.to_ascii_lowercase().ends_with(".stb") as u8)?;
     }
     if tables.linked() {
         // Layers of external references look as this file says, not as theirs do.
@@ -520,7 +551,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.put(0, "ENDTAB")?;
 
     let linetypes: Vec<Linetype> = Linetype::ALL.into_iter().filter(|l| *l != Linetype::Continuous).collect();
-    d.table("LTYPE", T_LTYPE, 3 + linetypes.len())?;
+    d.table("LTYPE", T_LTYPE, 3 + linetypes.len() + tables.lines.own.len())?;
     for (handle, name) in [(0x14, "ByBlock"), (0x15, "ByLayer"), (0x16, "Continuous")] {
         d.record("LTYPE", handle, T_LTYPE, "AcDbLinetypeTableRecord", name)?;
         d.put(70, 0)?;
@@ -531,7 +562,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     }
     for l in linetypes {
         let h = d.free();
-        d.record("LTYPE", h, T_LTYPE, "AcDbLinetypeTableRecord", l.name())?;
+        d.record("LTYPE", h, T_LTYPE, "AcDbLinetypeTableRecord", &tables.lines.name(l))?;
         d.put(70, 0)?;
         d.put(3, match l {
             Linetype::Hidden => "Hidden __ __ __ __ __ __",
@@ -546,6 +577,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
             d.put(74, 0)?;
         }
     }
+    d.own_lines()?;
     d.put(0, "ENDTAB")?;
 
     d.table("LAYER", T_LAYER, tables.layers.len())?;
@@ -559,11 +591,15 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         // A layer that is off has a negative colour.
         let color = i16::from(l.color.max(1));
         d.put(62, if l.off { -color } else { color })?;
-        d.put(6, l.linetype.name())?;
+        d.put(6, tables.lines.name(l.linetype))?;
         if !l.plotted {
             d.put(290, 0)?;
         }
-        d.put(370, nearest_lineweight(l.lineweight))?;
+        if l.usual_weight {
+            d.put(370, -3)?;
+        } else {
+            d.put(370, nearest_lineweight(l.lineweight))?;
+        }
         d.handle(390, PLOT_NORMAL)?;
     }
     d.put(0, "ENDTAB")?;
@@ -681,7 +717,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(6, "BYLAYER")?;
     }
     d.picture_objects()?;
-    d.layout(&Tab { name: "Model", handle: MODEL_LAYOUT, block: MODEL, order: 0, paper: None, extents: (lo, hi), viewport: None })?;
+    d.layout(&Tab { name: "Model", handle: MODEL_LAYOUT, block: MODEL, order: 0, paper: None, extents: (lo, hi), viewport: None, plotting: None })?;
     for (i, s) in sheets.iter().enumerate() {
         d.layout(&s.tab(i + 1))?;
     }

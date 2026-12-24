@@ -1,24 +1,16 @@
 //! Lines, arcs, polylines, meshes and filled corners.
 
 use std::collections::HashSet;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use glam::{DVec2, DVec3};
 
 use super::build::{Build, Look, Place, Target, plane_axes};
 use super::pairs::Item;
-use crate::drawing::{Fill, Path, Shape, bulge_arc};
+use crate::drawing::{Corner, Fill, Path, Shape, WidePath};
 
 /// Most edges one mesh shows.
 const MAX_EDGES: usize = 200_000;
-
-/// A corner of a polyline: where it is, and the bulge and the widths of the piece after it.
-#[derive(Debug, Clone, Copy, Default)]
-struct Corner {
-    at: DVec2,
-    bulge: f64,
-    widths: [f64; 2],
-}
 
 /// How far round an arc goes from one angle to another, a whole turn when they are the same.
 pub(super) fn sweep(start: f64, end: f64) -> f64 {
@@ -135,12 +127,16 @@ impl<'a, 'f> Build<'a, 'f> {
         if corners.len() < 2 {
             return;
         }
-        let vertices = corners.iter().map(|c| (c.at, c.bulge)).collect();
-        let mut shapes = vec![Shape::Path(Path { vertices, closed })];
-        if corners.iter().any(|c| c.widths[0].max(c.widths[1]) > 0.0) {
-            self.notes.count("# polylines with a width came in as lines with filled shapes on them");
-            shapes.extend(bands(corners, closed).into_iter().map(|b| Shape::Fill(Fill::solid(b))));
-        }
+        let wide = WidePath { corners: corners.to_vec(), closed };
+        let has_width = corners.iter().any(|c| c.widths[0].max(c.widths[1]) > 0.0);
+        let shapes = if has_width && self.exact {
+            vec![Shape::Wide(Box::new(wide))]
+        } else {
+            if has_width {
+                self.notes.count("# polylines with a width came in as lines with filled shapes on them");
+            }
+            wide.parts()
+        };
         self.add_flat(target, look, i, place, height, shapes);
     }
 
@@ -266,66 +262,4 @@ impl<'a, 'f> Build<'a, 'f> {
             self.add(target, look, Shape::Path(Path { vertices, closed }));
         }
     }
-}
-
-/// What the widths of a polyline fill: loops that belong together where its pieces meet edge to
-/// edge, others on their own.
-fn bands(corners: &[Corner], closed: bool) -> Vec<Vec<Path>> {
-    let n = corners.len();
-    let count = if closed { n } else { n - 1 };
-    // The directions a piece sets off and arrives in.
-    let ways: Vec<[DVec2; 2]> = (0..count)
-        .map(|k| {
-            let (a, b, bulge) = (corners[k].at, corners[(k + 1) % n].at, corners[k].bulge);
-            let straight = (b - a).normalize_or_zero();
-            let half = 2.0 * bulge.atan();
-            [DVec2::from_angle(-half).rotate(straight), DVec2::from_angle(half).rotate(straight)]
-        })
-        .collect();
-    // The offset to the left where piece `k` starts or ends, and whether its neighbour there shares
-    // it, both being cut along the mitre between them.
-    let side = |k: usize, end: usize| -> (DVec2, bool) {
-        let (way, half) = (ways[k][end], 0.5 * corners[k].widths[end]);
-        let next = if end == 1 { k + 1 } else { k + count - 1 };
-        let is_there = closed || if end == 1 { k + 1 < count } else { k > 0 };
-        let other = next % count;
-        let (other_way, other_half) = (ways[other][1 - end], 0.5 * corners[other].widths[1 - end]);
-        let open = 1.0 + way.dot(other_way);
-        if !is_there || (half - other_half).abs() > 1e-9 * half.max(other_half) || open < 0.3 {
-            return (way.perp() * half, false);
-        }
-        ((way + other_way).perp() * (half / open), true)
-    };
-    let mut out: Vec<Vec<Path>> = Vec::new();
-    let mut joined = false;
-    for k in 0..count {
-        let (a, b, bulge) = (corners[k].at, corners[(k + 1) % n].at, corners[k].bulge);
-        if a == b || corners[k].widths[0].max(corners[k].widths[1]) <= 0.0 {
-            joined = false;
-            continue;
-        }
-        let ((from, _), (to, meets)) = (side(k, 0), side(k, 1));
-        let vertices = if bulge == 0.0 {
-            vec![(a + from, 0.0), (a - from, 0.0), (b - to, 0.0), (b + to, 0.0)]
-        } else if corners[k].widths[0] == corners[k].widths[1] {
-            vec![(a - from, bulge), (b - to, 0.0), (b + to, -bulge), (a + from, 0.0)]
-        } else {
-            // Growing along an arc: no arcs any more.
-            let (c, r, start, turn) = bulge_arc(a, b, bulge);
-            let steps = (turn.abs() / (PI / 24.0)).ceil() as usize;
-            let at = |s: f64, side: f64| {
-                let half = 0.5 * (corners[k].widths[0] + (corners[k].widths[1] - corners[k].widths[0]) * s);
-                (c + DVec2::from_angle(start + turn * s) * (r + side * half), 0.0)
-            };
-            let s = |j: usize| j as f64 / steps as f64;
-            (0..=steps).map(|j| at(s(j), 1.0)).chain((0..=steps).rev().map(|j| at(s(j), -1.0))).collect()
-        };
-        let band = Path { vertices, closed: true };
-        match out.last_mut() {
-            Some(last) if joined => last.push(band),
-            _ => out.push(vec![band]),
-        }
-        joined = meets;
-    }
-    out
 }

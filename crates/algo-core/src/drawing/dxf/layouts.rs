@@ -1,5 +1,6 @@
 //! Sheets: the tab each has, the paper space its entities lie in, and its viewports.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use glam::{DVec2, DVec3};
@@ -7,7 +8,7 @@ use glam::{DVec2, DVec3};
 use super::annotations::DimBlock;
 use super::blocks::Definition;
 use super::{Dxf, LAYOUTS, PAPER, PAPER_BEGIN, PAPER_END, PAPER_LAYOUT, dxf_text};
-use crate::drawing::{Layout, Paper, Viewport, layer_name};
+use crate::drawing::{Layout, Paper, Plotting, Viewport, layer_name};
 use crate::error::Result;
 
 /// A tab of the file, the model's or a sheet's.
@@ -22,6 +23,7 @@ pub(super) struct Tab<'a> {
     pub extents: (DVec2, DVec2),
     /// The sheet's main viewport.
     pub viewport: Option<u32>,
+    pub plotting: Option<&'a Plotting>,
 }
 
 /// A sheet, or the empty one of a file without any.
@@ -33,6 +35,7 @@ pub(super) struct Space<'a> {
     pub paper: Option<&'a Paper>,
     pub extents: (DVec2, DVec2),
     pub viewport: Option<u32>,
+    pub plotting: Option<&'a Plotting>,
 }
 
 /// The driver sheets are set up for, which every AutoCAD has.
@@ -54,6 +57,7 @@ impl Space<'_> {
             paper: None,
             extents: (DVec2::ZERO, DVec2::new(420.0, 297.0)),
             viewport: None,
+            plotting: None,
         }
     }
 
@@ -66,6 +70,7 @@ impl Space<'_> {
             paper: self.paper,
             extents: self.extents,
             viewport: self.viewport,
+            plotting: self.plotting,
         }
     }
 }
@@ -111,6 +116,7 @@ impl<'a, W: Write> Dxf<'a, W> {
             let mut body = Vec::new();
             let mut inside = Dxf::inside(&mut body, self, definition.record);
             inside.paper = true;
+            inside.dashes = 1.0;
             let viewport = inside.sheet(l, dims)?;
             self.next = inside.next;
             if i == 0 {
@@ -119,7 +125,9 @@ impl<'a, W: Write> Dxf<'a, W> {
                 definition.body = body;
             }
             let extents = l.sheet.bounds().unwrap_or((DVec2::ZERO, l.paper.size));
-            out.push(Space { definition, layout, name, paper: Some(&l.paper), extents, viewport: Some(viewport) });
+            let extents = (extents.0 + l.corner(), extents.1 + l.corner());
+            let plotting = l.plotting.as_deref();
+            out.push(Space { definition, layout, name, paper: Some(&l.paper), extents, viewport: Some(viewport), plotting });
         }
         Ok(out)
     }
@@ -128,10 +136,12 @@ impl<'a, W: Write> Dxf<'a, W> {
     fn sheet(&mut self, layout: &Layout, dims: &mut Vec<DimBlock>) -> Result<u32> {
         let paper = layout.paper.size;
         // The main viewport is the sheet itself, as the tab shows it.
+        let corner = layout.corner();
         let whole = Viewport {
-            at: DVec2::ZERO,
+            at: corner,
             size: paper,
-            look_at: 0.5 * paper,
+            look_at: corner + 0.5 * paper,
+            edge: None,
             scale: 1.0,
             turn: 0.0,
             frozen: Vec::new(),
@@ -140,18 +150,25 @@ impl<'a, W: Write> Dxf<'a, W> {
         let main = self.viewport(&whole, 1)?;
         // Pictures next: what comes later covers them, and a watermark lies under the views.
         let scale = layout.sheet.resolved_scale();
-        let (pictures, rest) = layout.sheet.pictures_apart();
-        self.entities_of(&layout.sheet, pictures, scale, dims)?;
+        let sheet = if corner == DVec2::ZERO {
+            Cow::Borrowed(&layout.sheet)
+        } else {
+            let mut moved = layout.sheet.clone();
+            moved.entities.iter_mut().for_each(|e| e.shape = e.shape.moved(corner));
+            Cow::Owned(moved)
+        };
+        let (pictures, rest) = sheet.pictures_apart();
+        self.entities_of(&sheet, pictures, scale, dims)?;
         for (i, v) in layout.viewports.iter().enumerate() {
-            self.viewport(v, i + 2)?;
+            self.viewport(&Viewport { at: v.at + corner, ..v.clone() }, i + 2)?;
         }
-        self.entities_of(&layout.sheet, rest, scale, dims)?;
+        self.entities_of(&sheet, rest, scale, dims)?;
         Ok(main)
     }
 
     fn viewport(&mut self, v: &Viewport, number: usize) -> Result<u32> {
         let tables = self.tables;
-        let handle = self.entity("VIEWPORT", tables.edge(v.border), "AcDbViewport")?;
+        let handle = self.entity("VIEWPORT", tables.edge(v), "AcDbViewport")?;
         self.at3(10, (v.at + 0.5 * v.size).extend(0.0))?;
         self.num(40, v.size.x)?;
         self.num(41, v.size.y)?;
@@ -191,13 +208,13 @@ impl<'a, W: Write> Dxf<'a, W> {
     pub(super) fn sheet_header(&mut self, layout: &Layout) -> Result<()> {
         self.put(9, "$TILEMODE")?;
         self.put(70, 0)?;
-        let paper = layout.paper.size;
+        let (paper, corner) = (layout.paper.size, layout.corner());
         let (lo, hi) = layout.sheet.bounds().unwrap_or((DVec2::ZERO, paper));
-        for (name, p) in [("$PINSBASE", DVec2::ZERO), ("$PEXTMIN", lo), ("$PEXTMAX", hi)] {
+        for (name, p) in [("$PINSBASE", DVec2::ZERO), ("$PEXTMIN", lo + corner), ("$PEXTMAX", hi + corner)] {
             self.put(9, name)?;
             self.at3(10, p.extend(0.0))?;
         }
-        for (name, p) in [("$PLIMMIN", DVec2::ZERO), ("$PLIMMAX", paper)] {
+        for (name, p) in [("$PLIMMIN", corner), ("$PLIMMAX", corner + paper)] {
             self.put(9, name)?;
             self.at(10, p)?;
         }
@@ -207,7 +224,9 @@ impl<'a, W: Write> Dxf<'a, W> {
     /// A tab and how it is plotted: a sheet at its own size, 1:1, to its edges.
     pub(super) fn layout(&mut self, tab: &Tab) -> Result<()> {
         let size = tab.paper.map_or(DVec2::new(420.0, 297.0), |p| p.size);
-        let [side, end] = if tab.paper.is_some() { [0.0; 2] } else { [7.5, 20.0] };
+        let page = tab.plotting.and_then(|p| p.page);
+        let margins = page.map_or(if tab.paper.is_some() { [0.0; 4] } else { [7.5, 20.0, 7.5, 20.0] }, |p| p.margins);
+        let corner = page.map_or(DVec2::ZERO, |p| p.corner);
         self.put(0, "LAYOUT")?;
         self.handle(5, tab.handle)?;
         self.handle(330, LAYOUTS)?;
@@ -215,26 +234,36 @@ impl<'a, W: Write> Dxf<'a, W> {
         self.put(1, "")?;
         match tab.paper {
             Some(paper) => {
-                self.put(2, PLOTTER)?;
-                self.put(4, media(paper))?;
+                let own = tab.plotting.filter(|p| p.page.is_some()).map(|p| p.device.each_ref().map(|d| dxf_text(d)));
+                let [plotter, media] = own.unwrap_or_else(|| [PLOTTER.into(), media(paper)]);
+                self.put(2, plotter)?;
+                self.put(4, media)?;
             }
             None => self.put(4, "A3")?,
         }
         self.put(6, "")?;
-        for (code, v) in [(40, side), (41, end), (42, side), (43, end), (44, size.x), (45, size.y)] {
+        for (code, v) in (40..44).zip(margins).chain([(44, size.x), (45, size.y)]) {
             self.num(code, v)?;
         }
-        for code in [46, 47, 48, 49, 140, 141] {
-            self.num(code, 0.0)?;
+        let origin = page.map_or(DVec2::ZERO, |p| p.origin);
+        let window = page.and_then(|p| p.window);
+        let [from, to] = window.unwrap_or_default();
+        for (code, v) in [(46, origin.x), (47, origin.y), (48, from.x), (49, from.y), (140, to.x), (141, to.y)] {
+            self.num(code, v)?;
         }
         self.num(142, 1.0)?;
         self.num(143, 1.0)?;
         // The model's tab; or viewports first, with line weights and plot styles at a usual scale.
-        self.put(70, if tab.order == 0 { 1024 } else if tab.paper.is_some() { 512 + 128 + 32 + 16 } else { 0 })?;
-        for (code, v) in [(72, 1), (73, 0), (74, 5)] {
+        let how = tab.plotting.map_or(128 + 32, |p| {
+            32 * i64::from(p.with_styles) + 64 * i64::from(p.scaled_weights) + 128 * i64::from(p.with_weights)
+        });
+        let how = page.map_or(512 + 16 + how, |p| p.flags);
+        self.put(70, if tab.order == 0 { 1024 } else if tab.paper.is_some() { how } else { 0 })?;
+        // In millimetres, not turned, and the whole sheet or a window of it.
+        for (code, v) in [(72, 1), (73, 0), (74, if window.is_some() { 4 } else { 5 })] {
             self.put(code, v)?;
         }
-        self.put(7, "")?;
+        self.put(7, tab.plotting.map_or(String::new(), |p| dxf_text(&p.styles)))?;
         self.put(75, 16)?;
         self.num(147, 1.0)?;
         self.num(148, 0.0)?;
@@ -243,8 +272,8 @@ impl<'a, W: Write> Dxf<'a, W> {
         self.put(1, tab.name)?;
         self.put(70, 1)?;
         self.put(71, tab.order)?;
-        self.at(10, DVec2::ZERO)?;
-        self.at(11, size)?;
+        self.at(10, corner)?;
+        self.at(11, corner + size)?;
         self.at3(12, DVec3::ZERO)?;
         self.at3(14, tab.extents.0.extend(0.0))?;
         self.at3(15, tab.extents.1.extend(0.0))?;

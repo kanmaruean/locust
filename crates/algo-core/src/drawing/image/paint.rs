@@ -74,6 +74,9 @@ impl Picture {
     /// the drawing to pixels, y down. Each pixel gets the average of the part of the picture it
     /// covers, so small pictures stay readable.
     pub(crate) fn paint(&self, rgb: &mut [u8], size: [usize; 2], place: impl Fn(DVec2) -> DVec2) {
+        if self.image.is_missing() {
+            return;
+        }
         let corners = self.corners().map(&place);
         let top = corners[3];
         let sides = DMat2::from_cols(corners[2] - top, corners[0] - top);
