@@ -360,6 +360,23 @@ fn svg_is_real_size() {
 }
 
 #[test]
+fn svg_lines_have_their_true_width() {
+    let mut d = Drawing { plot_scale: 50.0, ..Drawing::default() };
+    for (name, weight) in [("ZERO", 0), ("THIN", 5), ("THICK", 50)] {
+        let layer = d.layer(Layer::new(name, 7, Linetype::Continuous, weight));
+        d.push(layer, Shape::Line(DVec2::ZERO, DVec2::new(1000.0, 500.0)));
+    }
+    let mut out = Vec::new();
+    write_svg(&d, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    // On a drawing 1:50, in its own millimetres. A width of 0 would not be drawn at all.
+    for (name, width) in [("ZERO", "2.5"), ("THIN", "2.5"), ("THICK", "25")] {
+        let group = text.lines().find(|l| l.contains(&format!(r#"data-layer="{name}""#))).unwrap();
+        assert!(group.contains(&format!(r#"stroke-width="{width}""#)), "{group}");
+    }
+}
+
+#[test]
 fn refuses_bad_input() {
     let cube = || src(Mesh::box_centered(DVec3::ZERO, DVec3::ONE).unwrap());
     assert!(ViewFrame::named("sideways").is_err());

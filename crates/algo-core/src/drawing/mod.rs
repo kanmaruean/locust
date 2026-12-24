@@ -114,6 +114,9 @@ impl Linetype {
     }
 }
 
+/// How thick a line of thickness 0 is drawn, in hundredths of a millimetre: as thin as they come.
+pub(crate) const THINNEST: u16 = 5;
+
 /// A drawing layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
@@ -121,7 +124,7 @@ pub struct Layer {
     /// AutoCAD colour index, 1 to 255 (7 is black on white and white on black).
     pub color: u8,
     pub linetype: Linetype,
-    /// Line thickness on paper in hundredths of a millimetre.
+    /// Line thickness on paper in hundredths of a millimetre; 0 for the thinnest there is.
     pub lineweight: u16,
     /// Shown nowhere, and neither is any block put on it.
     pub frozen: bool,
