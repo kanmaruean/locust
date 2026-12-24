@@ -169,7 +169,7 @@ fn external_references_name_their_file_and_layers_only() {
     let walls = plan.layer(Layer::new("WALLS", 7, Linetype::Continuous, 50));
     plan.push(walls, Shape::Line(DVec2::ZERO, DVec2::X * 9000.0));
     plan.push(walls, Shape::Insert(Insert::new(lamp(), DVec2::ZERO)));
-    let plan = Block::new("PLAN", DVec2::ZERO, plan, vec![]).linked(Link { path: "xref/plan.dwg".into(), overlay: false });
+    let plan = Block::new("PLAN", DVec2::ZERO, plan, vec![]).linked(Link { path: "xref/plan.dwg".into(), ..Link::default() });
     let d = put(&Arc::new(plan), DVec2::ZERO);
     let flat = d.flat();
     let names: Vec<&str> = flat.layers.iter().map(|l| l.name.as_str()).collect();
@@ -177,10 +177,10 @@ fn external_references_name_their_file_and_layers_only() {
     let text = dxf(&d);
     let records = records(&text);
     let block = records.iter().find(|r| r[0].1 == "BLOCK" && value(r, "2") == "PLAN").unwrap();
-    assert_eq!((value(block, "70"), value(block, "1")), ("4", "xref/plan.dwg"));
+    assert_eq!((value(block, "70"), value(block, "1")), ("4", r".\xref\plan.dwg"));
     let layers: Vec<(&str, &str)> =
         records.iter().filter(|r| r[0].1 == "LAYER").map(|r| (value(r, "2"), value(r, "70"))).collect();
-    assert_eq!(layers, [("0", "0"), ("LIGHTS", "0"), ("PLAN|WALLS", "48"), ("PLAN|BODY", "48")]);
+    assert_eq!(layers, [("0", "0"), ("LIGHTS", "0"), ("PLAN|WALLS", "16"), ("PLAN|BODY", "16")]);
     assert!(!text.contains("LAMP") && !records.iter().any(|r| r[0].1 == "LINE"), "what the file holds stays in it");
 }
 

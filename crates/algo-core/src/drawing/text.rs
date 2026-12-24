@@ -3,6 +3,7 @@
 
 use glam::DVec2;
 
+use super::thai;
 use crate::render::glyph_5x7;
 
 /// Where a text's position lies across it.
@@ -34,8 +35,7 @@ pub(crate) const LINE_PITCH: f64 = 5.0 / 3.0;
 /// The width of a character in Arial, as a part of its capital height.
 fn advance(c: char) -> f64 {
     let em = match c {
-        // Thai vowels and tone marks above and below a letter.
-        '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}' => 0.0,
+        '\u{0E01}'..='\u{0E59}' => 0.556 * thai::width(c).unwrap_or(1.0),
         'i' | 'j' | 'l' | '\'' | '|' => 0.24,
         ' ' | '.' | ',' | ':' | ';' | '!' | 'I' | '/' | '\\' | 'f' | 't' => 0.28,
         '(' | ')' | '-' | 'r' | '`' | '"' => 0.34,
@@ -80,8 +80,8 @@ pub(crate) fn wrap(text: &str, width: f64) -> Vec<String> {
                 out.push(std::mem::take(&mut line));
             }
             for c in word.chars() {
-                // A mark on a letter stays with it.
-                if !line.is_empty() && advance(c) > 0.0 && line_width(&line) + advance(c) > width {
+                let parts = thai::parts_between(line.chars().next_back(), c);
+                if !line.is_empty() && parts && line_width(&line) + advance(c) > width {
                     out.push(std::mem::take(&mut line));
                 }
                 line.push(c);
@@ -123,9 +123,13 @@ pub(crate) fn strokes(text: &str, align: Align, valign: VAlign) -> Vec<(DVec2, D
         // The font has only capitals: squeeze them evenly into the room the text takes.
         let capital = |c: char| if advance(c) > 0.0 { advance(c.to_ascii_uppercase()) } else { 0.0 };
         let squeeze = line_width(line) / line.chars().map(capital).sum::<f64>().max(1e-9);
-        for c in line.chars() {
+        let mut thai = thai::Pen::default();
+        let mut letters = line.chars().peekable();
+        while let Some(c) = letters.next() {
             let wide = capital(c) * squeeze;
-            if wide > 0.0 {
+            let unit = 0.556 / CAPITAL / 12.0;
+            let is_thai = thai.draw(c, letters.peek().copied(), DVec2::new(x, start.y), DVec2::new(unit * squeeze, unit), &mut out);
+            if wide > 0.0 && !is_thai {
                 let glyph = glyph_5x7(c.to_ascii_uppercase());
                 let lit = |col: i32, row: i32| {
                     (0..5).contains(&col) && (0..7).contains(&row) && glyph[row as usize] >> (4 - col) & 1 == 1

@@ -2,11 +2,15 @@
 //! draws one (SVG, PNG, the preview, the sheets' viewports).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::rc::Rc;
 
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 
-use super::{Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Picture, Shape};
+use super::{
+    Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Path, PatternLine, Pen, Picture, Shape, VAlign, host_layer,
+};
 use crate::geometry::Polyline;
 
 /// Blocks this deep inside each other are as many as a drawing can use.
@@ -90,16 +94,28 @@ impl Shape {
             }),
             Self::Solid(p) => Self::Solid(p.map(on)),
             Self::Text { at, height, text, angle, align, valign } => {
-                // Letters are kept readable: a mirror moves a text and turns it, no more.
+                // Letters are kept readable: a mirrored text stands where its mirror image would,
+                // turned round where that ran backwards.
                 let along = way(DVec2::from_angle(*angle));
-                let along = if mirrored && along.x < -1e-9 * along.length() { -along } else { along };
+                let turned = mirrored && along.x < -1e-9 * along.length();
+                let along = if turned { -along } else { along };
+                let align = match align {
+                    Align::Left if turned => Align::Right,
+                    Align::Right if turned => Align::Left,
+                    a => *a,
+                };
+                let valign = match valign {
+                    VAlign::Top if mirrored && !turned => VAlign::Base,
+                    VAlign::Base if mirrored && !turned => VAlign::Top,
+                    v => *v,
+                };
                 Self::Text {
                     at: on(*at),
                     height: *height,
                     text: text.clone(),
                     angle: along.to_angle(),
-                    align: *align,
-                    valign: *valign,
+                    align,
+                    valign,
                 }
             }
             Self::Curve(c) => {
@@ -127,92 +143,169 @@ impl PatternLine {
     }
 }
 
+/// Where the entities of one layer of a block go, `None` for those of a frozen one.
+#[derive(Debug, Clone, Copy)]
+enum Spot {
+    /// The layer of the insert: what lies on layer `0`.
+    Host,
+    At(usize),
+}
+
+/// Where a block is put: what holds for everything it shows.
+struct Put<'a> {
+    /// The entity it is drawn as, on a layer of the finished drawing.
+    host: &'a Entity,
+    /// The external reference it lies in.
+    link: Option<&'a Block>,
+    /// Where the block it lies in was put, and that one's plot scale.
+    outer: DAffine2,
+    scale: f64,
+    /// The plot scale of the drawing itself, for line widths and dashes: CAD programs size those
+    /// for the sheet, however much a block is stretched.
+    pens: f64,
+    depth: usize,
+}
+
+/// A drawing being taken apart.
+struct Flattening {
+    out: Drawing,
+    /// Place of a layer by its name in upper case.
+    layers: HashMap<String, usize>,
+    /// Where the layers of a block went, by the block and the external reference it lies in.
+    known: HashMap<(*const Block, *const Block), Rc<[Option<Spot>]>>,
+    /// How far curves that turn into chords may be off.
+    tol: f64,
+}
+
+impl Flattening {
+    fn layer(&mut self, layer: Layer) -> usize {
+        *self.layers.entry(layer.name.to_ascii_uppercase()).or_insert_with(|| {
+            self.out.layers.push(layer);
+            self.out.layers.len() - 1
+        })
+    }
+
+    fn spots(&mut self, block: &Block, link: Option<&Block>) -> Rc<[Option<Spot>]> {
+        let key = (std::ptr::from_ref(block), link.map_or(std::ptr::null(), std::ptr::from_ref));
+        if let Some(known) = self.known.get(&key) {
+            return Rc::clone(known);
+        }
+        let spots = block.drawing.layers.iter().map(|l| match l.name.as_str() {
+            _ if l.frozen => None,
+            "0" => Some(Spot::Host),
+            name => {
+                let shown = link.and_then(|b| b.link.as_ref()).map_or_else(|| l.clone(), |k| k.shown(l));
+                let place = self.layer(Layer { name: host_layer(link.map(|b| b.name.as_str()), name), ..shown });
+                (!self.out.layers[place].frozen).then_some(Spot::At(place))
+            }
+        });
+        let spots: Rc<[Option<Spot>]> = spots.collect();
+        self.known.insert(key, Rc::clone(&spots));
+        spots
+    }
+
+    /// Add what an insert shows.
+    fn explode(&mut self, insert: &Insert, put: &Put) {
+        let block = &*insert.block;
+        let host = put.host;
+        let link = if block.link.is_some() { Some(block) } else { put.link };
+        if put.depth >= MAX_DEPTH {
+            return;
+        }
+        let m = put.outer * insert.transform(put.scale);
+        let own = block.drawing.plot_scale;
+        let times = mean_scale(&m.matrix2);
+        let spots = self.spots(block, link);
+        // A reference can be shown in one colour and line weight.
+        let all = link.and_then(|b| b.link.as_ref());
+        let (one_color, one_weight) = all.map_or((None, None), |l| (l.color, l.lineweight));
+        // `ByBlock` is the colour the insert is seen in, which can be that of its layer.
+        let outside = match host.ink {
+            Ink::ByLayer => Ink::Index(self.out.layers[host.layer].color),
+            ink => ink,
+        };
+        let look = |ink: Ink, pen: Pen, spot: Spot| {
+            let layer = match spot {
+                Spot::Host => host.layer,
+                Spot::At(layer) => layer,
+            };
+            let ink = match (one_color, ink) {
+                (Some(_), _) if matches!(spot, Spot::At(_)) => Ink::ByLayer,
+                (Some(c), _) => Ink::Index(c),
+                (None, Ink::ByBlock) if host.ink == Ink::ByLayer && layer == host.layer => Ink::ByLayer,
+                (None, Ink::ByBlock) => outside,
+                (None, ink) => ink,
+            };
+            (layer, ink, Pen { lineweight: one_weight.or(pen.lineweight), ..pen })
+        };
+        for e in &block.drawing.entities {
+            let Some(spot) = spots[e.layer] else { continue };
+            let (layer, ink, pen) = look(e.ink, e.pen, spot);
+            let paper = e.scale.unwrap_or(own);
+            if let Shape::Insert(i) = &e.shape {
+                let host = Entity { ink, pen, ..Entity::new(layer, Shape::Line(DVec2::ZERO, DVec2::ZERO)) };
+                self.explode(i, &Put { host: &host, link, outer: m, scale: paper, pens: put.pens, depth: put.depth + 1 });
+                continue;
+            }
+            if self.out.layers[layer].off {
+                continue;
+            }
+            for shape in e.shape.drawn(paper).iter() {
+                let sized = matches!(*shape, Shape::Text { .. } | Shape::Hatch(_));
+                let scale = Some(if sized { paper * times } else { put.pens });
+                self.out.entities.push(Entity { layer, ink, pen, scale, shape: shape.transformed(&m, self.tol) });
+            }
+        }
+        for (def, text) in insert.texts() {
+            // A block of nothing but attributes may have no layers at all.
+            let Some(spot) = spots.get(def.layer).copied().unwrap_or(Some(Spot::Host)) else { continue };
+            let ink = if def.ink == Ink::ByBlock { host.ink } else { def.ink };
+            let (layer, ink, pen) = look(ink, host.pen, spot);
+            if self.out.layers[layer].off {
+                continue;
+            }
+            self.out.entities.push(Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, text.transformed(&m, self.tol)) });
+        }
+    }
+}
+
 impl Drawing {
-    /// The drawing with every block replaced by what it shows, and what lies on frozen layers left
-    /// out. Shapes of blocks carry the plot scale they are drawn at.
+    /// The drawing with every block replaced by what it shows, and what lies on layers that are
+    /// frozen or off left out. Shapes of blocks carry the plot scale they are drawn at.
     pub fn flat(&self) -> Cow<'_, Drawing> {
-        let plain = self.layers.iter().all(|l| !l.frozen)
+        let plain = self.layers.iter().all(|l| !l.frozen && !l.off)
             && self.entities.iter().all(|e| !matches!(e.shape, Shape::Insert(_)));
         if plain {
             return Cow::Borrowed(self);
         }
         let scale = self.resolved_scale();
-        let tol = 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length());
-        let mut out = Drawing {
-            layers: self.layers.clone(),
-            plot_scale: scale,
-            frame: self.frame,
-            page: self.page,
-            ..Drawing::default()
+        let mut layers = HashMap::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            layers.entry(l.name.to_ascii_uppercase()).or_insert(i);
+        }
+        let mut flat = Flattening {
+            out: Drawing {
+                layers: self.layers.clone(),
+                plot_scale: scale,
+                frame: self.frame,
+                page: self.page,
+                ..Drawing::default()
+            },
+            layers,
+            known: HashMap::new(),
+            tol: 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length()),
         };
         for e in self.entities.iter().filter(|e| !self.layers[e.layer].frozen) {
             match &e.shape {
-                Shape::Insert(i) => out.explode(i, e, None, &DAffine2::IDENTITY, e.scale.unwrap_or(scale), tol, 0),
-                _ => out.entities.push(e.clone()),
+                Shape::Insert(i) => {
+                    let scale = e.scale.unwrap_or(scale);
+                    let put = Put { host: e, link: None, outer: DAffine2::IDENTITY, scale, pens: scale, depth: 0 };
+                    flat.explode(i, &put);
+                }
+                _ if self.layers[e.layer].off => {}
+                _ => flat.out.entities.push(e.clone()),
             }
         }
-        Cow::Owned(out)
-    }
-
-    /// Add what an insert shows. `host` is the entity it was drawn as, on a layer of this drawing;
-    /// `link` the external reference it lies in; `outer` where the block it lies in was put, whose
-    /// plot scale is `scale`.
-    #[allow(clippy::too_many_arguments)]
-    fn explode(
-        &mut self,
-        insert: &Insert,
-        host: &Entity,
-        link: Option<&str>,
-        outer: &DAffine2,
-        scale: f64,
-        tol: f64,
-        depth: usize,
-    ) {
-        let block = &*insert.block;
-        let link = if block.link.is_some() { Some(block.name.as_str()) } else { link };
-        if depth >= MAX_DEPTH {
-            return;
-        }
-        let m = *outer * insert.transform(scale);
-        let own = block.drawing.plot_scale;
-        let times = mean_scale(&m.matrix2);
-        // What lies on layer 0 goes where the insert lies.
-        let layers: Vec<Option<usize>> = block
-            .drawing
-            .layers
-            .iter()
-            .map(|l| match l.name.as_str() {
-                _ if l.frozen => None,
-                "0" => Some(host.layer),
-                name => Some(self.layer(Layer { name: host_layer(link, name), ..l.clone() })).filter(|&i| !self.layers[i].frozen),
-            })
-            .collect();
-        let ink = |ink: Ink, layer: &Layer| match ink {
-            Ink::ByBlock => host.ink,
-            Ink::ByLayer if layer.name == "0" => host.ink,
-            ink => ink,
-        };
-        for e in &block.drawing.entities {
-            let Some(layer) = layers[e.layer] else { continue };
-            let ink = ink(e.ink, &block.drawing.layers[e.layer]);
-            let paper = e.scale.unwrap_or(own);
-            if let Shape::Insert(i) = &e.shape {
-                let host = Entity { layer, ink, ..e.clone() };
-                self.explode(i, &host, link, &m, paper, tol, depth + 1);
-                continue;
-            }
-            for shape in e.shape.drawn(paper).iter() {
-                self.entities.push(Entity { layer, ink, scale: Some(paper * times), shape: shape.transformed(&m, tol) });
-            }
-        }
-        for (layer, text) in insert.texts() {
-            // A block of nothing but attributes may have no layers at all.
-            let layer = match layers.get(layer) {
-                Some(Some(l)) => *l,
-                Some(None) => continue,
-                None => host.layer,
-            };
-            self.entities.push(Entity { layer, ink: host.ink, scale: Some(own * times), shape: text.transformed(&m, tol) });
-        }
+        Cow::Owned(flat.out)
     }
 }

@@ -199,20 +199,23 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
             i => index_rgb(i),
         };
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
-        let thick = f64::from(layer.lineweight) / 25.0 * w.min(h) / 800.0;
-        let pattern: Vec<f64> = layer.linetype.pattern().iter().map(|x| x * scale * zoom).collect();
+        let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight)) / 25.0 * w.min(h) / 800.0;
+        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * scale * zoom).collect();
         for shape in e.shape.drawn(scale).iter() {
             match shape {
                 Shape::Solid(p) => canvas.solid(p.map(at), color),
                 Shape::Text { at: p, height, text, angle, align, valign } => {
                     let h = height * scale;
-                    if *angle == 0.0 && h * zoom < 10.0 {
+                    // The small letters of the pixel font have no Thai.
+                    let thai = text.chars().any(|c| ('\u{0E01}'..='\u{0E5B}').contains(&c));
+                    if *angle == 0.0 && h * zoom < 10.0 && !thai {
                         for (start, line) in lay_lines(text, *align, *valign) {
                             canvas.text(at(*p + DVec2::new(0.0, start.y + 1.0) * h), h * zoom, line, *align, color);
                         }
                     } else {
                         let turn = DVec2::from_angle(*angle) * h;
-                        let thick = (0.12 * h * zoom).max(1.0);
+                        // Thai has rings and marks that a thick pen would fill.
+                        let thick = (if thai { 0.085 } else { 0.12 } * h * zoom).max(1.0);
                         for (a, b) in strokes(text, *align, *valign) {
                             canvas.line(at(*p + turn.rotate(a)), at(*p + turn.rotate(b)), thick, color, &[], 0.0);
                         }
