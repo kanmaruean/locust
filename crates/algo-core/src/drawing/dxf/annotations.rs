@@ -9,7 +9,7 @@ use super::notes::{DOT, DOT_ACROSS};
 use super::{Dxf, STYLE_STANDARD, dxf_text};
 use crate::drawing::annotate::{Drawn, Measure, leader_line};
 use crate::drawing::text::text_size;
-use crate::drawing::{Align, DimStyle, Dimension, Ends, LeaderEnd, LeaderMeets, Note, Shape, VAlign};
+use crate::drawing::{Align, DimStyle, Dimension, Ends, LeaderEnd, LeaderMeets, Letters, Note, Shape, VAlign};
 use crate::error::Result;
 
 /// The block of one dimension: its handles, name and entities.
@@ -225,12 +225,13 @@ impl<W: Write> Dxf<'_, W> {
         };
         if text.contains('\n') {
             self.entity("MTEXT", layer, "AcDbMText")?;
-            return self.mtext(at, h, text, angle, (align, valign));
+            return self.mtext(layer, at, h, text, angle, (align, valign));
         }
         self.entity("TEXT", layer, "AcDbText")?;
         // The lower left corner, which programs work out again from the text's own anchor.
+        let letters = self.tables.fonts.on(layer);
         let size = text_size(text) * h;
-        let left = -0.5 * f64::from(column) * size.x;
+        let left = -0.5 * f64::from(column) * size.x * letters.stretch();
         let down = match valign {
             VAlign::Top => h,
             VAlign::Middle => 0.5 * h,
@@ -241,6 +242,10 @@ impl<W: Write> Dxf<'_, W> {
         self.put(1, words(text, false))?;
         if angle != 0.0 {
             self.num(50, angle.to_degrees())?;
+        }
+        if letters != Letters::default() {
+            self.num(41, letters.width)?;
+            self.put(7, self.tables.fonts.style(layer))?;
         }
         self.put(72, column)?;
         self.at3(11, at.extend(0.0))?;
@@ -253,7 +258,7 @@ impl<W: Write> Dxf<'_, W> {
     }
 
     /// What an `MTEXT` says, after its start.
-    pub(super) fn mtext(&mut self, at: DVec2, h: f64, text: &str, angle: f64, (align, valign): (Align, VAlign)) -> Result<()> {
+    pub(super) fn mtext(&mut self, layer: &str, at: DVec2, h: f64, text: &str, angle: f64, (align, valign): (Align, VAlign)) -> Result<()> {
         let column = match align {
             Align::Left => 0,
             Align::Center => 1,
@@ -281,7 +286,7 @@ impl<W: Write> Dxf<'_, W> {
             piece += &next;
         }
         self.put(1, piece)?;
-        self.put(7, "Standard")?;
+        self.put(7, self.tables.fonts.style(layer))?;
         self.num(50, angle.to_degrees())?;
         self.put(73, 1)?;
         self.num(44, 1.0)

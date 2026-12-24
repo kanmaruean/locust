@@ -125,9 +125,11 @@ impl Insert {
     /// box are turned, which can come out a little bigger.
     pub(crate) fn bounds(&self, plot_scale: f64) -> Option<(DVec2, DVec2)> {
         let m = self.transform(plot_scale);
-        let texts = self
-            .shown()
-            .filter_map(|a| a.text(self.value(a), &DAffine2::IDENTITY, false).bounds(self.block.drawing.plot_scale));
+        let inside = &self.block.drawing;
+        let texts = self.shown().filter_map(|a| {
+            let text = a.text(self.value(a), &DAffine2::IDENTITY, false);
+            text.bounds_in(inside.plot_scale, inside.stretch(a.layer))
+        });
         self.block
             .corners
             .into_iter()

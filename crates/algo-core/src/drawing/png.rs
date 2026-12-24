@@ -181,7 +181,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     let tol = 0.1 / zoom;
     let mut canvas = Canvas { w: width as usize, h: height as usize, rgb: vec![255; width as usize * height as usize * 3] };
     let flat = drawing.flat();
-    for e in &flat.entities {
+    for e in flat.back_to_front() {
         let layer = &flat.layers[e.layer];
         if !layer.plotted {
             continue;
@@ -200,6 +200,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
             i => index_rgb(i),
         };
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
+        let letters = layer.letters;
         let thick = f64::from(layer.lineweight) / 25.0 * w.min(h) / 800.0;
         let pattern: Vec<f64> = layer.linetype.pattern().iter().map(|x| x * scale * zoom).collect();
         for shape in e.shape.drawn(scale).iter() {
@@ -207,19 +208,21 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                 Shape::Solid(p) => canvas.solid(p.map(at), color),
                 Shape::Text { at: p, height, text, angle, align, valign } => {
                     let h = height * scale;
-                    if *angle == 0.0 && h * zoom < 10.0 {
+                    if *angle == 0.0 && h * zoom < 10.0 && letters.width == 1.0 {
                         for (start, line) in lay_lines(text, *align, *valign) {
                             canvas.text(at(*p + DVec2::new(0.0, start.y + 1.0) * h), h * zoom, line, *align, color);
                         }
                     } else {
                         let turn = DVec2::from_angle(*angle) * h;
-                        let thick = (0.12 * h * zoom).max(1.0);
+                        let thick = (if letters.bold { 0.18 } else { 0.12 } * h * zoom).max(1.0);
+                        let wide = DVec2::new(letters.stretch(), 1.0);
                         for (a, b) in strokes(text, *align, *valign) {
-                            canvas.line(at(*p + turn.rotate(a)), at(*p + turn.rotate(b)), thick, color, &[], 0.0);
+                            canvas.line(at(*p + turn.rotate(a * wide)), at(*p + turn.rotate(b * wide)), thick, color, &[], 0.0);
                         }
                     }
                 }
                 Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
+                Shape::Image(p) => p.paint(&mut canvas.rgb, [canvas.w, canvas.h], at),
                 Shape::Hatch(loops) => {
                     let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
                     for (a, b) in hatch_lines(loops, spacing, tol) {

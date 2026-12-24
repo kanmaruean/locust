@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 
 use super::annotate::readable;
-use super::{Align, Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Picture, Shape, VAlign};
+use super::{Align, Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Shape, VAlign};
 use crate::geometry::Polyline;
 
 /// Blocks this deep inside each other are as many as a drawing can use.
@@ -126,9 +126,7 @@ impl Shape {
                 let at = |p: &DVec3| on(p.truncate()).extend(p.z);
                 Self::Curve(Polyline::new(c.points().iter().map(at).collect(), c.is_closed()).unwrap_or_else(|_| c.clone()))
             }
-            Self::Image(p) => {
-                Self::Image(Picture { at: on(p.at), across: way(p.across), up: way(p.up), ..p.clone() })
-            }
+            Self::Image(p) => Self::Image(p.placed(on)),
             Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => self.clone(),
         }
     }

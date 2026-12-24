@@ -81,7 +81,8 @@ pub(crate) fn edge_layer<'a>(border: bool, taken: impl Fn(&str) -> Option<&'a La
 impl Layout {
     /// A sheet with `drawings` laid over each other on it. They are in millimetres from the paper's
     /// lower left corner; those framed on paper of this size are put on it corner to corner. A
-    /// `title_block` goes in the lower right corner of a border, as on a framed `sheet`.
+    /// `title_block` goes in the lower right corner of a border, as on a framed `sheet`, unless it
+    /// is framed itself, as a [`super::SideBlock`] is: a sheet has one frame.
     /// `<SCALE>`, `<PAPER>` and `<SHEET>` in their texts become the sheet's.
     pub fn new(name: &str, paper: Paper, title_block: Option<&Drawing>, drawings: &[&Drawing], viewports: Vec<Viewport>) -> Result<Self> {
         let scales = || viewports.iter().map(|v| v.scale);
@@ -97,7 +98,13 @@ impl Layout {
             d
         };
         let mut sheet = Drawing { plot_scale: 1.0, ..Drawing::default() };
-        if let Some(block) = title_block {
+        let frames = drawings.iter().filter(|d| d.page.is_some()).count();
+        if frames + title_block.is_some() as usize > 1 {
+            return Err(bad("this sheet would get two borders: a `title_block` brings one, and so does each framed drawing given for the paper, such as a `title_block_side` or a framed `drawing_sheet`; keep one of them"));
+        }
+        if let Some(block) = title_block.filter(|b| b.page.is_some()) {
+            sheet.add_moved(&filled(&on_paper(block, &paper)?), DVec2::ZERO);
+        } else if let Some(block) = title_block {
             let page = Page { paper: paper.clone(), title_block: Some(filled(&on_paper(block, &paper)?)), notes: Vec::new() };
             let framed = super::sheet(&[], Arrange::Overlay, 0.0, &[], 1.0, Some(&page))?;
             sheet.add_moved(&on_paper(&framed, &paper)?, DVec2::ZERO);
@@ -142,7 +149,8 @@ fn on_paper(d: &Drawing, paper: &Paper) -> Result<Drawing> {
     Ok(d.clone())
 }
 
-fn fill_in(shape: &mut Shape, words: &[(&str, &str)]) {
+/// Replace signs such as `<SCALE>` in what a shape says.
+pub(super) fn fill_in(shape: &mut Shape, words: &[(&str, &str)]) {
     let fill = |text: &mut String| {
         for (sign, word) in words {
             if text.contains(sign) {

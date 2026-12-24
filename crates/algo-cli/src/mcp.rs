@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out, sheet_note};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, after_export, export_eval_output};
 use crate::preview::link::PreviewLink;
 use crate::saved_groups::{self, Kept};
 
@@ -174,7 +174,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
@@ -192,7 +192,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
@@ -238,7 +238,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
@@ -355,7 +355,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL) and `import_step.file` (STEP), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string; may carry the setup in an `optimize` block."
@@ -590,8 +590,7 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
         match export_eval_output(&eval_output, out_path, kind, step, sheet) {
             Ok(written) => {
                 step_written = written;
-                export_note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
-                export_note = export_note.or(sheet_note(kind, sheet));
+                export_note = after_export(&eval_output, kind, out_path, sheet);
                 exported_to = Some(out_str.to_string());
             }
             Err(e) => return tool_error(json!({ "error": e })),

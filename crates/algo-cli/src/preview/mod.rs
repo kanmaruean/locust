@@ -45,7 +45,7 @@ use self::link::{SessionFile, SessionInfo, TOKEN_HEADER};
 use self::live::{Live, Working};
 use self::scene::{Detail, SceneBuilder, SceneCache, encode_binary};
 use self::terminal::{Spawn, Terminals};
-use crate::export_io::{ExportKind, StepRequirement, export_eval_output_bytes, ifc_left_out};
+use crate::export_io::{ExportKind, StepRequirement, after_download, export_eval_output_bytes};
 use crate::saved_groups::{self, Kept};
 use crate::text_inputs;
 
@@ -1278,7 +1278,7 @@ fn api_export(state: &PreviewState, req: &Request) -> Response {
             .with_header("X-Locust-Step-Mode", step.mode)
             .with_header("X-Locust-Step-Faces", &step.faces.to_string());
     }
-    if let Some(note) = (kind == ExportKind::Ifc).then(|| ifc_left_out(&out)).flatten() {
+    if let Some(note) = after_download(&out, kind) {
         // Node names go into it, and a header holds plain characters only.
         let plain: String = note.chars().map(|c| if matches!(c, ' '..='~') { c } else { '?' }).collect();
         resp = resp.with_header("X-Locust-Export-Note", &plain);

@@ -112,7 +112,7 @@ const Groups = (() => {
       };
       if (fallback.length && fallback.every((f) => f !== undefined && canonical(f) === canonical(fallback[0]))) out.default = fallback[0];
       // The page offers to open a file where an import node's file comes in.
-      if (to.some(({ node, spec }) => spec.opens_file || (spec.name === 'file' && spec.value_type === 'text' && /^import_/.test(node.op)))) out.opens_file = true;
+      if (to.some(({ node, spec }) => spec.opens_file || (spec.name === 'file' && spec.value_type === 'text' && /^(import_|drawing_image$)/.test(node.op)))) out.opens_file = true;
       return out;
     });
     const outputs = (g.outputs || []).map((output) => {

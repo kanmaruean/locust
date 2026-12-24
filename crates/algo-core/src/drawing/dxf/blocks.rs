@@ -5,7 +5,7 @@ use std::io::Write;
 use glam::{DAffine2, DVec2};
 
 use super::annotations::{DimBlock, words};
-use super::{Dxf, STYLE_STANDARD_NAME, tidy};
+use super::{Dxf, tidy};
 use crate::drawing::flat::mean_scale;
 use crate::drawing::text::text_size;
 use crate::drawing::{Align, AttributeDef, Block, Insert, Shape, VAlign};
@@ -108,14 +108,18 @@ impl<W: Write> Dxf<'_, W> {
             VAlign::Middle => 0.5 * height,
             VAlign::Base => 0.0,
         };
-        let left = -0.5 * f64::from(column) * text_size(text).x * height;
+        let letters = self.tables.fonts.on(layer);
+        let left = -0.5 * f64::from(column) * text_size(text).x * height * letters.stretch();
         self.at3(10, (at + DVec2::from_angle(angle).rotate(DVec2::new(left, -down))).extend(0.0))?;
         self.num(40, height)?;
         self.put(1, words(text, false))?;
         if angle != 0.0 {
             self.num(50, angle.to_degrees())?;
         }
-        self.put(7, STYLE_STANDARD_NAME)?;
+        if letters.width != 1.0 {
+            self.num(41, letters.width)?;
+        }
+        self.put(7, self.tables.fonts.style(layer))?;
         self.put(72, column)?;
         self.at3(11, at.extend(0.0))?;
         let definition = kind == "ATTDEF";

@@ -3,6 +3,7 @@
 
 use glam::DVec2;
 
+use super::layouts::fill_in;
 use super::text::{line_width, text_size, wrap};
 use super::{Align, Drawing, Layer, Linetype, Path, Shape, VAlign, bad, scale_label, standard_scale, tidy};
 use crate::error::Result;
@@ -104,6 +105,9 @@ pub fn sheet(
     }
     let lay_out = |scale: f64| lay_out(drawings, arrange, if gap > 0.0 { gap } else { 20.0 * scale }, titles, scale);
     if let Some(page) = page {
+        if page.title_block.as_ref().is_some_and(|b| b.page.is_some()) {
+            return Err(bad("this title block is a whole sheet with a border of its own, as `title_block_side` makes; put drawings on it with `drawing_layout`: the template goes to its `title_block` or `sheet`, and viewports in the free area the template reports"));
+        }
         return framed(lay_out, plot_scale, drawings, page);
     }
     if plot_scale > 0.0 {
@@ -315,9 +319,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
             ..block.clone()
         };
         for e in &mut block.entities {
-            if let Shape::Text { text, .. } = &mut e.shape {
-                *text = text.replace("<SCALE>", &scale_label(scale)).replace("<PAPER>", &page.paper.name);
-            }
+            fill_in(&mut e.shape, &[("<SCALE>", &scale_label(scale)), ("<PAPER>", &page.paper.name)]);
         }
         out.add_moved(&block, by);
     }
