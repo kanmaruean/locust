@@ -112,7 +112,7 @@ The app is a program of its own, `locust-app`. AI tools reach its windows throug
 ## Quick Start
 
 ```bash
-# Discover all 172 operators as JSON
+# Discover all 190 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -211,7 +211,7 @@ Run `locust preview graph.json`, or open the graph in the [desktop app](#desktop
 ## Workspace Layout
 
 - `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings (sheets with viewports, blocks, title blocks) with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, parts lists and nested cutting sheets, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 172 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 190 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server, and the preview server as a library.
 - `crates/algo-app`: Desktop app (`locust-app`) around the preview, with its icon and the packaging for each system.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.

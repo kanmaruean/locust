@@ -72,8 +72,10 @@ impl<W: Write> Dxf<'_, W> {
             self.handle(330, *filters)?;
             self.put(100, "AcDbFilter")?;
             self.put(100, "AcDbSpatialFilter")?;
-            // Two points are the corners of an upright rectangle.
-            let corners = upright(outline);
+            // Two points are the corners of an upright rectangle. For a turned insert programs
+            // disagree on which way it stands upright, so all four corners are written.
+            let turned = place.matrix2.x_axis.y != 0.0 || place.matrix2.y_axis.x != 0.0;
+            let corners = upright(outline).filter(|_| !turned);
             let points = corners.as_ref().map_or(&outline[..], |c| &c[..]);
             self.put(70, points.len())?;
             points.iter().try_for_each(|p| self.at(10, *p))?;

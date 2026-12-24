@@ -260,6 +260,12 @@ fn a_clip_is_written_as_cad_programs_have_it() {
     // A turned rectangle has four corners, and a drawing without clips no such class.
     let turned = written(&clipped(&[V(15.0, 20.0), V(55.0, 70.0)], |i| Insert { angle: 0.3, ..i }));
     assert_eq!(get(of(&turned, "SPATIAL_FILTER")[0], 70).trim(), "4");
+    // So has one that is turned until it stands upright on the drawing: with two corners programs
+    // disagree on the rectangle.
+    let back = glam::DAffine2::from_angle(-0.3);
+    let slanted: Vec<_> = [V(15.0, 20.0), V(35.0, 20.0), V(35.0, 40.0), V(15.0, 40.0)].iter().map(|p| back.transform_point2(*p)).collect();
+    let upright = written(&clipped(&slanted, |i| Insert { angle: 0.3, ..i }));
+    assert_eq!(get(of(&upright, "SPATIAL_FILTER")[0], 70).trim(), "4");
     let plain = written(&placed(&[(&linked("plan", Link { path: "plan.dwg".into(), ..Link::default() }), DVec2::ZERO)]));
     assert!(!plain.iter().any(|r| r.iter().any(|p| p.1.contains("SPATIAL") || p.1.contains("XDICTIONARY"))));
 }
