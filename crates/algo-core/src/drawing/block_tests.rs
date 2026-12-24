@@ -113,6 +113,40 @@ fn inserts_show_their_block_moved_turned_and_on_the_right_layers() {
 }
 
 #[test]
+fn attributes_that_share_a_tag_have_values_of_their_own() {
+    let mut mark = Drawing { plot_scale: 1.0, ..Drawing::default() };
+    let l = mark.layer(Layer::new("0", 7, Linetype::Continuous, 25));
+    mark.push(l, Shape::Circle { center: DVec2::ZERO, radius: 9.0 });
+    let line = |tag: &str, y: f64| AttributeDef { default: "<SCALE>".into(), ..AttributeDef::new(tag, DVec2::new(0.0, y), 2.5) };
+    let mark = Arc::new(Block::new("ROOM", DVec2::ZERO, mark, vec![line("NAME", 5.0), line("NO", 0.0), line("NAME", -5.0)]));
+    let says = |values: &[(&str, &str)]| {
+        let mut d = put(&mark, DVec2::ZERO);
+        let Shape::Insert(i) = &mut d.entities[0].shape else { panic!() };
+        i.values = values.iter().map(|(t, v)| (t.to_string(), v.to_string())).collect();
+        let flat = d.flat();
+        let shown = flat.entities.iter().filter_map(|e| if let Shape::Text { text, .. } = &e.shape { Some(text.clone()) } else { None });
+        let shown: Vec<String> = shown.collect();
+        let all = records(&dxf(&d)).iter().filter(|r| r[0].1 == "ATTRIB").map(|r| value(r, "1").to_string()).collect::<Vec<_>>();
+        assert_eq!(all, shown);
+        shown
+    };
+    assert_eq!(says(&[("NO", "7"), ("NAME", "Green"), ("name", "room")]), ["Green", "7", "room"]);
+    assert_eq!(says(&[("NAME", "Store")]), ["Store", "<SCALE>", "Store"]);
+
+    // The same written as people do, and on a sheet, whose scale goes in where a text asks for it.
+    let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
+    let values = vec!["NAME=Green; NO=7; NAME=room".to_string()];
+    d.place_blocks(&[&Drawing::of_block(Arc::clone(&mark))], &Placing { points: vec![DVec2::ZERO], values, ..Placing::default() }).unwrap();
+    let Shape::Insert(i) = &d.entities[0].shape else { panic!() };
+    let all = |i: &Insert| i.block.attributes.iter().map(|a| i.value(a).to_string()).collect::<Vec<_>>();
+    assert_eq!(all(i), ["Green", "7", "room"]);
+    let mut shape = Shape::Insert(Insert { values: vec![("NAME".into(), "At".into()), ("NAME".into(), "<SCALE>".into())], ..i.clone() });
+    layouts::fill_in(&mut shape, &[("<SCALE>", "1:50")]);
+    let Shape::Insert(i) = &shape else { panic!() };
+    assert_eq!(all(i), ["At", "1:50", "1:50"]);
+}
+
+#[test]
 fn symbols_keep_their_size_on_paper() {
     let mut d = put(&lamp(), DVec2::ZERO);
     let Shape::Insert(i) = &mut d.entities[0].shape else { panic!() };

@@ -217,6 +217,41 @@ fn attributes_say_what_each_copy_says() {
 }
 
 #[test]
+fn values_go_to_the_attribute_they_stand_on() {
+    // Two lines of a room's name with one tag, and the inserts say the lower one first.
+    let attribute = |kind: &str, y: f64, text: &str| format!("0 {kind}\n8 0\n10 0\n20 {y}\n40 2\n1 {text}\n2 NAME\n70 0\n");
+    let block = "0 BLOCK\n8 0\n2 ROOM\n70 2\n10 0\n20 0\n0 CIRCLE\n8 0\n10 0\n20 0\n40 9\n".to_string()
+        + &attribute("ATTDEF", 5.0, "?")
+        + &attribute("ATTDEF", -5.0, "?")
+        + "0 ENDBLK";
+    let put = |x: i32| format!("0 INSERT\n8 0\n66 1\n2 ROOM\n10 {x}\n20 0\n");
+    let at = |x: i32, y: i32, text: &str| format!("0 ATTRIB\n8 0\n10 {x}\n20 {y}\n40 2\n1 {text}\n2 NAME\n70 0\n");
+    let end = "0 SEQEND\n8 0\n";
+    let all = [
+        put(100) + &at(100, -5, "room") + &at(100, 5, "Green") + end,
+        // Moved a little by hand: a text of its own, and the other keeps its place.
+        put(200) + &at(203, -4, "low") + &at(200, 5, "High") + end,
+        put(300) + &at(300, -5, "only") + end,
+    ];
+    let got = read(&file("", "", &block, &all.concat()));
+    let placed = |d: &Drawing| {
+        let flat = d.flat();
+        let of = |e: &Entity| if let Shape::Text { at, text, .. } = &e.shape { Some((text.clone(), at.x.round() as i64, at.y.round() as i64)) } else { None };
+        let mut all: Vec<_> = flat.entities.iter().filter_map(of).collect();
+        all.sort();
+        all
+    };
+    let want = [("Green", 100, 5), ("High", 200, 5), ("low", 203, -4), ("only", 300, -5), ("room", 100, -5)].map(|(t, x, y)| (t.to_string(), x, y));
+    assert_eq!(placed(&got.drawing), want);
+    let mut out = Vec::new();
+    write_dxf(&got.drawing, &mut out).unwrap();
+    let back = read_dxf(&out).unwrap();
+    assert_eq!(placed(&back.drawing), want);
+    // Empty and hidden ones come back as they are, not as texts beside their block.
+    assert_eq!(back.drawing.entities.len(), got.drawing.entities.len());
+}
+
+#[test]
 fn odd_block_names_come_through_a_drawing_and_back() {
     let named = |name: &str, body: &str| format!("0 BLOCK\n8 0\n2 {name}\n70 0\n10 0\n20 0\n{body}\n0 ENDBLK\n");
     let line = |to: i32| format!("0 LINE\n8 0\n10 0\n20 0\n11 {to}\n21 0");

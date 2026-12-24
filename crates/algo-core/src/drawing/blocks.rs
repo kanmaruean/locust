@@ -83,7 +83,8 @@ pub struct Insert {
     pub angle: f64,
     /// Drawn in paper millimetres, `plot_scale` times bigger on the drawing: for symbols.
     pub on_paper: bool,
-    /// Values by tag; an attribute without one shows its default.
+    /// Values by tag; an attribute without one shows its default. Of attributes that share a tag,
+    /// each takes the next value with it.
     pub values: Vec<(String, String)>,
 }
 
@@ -136,9 +137,15 @@ impl Insert {
             * DAffine2::from_translation(-self.block.base)
     }
 
-    /// What the attribute `tag` says here.
+    /// What one of the block's attributes says here. Several can have the same tag, such as the lines
+    /// of a room's name: the second of them has the second value with that tag, or the first when
+    /// there are fewer.
     pub fn value<'a>(&'a self, def: &'a AttributeDef) -> &'a str {
-        self.values.iter().find(|(t, _)| t.eq_ignore_ascii_case(&def.tag)).map_or(&def.default, |(_, v)| v)
+        let same = |tag: &str| tag.eq_ignore_ascii_case(&def.tag);
+        let before = self.block.attributes.iter().take_while(|a| !std::ptr::eq(*a, def));
+        let turn = before.filter(|a| same(&a.tag)).count();
+        let own = || self.values.iter().filter(|(tag, _)| same(tag)).map(|(_, value)| value);
+        own().nth(turn).or_else(|| own().next()).unwrap_or(&def.default)
     }
 
     /// The attributes that show.

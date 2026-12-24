@@ -647,24 +647,27 @@ impl<'a, 'f> Build<'a, 'f> {
             // One the insert says nothing about does not show, whatever its usual text is.
             insert.values.push((def.tag.clone(), String::new()));
         }
-        for a in &i.parts {
-            let tag = self.letters.name(a.text(2).unwrap_or(b""));
-            let Some(t) = self.text_of(a, true) else { continue };
-            let Some(n) = block.attributes.iter().position(|d| d.tag.eq_ignore_ascii_case(&tag)) else {
+        // Turned with the block, or so that it can be read, as Locust and people do.
+        let places: Vec<[Shape; 2]> =
+            block.attributes.iter().map(|def| [false, true].map(|readable| def.text("", &m, readable))).collect();
+        let texts: Vec<_> = i.parts.iter().filter_map(|a| {
+            let t = self.text_of(a, true)?;
+            let plane = self.plane(a, place, t.at.z);
+            let tag = self.letters.name(a.text(2).unwrap_or(b"")).to_uppercase();
+            Some((a, tag, t.shape().transformed(&plane, 0.0), mean_scale(&plane.matrix2), t.text))
+        }).collect();
+        let tags: Vec<String> = block.attributes.iter().map(|d| d.tag.to_uppercase()).collect();
+        let found = matched(&texts.iter().map(|t| (t.1.as_str(), &t.2)).collect::<Vec<_>>(), &tags, &places);
+        for ((a, _, here, size, text), n) in texts.into_iter().zip(found) {
+            let Some(n) = n else {
                 moved.push(a);
                 continue;
             };
-            let def = &block.attributes[n];
             let hidden = a.flags(70) & 1 == 1;
-            let same = def.invisible == hidden && {
-                let plane = self.plane(a, place, t.at.z);
-                let here = t.shape().transformed(&plane, 0.0);
-                // Turned with the block, or so that it can be read, as Locust and people do.
-                let there = [false, true].map(|readable| def.text("", &m, readable));
-                there.iter().any(|t| same_place(&here, mean_scale(&plane.matrix2), t, self.plot * mean_scale(&m.matrix2)))
-            };
+            let same = block.attributes[n].invisible == hidden
+                && places[n].iter().any(|there| same_place(&here, size, there, self.plot * mean_scale(&m.matrix2)));
             if same || hidden {
-                insert.values[n].1 = t.text;
+                insert.values[n].1 = text;
             } else {
                 moved.push(a);
             }
@@ -690,6 +693,34 @@ impl<'a, 'f> Build<'a, 'f> {
     pub fn joined(&self, pairs: &[Pair<'a>], codes: &[i32]) -> Vec<u8> {
         pairs.iter().filter(|p| codes.contains(&p.code)).flat_map(|p| p.text().iter().copied()).collect()
     }
+}
+
+/// Which of a block's attributes each text of an insert is the value of: one with its tag, and where
+/// several have that tag, the one it stands nearest to. Each is given once.
+fn matched(texts: &[(&str, &Shape)], tags: &[String], places: &[[Shape; 2]]) -> Vec<Option<usize>> {
+    const MOST_COMPARED: usize = 100_000;
+    let mut with: HashMap<&str, Vec<usize>> = HashMap::new();
+    tags.iter().enumerate().for_each(|(n, tag)| with.entry(tag).or_default().push(n));
+    let at = |s: &Shape| if let Shape::Text { at, .. } = s { *at } else { DVec2::ZERO };
+    let mut pairs = Vec::new();
+    for (k, (tag, text)) in texts.iter().enumerate() {
+        for &n in with.get(tag).into_iter().flatten() {
+            let off = places[n].iter().map(|p| at(p).distance(at(text))).fold(f64::INFINITY, f64::min);
+            // By their order alone in files that have more than people can have made.
+            pairs.push((if pairs.len() < MOST_COMPARED { off } else { f64::INFINITY }, k, n));
+        }
+        if pairs.len() > 10 * MOST_COMPARED {
+            break;
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut out, mut taken) = (vec![None; texts.len()], vec![false; tags.len()]);
+    for (_, k, n) in pairs {
+        if out[k].is_none() && !taken[n] {
+            (out[k], taken[n]) = (Some(n), true);
+        }
+    }
+    out
 }
 
 /// Whether two texts, whose heights are for these scales, stand at the same place.
