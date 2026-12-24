@@ -5,9 +5,19 @@
 //! circles and ellipses of exact solids stay exact entities; only freeform curves become
 //! polylines. Text heights, hatch spacing, dash lengths and how far dimensions stand off are paper
 //! sizes, multiplied by the drawing's plot scale when it is written.
+//!
+//! Besides geometry a drawing can hold blocks put in place ([`Insert`]), pictures ([`Picture`]) and
+//! sheets of paper with viewports ([`Layout`]). [`Drawing::flat`] takes the blocks apart, so what
+//! draws a drawing only has to know plain shapes.
 
 mod annotate;
+mod blocks;
+mod color;
 mod dxf;
+mod fill;
+mod flat;
+mod image;
+mod layouts;
 mod merge;
 mod png;
 mod section;
@@ -31,7 +41,14 @@ use text::{strokes, text_size};
 pub use annotate::{
     Along, DimStyle, Dimension, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, check_text_height, size_text,
 };
+pub use blocks::{AttributeDef, Block, Insert, Link};
+pub(crate) use blocks::host_layer;
+pub use color::{Ink, index_rgb, nearest_index};
 pub use dxf::write_dxf;
+pub use fill::{Fill, PatternLine};
+pub(crate) use fill::{HATCH_SPACING, hatch_lines};
+pub use image::{Image, Picture};
+pub use layouts::{Layout, Viewport, matches_name};
 pub use png::render_drawing_png;
 pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
 pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
@@ -86,11 +103,15 @@ pub struct Layer {
     pub linetype: Linetype,
     /// Line thickness on paper in hundredths of a millimetre.
     pub lineweight: u16,
+    /// Shown nowhere.
+    pub frozen: bool,
+    /// Shown on screen only when false, such as the edges of viewports.
+    pub plotted: bool,
 }
 
 impl Layer {
     pub fn new(name: impl Into<String>, color: u8, linetype: Linetype, lineweight: u16) -> Self {
-        Self { name: name.into(), color, linetype, lineweight }
+        Self { name: name.into(), color, linetype, lineweight, frozen: false, plotted: true }
     }
 }
 
@@ -197,6 +218,8 @@ pub enum Shape {
     Path(Path),
     /// A region filled with 45 degree lines: its outline first, then its holes.
     Hatch(Vec<Path>),
+    /// A region filled with solid colour or a pattern of its own.
+    Fill(Fill),
     /// A filled triangle.
     Solid([DVec2; 3]),
     /// Text of one or more lines, turned by `angle`, its capital height in paper millimetres.
@@ -206,10 +229,10 @@ pub enum Shape {
     Leader { tip: DVec2, out: DVec2, height: f64, text: String },
     /// A curve in space, for writing a graph's own curves to DXF without flattening them.
     Curve(Polyline),
+    /// A block put in place.
+    Insert(Insert),
+    Image(Picture),
 }
-
-/// Paper distance between hatch lines, in millimetres.
-pub(crate) const HATCH_SPACING: f64 = 2.5;
 
 fn arc_points(start: f64, end: f64, n: usize) -> impl Iterator<Item = f64> {
     (0..=n).map(move |k| start + (end - start) * k as f64 / n as f64)
@@ -237,7 +260,7 @@ impl Shape {
     }
 
     /// The shape's outlines as point lists (`true` when closed), arcs within `tol`. Text,
-    /// dimensions and notes give none; a hatch gives its boundary.
+    /// dimensions, notes and inserts give none; a hatch gives its boundary.
     pub fn outlines(&self, tol: f64) -> Vec<(Vec<DVec2>, bool)> {
         match self {
             Self::Line(a, b) => vec![(vec![*a, *b], false)],
@@ -259,8 +282,10 @@ impl Shape {
             }
             Self::Path(p) => vec![(p.flatten(tol), p.closed)],
             Self::Hatch(loops) => loops.iter().map(|p| (p.flatten(tol), true)).collect(),
+            Self::Fill(f) => f.loops.iter().map(|p| (p.flatten(tol), true)).collect(),
             Self::Solid(p) => vec![(p.to_vec(), true)],
-            Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } => Vec::new(),
+            Self::Image(p) => vec![(p.corners().to_vec(), true)],
+            Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Insert(_) => Vec::new(),
             Self::Curve(c) => vec![(c.points().iter().map(|p| p.truncate()).collect(), c.is_closed())],
         }
     }
@@ -275,7 +300,14 @@ impl Shape {
             }
             Self::Path(p) => Self::Path(p.moved(by)),
             Self::Hatch(loops) => Self::Hatch(loops.iter().map(|p| p.moved(by)).collect()),
+            Self::Fill(f) => Self::Fill(Fill {
+                loops: f.loops.iter().map(|p| p.moved(by)).collect(),
+                lines: f.lines.into_iter().map(|l| PatternLine { base: l.base + by, ..l }).collect(),
+                ..f
+            }),
             Self::Solid(p) => Self::Solid(p.map(|p| p + by)),
+            Self::Insert(i) => Self::Insert(Insert { at: i.at + by, ..i }),
+            Self::Image(p) => Self::Image(Picture { at: p.at + by, ..p }),
             Self::Text { at, height, text, angle, align, valign } => {
                 Self::Text { at: at + by, height, text, angle, align, valign }
             }
@@ -300,7 +332,26 @@ impl Shape {
             }
             Self::Path(p) => Self::Path(path(&p)),
             Self::Hatch(loops) => Self::Hatch(loops.iter().map(path).collect()),
+            Self::Fill(f) => Self::Fill(Fill {
+                loops: f.loops.iter().map(path).collect(),
+                lines: f
+                    .lines
+                    .into_iter()
+                    .map(|l| PatternLine {
+                        base: l.base * k,
+                        step: l.step * k,
+                        dashes: l.dashes.iter().map(|d| d * k).collect(),
+                        ..l
+                    })
+                    .collect(),
+                ..f
+            }),
             Self::Solid(p) => Self::Solid(p.map(|p| p * k)),
+            Self::Insert(i) => {
+                let scale = if i.on_paper { i.scale } else { i.scale * k };
+                Self::Insert(Insert { at: i.at * k, scale, ..i })
+            }
+            Self::Image(p) => Self::Image(Picture { at: p.at * k, across: p.across * k, up: p.up * k, ..p }),
             Self::Text { at, height, text, angle, align, valign } => {
                 Self::Text { at: at * k, height, text, angle, align, valign }
             }
@@ -341,6 +392,13 @@ impl Shape {
         match self {
             Self::Path(p) => add_path(p),
             Self::Hatch(loops) => loops.iter().for_each(add_path),
+            Self::Fill(f) => f.loops.iter().for_each(add_path),
+            Self::Insert(i) => {
+                if let Some((lo, hi)) = i.bounds(scale) {
+                    add(lo);
+                    add(hi);
+                }
+            }
             Self::Circle { center, radius } => {
                 add(*center - DVec2::splat(*radius));
                 add(*center + DVec2::splat(*radius));
@@ -385,7 +443,7 @@ impl Shape {
                     add(b);
                 }
             }
-            Self::Line(..) | Self::Solid(_) | Self::Curve(_) => {
+            Self::Line(..) | Self::Solid(_) | Self::Curve(_) | Self::Image(_) => {
                 self.outlines(0.0).into_iter().flat_map(|o| o.0).for_each(add);
             }
         }
@@ -398,6 +456,17 @@ pub struct Entity {
     /// Index into [`Drawing::layers`].
     pub layer: usize,
     pub shape: Shape,
+    pub ink: Ink,
+    /// The plot scale its paper sizes are for, where that is not the drawing's: views drawn for
+    /// different scales can lie in one model.
+    pub scale: Option<f64>,
+}
+
+impl Entity {
+    /// In its layer's colour, at the drawing's plot scale.
+    pub fn new(layer: usize, shape: Shape) -> Self {
+        Self { layer, shape, ink: Ink::ByLayer, scale: None }
+    }
 }
 
 /// Flat geometry at real size on named layers.
@@ -415,6 +484,8 @@ pub struct Drawing {
     pub square_ends: [Vec<SquareEnd>; 2],
     /// The sheet of paper drawn round it: lower left corner, and its size on paper.
     pub page: Option<(DVec2, DVec2)>,
+    /// Sheets of paper that show the drawing through viewports.
+    pub layouts: Vec<Layout>,
 }
 
 /// The usual drawing scales, as model millimetres per paper millimetre.
@@ -451,7 +522,7 @@ impl Drawing {
     }
 
     pub fn push(&mut self, layer: usize, shape: Shape) {
-        self.entities.push(Entity { layer, shape });
+        self.entities.push(Entity::new(layer, shape));
     }
 
     /// Lower and upper corners of everything drawn.
@@ -464,7 +535,7 @@ impl Drawing {
         self.entities
             .iter()
             .filter(|e| keep(&e.shape))
-            .filter_map(|e| e.shape.bounds(scale))
+            .filter_map(|e| e.shape.bounds(e.scale.unwrap_or(scale)))
             .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
     }
 
@@ -505,7 +576,12 @@ impl Drawing {
         let map: Vec<usize> = other.layers.iter().map(|l| self.layer(l.clone())).collect();
         for e in &other.entities {
             let shape = if by == DVec2::ZERO { e.shape.clone() } else { e.shape.moved(by) };
-            self.push(map[e.layer], shape);
+            self.entities.push(Entity { layer: map[e.layer], shape, ..*e });
+        }
+        for l in &other.layouts {
+            let mut l = l.clone();
+            l.viewports.iter_mut().for_each(|v| v.look_at += by);
+            self.layouts.push(l);
         }
         for (k, ends) in other.square_ends.iter().enumerate() {
             self.square_ends[k].extend(ends.iter().map(|e| e.moved(by[k])));
@@ -521,16 +597,16 @@ impl Drawing {
         if finite { Ok(()) } else { Err(CoreError::NonFiniteCoordinate { context: "drawing" }) }
     }
 
-    /// The straight pieces to show on screen: arcs as chords, hatches as their lines, text as strokes.
+    /// The straight pieces to show on screen: arcs as chords, hatches as their lines, text as
+    /// strokes, blocks as what they show.
     pub fn display_lines(&self) -> Vec<(Vec<DVec2>, bool)> {
         let Some((lo, hi)) = self.bounds() else { return Vec::new() };
         let tol = 2e-4 * (hi - lo).length();
-        let spacing = HATCH_SPACING * self.resolved_scale();
-        let scale = self.resolved_scale();
-        let lines = |s: &Shape| match s {
-            Shape::Hatch(loops) => {
-                hatch_lines(loops, spacing, tol).into_iter().map(|(a, b)| (vec![a, b], false)).collect()
-            }
+        let usual = self.resolved_scale();
+        let pieces = |lines: Vec<(DVec2, DVec2)>| lines.into_iter().map(|(a, b)| (vec![a, b], false)).collect();
+        let lines = |s: &Shape, scale: f64| match s {
+            Shape::Hatch(loops) => pieces(hatch_lines(loops, HATCH_SPACING * scale, tol)),
+            Shape::Fill(f) if !f.is_solid() => pieces(f.pattern(tol)),
             Shape::Text { at, height, text, angle, align, valign } => {
                 let turn = DVec2::from_angle(*angle) * height * scale;
                 strokes(text, *align, *valign)
@@ -540,58 +616,13 @@ impl Drawing {
             }
             s => s.outlines(tol),
         };
-        self.entities.iter().flat_map(|e| e.shape.drawn(scale).iter().flat_map(&lines).collect::<Vec<_>>()).collect()
-    }
-}
-
-/// Most lines one hatch is drawn with; a finer hatch gets wider spacing.
-const MAX_HATCH_LINES: f64 = 5000.0;
-
-/// The 45 degree lines that fill a region, `spacing` apart and in step with the drawing's origin,
-/// so regions that touch line up.
-pub(crate) fn hatch_lines(loops: &[Path], spacing: f64, tol: f64) -> Vec<(DVec2, DVec2)> {
-    let along = DVec2::from_angle(FRAC_PI_2 / 2.0);
-    let across = along.perp();
-    let mut edges = Vec::new();
-    for l in loops {
-        let pts = l.flatten(tol);
-        for i in 0..pts.len() {
-            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-            edges.push((DVec2::new(a.dot(along), a.dot(across)), DVec2::new(b.dot(along), b.dot(across))));
+        let mut out = Vec::new();
+        for e in &self.flat().entities {
+            let scale = e.scale.unwrap_or(usual);
+            out.extend(e.shape.drawn(scale).iter().flat_map(|s| lines(s, scale)));
         }
+        out
     }
-    let lo = edges.iter().fold(f64::INFINITY, |m, e| m.min(e.0.y));
-    let hi = edges.iter().fold(f64::NEG_INFINITY, |m, e| m.max(e.0.y));
-    if !(hi > lo && spacing > 0.0) {
-        return Vec::new();
-    }
-    let spacing = spacing * ((hi - lo) / spacing / MAX_HATCH_LINES).ceil().max(1.0);
-    let first = (lo / spacing).ceil() as i64;
-    let last = (hi / spacing).floor() as i64;
-    let mut hits: Vec<Vec<f64>> = vec![Vec::new(); (last - first + 1).max(0) as usize];
-    for (a, b) in edges {
-        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
-        // Half-open, so a line through a shared corner counts it once.
-        let mut k = ((y0 / spacing).ceil() as i64).max(first);
-        while k <= last && (k as f64) * spacing < y1 {
-            let y = k as f64 * spacing;
-            if y >= y0 {
-                hits[(k - first) as usize].push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
-            }
-            k += 1;
-        }
-    }
-    let mut out = Vec::new();
-    for (row, mut xs) in hits.into_iter().enumerate() {
-        let y = across * ((first + row as i64) as f64 * spacing);
-        xs.sort_by(f64::total_cmp);
-        for &[from, to] in xs.as_chunks().0 {
-            if to - from > 1e-3 * spacing {
-                out.push((along * from + y, along * to + y));
-            }
-        }
-    }
-    out
 }
 
 /// `1:50`, or `2:1` for an enlargement.
@@ -629,5 +660,7 @@ fn unit(v: DVec3, what: &str) -> Result<DVec3> {
 
 #[cfg(test)]
 mod annotate_tests;
+#[cfg(test)]
+mod block_tests;
 #[cfg(test)]
 mod tests;

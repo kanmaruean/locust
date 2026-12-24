@@ -522,7 +522,7 @@ enum UniqueKey {
     Num(f64),
     Point(DVec3),
     Vector(DVec3),
-    Exact(Value),
+    Exact(Box<Value>),
 }
 
 fn unique_key(v: &Value) -> Result<UniqueKey, CoreError> {
@@ -531,7 +531,7 @@ fn unique_key(v: &Value) -> Result<UniqueKey, CoreError> {
         Value::Int(i) => UniqueKey::Num(*i as f64),
         Value::Point(p) => UniqueKey::Point(*p),
         Value::Vector(p) => UniqueKey::Vector(*p),
-        Value::Bool(_) | Value::Text(_) => UniqueKey::Exact(v.clone()),
+        Value::Bool(_) | Value::Text(_) => UniqueKey::Exact(Box::new(v.clone())),
         other => {
             return Err(CoreError::InvalidParameter(format!(
                 "unique_list compares numbers, whole numbers, points, vectors, true/false and text, not {}",

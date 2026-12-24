@@ -8,11 +8,11 @@ use glam::DVec2;
 use super::{Dxf, STYLE_STANDARD, dxf_text};
 use crate::drawing::annotate::{Drawn, Measure, leader_line};
 use crate::drawing::text::text_size;
-use crate::drawing::{Align, DimStyle, Dimension, Drawing, Ends, Shape, VAlign};
+use crate::drawing::{Align, DimStyle, Dimension, Ends, Shape, VAlign};
 use crate::error::Result;
 
 /// The block of one dimension: its handles, name and entities.
-pub(super) struct Block {
+pub(super) struct DimBlock {
     pub record: u32,
     pub begin: u32,
     pub end: u32,
@@ -28,31 +28,34 @@ pub(super) struct Style {
     level: bool,
     /// Real size over size on the drawing.
     times: f64,
+    /// The plot scale its sizes are for, and whether it is not the drawing's.
+    scale: f64,
+    other: bool,
 }
 
 impl Style {
-    fn of(shape: &Shape) -> Option<Self> {
-        match shape {
-            Shape::Dimension(d) => Some(Self { look: d.style(), level: matches!(d, Dimension::Round { .. }), times: d.times() }),
+    /// The style of a shape drawn at `scale`, on a drawing of scale `usual`.
+    pub(super) fn of(shape: &Shape, scale: f64, usual: f64) -> Option<Self> {
+        let (look, level, times) = match shape {
+            Shape::Dimension(d) => (d.style(), matches!(d, Dimension::Round { .. }), d.times()),
             // As `leader_parts` draws them: arrows no longer than 3.5 mm.
             Shape::Leader { height, .. } => {
-                Some(Self { look: DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5) }, level: true, times: 1.0 })
+                (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5) }, true, 1.0)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Self { look, level, times, scale, other: scale != usual })
     }
 
-    pub(super) fn all(drawing: &Drawing) -> Vec<Self> {
-        let mut out: Vec<Self> = Vec::new();
-        for s in drawing.entities.iter().filter_map(|e| Self::of(&e.shape)) {
-            // New dimensions start with the first style, which must measure as is.
-            for s in [Self { times: 1.0, ..s }, s] {
-                if !out.contains(&s) {
-                    out.push(s);
-                }
+    /// Add the style a shape needs to `out`, once.
+    pub(super) fn add(shape: &Shape, scale: f64, usual: f64, out: &mut Vec<Self>) {
+        let Some(s) = Self::of(shape, scale, usual) else { return };
+        // New dimensions start with the first style, which must measure as is.
+        for s in [Self { times: 1.0, ..s }, s] {
+            if !out.contains(&s) {
+                out.push(s);
             }
         }
-        out
     }
 
     /// The style new dimensions start with, as header variables, for programs that go by them.
@@ -88,12 +91,13 @@ impl Style {
             (false, Ends::Tick) => "TICK",
         };
         let times = if self.times == 1.0 { String::new() } else { format!("-X{}", self.times) };
-        format!("LOCUST-{kind}-{}-{}MM{times}", self.look.decimals, self.look.text_height).replace('.', "_")
+        let scale = if self.other { format!("-AT{}", self.scale) } else { String::new() };
+        format!("LOCUST-{kind}-{}-{}MM{times}{scale}", self.look.decimals, self.look.text_height).replace('.', "_")
     }
 }
 
 /// Text for a `TEXT` or `MTEXT` entity or a dimension: signs as CAD fonts have them.
-fn words(text: &str, many: bool) -> String {
+pub(super) fn words(text: &str, many: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -114,14 +118,14 @@ fn words(text: &str, many: bool) -> String {
 
 impl<W: Write> Dxf<'_, W> {
     /// One table entry for each style a drawing uses.
-    pub(super) fn dimstyle(&mut self, handle: u32, table: u32, style: &Style, scale: f64) -> Result<()> {
+    pub(super) fn dimstyle(&mut self, handle: u32, table: u32, style: &Style) -> Result<()> {
         self.record("DIMSTYLE", handle, table, "AcDbDimStyleTableRecord", &style.name())?;
         self.put(70, 0)?;
         let look = style.look;
         // Scale, arrow, extension line offset, row spacing, extension beyond, text height, centre
         // marks, ticks, gap.
         for (code, v) in [
-            (40, scale),
+            (40, style.scale),
             (41, look.arrow()),
             (42, look.gap()),
             (43, 3.2 * look.text_height),
@@ -237,7 +241,7 @@ impl<W: Write> Dxf<'_, W> {
         let Shape::Leader { tip, out, height, text } = shape else { return Ok(()) };
         let (points, at, align) = leader_line(*tip, *out, *height, scale);
         self.entity("LEADER", layer, "AcDbLeader")?;
-        self.put(3, Style::of(shape).map(|s| s.name()).unwrap_or_default())?;
+        self.put(3, self.tables.style_name(shape, scale))?;
         // With an arrowhead, straight, its text not tied to it.
         for (code, v) in [(71, 1), (72, 0), (73, 3), (74, 0), (75, 0)] {
             self.put(code, v)?;
@@ -252,22 +256,22 @@ impl<W: Write> Dxf<'_, W> {
     }
 
     /// The `DIMENSION` entities of `dim`, and the blocks they show.
-    pub(super) fn dimensions(&mut self, layer: &str, dim: &Dimension, scale: f64, blocks: &mut Vec<Block>) -> Result<()> {
+    pub(super) fn dimensions(&mut self, layer: &str, dim: &Dimension, scale: f64, blocks: &mut Vec<DimBlock>) -> Result<()> {
         let shape = Shape::Dimension(dim.clone());
-        let style = Style::of(&shape).map(|s| s.name()).unwrap_or_default();
+        let style = self.tables.style_name(&shape, scale);
         for drawn in dim.drawn(scale) {
             let record = self.free();
             let (begin, end) = (self.free(), self.free());
             let name = format!("*D{}", blocks.len() + 1);
             let mut body = Vec::new();
-            let mut inside = Dxf { w: &mut body, next: self.next, owner: record };
+            let mut inside = Dxf::inside(&mut body, self, record);
             for part in &drawn.parts {
                 // Layer 0 in a block takes the layer the dimension is on.
                 inside.shape("0", part, scale, &mut Vec::new())?;
             }
             self.next = inside.next;
             self.dimension(layer, &name, &style, &drawn, drawn.size / dim.times())?;
-            blocks.push(Block { record, begin, end, name, body });
+            blocks.push(DimBlock { record, begin, end, name, body });
         }
         Ok(())
     }

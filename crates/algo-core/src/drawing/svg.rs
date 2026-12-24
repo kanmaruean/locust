@@ -5,23 +5,23 @@ use std::io::Write;
 use glam::DVec2;
 
 use super::text::{CAPITAL, lay_lines};
-use super::{Align, Drawing, HATCH_SPACING, Path, Shape, bulge_arc, hatch_lines, tidy};
+use super::{Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Shape, bulge_arc, hatch_lines, index_rgb, tidy};
 use crate::error::{CoreError, Result};
 
-/// The screen colour of an AutoCAD colour index: the named ones, black for 7, grey for the rest.
-fn css_color(index: u8) -> &'static str {
-    match index {
-        1 => "#ff0000",
-        2 => "#c8a800",
-        3 => "#00a000",
-        4 => "#00a0a0",
-        5 => "#0000ff",
-        6 => "#c000c0",
-        7 => "#000000",
-        8 => "#808080",
-        9 => "#a0a0a0",
-        _ => "#606060",
-    }
+/// An AutoCAD colour index on white paper: the named ones a little darker than on screen, black
+/// for 7, grey for white.
+fn css_color(index: u8) -> String {
+    let [r, g, b] = match index {
+        2 => [0xc8, 0xa8, 0x00],
+        3 => [0x00, 0xa0, 0x00],
+        4 => [0x00, 0xa0, 0xa0],
+        6 => [0xc0, 0x00, 0xc0],
+        7 => [0x00; 3],
+        9 => [0xa0; 3],
+        0 | 255 => [0x60; 3],
+        i => index_rgb(i),
+    };
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 fn escape(text: &str) -> String {
@@ -84,17 +84,39 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         tidy(size.y)
     )?;
     writeln!(w, r##"<rect width="100%" height="100%" fill="#ffffff"/>"##)?;
-    for (i, layer) in drawing.layers.iter().enumerate() {
+    let flat = drawing.flat();
+    for (i, layer) in flat.layers.iter().enumerate().filter(|(_, l)| l.plotted) {
         let name = escape(&layer.name);
-        let dash: Vec<String> = layer.linetype.pattern().iter().map(|x| tidy(x.abs() * scale).to_string()).collect();
-        let dash = if dash.is_empty() { String::new() } else { format!(r#" stroke-dasharray="{}""#, dash.join(" ")) };
+        let pen = |color: &str, scale: f64| {
+            let dash: Vec<String> = layer.linetype.pattern().iter().map(|x| tidy(x.abs() * scale).to_string()).collect();
+            let dash = if dash.is_empty() { String::new() } else { format!(r#" stroke-dasharray="{}""#, dash.join(" ")) };
+            let width = tidy(f64::from(layer.lineweight) / 100.0 * scale);
+            (format!(r#"stroke="{color}" stroke-width="{width}""#), dash)
+        };
+        let (stroke, dash) = pen(&css_color(layer.color), scale);
         writeln!(
             w,
-            r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" stroke="{}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
-            css_color(layer.color),
-            tidy(f64::from(layer.lineweight) / 100.0 * scale),
+            r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
         )?;
-        for e in drawing.entities.iter().filter(|e| e.layer == i) {
+        let usual = (layer.color, scale);
+        // Entities in a colour of their own, or drawn for another plot scale, get groups of theirs.
+        let look = |e: &Entity| match e.ink {
+            Ink::Index(c) => (c, e.scale.unwrap_or(scale)),
+            _ => (layer.color, e.scale.unwrap_or(scale)),
+        };
+        let mut open = usual;
+        for e in flat.entities.iter().filter(|e| e.layer == i) {
+            if look(e) != open {
+                if open != usual {
+                    writeln!(w, "</g>")?;
+                }
+                open = look(e);
+                if open != usual {
+                    let (stroke, dash) = pen(&css_color(open.0), open.1);
+                    writeln!(w, "<g {stroke}{dash}>")?;
+                }
+            }
+            let (color, scale) = (css_color(open.0), open.1);
             for shape in e.shape.drawn(scale).iter() {
                 match shape {
                     Shape::Line(a, b) => writeln!(w, r#"<path d="M{}L{}"/>"#, at(*a), at(*b))?,
@@ -141,8 +163,24 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                     }
                     Shape::Solid(p) => {
                         let d = format!("M{}L{}L{}Z", at(p[0]), at(p[1]), at(p[2]));
-                        writeln!(w, r#"<path d="{d}" fill="{}" stroke="none"/>"#, css_color(layer.color))?;
+                        writeln!(w, r#"<path d="{d}" fill="{color}" stroke="none"/>"#)?;
                     }
+                    Shape::Fill(f) if f.is_solid() => {
+                        let d: String = f.loops.iter().map(&path).collect();
+                        writeln!(w, r#"<path d="{d}" fill="{color}" fill-rule="evenodd" stroke="none"/>"#)?;
+                    }
+                    Shape::Fill(f) => {
+                        let d: String =
+                            f.pattern(1e-4 * size.length()).into_iter().map(|(a, b)| format!("M{}L{}", at(a), at(b))).collect();
+                        if !d.is_empty() {
+                            writeln!(w, r#"<path d="{d}"/>"#)?;
+                        }
+                    }
+                    Shape::Image(p) => {
+                        let [a, b, c, d] = p.corners();
+                        writeln!(w, r#"<path d="M{}L{}L{}L{}Z"/>"#, at(a), at(b), at(c), at(d))?;
+                    }
+                    Shape::Insert(_) => unreachable!("taken apart above"),
                     Shape::Text { at: p, height, text, angle, align, valign } => {
                         let h = height * scale;
                         let turn = DVec2::from_angle(*angle);
@@ -162,7 +200,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                                 w,
                                 r##"<text x="{x}" y="{y}" font-size="{}" font-family="Arial, Helvetica, sans-serif" text-anchor="{anchor}" fill="{}" stroke="none"{turned}>{}</text>"##,
                                 tidy(h / CAPITAL),
-                                css_color(layer.color),
+                                color,
                                 escape(line)
                             )?;
                         }
@@ -176,6 +214,9 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                     }
                 }
             }
+        }
+        if open != usual {
+            writeln!(w, "</g>")?;
         }
         writeln!(w, "</g>")?;
     }

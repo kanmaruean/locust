@@ -75,18 +75,43 @@ pub struct DrawingStats {
     pub plot_scale: f64,
     /// Entities by layer name.
     pub layers: BTreeMap<String, usize>,
+    /// How often each block is put on the drawing itself.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, usize>,
+    /// Its sheets, with the scale of each viewport.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<SheetStats>,
+}
+
+/// One sheet of a drawing.
+#[derive(Debug, Clone, Serialize)]
+pub struct SheetStats {
+    pub name: String,
+    pub paper: String,
+    pub viewport_scales: Vec<f64>,
 }
 
 impl DrawingStats {
     fn of(d: &Drawing) -> Self {
         let mut layers = BTreeMap::new();
+        let mut blocks = BTreeMap::new();
         for e in &d.entities {
             *layers.entry(d.layers[e.layer].name.clone()).or_insert(0) += 1;
+            if let Shape::Insert(i) = &e.shape {
+                *blocks.entry(i.block.name.clone()).or_insert(0) += 1;
+            }
         }
+        let sheets = d.layouts.iter().map(|l| SheetStats {
+            name: l.name.clone(),
+            paper: l.paper.name.clone(),
+            viewport_scales: l.viewports.iter().map(|v| v.scale).collect(),
+        });
         Self {
             corners: d.bounds().map(|(lo, hi)| [lo.to_array(), hi.to_array()]),
             plot_scale: d.resolved_scale(),
             layers,
+            blocks,
+            sheets: sheets.collect(),
         }
     }
 }

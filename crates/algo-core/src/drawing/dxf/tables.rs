@@ -1,0 +1,127 @@
+//! The layers, blocks and dimension styles a file needs, gathered before anything is written, so
+//! that entities can name them and point to their handles.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::annotations::Style;
+use super::{FIRST_FREE, dxf_text};
+use crate::drawing::{Block, Drawing, Layer, Linetype, Shape, host_layer, layer_name};
+
+/// A layer of the file.
+pub(super) struct FileLayer {
+    /// As the file has it: `PLAN|WALLS` for one of the external reference `PLAN`.
+    pub name: String,
+    pub layer: Layer,
+    pub handle: u32,
+    /// Belongs to an external reference.
+    pub linked: bool,
+}
+
+/// A block of the file.
+pub(super) struct FileBlock {
+    pub name: String,
+    pub block: Arc<Block>,
+}
+
+#[derive(Default)]
+pub(super) struct Tables {
+    /// The layers written, layer `0` first unless the drawing has one of its own.
+    pub layers: Vec<FileLayer>,
+    pub blocks: Vec<FileBlock>,
+    pub styles: Vec<Style>,
+    /// Place in `blocks` by the address of the block an insert points to.
+    known: BTreeMap<usize, usize>,
+    /// The drawing's own plot scale.
+    scale: f64,
+}
+
+fn address(block: &Arc<Block>) -> usize {
+    Arc::as_ptr(block) as usize
+}
+
+/// A layer's name in the file; `link` is the external reference it belongs to.
+fn file_layer(link: Option<&str>, name: &str) -> String {
+    let name = layer_name(name);
+    dxf_text(&host_layer(link, &name))
+}
+
+impl Tables {
+    pub fn of(drawing: &Drawing) -> Self {
+        let mut t = Self { scale: drawing.resolved_scale(), ..Self::default() };
+        if !drawing.layers.iter().any(|l| l.name == "0") {
+            t.layer(None, &Layer::new("0", 7, Linetype::Continuous, 25));
+        }
+        t.add(drawing, None);
+        drawing.layouts.iter().for_each(|l| t.add(&l.sheet, None));
+        // The viewport table entry and three line types come before the layers.
+        let mut next = FIRST_FREE + 4;
+        for l in &mut t.layers {
+            l.handle = if l.name == "0" { 0x10 } else { next };
+            next += (l.name != "0") as u32;
+        }
+        t
+    }
+
+    /// The first handle after those of the layers.
+    pub fn after_layers(&self) -> u32 {
+        self.layers.iter().map(|l| l.handle + 1).max().unwrap_or(0).max(FIRST_FREE + 4)
+    }
+
+    fn layer(&mut self, link: Option<&str>, layer: &Layer) {
+        let name = file_layer(link, &layer.name);
+        if !self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(&name)) {
+            self.layers.push(FileLayer { name, layer: layer.clone(), handle: 0, linked: link.is_some() });
+        }
+    }
+
+    fn add(&mut self, drawing: &Drawing, link: Option<&str>) {
+        drawing.layers.iter().for_each(|l| self.layer(link, l));
+        let usual = drawing.resolved_scale();
+        for e in &drawing.entities {
+            if link.is_none() {
+                Style::add(&e.shape, e.scale.unwrap_or(usual), self.scale, &mut self.styles);
+            }
+            if let Shape::Insert(i) = &e.shape {
+                self.block(&i.block, link);
+            }
+        }
+    }
+
+    fn block(&mut self, block: &Arc<Block>, link: Option<&str>) {
+        if link.is_none() && self.known.contains_key(&address(block)) {
+            return;
+        }
+        // Of an external reference only the layers are needed: the rest is in its own file.
+        let inside = if block.link.is_some() { Some(block.name.as_str()) } else { link };
+        self.add(&block.drawing, inside);
+        if link.is_some() {
+            return;
+        }
+        let place = self.blocks.iter().position(|b| *b.block == **block).unwrap_or_else(|| {
+            let wanted = dxf_text(&layer_name(&block.name));
+            let taken = |n: &str| self.blocks.iter().any(|b| b.name.eq_ignore_ascii_case(n));
+            let name = std::iter::once(wanted.clone())
+                .chain((2..).map(|k| format!("{wanted}_{k}")))
+                .find(|n| !taken(n))
+                .unwrap_or(wanted);
+            self.blocks.push(FileBlock { name, block: Arc::clone(block) });
+            self.blocks.len() - 1
+        });
+        self.known.insert(address(block), place);
+    }
+
+    /// The names a drawing's layers have in the file, in their order.
+    pub fn layer_names(&self, drawing: &Drawing) -> Vec<String> {
+        drawing.layers.iter().map(|l| file_layer(None, &l.name)).collect()
+    }
+
+    pub fn block_name(&self, block: &Arc<Block>) -> &str {
+        self.known.get(&address(block)).map_or("", |&i| &self.blocks[i].name)
+    }
+
+    /// The name of the dimension style an entity is written with at a plot scale.
+    pub fn style_name(&self, shape: &Shape, scale: f64) -> String {
+        Style::of(shape, scale, self.scale).map(|s| s.name()).unwrap_or_default()
+    }
+}

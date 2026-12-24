@@ -5,7 +5,7 @@ use std::io::Write;
 use glam::DVec2;
 
 use super::text::{lay_lines, strokes};
-use super::{Align, Drawing, HATCH_SPACING, Shape, hatch_lines};
+use super::{Align, Drawing, HATCH_SPACING, Ink, Shape, hatch_lines, index_rgb};
 use crate::error::{CoreError, Result};
 use crate::render::glyph_5x7;
 
@@ -97,6 +97,40 @@ impl Canvas {
         }
     }
 
+    /// The region inside an odd number of `loops`, sampled at four points of each pixel.
+    fn region(&mut self, loops: &[Vec<DVec2>], color: [u8; 3]) {
+        let ys = || loops.iter().flatten().map(|p| p.y);
+        let lo = ys().fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let hi = (ys().fold(f64::NEG_INFINITY, f64::max).ceil().max(0.0) as usize).min(self.h);
+        let mut cover = vec![0u8; self.w];
+        for y in lo..hi {
+            cover.fill(0);
+            for part in [0.25, 0.75] {
+                let v = y as f64 + part;
+                let mut xs: Vec<f64> = Vec::new();
+                for l in loops {
+                    for (i, a) in l.iter().enumerate() {
+                        let b = l[(i + 1) % l.len()];
+                        if (a.y <= v) != (b.y <= v) {
+                            xs.push(a.x + (b.x - a.x) * (v - a.y) / (b.y - a.y));
+                        }
+                    }
+                }
+                xs.sort_by(f64::total_cmp);
+                for &[from, to] in xs.as_chunks().0 {
+                    // The two points of a pixel lie a quarter in from its sides.
+                    let half = |x: f64| ((2.0 * x - 0.5).ceil().max(0.0) as usize).min(2 * self.w);
+                    for k in half(from)..half(to) {
+                        cover[k / 2] += 1;
+                    }
+                }
+            }
+            for (x, &c) in cover.iter().enumerate().filter(|(_, c)| **c > 0) {
+                self.blend(x, y, color, f64::from(c) / 4.0);
+            }
+        }
+    }
+
     /// Upright text as sharp pixels, its middle, left or right end at `top.x`.
     fn text(&mut self, top: DVec2, height: f64, text: &str, align: Align, color: [u8; 3]) {
         let px = height / 7.0;
@@ -142,12 +176,18 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     let zoom = (fill * w / size.x).min(fill * h / size.y);
     let mid = 0.5 * (lo + hi);
     let at = |p: DVec2| DVec2::new(0.5 * w + (p.x - mid.x) * zoom, 0.5 * h - (p.y - mid.y) * zoom);
-    let scale = drawing.resolved_scale();
+    let usual = drawing.resolved_scale();
     let tol = 0.1 / zoom;
     let mut canvas = Canvas { w: width as usize, h: height as usize, rgb: vec![255; width as usize * height as usize * 3] };
-    for e in &drawing.entities {
-        let layer = &drawing.layers[e.layer];
-        let color = match layer.color {
+    let flat = drawing.flat();
+    for e in &flat.entities {
+        let layer = &flat.layers[e.layer];
+        if !layer.plotted {
+            continue;
+        }
+        let scale = e.scale.unwrap_or(usual);
+        let index = if let Ink::Index(c) = e.ink { c } else { layer.color };
+        let color = match index {
             1 => [220, 0, 0],
             2 => [190, 150, 0],
             3 => [0, 140, 0],
@@ -155,7 +195,8 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
             5 => [0, 0, 220],
             6 => [180, 0, 180],
             7 => [0, 0, 0],
-            _ => [120, 120, 120],
+            0 | 8 | 9 | 255 => [120, 120, 120],
+            i => index_rgb(i),
         };
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
         let thick = f64::from(layer.lineweight) / 25.0 * w.min(h) / 800.0;
@@ -181,6 +222,16 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                 Shape::Hatch(loops) => {
                     let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
                     for (a, b) in hatch_lines(loops, spacing, tol) {
+                        canvas.line(at(a), at(b), thick, color, &[], 0.0);
+                    }
+                }
+                Shape::Fill(f) if f.is_solid() => {
+                    let loops: Vec<Vec<DVec2>> =
+                        f.loops.iter().map(|l| l.flatten(tol).into_iter().map(at).collect()).collect();
+                    canvas.region(&loops, color);
+                }
+                Shape::Fill(f) => {
+                    for (a, b) in f.pattern(tol) {
                         canvas.line(at(a), at(b), thick, color, &[], 0.0);
                     }
                 }
