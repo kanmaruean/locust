@@ -15,6 +15,12 @@ fn line(raw: &str) -> StyledText {
     StyledText { form, ..paragraph(raw, 0.0) }
 }
 
+/// How long a line in Arial is, without what is empty behind its last letter.
+fn long(words: &str, height: f64) -> f64 {
+    let all: Vec<_> = words.chars().map(|c| crate::drawing::glyphs::letter_room(c, Letters::default())).collect();
+    height * (all.iter().map(|r| r.0).sum::<f64>() - all[all.len() - 1].1)
+}
+
 /// The pieces of a text: what they say, how high, wide, bold and in what colour.
 fn looks(t: &StyledText) -> Vec<(String, f64, f64, bool, Option<Ink>)> {
     t.runs().into_iter().map(|r| (r.text, r.height, r.letters.width, r.letters.bold, r.ink)).collect()
@@ -99,7 +105,7 @@ fn lines_start_where_paragraphs_say() {
         StyledText { form, ..paragraph(raw, 0.0) }.runs().into_iter().map(|r| r.at).collect::<Vec<_>>()
     };
     let middle = at(r"\pxqc;AB", 1);
-    let wide = text_size("AB").x * 2.0;
+    let wide = long("AB", 2.0);
     assert!((middle[0].x - (30.0 - 0.5 * wide)).abs() < 1e-9, "{}", middle[0]);
     // Anchored at the lower right, set to the left of its own space.
     let left = at(r"\pql;AB\PCD", 9);
@@ -113,7 +119,7 @@ fn lines_start_where_paragraphs_say() {
 #[test]
 fn long_lines_wrap_as_often_as_the_file_says() {
     let words = "FIVE WORDS ON TWO LINES";
-    let wide = text_size(words).x * 2.0;
+    let wide = long(words, 2.0);
     let wrapped = |tall: Option<f64>, width: f64| {
         let form = Form::Paragraph { width, place: 1, spacing: (1, 1.0), tall };
         StyledText { form, ..paragraph(words, 0.0) }.runs().into_iter().map(|r| r.text).collect::<Vec<_>>()
@@ -122,6 +128,28 @@ fn long_lines_wrap_as_often_as_the_file_says() {
     // A narrower font than the one counted with here put it all on one line.
     assert_eq!(wrapped(Some(2.0), 0.9 * wide), [words]);
     assert_eq!(wrapped(None, 0.9 * wide).len(), 2);
+}
+
+/// As CAD programs do: a word is never parted, and what is empty behind the last letter of a line
+/// doesn't count.
+#[test]
+fn words_stay_whole_and_lines_fit_to_the_letter() {
+    let set = |raw: &str, height: f64, width: f64, place: i64| {
+        let form = Form::Paragraph { width, place, spacing: (1, 1.0), tall: None };
+        StyledText { form, height, ..paragraph(raw, 0.0) }.runs()
+    };
+    let lines = |raw: &str, height: f64, width: f64| set(raw, height, width, 5).into_iter().map(|r| r.text).collect::<Vec<_>>();
+    // A column narrower than the word, which sticks out on both sides.
+    let notes = set("NOTES", 2.0, 0.3, 5);
+    assert_eq!((notes.len(), notes[0].text.as_str()), (1, "NOTES"));
+    assert!((notes[0].at.x - (10.0 - 0.5 * long("NOTES", 2.0))).abs() < 1e-9, "{}", notes[0].at);
+    assert_eq!(lines("NOTES AND MORE", 2.0, 0.3), ["NOTES", "AND", "MORE"]);
+    // Columns as wide as Arial makes these lines, less what is empty behind their last letters.
+    for (words, height, column) in [(r"\W0.85;SITE PLAN", 2.5, 14.93), ("LOWER HALL & STAGE MACHINERY", 1.5, 36.3)] {
+        let whole = lines(words, height, column);
+        assert_eq!(whole.len(), 1, "{whole:?} in {column}");
+        assert_eq!(lines(words, height, 0.99 * column).len(), 2, "{words}");
+    }
 }
 
 #[test]
@@ -143,11 +171,11 @@ fn moves_and_scales_hold_for_every_part() {
 fn a_single_line_stands_as_its_file_says() {
     let to = Some(DVec2::new(30.0, 40.0));
     let at = |across, up, drawn| StyledText { form: Form::Line { to, across, up, width: 0.8, oblique: 15.0, drawn }, ..line("AB") }.runs().remove(0);
-    let wide = text_size("AB").x * 2.0 * 0.8;
+    let wide = long("AB", 2.0) * 0.8;
     let r = at(1, 2, 0);
     assert!(r.at.distance(DVec2::new(30.0 - 0.5 * wide, 39.0)) < 1e-9 && r.oblique == 15.0 && r.letters.width == 0.8, "{r:?}");
     assert!(at(2, 0, 0).at.distance(DVec2::new(30.0 - wide, 40.0)) < 1e-9);
     // Drawn backwards from its left end it reaches to the left; here it can be read there.
     let r = StyledText { form: Form::Line { to: None, across: 0, up: 0, width: 1.0, oblique: 0.0, drawn: 2 }, ..line("AB") }.runs().remove(0);
-    assert!((r.at.x - (10.0 - text_size("AB").x * 2.0)).abs() < 1e-9);
+    assert!((r.at.x - (10.0 - long("AB", 2.0))).abs() < 1e-9);
 }

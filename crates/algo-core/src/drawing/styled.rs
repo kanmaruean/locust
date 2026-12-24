@@ -5,6 +5,8 @@
 mod codes;
 mod setting;
 
+pub(super) use setting::break_lines;
+
 use std::sync::Arc;
 
 use glam::{DAffine2, DVec2};

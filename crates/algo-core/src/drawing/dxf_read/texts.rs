@@ -8,8 +8,8 @@ use super::build::{Build, plane_axes};
 use super::letters::{thai_from_keys, thai_in_western};
 use super::pairs::Item;
 use super::tables::letter_width;
-use crate::drawing::text::{LINE_PITCH, wrap};
-use crate::drawing::styled::stand;
+use crate::drawing::styled::{break_lines, stand};
+use crate::drawing::text::LINE_PITCH;
 use crate::drawing::{Align, Font, Letters as Lettering, Shape, Stored, VAlign};
 
 /// A text in its own plane, in the file's unit.
@@ -40,12 +40,12 @@ pub(super) fn holds_font(raw: &[u8]) -> bool {
 
 /// Wrap a text to its width, but into no more lines than CAD made of it, told by the height it takes
 /// there: with narrower fonts than Locust counts with, more fits on a line.
-fn wrap_as_shown(text: &str, width: f64, height: Option<f64>) -> String {
+fn wrap_as_shown(text: &str, width: f64, height: Option<f64>, letters: Lettering) -> String {
     let most = height.filter(|h| *h > 0.0).map(|h| ((h - 1.0) / LINE_PITCH).round().max(0.0) as usize + 1);
     let most = most.unwrap_or(usize::MAX).max(text.split('\n').count());
     let tries = [1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0];
-    let lines = tries.into_iter().map(|k| wrap(text, width * k)).find(|l| l.len() <= most);
-    lines.unwrap_or_else(|| wrap(text, width * 1.1)).join("\n")
+    let lines = tries.into_iter().map(|k| break_lines(text, width * k, letters)).find(|l| l.len() <= most);
+    lines.unwrap_or_else(|| break_lines(text, width * 1.1, letters)).join("\n")
 }
 
 impl<'a, 'f> Build<'a, 'f> {
@@ -195,7 +195,7 @@ impl<'a, 'f> Build<'a, 'f> {
             return None;
         }
         let text = match width.filter(|w| *w > 0.0) {
-            Some(w) => wrap_as_shown(&text, w / height / self.lettering(i, stored).stretch_of(&text), i.real(43).filter(|_| i.kind == "MTEXT").map(|h| h / height)),
+            Some(w) => wrap_as_shown(&text, w / height, i.real(43).filter(|_| i.kind == "MTEXT").map(|h| h / height), self.lettering(i, stored)),
             None => text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n"),
         };
         let place = place.clamp(1, 9) - 1;
