@@ -356,6 +356,7 @@ fn read(bytes: &[u8], scale: f64, leave_out: &[String]) -> Result<RevitFamily> {
         .into_iter()
         .map(|e| (e.id, e.meshes))
         .collect();
+    let mut empty = 0;
     for (id, look) in shown {
         let what = look.name(&records);
         let Some(meshes) = saved.remove(&id) else {
@@ -372,6 +373,8 @@ fn read(bytes: &[u8], scale: f64, leave_out: &[String]) -> Result<RevitFamily> {
                     "MISSING: '{what}' could not be read ({})",
                     reason(&meshes.diagnostics)
                 ));
+            } else {
+                empty += 1;
             }
             continue;
         }
@@ -402,6 +405,17 @@ fn read(bytes: &[u8], scale: f64, leave_out: &[String]) -> Result<RevitFamily> {
             },
             complete,
         });
+    }
+    if empty > 0 {
+        family.notes.push(format!(
+            "{} saved with no surfaces in the file, so nothing is drawn for {}",
+            if empty == 1 {
+                "1 shape is".into()
+            } else {
+                format!("{empty} shapes are")
+            },
+            if empty == 1 { "it" } else { "them" }
+        ));
     }
     Ok(family)
 }
