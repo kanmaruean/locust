@@ -105,7 +105,11 @@ impl Tables {
             l.handle = if l.name == "0" { 0x10 } else { next };
             next += (l.name != "0") as u32;
         }
+        let shared = t.own.settle();
         t.fonts = Fonts::of(&t.layers, t.own.names());
+        for letters in shared {
+            t.fonts.style(letters);
+        }
         t
     }
 

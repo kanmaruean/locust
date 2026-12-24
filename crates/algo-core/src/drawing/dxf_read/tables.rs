@@ -51,7 +51,6 @@ pub(super) struct Tables<'a> {
     /// Layer names by handle.
     pub layer_handles: HashMap<String, String>,
     /// Line types and weights stay the file's own.
-    exact: bool,
     /// How much of what is behind shows through what lies on a layer, from 0 to 1, by its place.
     pub see_through: HashMap<usize, f64>,
     pub dimstyles: HashMap<String, DimSizes>,
@@ -155,7 +154,7 @@ pub(super) fn letter_width(k: Option<f64>) -> f64 {
 impl<'a> Tables<'a> {
     /// With `exact`, line types and weights stay the file's own.
     pub fn of(sections: &Sections<'a>, letters: &Letters, exact: bool) -> Self {
-        let mut t = Self { header: header(&sections.header), exact, ..Self::default() };
+        let mut t = Self { header: header(&sections.header), ..Self::default() };
         let all = items(&sections.tables);
         // Layers name line types, which can come after them.
         for i in all.iter().filter(|i| i.kind == "LTYPE") {
@@ -209,7 +208,7 @@ impl<'a> Tables<'a> {
             lineweight: i.whole(370).and_then(|w| u16::try_from(w).ok()).filter(|w| *w <= 211).unwrap_or(25),
             frozen: i.flags(70) & 1 == 1,
             off: i.whole(62).is_some_and(|c| c < 0),
-            usual_weight: self.exact && i.whole(370).is_none_or(|w| w < 0),
+            usual_weight: i.whole(370).is_none_or(|w| w < 0),
             plotted: i.whole(290) != Some(0) && !name.eq_ignore_ascii_case("DEFPOINTS"),
             ..Layer::new(name.clone(), color, Linetype::Continuous, 25)
         };
@@ -329,7 +328,7 @@ impl<'a> Tables<'a> {
             linetype: i.text(6).and_then(|l| self.linetype(&letters.name(l))),
             lineweight: i.whole(370).and_then(|w| u16::try_from(w).ok()).filter(|w| *w <= 211),
             // -3 stands for the CAD program's usual one, and -1 and -2 for that of the layer or block.
-            usual_weight: self.exact && i.whole(370) == Some(-3),
+            usual_weight: i.whole(370) == Some(-3),
             linetype_by_block: i.text(6).is_some_and(|l| l.trim_ascii().eq_ignore_ascii_case(b"BYBLOCK")),
             weight_by_block: i.whole(370) == Some(-2),
             dashes: None,

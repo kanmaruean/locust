@@ -129,12 +129,9 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         let wide = WidePath { corners: corners.to_vec(), closed };
         let has_width = corners.iter().any(|c| c.widths[0].max(c.widths[1]) > 0.0);
-        let shapes = if has_width && self.exact {
+        let shapes = if has_width {
             vec![Shape::Wide(Box::new(wide))]
         } else {
-            if has_width {
-                self.notes.count("# polylines with a width came in as lines with filled shapes on them");
-            }
             wide.parts()
         };
         self.add_flat(target, look, i, place, height, shapes);

@@ -44,7 +44,7 @@ impl<W: Write> Dxf<'_, W> {
             }
         }
         let tables = self.tables;
-        self.handle(340, style.text.as_ref().and_then(|t| tables.own.handle(t)).unwrap_or(STYLE_STANDARD))?;
+        self.handle(340, style.text.as_ref().and_then(|t| tables.text_style_handle(t)).unwrap_or(STYLE_STANDARD))?;
         for (code, head) in &style.heads {
             let name = tables.block_name(head);
             if let Some(b) = blocks.iter().find(|b| b.name == name) {
@@ -78,7 +78,7 @@ impl<W: Write> Dxf<'_, W> {
         }
         if let Some(text) = &style.text {
             self.put(9, "$DIMTXSTY")?;
-            self.put(7, tables.own.name(text))?;
+            self.put(7, tables.text_style(text))?;
         }
         Ok(())
     }
@@ -93,7 +93,7 @@ impl<W: Write> Dxf<'_, W> {
         self.put(72, 1)?;
         self.put(1, format_args!("\\A1;{}", words(text, true)))?;
         let tables = self.tables;
-        self.put(7, style.text.as_ref().map_or(super::STYLE_STANDARD_NAME, |t| tables.own.name(t)))?;
+        self.put(7, style.text.as_ref().map_or(super::STYLE_STANDARD_NAME.to_string(), |t| tables.text_style(t)))?;
         let way = if angle == 0.0 { DVec2::X } else { DVec2::from_angle(angle) };
         self.at3(11, way.extend(0.0))?;
         self.put(73, 1)?;

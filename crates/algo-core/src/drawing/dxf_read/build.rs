@@ -17,7 +17,7 @@ use super::DxfOptions;
 use crate::drawing::clip::Window;
 use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
-    AttributeDef, Block, Drawing, Entity, Fill, Image, Ink, Insert, Letters as Lettering, Link, Pen, Shape, matches_name,
+    AttributeDef, Block, Drawing, Entity, Fill, Image, Ink, Insert, Letters as Lettering, Link, Pen, Shape, StyledText, matches_name,
     standard_scale,
 };
 
@@ -513,7 +513,7 @@ impl<'a, 'f> Build<'a, 'f> {
             "LINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE" | "SPLINE" | "HELIX" | "SOLID" | "TRACE"
             | "3DFACE" | "POINT" | "MLINE" | "MESH" => self.outline(i, place, look, target),
             "HATCH" => self.hatch(i, place, look, target),
-            "TEXT" | "ATTRIB" | "MTEXT" if self.exact && self.write_styled(i, place, look, target) => {}
+            "TEXT" | "ATTRIB" | "MTEXT" if self.write_styled(i, place, look, target) => {}
             "TEXT" | "ATTRIB" => {
                 if let Some(t) = self.text(i) {
                     self.write(t, i, place, look, target);
@@ -565,50 +565,21 @@ impl<'a, 'f> Build<'a, 'f> {
     fn attribute(&mut self, i: &Item<'a, 'f>, place: &Place, look: Look, target: &mut Target) {
         const CONSTANT: i64 = 2;
         const INVISIBLE: i64 = 1;
-        let tag = self.letters.name(i.text(2).unwrap_or(b""));
         let flags = i.flags(70);
-        if self.exact && (flags & CONSTANT != 0 || place.host.is_none() && target.is_block) {
-            if flags & CONSTANT == 0 {
-                let layer = self.local(target, look.layer);
-                target.attributes.extend(self.styled_attribute(i, place, layer, look));
-            } else if flags & INVISIBLE == 0 {
+        if flags & CONSTANT != 0 {
+            if flags & INVISIBLE == 0 {
                 self.write_styled(i, place, look, target);
             }
-            return;
-        }
-        let Some(mut t) = self.text_of(i, true) else { return };
-        if flags & CONSTANT != 0 {
-            return if flags & INVISIBLE == 0 && !t.text.trim().is_empty() { self.write(t, i, place, look, target) };
-        }
-        if place.host.is_some() {
-            return;
-        }
-        if !target.is_block {
-            t.text = tag;
+        } else if place.host.is_some() {
+            // What a block says itself comes with where it is put.
+        } else if target.is_block {
+            let layer = self.local(target, look.layer);
+            target.attributes.extend(self.styled_attribute(i, place, layer, look));
+        } else if let Some(text) = self.styled_line(i, place) {
             self.notes.count("# attribute definitions outside blocks show their tags");
-            return self.write(t, i, place, look, target);
+            let tag = self.letters.name(i.text(2).unwrap_or(b""));
+            self.add(target, look, Shape::Styled(Box::new(text.saying(&tag))));
         }
-        let m = self.plane(i, place, t.at.z);
-        let default = t.text.clone();
-        let Shape::Text { at, height, angle, align, valign, .. } = t.shape().transformed(&m, 0.0) else { return };
-        let letters = self.own_letters(i, &t, look.layer);
-        let layer = self.local(target, look.layer);
-        let height = height * mean_scale(&m.matrix2) / self.plot;
-        if !(at.is_finite() && at.abs().max_element() < FARTHEST && height.is_finite()) {
-            return;
-        }
-        target.attributes.push(AttributeDef {
-            prompt: self.letters.line(i.text(3).unwrap_or(b"")),
-            default,
-            angle,
-            align,
-            valign,
-            layer,
-            ink: look.ink,
-            letters,
-            invisible: flags & INVISIBLE != 0,
-            ..AttributeDef::new(tag, at, height)
-        });
     }
 
     /// A block by its name, made when it is first asked for, with the number of shapes it shows.
@@ -724,10 +695,10 @@ impl<'a, 'f> Build<'a, 'f> {
             if i.kind == "ATTDEF"
                 && i.flags(70) & 2 == 0
                 && let Some(value) = values.next()
-                && let (Some(t), Some(look)) = (self.text_of(i, true), self.look(i, &place, target))
+                && let (Some(t), Some(look)) = (self.styled_line(i, &place), self.look(i, &place, target))
             {
-                let text = self.letters.line(value);
-                self.write(Written { text, ..t }, i, &place, look, target);
+                let text = StyledText { raw: self.letters.raw(value), ..t };
+                self.add(target, look, Shape::Styled(Box::new(text)));
             }
         }
         self.open.pop();
@@ -769,12 +740,7 @@ impl<'a, 'f> Build<'a, 'f> {
             return self.loose_attributes(i.parts.iter(), place, target);
         };
         let mut insert = Insert { scale, angle, clip, ..Insert::new(block, whole.translation.truncate()) };
-        let moved = if self.exact {
-            self.exact_values(i, place, &mut insert, target);
-            Vec::new()
-        } else {
-            self.values(i, place, &mut insert)
-        };
+        self.exact_values(i, place, &mut insert, target);
         for at in places {
             if target.shown + shown > MAX_SHOWN {
                 self.notes.count("# inserts are left out: their blocks inside blocks show more than three million shapes (`skip_layers` can leave out what isn't needed)");
@@ -784,7 +750,6 @@ impl<'a, 'f> Build<'a, 'f> {
             self.put(target, look, Shape::Insert(Insert { at, ..insert.clone() }), None);
             target.shown += shown;
         }
-        self.loose_attributes(moved.into_iter(), place, target);
     }
 
     /// The part of its block that an insert shows, if the file clips it.
@@ -818,50 +783,7 @@ impl<'a, 'f> Build<'a, 'f> {
         Some((DVec2::new(lx, ly) / self.unit, x.to_angle()))
     }
 
-    /// Give an insert the values of its attributes. Those that were moved away from where the block
-    /// has them, or that it doesn't have, are given back.
-    fn values<'i>(&mut self, i: &'i Item<'a, 'f>, place: &Place, insert: &mut Insert) -> Vec<&'i Item<'a, 'f>> {
-        let mut moved = Vec::new();
-        let block = Arc::clone(&insert.block);
-        let m = insert.transform(1.0);
-        for def in &block.attributes {
-            // One the insert says nothing about does not show, whatever its usual text is.
-            insert.values.push((def.tag.clone(), String::new()));
-        }
-        // Turned with the block, or so that it can be read, as Locust and people do.
-        let at = |s: &Shape| if let Shape::Text { at, .. } = s { *at } else { DVec2::ZERO };
-        let places: Vec<[Shape; 2]> =
-            block.attributes.iter().map(|def| [false, true].map(|readable| def.text("", &m, readable))).collect();
-        let texts: Vec<_> = i.parts.iter().filter_map(|a| {
-            let t = self.text_of(a, true)?;
-            let plane = self.plane(a, place, t.at.z);
-            let tag = self.letters.name(a.text(2).unwrap_or(b"")).to_uppercase();
-            Some((a, tag, t.shape().transformed(&plane, 0.0), mean_scale(&plane.matrix2), t.text))
-        }).collect();
-        let tags: Vec<String> = block.attributes.iter().map(|d| d.tag.to_uppercase()).collect();
-        let stand: Vec<[DVec2; 2]> = places.iter().map(|p| p.each_ref().map(at)).collect();
-        let found = matched(&texts.iter().map(|t| (t.1.as_str(), at(&t.2))).collect::<Vec<_>>(), &tags, &stand);
-        for ((a, _, here, size, text), n) in texts.into_iter().zip(found) {
-            let Some(n) = n else {
-                moved.push(a);
-                continue;
-            };
-            let hidden = a.flags(70) & 1 == 1;
-            let same = block.attributes[n].invisible == hidden
-                && places[n].iter().any(|there| same_place(&here, size, there, self.plot * mean_scale(&m.matrix2)));
-            if same && !hidden && !text.trim().is_empty() && a.is_annotative() && !self.shows_annotative() {
-                continue;
-            }
-            if same || hidden {
-                insert.values[n].1 = text;
-            } else {
-                moved.push(a);
-            }
-        }
-        moved
-    }
-
-    /// Show attributes that are not where their block has them as plain texts.
+    /// Show the attributes of an insert that is taken apart, as texts.
     fn loose_attributes<'i>(&mut self, attributes: impl Iterator<Item = &'i Item<'a, 'f>>, place: &Place, target: &mut Target)
     where
         'a: 'i,
@@ -869,9 +791,7 @@ impl<'a, 'f> Build<'a, 'f> {
     {
         for a in attributes.filter(|a| a.flags(70) & 1 == 0) {
             let Some(look) = self.look(a, place, target) else { continue };
-            let Some(t) = self.text(a) else { continue };
-            self.notes.count("# attribute texts stand apart from where their blocks have them, and came in as plain text");
-            self.write(t, a, place, look, target);
+            self.write_styled(a, place, look, target);
         }
     }
 
@@ -906,20 +826,6 @@ pub(super) fn matched(texts: &[(&str, DVec2)], tags: &[String], places: &[[DVec2
         }
     }
     out
-}
-
-/// Whether two texts, whose heights are for these scales, stand at the same place.
-fn same_place(a: &Shape, a_scale: f64, b: &Shape, b_scale: f64) -> bool {
-    let (
-        Shape::Text { at: p, height: h, angle: s, align: i, valign: v, .. },
-        Shape::Text { at: q, height: k, angle: t, align: j, valign: w, .. },
-    ) = (a, b)
-    else {
-        return false;
-    };
-    let (h, k) = (h * a_scale, k * b_scale);
-    let turn = DVec2::from_angle(*s).dot(DVec2::from_angle(*t));
-    p.distance(*q) <= 0.05 * h && (h - k).abs() <= 0.02 * h && turn > 0.9999 && (i, v) == (j, w)
 }
 
 /// The line a flat shape is seen as from its side.

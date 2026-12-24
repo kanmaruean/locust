@@ -192,6 +192,13 @@ impl Insert {
         self.attributes_by_number().into_iter().map(move |(n, def)| (def, value(n)))
     }
 
+    /// `words` as the block's attribute with this tag keeps them, the `turn`th of those that have it:
+    /// one that came with a file can keep some letters as others.
+    pub(crate) fn kept(&self, tag: &str, turn: usize, words: String) -> String {
+        let def = self.block.attributes.iter().filter(|a| a.tag.eq_ignore_ascii_case(tag)).nth(turn);
+        def.and_then(|d| d.styled.as_ref()).map_or(words.clone(), |t| t.saying(&words).raw)
+    }
+
     /// Its attributes as they are here, with their places in [`Insert::all_values`].
     pub(super) fn attributes_by_number(&self) -> Vec<(usize, &AttributeDef)> {
         let all = &self.block.attributes;

@@ -2,7 +2,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::*;
 use crate::drawing::{
-    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Ink, Insert, Layer, LeaderEnd, LeaderMeets, Linetype, Link, Note, Path, Pen, Shape,
+    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Form, Ink, Insert, Layer, LeaderEnd, LeaderMeets, Linetype, Link, Note, Path, Pen, Placing, Shape,
     VAlign, write_dxf,
 };
 use crate::random::Rng;
@@ -179,7 +179,11 @@ fn paragraphs_lose_their_codes_and_keep_their_lines() {
 41 100
 71 1
 1 {\fArial|b1|i0|c0|p34;Main\Pdoor} \pxqc;\W0.85;\C1;2.4 \S1/2; m \{x\}");
-    assert_eq!(texts(&got.drawing).join("\n"), "Main\ndoor 2.4 1/2 m {x}");
+    let Shape::Styled(text) = &got.drawing.entities[0].shape else { panic!("{:?}", got.drawing.entities) };
+    assert_eq!(text.words(), "Main\ndoor 2.4 1/2 m {x}");
+    // Every piece keeps its look: the first two lines are bold, the rest is red and narrow.
+    let looks: Vec<_> = text.runs().iter().map(|r| (r.letters.bold, r.letters.width, r.ink)).collect();
+    assert_eq!(looks, [(true, 1.0, None), (true, 1.0, None), (false, 0.85, Some(Ink::Index(1)))]);
 }
 
 /// A door of 900 on layer 0 and a leaf on `DOORS`, put in a row, mirrored and turned.
@@ -360,6 +364,63 @@ fn inserts_show_the_part_a_file_clips_them_to() {
         let far = i.clip.iter().flatten().zip(edge.iter().flatten()).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
         assert!(far < 1e-9, "{:?} and {edge:?}", i.clip);
     }
+}
+
+/// Texts of blocks keep their style, codes, column and anchor, and attributes stand as the file has
+/// them, mirrored ones too: in the drawing, in a file made of it, and where the block is put again.
+#[test]
+fn texts_of_blocks_go_from_file_to_file_unchanged() {
+    let style = "0 TABLE\n2 STYLE\n0 STYLE\n2 OFFICE\n70 0\n40 0\n41 0.9\n50 0\n71 0\n3 arialn.ttf\n4\n1001 ACAD\n1000 Arial Narrow\n1071 34\n0 ENDTAB";
+    let attribute = |kind: &str, at: [f64; 2], more: &str| {
+        format!("0 {kind}\n8 0\n10 {}\n20 {}\n40 2.5\n1 G-1\n41 0.9\n51 0\n7 OFFICE\n2 NO\n70 0\n{more}", at[0], at[1])
+    };
+    let block = format!(
+        "0 BLOCK\n2 GATE\n70 2\n10 0\n20 0\n0 MTEXT\n8 0\n10 20\n20 10\n40 3\n41 30\n71 5\n7 OFFICE\n1 {{\\fArial|b1|i0|c0|p34;\\C1;GATE}}\\PNORTH\n{}0 ENDBLK",
+        attribute("ATTDEF", [5.0, 2.0], "3 Number\n")
+    );
+    // Turned over, and its attribute with it: written backwards.
+    let model = format!("0 INSERT\n8 0\n66 1\n2 GATE\n10 100\n20 0\n41 -1\n42 1\n{}0 SEQEND\n8 0", attribute("ATTRIB", [95.0, 2.0], "71 2\n"));
+    let got = read(&file("9 $ACADVER\n1 AC1032", style, &block, &model));
+    let put = |d: &Drawing| match &d.entities[0].shape {
+        Shape::Insert(i) => i.clone(),
+        other => panic!("{other:?}"),
+    };
+    let first = put(&got.drawing);
+    let Shape::Styled(sign) = &first.block.drawing.entities[0].shape else { panic!("{:?}", first.block.drawing.entities) };
+    assert_eq!((sign.raw.as_str(), sign.style.name.as_str()), (r"{\fArial|b1|i0|c0|p34;\C1;GATE}\PNORTH", "OFFICE"));
+    assert!(matches!(sign.form, Form::Paragraph { width: 30.0, place: 5, .. }), "{:?}", sign.form);
+    let runs = sign.runs();
+    assert_eq!(runs.iter().map(|r| (r.letters.bold, r.ink)).collect::<Vec<_>>(), [(true, Some(Ink::Index(1))), (false, None)]);
+
+    let mut out = Vec::new();
+    write_dxf(&got.drawing, &mut out).unwrap();
+    let second = put(&read_dxf(&out).unwrap().drawing);
+    assert_eq!(second.block.drawing.entities[0].shape, first.block.drawing.entities[0].shape);
+    for insert in [&first, &second] {
+        let on_drawing = insert.attributes().next().unwrap().0.styled.as_ref().unwrap().transformed(&insert.transform(1.0));
+        let Form::Line { drawn, .. } = on_drawing.form else { panic!("{:?}", on_drawing.form) };
+        assert!(on_drawing.at.distance(DVec2::new(95.0, 2.0)) < 1e-9 && drawn == 2, "{on_drawing:?}");
+    }
+
+    // Put again with other words, on a layer and in a colour.
+    let mut d = Drawing::default();
+    let put_again = Placing {
+        points: vec![DVec2::new(300.0, 0.0)],
+        angles_deg: vec![0.0],
+        scales: vec![2.0],
+        mirror: vec![false],
+        layer: Some("SIGNS".into()),
+        color: Some(3),
+        on_paper: false,
+        values: vec!["NO=G-7".into()],
+    };
+    d.place_blocks(&[&Drawing::of_block(Arc::clone(&first.block))], &put_again).unwrap();
+    let flat = d.flat();
+    let said: Vec<_> = flat.entities.iter().filter_map(|e| if let Shape::Text { text, .. } = &e.shape { Some((text.as_str(), e.ink, flat.layers[e.layer].name.as_str())) } else { None }).collect();
+    let own = |t: &str| said.iter().find(|s| s.0 == t).unwrap_or_else(|| panic!("{t}: {said:?}"));
+    assert_eq!((own("G-7").2, own("GATE").2, own("GATE").1, own("NORTH").2), ("SIGNS", "SIGNS", Ink::Index(1), "SIGNS"));
+    let (lo, hi) = d.bounds().unwrap();
+    assert!(lo.x > 300.0 && hi.x < 400.0 && hi.y < 60.0, "{lo} to {hi}");
 }
 
 #[test]
@@ -749,7 +810,8 @@ fn locusts_own_files_come_back_the_same() {
             let scale = e.scale.unwrap_or(20.0);
             for shape in e.shape.drawn_in(scale, flat.letters_of(e)).iter() {
                 if let Shape::Text { height, text, .. } = shape {
-                    all.push((text.clone(), (height * scale * 1e3).round() as i64));
+                    // Texts of a file are shown line by line.
+                    all.extend(text.lines().map(|l| (l.to_string(), (height * scale * 1e3).round() as i64)));
                 }
             }
         }
