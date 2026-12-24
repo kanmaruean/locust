@@ -157,4 +157,6 @@ pub fn read_dxf_with(bytes: &[u8], options: &DxfOptions) -> Result<DxfImport> {
 }
 
 #[cfg(test)]
+mod sheet_tests;
+#[cfg(test)]
 mod tests;

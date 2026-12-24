@@ -7,7 +7,6 @@ use glam::{DVec2, DVec3};
 
 use super::build::{Build, Look, Place, Target, matched};
 use super::pairs::{Item, points};
-use super::tables::seen_through;
 use super::texts::holds_font;
 use crate::drawing::{
     Align, AttributeDef, Form, Image, Insert, Picture, PictureLook, Shape, StyledText, TextStyle, VAlign,
@@ -172,7 +171,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let (across, up) = (on(u) * pixels.x, on(v) * pixels.y);
         // Transparency, which DXF 2000 has no place for, does the same to a picture as fading it.
         let fade = i.whole(283).unwrap_or(0).clamp(0, 100) as f64 / 100.0;
-        let through = i.whole(440).and_then(seen_through).unwrap_or_else(|| self.tables.see_through.get(&look.layer).copied().unwrap_or(0.0));
+        let through = self.tables.seen_through(i, look.layer);
         let mut picture = Picture {
             image,
             at: place.at.transform_point3(at).truncate(),

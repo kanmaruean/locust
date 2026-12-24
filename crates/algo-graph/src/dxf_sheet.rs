@@ -225,3 +225,71 @@ impl NodeOp for DxfSheetNode {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GraphDoc, default_registry, evaluate};
+
+    /// The sheet of a made-up office.
+    const TEMPLATE: &str = include_str!("../../../examples/files/heron_template.dxf");
+
+    /// What comes out of these ports for these inputs.
+    fn run(inputs: serde_json::Value, ports: &[&str]) -> Result<Vec<Vec<Value>>, String> {
+        let mut node = json!({ "id": "t", "op": "dxf_sheet", "inputs": inputs });
+        node["inputs"]["file"] = json!(TEMPLATE);
+        let outputs: Vec<String> = ports.iter().map(|p| format!("t.{p}")).collect();
+        let doc: GraphDoc = serde_json::from_value(json!({ "version": "0.1", "nodes": [node], "wires": [], "outputs": outputs })).unwrap();
+        let out = evaluate(&doc, &default_registry()).map_err(|e| e.to_string())?;
+        Ok(out.outputs.iter().map(|o| o.1.iter_items().cloned().collect()).collect())
+    }
+
+    fn words(values: &[Value]) -> Vec<&str> {
+        values.iter().map(|v| v.as_text().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_sheet_gives_its_views_and_tells_what_is_on_it() {
+        let out = run(json!({}), &["scales", "frozen_layers", "border_layers", "paper", "sheets", "report", "widths_mm", "corners"]).unwrap();
+        assert_eq!(out[0].iter().map(|v| v.as_number().unwrap()).collect::<Vec<_>>(), [50.0, 200.0]);
+        assert_eq!(words(&out[1]), ["", "AV-EQUIPMENT?, DIMENSIONS?"]);
+        assert_eq!((words(&out[2]), words(&out[3]), words(&out[4])), (vec!["VIEWPORTS"; 2], vec!["A3"], vec!["HR-00"]));
+        let report = words(&out[5])[0];
+        assert!(report.contains("sheet HR-00 of 1") && report.contains("420 x 297 mm of paper with 1 blocks") && report.contains("2 viewports"), "{report}");
+        assert_eq!((out[6].len(), out[7].len()), (2, 2));
+    }
+
+    #[test]
+    fn texts_of_the_sheet_change_by_what_the_file_says() {
+        let was = run(json!({}), &["texts"]).unwrap().remove(0);
+        let was = words(&was);
+        assert!(was.contains(&"#NUMBER=HR-00") && was.contains(&"GENERAL NOTES"), "{was:?}");
+        let out = run(json!({ "texts": ["#number=HR-03\n#TITLE=STAGE LIGHTS", "GENERAL NOTES=NOTES"] }), &["drawing", "texts"]).unwrap();
+        assert_eq!(words(&out[1]), was, "still those of the file");
+        let mut new: Vec<String> = out[0][0].as_drawing().unwrap().said().iter().map(on_one_line).collect();
+        let mut seen = BTreeSet::new();
+        new.retain(|t| seen.insert(t.clone()));
+        let want: Vec<&str> = was
+            .iter()
+            .map(|t| match *t {
+                "#NUMBER=HR-00" => "#NUMBER=HR-03",
+                "#TITLE=DRAWING NAME" => "#TITLE=STAGE LIGHTS",
+                "GENERAL NOTES" => "NOTES",
+                other => other,
+            })
+            .collect();
+        assert_eq!(new, want);
+    }
+
+    #[test]
+    fn wrong_inputs_say_what_would_be_right() {
+        let error = |inputs| run(inputs, &["drawing"]).unwrap_err();
+        let e = error(json!({ "texts": ["GENERAL NOTE=NOTES"] }));
+        assert!(e.contains("no text on the sheet says just 'GENERAL NOTE'. The nearest are 'GENERAL NOTES'"), "{e}");
+        let e = error(json!({ "texts": ["#NUMBR=HR-03"] }));
+        assert!(e.contains("The nearest are '#NUMBER=HR-00'"), "{e}");
+        assert!(error(json!({ "texts": ["HR-03"] })).contains("has no `=`"));
+        assert!(error(json!({ "clear": [[0.0, 0.0, 0.0]] })).contains("takes two for each part of the paper"));
+        assert!(error(json!({ "sheet": "HR-9" })).contains("its sheets are HR-00"));
+    }
+}

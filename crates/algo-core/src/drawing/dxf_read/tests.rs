@@ -8,13 +8,13 @@ use crate::drawing::{
 use crate::random::Rng;
 
 /// Group codes and values, one pair a line and the code first, as a DXF file.
-fn pairs(text: &str) -> String {
+pub(super) fn pairs(text: &str) -> String {
     let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     lines.map(|l| l.split_once(' ').unwrap_or((l, ""))).map(|(code, value)| format!("{code}\n{value}\n")).collect()
 }
 
 /// A file with these header variables, table records, blocks and entities.
-fn file(header: &str, tables: &str, blocks: &str, entities: &str) -> String {
+pub(super) fn file(header: &str, tables: &str, blocks: &str, entities: &str) -> String {
     let sections = [("HEADER", header), ("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)];
     let all: String = sections.iter().map(|(name, body)| format!("0 SECTION\n2 {name}\n{body}\n0 ENDSEC\n")).collect();
     pairs(&format!("{all}0 EOF"))

@@ -511,6 +511,9 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         self.work -= 1;
         let Some(look) = self.look(i, place, target) else { return };
+        if !matches!(i.kind, "IMAGE" | "INSERT") && self.tables.seen_through(i, look.layer) > 0.0 {
+            self.notes.count("# lines, texts and fills that show what is behind them are solid here");
+        }
         match i.kind {
             "LINE" | "CIRCLE" | "ARC" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE" | "SPLINE" | "HELIX" | "SOLID" | "TRACE"
             | "3DFACE" | "POINT" | "MLINE" | "MESH" => self.outline(i, place, look, target),

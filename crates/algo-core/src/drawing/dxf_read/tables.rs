@@ -108,7 +108,7 @@ fn font(style: &Item, name: &str, file: &str, letters: &Letters) -> Option<Font>
 
 /// Transparency as files keep it, from 0 to 1: a kind in the first byte, 2 for a value of its own,
 /// and in the last one how solid it is.
-pub(super) fn seen_through(raw: i64) -> Option<f64> {
+fn seen_through(raw: i64) -> Option<f64> {
     let [kind, _, _, solid] = (raw as u32).to_be_bytes();
     (kind == 2).then(|| 1.0 - f64::from(solid) / 255.0)
 }
@@ -120,6 +120,11 @@ pub(super) fn letter_width(k: Option<f64>) -> f64 {
 }
 
 impl<'a> Tables<'a> {
+    /// How much of what lies behind an entity on `layer` shows through it, from 0 to 1.
+    pub fn seen_through(&self, i: &Item<'a, '_>, layer: usize) -> f64 {
+        i.whole(440).and_then(seen_through).unwrap_or_else(|| self.see_through.get(&layer).copied().unwrap_or(0.0))
+    }
+
     pub fn of(sections: &Sections<'a>, letters: &Letters) -> Self {
         let mut t = Self { header: header(&sections.header), ..Self::default() };
         let all = items(&sections.tables);
