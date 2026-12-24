@@ -12,7 +12,7 @@ use super::text::{line_width, text_size};
 use super::view::along_axis;
 use super::cad_dims;
 use super::cad_style::InUse;
-use super::{Align, Drawing, Ink, Layer, Letters, Linetype, Pen, Shape, VAlign, ViewFrame, bad, bulge_arc};
+use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Pen, Shape, VAlign, ViewFrame, bad, bulge_arc};
 use crate::error::{CoreError, Result};
 
 /// How the ends of a linear dimension line are marked.
@@ -952,6 +952,15 @@ impl Drawing {
             Some(out) => Shape::Leader { tip: at, out, height, text },
             None => Shape::Text { at, height, text, angle: 0.0, align: Align::Center, valign: VAlign::Middle },
         });
+        Ok(())
+    }
+
+    /// Write `text` level with a point of the model: beginning there, ending there or centred on it.
+    pub fn add_label(&mut self, at: DVec3, text: &str, height: f64, align: Align) -> Result<()> {
+        self.add_note(at, text, None, height)?;
+        if let Some(Entity { shape: Shape::Text { align: how, .. }, .. }) = self.entities.last_mut().filter(|_| !text.trim().is_empty()) {
+            *how = align;
+        }
         Ok(())
     }
 }
