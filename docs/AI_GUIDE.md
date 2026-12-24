@@ -484,7 +484,7 @@ Wires: `tpl.drawing` to `page.sheet`, `tpl.paper` to `page.paper`, the model to 
 - **Pictures** are named in the DXF by the path the file has for them. To see them in Locust too, wire `drawing_image` nodes with the picture files to `pictures`; they are found by file name.
 - The new DXF keeps the file's plot style table, plotter, `LTSCALE` and the place of the sheet on the paper, so it plots with the same pens.
 - **The template's layers win:** a layer of the same name in the model looks as the template has it.
-- Not carried: the file's dimension styles (dimensions on the sheet come in as lines and text), true colours (nearest index), backgrounds of texts, and the transparency of lines and fills. Transparent pictures are faded instead.
+- Not carried: dimensions as such (they come in as lines and text; for new ones wire `drawing` to `style_from` of the dimension nodes), true colours (nearest index), backgrounds of texts, and the transparency of lines and fills. Transparent pictures are faded instead.
 
 **`drawing_layers`** puts a drawing on the office's layers. `like` is a drawing whose layers to follow, such as `drawing` of an `import_dxf` of any file from that office: layers of the same name take its colour, line type and line weight.
 
@@ -498,13 +498,18 @@ Wires: `tpl.drawing` to `page.sheet`, `tpl.paper` to `page.paper`, the model to 
 - It works on blocks and sheets too, and what a viewport hides stays hidden. The layers of a referenced file stay the file's.
 - `fill_from` of `drawing_curves` takes such a drawing as well: `fill` can then name one of its hatch patterns, with `fill_spacing` 0 to keep its size.
 
-#### An office's own look: fonts and exact sizes (`drawing_font`)
+#### An office's own look: fonts, exact sizes and dimension styles (`drawing_font`, `style_from`)
 
 - **Fonts.** `font` on `drawing_notes`, the dimension nodes, `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_table`, `drawing_legend` and `title_block_side` takes a font as Windows names it (`Arial`, `Arial Narrow Bold`) or an `.shx` file (`romans.shx`). `heading_font` is for headings and the words over boxes. `drawing_font` gives every text of a finished drawing that has no font of its own one, blocks and sheets included. DXF gets a text style per font, SVG its name; whoever opens the file needs the font. Text height is always the height of capitals, as in CAD.
 - **Exact sizes.** A text height given is the one written, to any number of decimals. Where text would be made smaller to fit, `shrink_to_fit: false` (`drawing_table`, `drawing_legend`, `title_block_side`) stops that and names the text that doesn't fit.
   - `title_symbol`: `text_height_mm` for the title, `scale_height_mm`, `number_height_mm`, `sheet_height_mm`, `circle_mm`; 0 keeps a size in proportion. `elevation_symbol` and `section_symbol` have the last three.
   - `title_block_side`: `text_heights`, a list such as `["labels: 1.835", "project: 2.5", "number: 3.5"]`; a wrong name lists all of them.
   - `drawing_notes`: `arrow_mm`, `gap_mm` (between leader and text, 0 allowed), `dogleg_mm` (the level piece before the text; with `elbow_angle_deg` the least), `leader_color`, `leader_lineweight_mm` (0.05 is the thinnest usual one).
+- **Dimension styles.** Read any DXF saved from the office's program with `import_dxf`; `dimension_styles` lists its styles. Wire its `drawing`, **straight from that node**, to `style_from` of `drawing_dimensions`, `drawing_radius_dimensions` or `drawing_angle_dimensions` and give the name in `style`. Text height and font, arrows or ticks, offsets, gaps, where the text stands, rounding, what stands before and after the size (`7200MM`), colours and line weights then come from the style, and the DXF has that style, its text style and its arrow block under their own names.
+  - The style decides, so leave `ends`, `decimals`, `text_height_mm` and `font` alone.
+  - `style_scale: "own"` keeps the style's overall scale as CAD does: at DIMSCALE 30, text of 2.5 is 75 mm high in the model, which is 2.5 mm on a 1:30 sheet and 1.25 mm on a 1:60 one. `"plot"` sizes it for the drawing's plot scale instead.
+  - Styles with feet and inches, tolerances or alternate units are refused with what to change.
+  - `drawing_notes` has no `style`: set its sizes with the ports above.
 
 #### How pictures of drawings look
 
@@ -688,6 +693,8 @@ See `examples/` for complete working graphs:
 - `examples/drawing_layouts.json` — Two A3 sheets of a made-up hall from one model: a plan at 1:200, details at 1:60, 1:50 and 1:40, and a 1:1000 key plan with layers frozen (`drawing_model` + `drawing_layout` → `.dxf` with layout tabs)
 - `examples/drawing_equipment_blocks.json` — A made-up loudspeaker and projector, modelled in 3D, as blocks for their sides, put on the plan and the front elevation of a small hall by the same points, with IDs, elevation and section marks, view titles, and equipment lists on right-angled leaders in columns left and right of the plan.
 - `examples/drawing_sheet_template.json` — An A3 shop drawing of a made-up audio-visual contractor: a plan at 1:50 and as a 1:200 key plan, in a template with logo, notes, legends, revisions and a watermark (`title_block_side` + `drawing_legend` + `drawing_image` + `drawing_layout` → `.dxf` / `.svg`); run with `--file logo.file=examples/files/heron_reed_logo.png --file mark.file=examples/files/heron_reed_logo.png`
+- `examples/drawing_referenced_plan.json` — Loudspeakers over a made-up architect's plan that stays in its own DWG (`import_dxf` + `drawing_xref` + `equipment_blocks` + `drawing_layout` → `.dxf`); run with `--file plan.file=examples/files/hall_plan.dxf`
+- `examples/drawing_office_style.json` — The front wall of a made-up lecture hall in an office's dimension style, with exact text heights and fonts (`import_dxf` → `drawing_dimensions` + `title_symbol` + `drawing_notes` + `title_block_side` → `.dxf` / `.svg`); run with `--file office.file=examples/files/heron_office.dxf`
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
 - `examples/grouped_pavilion.json` — Pavilion from two reusable groups: a slab, and a column that holds two slabs (`groups`, `group:NAME`)
