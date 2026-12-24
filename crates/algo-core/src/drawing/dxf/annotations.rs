@@ -5,10 +5,11 @@ use std::io::Write;
 
 use glam::DVec2;
 
+use super::notes::{DOT, DOT_ACROSS};
 use super::{Dxf, STYLE_STANDARD, dxf_text};
 use crate::drawing::annotate::{Drawn, Measure, leader_line};
 use crate::drawing::text::text_size;
-use crate::drawing::{Align, DimStyle, Dimension, Ends, Shape, VAlign};
+use crate::drawing::{Align, DimStyle, Dimension, Ends, LeaderEnd, LeaderMeets, Note, Shape, VAlign};
 use crate::error::Result;
 
 /// The block of one dimension: its handles, name and entities.
@@ -31,20 +32,45 @@ pub(super) struct Style {
     /// The plot scale its sizes are for, and whether it is not the drawing's.
     scale: f64,
     other: bool,
+    note: Option<NoteLook>,
+}
+
+/// What sets the leaders of a [`Note`] apart from those of dimensions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NoteLook {
+    /// Length of the arrow, or how far the dot is across.
+    size: f64,
+    dot: bool,
+    /// Between the leader and the text.
+    gap: f64,
+    /// Text stands on the end of its leader, not beside it.
+    above: bool,
+}
+
+impl NoteLook {
+    fn of(n: &Note) -> Self {
+        let dot = n.end == LeaderEnd::Dot;
+        Self { size: if dot { n.dot() } else { n.arrow }, dot, gap: n.gap(), above: n.meets == LeaderMeets::Underline }
+    }
 }
 
 impl Style {
     /// The style of a shape drawn at `scale`, on a drawing of scale `usual`.
     pub(super) fn of(shape: &Shape, scale: f64, usual: f64) -> Option<Self> {
+        let mut note = None;
         let (look, level, times) = match shape {
             Shape::Dimension(d) => (d.style(), matches!(d, Dimension::Round { .. }), d.times()),
             // As `leader_parts` draws them: arrows no longer than 3.5 mm.
             Shape::Leader { height, .. } => {
                 (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: height.min(3.5) }, true, 1.0)
             }
+            Shape::Note(n) => {
+                note = Some(NoteLook::of(n));
+                (DimStyle { ends: Ends::Arrow, decimals: 2, text_height: n.height }, true, 1.0)
+            }
             _ => return None,
         };
-        Some(Self { look, level, times, scale, other: scale != usual })
+        Some(Self { look, level, times, scale, other: scale != usual, note })
     }
 
     /// Add the style a shape needs to `out`, once.
@@ -63,11 +89,11 @@ impl Style {
         d.put(9, "$DIMSTYLE")?;
         d.put(2, self.name())?;
         for (name, v) in [
-            ("$DIMASZ", self.look.arrow()),
+            ("$DIMASZ", self.arrow()),
             ("$DIMEXO", self.look.gap()),
             ("$DIMEXE", self.look.beyond()),
             ("$DIMTXT", self.look.text_height),
-            ("$DIMGAP", self.look.gap()),
+            ("$DIMGAP", self.gap()),
             ("$DIMTSZ", self.tick()),
         ] {
             d.put(9, name)?;
@@ -78,6 +104,24 @@ impl Style {
             d.put(70, v)?;
         }
         Ok(())
+    }
+
+    /// Whether new dimensions can start with it: not when it is one for notes alone.
+    pub(super) fn for_dimensions(&self) -> bool {
+        self.note.is_none()
+    }
+
+    pub(super) fn has_dot(&self) -> bool {
+        self.note.is_some_and(|n| n.dot)
+    }
+
+    /// The length of an arrow; a dot is a part of it across.
+    fn arrow(&self) -> f64 {
+        self.note.map_or(self.look.arrow(), |n| if n.dot { n.size / DOT_ACROSS } else { n.size })
+    }
+
+    fn gap(&self) -> f64 {
+        self.note.map_or(self.look.gap(), |n| n.gap)
     }
 
     fn tick(&self) -> f64 {
@@ -92,6 +136,10 @@ impl Style {
         };
         let times = if self.times == 1.0 { String::new() } else { format!("-X{}", self.times) };
         let scale = if self.other { format!("-AT{}", self.scale) } else { String::new() };
+        if let Some(n) = self.note {
+            let (end, above) = (if n.dot { "DOT" } else { "ARROW" }, if n.above { "-ABOVE" } else { "" });
+            return format!("LOCUST-NOTE-{}MM-{end}-{}MM{above}{scale}", self.look.text_height, n.size).replace('.', "_");
+        }
         format!("LOCUST-{kind}-{}-{}MM{times}{scale}", self.look.decimals, self.look.text_height).replace('.', "_")
     }
 }
@@ -126,14 +174,14 @@ impl<W: Write> Dxf<'_, W> {
         // marks, ticks, gap.
         for (code, v) in [
             (40, style.scale),
-            (41, look.arrow()),
+            (41, style.arrow()),
             (42, look.gap()),
             (43, 3.2 * look.text_height),
             (44, look.beyond()),
             (140, look.text_height),
             (141, 0.0),
             (142, style.tick()),
-            (147, look.gap()),
+            (147, style.gap()),
         ] {
             self.num(code, v)?;
         }
@@ -145,7 +193,7 @@ impl<W: Write> Dxf<'_, W> {
         for (code, v) in [
             (73, level),
             (74, level),
-            (77, 1 - level),
+            (77, 1 - level + style.note.is_some_and(|n| n.above) as u8),
             (78, 8),
             (79, 2),
             (179, look.decimals),
@@ -157,7 +205,8 @@ impl<W: Write> Dxf<'_, W> {
         ] {
             self.put(code, v)?;
         }
-        self.handle(340, STYLE_STANDARD)
+        self.handle(340, STYLE_STANDARD)?;
+        if style.has_dot() { self.handle(341, DOT) } else { Ok(()) }
     }
 
     pub(super) fn text(
@@ -176,32 +225,7 @@ impl<W: Write> Dxf<'_, W> {
         };
         if text.contains('\n') {
             self.entity("MTEXT", layer, "AcDbMText")?;
-            self.at3(10, at.extend(0.0))?;
-            self.num(40, h)?;
-            // Lines are broken already, so there is no width to wrap to.
-            self.num(41, 0.0)?;
-            let row = match valign {
-                VAlign::Top => 0,
-                VAlign::Middle => 1,
-                VAlign::Base => 2,
-            };
-            self.put(71, 3 * row + column + 1)?;
-            self.put(72, 1)?;
-            // Long text goes in pieces of up to 250 characters, cut between codes.
-            let mut piece = String::new();
-            for c in text.chars() {
-                let next = words(c.encode_utf8(&mut [0; 4]), true);
-                if piece.len() + next.len() > 250 {
-                    self.put(3, &piece)?;
-                    piece.clear();
-                }
-                piece += &next;
-            }
-            self.put(1, piece)?;
-            self.put(7, "Standard")?;
-            self.num(50, angle.to_degrees())?;
-            self.put(73, 1)?;
-            return self.num(44, 1.0);
+            return self.mtext(at, h, text, angle, (align, valign));
         }
         self.entity("TEXT", layer, "AcDbText")?;
         // The lower left corner, which programs work out again from the text's own anchor.
@@ -226,6 +250,41 @@ impl<W: Write> Dxf<'_, W> {
             VAlign::Middle => 2,
             VAlign::Base => 0,
         })
+    }
+
+    /// What an `MTEXT` says, after its start.
+    pub(super) fn mtext(&mut self, at: DVec2, h: f64, text: &str, angle: f64, (align, valign): (Align, VAlign)) -> Result<()> {
+        let column = match align {
+            Align::Left => 0,
+            Align::Center => 1,
+            Align::Right => 2,
+        };
+        self.at3(10, at.extend(0.0))?;
+        self.num(40, h)?;
+        // Lines are broken already, so there is no width to wrap to.
+        self.num(41, 0.0)?;
+        let row = match valign {
+            VAlign::Top => 0,
+            VAlign::Middle => 1,
+            VAlign::Base => 2,
+        };
+        self.put(71, 3 * row + column + 1)?;
+        self.put(72, 1)?;
+        // Long text goes in pieces of up to 250 characters, cut between codes.
+        let mut piece = String::new();
+        for c in text.chars() {
+            let next = words(c.encode_utf8(&mut [0; 4]), true);
+            if piece.len() + next.len() > 250 {
+                self.put(3, &piece)?;
+                piece.clear();
+            }
+            piece += &next;
+        }
+        self.put(1, piece)?;
+        self.put(7, "Standard")?;
+        self.num(50, angle.to_degrees())?;
+        self.put(73, 1)?;
+        self.num(44, 1.0)
     }
 
     pub(super) fn solid(&mut self, layer: &str, p: [DVec2; 3]) -> Result<()> {

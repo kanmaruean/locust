@@ -2,8 +2,8 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::*;
 use crate::drawing::{
-    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Ink, Insert, Layer, Linetype, Link, Path, Pen, Shape, VAlign,
-    write_dxf,
+    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Ink, Insert, Layer, LeaderEnd, LeaderMeets, Linetype, Link, Note, Path, Pen, Shape,
+    VAlign, write_dxf,
 };
 use crate::random::Rng;
 
@@ -405,6 +405,28 @@ fn locusts_own_files_come_back_the_same() {
         style: DimStyle { ends: Ends::Tick, decimals: 1, text_height: 2.5 },
     }));
     on("LAMPS", Shape::Insert(Insert { scale: v(-2.0, 2.0), angle: 0.7, values: vec![("NO".into(), "L-7".into())], ..Insert::new(Arc::clone(&lamp), v(400.0, 100.0)) }));
+    for turn in [1.0, 2.0, 3.0, 4.0, 5.0] {
+        let values = vec![("NO".to_string(), format!("T-{turn}"))];
+        on("TURNED", Shape::Insert(Insert { angle: turn, values, ..Insert::new(Arc::clone(&lamp), v(1000.0, 100.0 * turn)) }));
+    }
+    let note = Note {
+        tips: vec![v(0.0, 0.0), v(60.0, 20.0)],
+        via: Vec::new(),
+        from: v(100.0, 100.0),
+        out: v(8.0, 0.0),
+        leftward: false,
+        flush_left: false,
+        lean: 1.0,
+        landing: 3.0,
+        end: LeaderEnd::Arrow,
+        arrow: 2.5,
+        meets: LeaderMeets::FirstLine,
+        ink: Ink::Index(5),
+        height: 2.5,
+        text: "two\nlines".into(),
+    };
+    on("NOTE", Shape::Note(Box::new(note.clone())));
+    on("DOT", Shape::Note(Box::new(Note { end: LeaderEnd::Dot, ink: Ink::ByLayer, ..note })));
     on("SYMBOLS", Shape::Insert(Insert { on_paper: true, ..Insert::new(lamp, v(100.0, 400.0)) }));
     let own = d.entities[0].layer;
     d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70) }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
@@ -433,6 +455,11 @@ fn locusts_own_files_come_back_the_same() {
         all
     };
     assert_eq!(sizes(&d), sizes(&back.drawing));
+    let values = |d: &Drawing| {
+        let of = |e: &Entity| if let Shape::Insert(i) = &e.shape { Some(i.value(&i.block.attributes[0]).to_string()) } else { None };
+        d.entities.iter().filter_map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(values(&d), values(&back.drawing));
     let last = back.drawing.entities.iter().find(|e| e.ink == Ink::Index(6)).unwrap();
     assert_eq!(last.pen, Pen { linetype: Some(Linetype::Center), lineweight: Some(70) });
 }

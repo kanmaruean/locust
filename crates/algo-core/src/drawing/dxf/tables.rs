@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use super::annotations::Style;
 use super::{FIRST_FREE, dxf_text};
+use crate::drawing::layouts::edge_layer;
 use crate::drawing::{Block, Drawing, Layer, Linetype, Link, Shape, host_layer, layer_name};
 
 /// A layer of the file.
 pub(super) struct FileLayer {
     /// As the file has it: `PLAN|WALLS` for one of the external reference `PLAN`.
     pub name: String,
+    /// The name it goes by in the drawing, which viewports freeze it by.
+    pub host: String,
     pub layer: Layer,
     pub handle: u32,
     /// Belongs to an external reference.
@@ -39,6 +42,8 @@ pub(super) struct Tables {
     block_names: HashSet<String>,
     /// Blocks inside external references that are done with, by their address.
     inside: HashSet<(usize, String)>,
+    /// The layers of the edges of viewports: of those not plotted, and of those that are.
+    edges: [String; 2],
     /// The drawing's own plot scale.
     scale: f64,
 }
@@ -61,6 +66,14 @@ impl Tables {
         }
         t.add(drawing);
         drawing.layouts.iter().for_each(|l| t.add(&l.sheet));
+        for border in [false, true] {
+            let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border));
+            if used {
+                let layer = edge_layer(border, |n| t.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)).map(|l| &l.layer));
+                t.edges[border as usize].clone_from(&layer.name);
+                t.layer(None, &layer);
+            }
+        }
         // The viewport table entry and three line types come before the layers.
         let mut next = FIRST_FREE + 4;
         for l in &mut t.layers {
@@ -75,10 +88,13 @@ impl Tables {
         self.layers.iter().map(|l| l.handle + 1).max().unwrap_or(0).max(FIRST_FREE + 4)
     }
 
-    fn layer(&mut self, link: Option<&str>, layer: &Layer) {
-        let name = file_layer(link, &layer.name);
+    /// Add a layer; `link` is the external reference it belongs to, by its names in the file and on
+    /// the drawing.
+    fn layer(&mut self, link: Option<(&str, &str)>, layer: &Layer) {
+        let name = file_layer(link.map(|l| l.0), &layer.name);
         if self.layer_names.insert(name.to_ascii_uppercase()) {
-            self.layers.push(FileLayer { name, layer: layer.clone(), handle: 0, linked: link.is_some() });
+            let host = host_layer(link.map(|l| l.1), &layer.name);
+            self.layers.push(FileLayer { name, host, layer: layer.clone(), handle: 0, linked: link.is_some() });
         }
     }
 
@@ -93,18 +109,20 @@ impl Tables {
         }
     }
 
-    /// The layers of an external reference, called `name` in the file: all that is needed of it, as
-    /// the rest is in its own file.
-    fn add_linked(&mut self, block: &Arc<Block>, link: &Link, name: &str) {
+    /// The layers of an external reference, called `name` in the file and `host` on the drawing: all
+    /// that is needed of it, as the rest is in its own file.
+    fn add_linked(&mut self, block: &Arc<Block>, link: &Link, name: &str, host: &str) {
         if !self.inside.insert((address(block), name.to_string())) {
             return;
         }
-        block.drawing.layers.iter().for_each(|l| self.layer(Some(name), &link.shown(l)));
+        block.drawing.layers.iter().for_each(|l| self.layer(Some((name, host)), &link.shown(l)));
         for e in &block.drawing.entities {
             if let Shape::Insert(i) = &e.shape {
                 // One reference inside another brings its layers under its own name.
-                let name = i.block.link.as_ref().map_or_else(|| name.to_string(), |_| dxf_text(&layer_name(&i.block.name)));
-                self.add_linked(&i.block, link, &name);
+                match &i.block.link {
+                    Some(_) => self.add_linked(&i.block, link, &dxf_text(&layer_name(&i.block.name)), &i.block.name),
+                    None => self.add_linked(&i.block, link, name, host),
+                }
             }
         }
     }
@@ -128,7 +146,7 @@ impl Tables {
             self.named.entry(block.name.clone()).or_default().push(self.blocks.len());
             self.blocks.push(FileBlock { name: name.clone(), block: Arc::clone(block) });
             if let Some(link) = &block.link {
-                self.add_linked(block, link, &name);
+                self.add_linked(block, link, &name, &block.name);
             }
             self.blocks.len() - 1
         });
@@ -143,6 +161,11 @@ impl Tables {
     /// The names a drawing's layers have in the file, in their order.
     pub fn layer_names(&self, drawing: &Drawing) -> Vec<String> {
         drawing.layers.iter().map(|l| file_layer(None, &l.name)).collect()
+    }
+
+    /// The layer the edge of a viewport lies on, plotted or not.
+    pub fn edge(&self, border: bool) -> &str {
+        &self.edges[border as usize]
     }
 
     pub fn block_name(&self, block: &Arc<Block>) -> &str {

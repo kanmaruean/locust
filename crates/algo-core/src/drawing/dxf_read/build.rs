@@ -497,6 +497,10 @@ impl<'a, 'f> Build<'a, 'f> {
         made
     }
 
+    pub fn has_block(&self, key: &str) -> bool {
+        self.file.blocks.contains_key(key)
+    }
+
     /// Start on a block, unless it is missing, inside itself or too deep.
     fn enter(&mut self, key: &str) -> Option<&'f RawBlock<'a, 'f>> {
         let Some(raw) = self.file.blocks.get(key) else {
@@ -578,7 +582,11 @@ impl<'a, 'f> Build<'a, 'f> {
 
         let plain = axes == DMat3::IDENTITY && place.host.is_none();
         let Some((scale, angle)) = self.level(&whole, [sx, sy], angle, plain) else {
-            for at in places.take_while(|_| self.work > 0).collect::<Vec<_>>() {
+            for at in places {
+                if self.work == 0 {
+                    break;
+                }
+                self.work -= 1;
                 let by = DAffine3::from_translation(turned.transform_vector3(at * step));
                 self.explode(&key, &Place { at: by * whole, ..*place }, look, target);
             }
@@ -638,12 +646,12 @@ impl<'a, 'f> Build<'a, 'f> {
             };
             let def = &block.attributes[n];
             let hidden = a.flags(70) & 1 == 1;
-            let there = Shape::Text { at: def.at, height: def.height, text: String::new(), angle: def.angle, align: def.align, valign: def.valign };
             let same = def.invisible == hidden && {
                 let plane = self.plane(a, place, t.at.z);
                 let here = t.shape().transformed(&plane, self.tol);
-                let there = there.transformed(&m, self.tol);
-                same_place(&here, mean_scale(&plane.matrix2), &there, self.plot * mean_scale(&m.matrix2))
+                // Turned with the block, or so that it can be read, as Locust and people do.
+                let there = [false, true].map(|readable| def.text("", &m, readable));
+                there.iter().any(|t| same_place(&here, mean_scale(&plane.matrix2), t, self.plot * mean_scale(&m.matrix2)))
             };
             if same || hidden {
                 insert.values[n].1 = t.text;

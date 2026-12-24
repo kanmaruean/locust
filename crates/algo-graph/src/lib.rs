@@ -1,4 +1,5 @@
 pub mod annotate;
+pub mod blocks;
 pub mod building;
 pub mod climate;
 pub mod curves;
@@ -11,6 +12,7 @@ pub mod frame;
 pub mod groups;
 pub mod import;
 pub mod lattice;
+pub mod layouts;
 pub mod lists;
 pub mod loops;
 pub mod nodes;
@@ -21,6 +23,7 @@ pub mod random;
 pub mod registry;
 pub mod schema;
 pub mod script;
+pub mod symbols;
 pub mod vectors;
 pub mod walls_slabs;
 

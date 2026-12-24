@@ -33,7 +33,7 @@ pub(crate) const CAPITAL: f64 = 0.716;
 pub(crate) const LINE_PITCH: f64 = 5.0 / 3.0;
 
 /// The width of a character in Arial, as a part of its capital height.
-fn advance(c: char) -> f64 {
+pub(crate) fn advance(c: char) -> f64 {
     let em = match c {
         '\u{0E01}'..='\u{0E59}' => 0.556 * thai::width(c).unwrap_or(1.0),
         'i' | 'j' | 'l' | '\'' | '|' => 0.24,

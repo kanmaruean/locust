@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 
+use super::annotate::readable;
 use super::{
     Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Path, PatternLine, Pen, Picture, Shape, VAlign, host_layer,
 };
@@ -52,6 +53,35 @@ fn path(p: &Path, m: &DAffine2, tol: f64) -> Path {
     Path { vertices, closed: p.closed }
 }
 
+/// A text at `at` under `m`, covering the place it had: where it is turned round to be read
+/// from below or from the right, its position lies at its other end. Letters are never mirrored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_under(
+    m: &DAffine2,
+    at: DVec2,
+    height: f64,
+    text: String,
+    angle: f64,
+    align: Align,
+    valign: VAlign,
+    keep_readable: bool,
+) -> Shape {
+    let along = m.transform_vector2(DVec2::from_angle(angle)).normalize_or_zero();
+    let way = if keep_readable { readable(along) } else { along };
+    let (back, mirrored) = (way != along, m.matrix2.determinant() < 0.0);
+    let align = match align {
+        Align::Left if back => Align::Right,
+        Align::Right if back => Align::Left,
+        a => a,
+    };
+    let valign = match valign {
+        VAlign::Top if back != mirrored => VAlign::Base,
+        VAlign::Base if back != mirrored => VAlign::Top,
+        v => v,
+    };
+    Shape::Text { at: m.transform_point2(at), height, text, angle: way.to_angle(), align, valign }
+}
+
 impl Shape {
     /// The shape moved, turned, mirrored and stretched by `m`. Paper sizes keep their numbers: they
     /// are to be drawn [`mean_scale`] times bigger. Arcs that become no arcs are cut into chords at
@@ -94,29 +124,7 @@ impl Shape {
             }),
             Self::Solid(p) => Self::Solid(p.map(on)),
             Self::Text { at, height, text, angle, align, valign } => {
-                // Letters are kept readable: a mirrored text stands where its mirror image would,
-                // turned round where that ran backwards.
-                let along = way(DVec2::from_angle(*angle));
-                let turned = mirrored && along.x < -1e-9 * along.length();
-                let along = if turned { -along } else { along };
-                let align = match align {
-                    Align::Left if turned => Align::Right,
-                    Align::Right if turned => Align::Left,
-                    a => *a,
-                };
-                let valign = match valign {
-                    VAlign::Top if mirrored && !turned => VAlign::Base,
-                    VAlign::Base if mirrored && !turned => VAlign::Top,
-                    v => *v,
-                };
-                Self::Text {
-                    at: on(*at),
-                    height: *height,
-                    text: text.clone(),
-                    angle: along.to_angle(),
-                    align,
-                    valign,
-                }
+                text_under(m, *at, *height, text.clone(), *angle, *align, *valign, mirrored)
             }
             Self::Curve(c) => {
                 let at = |p: &DVec3| on(p.truncate()).extend(p.z);
@@ -125,7 +133,7 @@ impl Shape {
             Self::Image(p) => {
                 Self::Image(Picture { at: on(p.at), across: way(p.across), up: way(p.up), ..p.clone() })
             }
-            Self::Dimension(_) | Self::Leader { .. } | Self::Insert(_) => self.clone(),
+            Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => self.clone(),
         }
     }
 }
@@ -167,8 +175,12 @@ struct Put<'a> {
 }
 
 /// A drawing being taken apart.
-struct Flattening {
+struct Flattening<'a> {
     out: Drawing,
+    /// Whether nothing on a layer of `out` is to be seen, blocks put on it included.
+    gone: Vec<bool>,
+    /// The layers to hide besides the frozen ones, by the names they have on the drawing.
+    hidden: &'a dyn Fn(&str) -> bool,
     /// Place of a layer by its name in upper case.
     layers: HashMap<String, usize>,
     /// Where the layers of a block went, by the block and the external reference it lies in.
@@ -177,9 +189,10 @@ struct Flattening {
     tol: f64,
 }
 
-impl Flattening {
+impl Flattening<'_> {
     fn layer(&mut self, layer: Layer) -> usize {
         *self.layers.entry(layer.name.to_ascii_uppercase()).or_insert_with(|| {
+            self.gone.push(layer.frozen || (self.hidden)(&layer.name));
             self.out.layers.push(layer);
             self.out.layers.len() - 1
         })
@@ -196,7 +209,7 @@ impl Flattening {
             name => {
                 let shown = link.and_then(|b| b.link.as_ref()).map_or_else(|| l.clone(), |k| k.shown(l));
                 let place = self.layer(Layer { name: host_layer(link.map(|b| b.name.as_str()), name), ..shown });
-                (!self.out.layers[place].frozen).then_some(Spot::At(place))
+                (!self.gone[place]).then_some(Spot::At(place))
             }
         });
         let spots: Rc<[Option<Spot>]> = spots.collect();
@@ -251,12 +264,13 @@ impl Flattening {
                 continue;
             }
             for shape in e.shape.drawn(paper).iter() {
+                let (_, ink, _) = look(e.shape.ink_of(shape, e.ink), e.pen, spot);
                 let sized = matches!(*shape, Shape::Text { .. } | Shape::Hatch(_));
                 let scale = Some(if sized { paper * times } else { put.pens });
                 self.out.entities.push(Entity { layer, ink, pen, scale, shape: shape.transformed(&m, self.tol) });
             }
         }
-        for (def, text) in insert.texts() {
+        for def in insert.shown() {
             // A block of nothing but attributes may have no layers at all.
             let Some(spot) = spots.get(def.layer).copied().unwrap_or(Some(Spot::Host)) else { continue };
             let ink = if def.ink == Ink::ByBlock { host.ink } else { def.ink };
@@ -264,17 +278,29 @@ impl Flattening {
             if self.out.layers[layer].off {
                 continue;
             }
-            self.out.entities.push(Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, text.transformed(&m, self.tol)) });
+            self.out.entities.push(Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, insert.written(def, &m)) });
         }
     }
 }
 
 impl Drawing {
     /// The drawing with every block replaced by what it shows, and what lies on layers that are
-    /// frozen or off left out. Shapes of blocks carry the plot scale they are drawn at.
+    /// frozen or off left out. Shapes of blocks carry the plot scale they are drawn at. Notes with
+    /// leaders in a colour of their own are taken apart too.
     pub fn flat(&self) -> Cow<'_, Drawing> {
-        let plain = self.layers.iter().all(|l| !l.frozen && !l.off)
-            && self.entities.iter().all(|e| !matches!(e.shape, Shape::Insert(_)));
+        self.flat_without(&|_| false, None)
+    }
+
+    /// [`Drawing::flat`] with the layers `hidden` names left out too, those of blocks and external
+    /// references by the names they have here. As in CAD programs, hiding the layer a block is put
+    /// on hides all of it. `tol` is how far chords may lie off an arc that a block stretches.
+    pub(super) fn flat_without(&self, hidden: &dyn Fn(&str) -> bool, tol: Option<f64>) -> Cow<'_, Drawing> {
+        let plain = self.layers.iter().all(|l| !l.frozen && !l.off && !hidden(&l.name))
+            && self.entities.iter().all(|e| match &e.shape {
+                Shape::Insert(_) => false,
+                Shape::Note(n) => n.ink == Ink::ByLayer,
+                _ => true,
+            });
         if plain {
             return Cow::Borrowed(self);
         }
@@ -291,11 +317,16 @@ impl Drawing {
                 page: self.page,
                 ..Drawing::default()
             },
+            gone: self.layers.iter().map(|l| l.frozen || hidden(&l.name)).collect(),
+            hidden,
             layers,
             known: HashMap::new(),
-            tol: 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length()),
+            tol: tol.unwrap_or_else(|| 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length())),
         };
-        for e in self.entities.iter().filter(|e| !self.layers[e.layer].frozen) {
+        for e in &self.entities {
+            if flat.gone[e.layer] {
+                continue;
+            }
             match &e.shape {
                 Shape::Insert(i) => {
                     let scale = e.scale.unwrap_or(scale);
@@ -303,6 +334,11 @@ impl Drawing {
                     flat.explode(i, &put);
                 }
                 _ if self.layers[e.layer].off => {}
+                Shape::Note(n) if n.ink != Ink::ByLayer => {
+                    for part in e.shape.drawn(e.scale.unwrap_or(scale)).iter() {
+                        flat.out.entities.push(Entity { ink: e.shape.ink_of(part, e.ink), shape: part.clone(), ..*e });
+                    }
+                }
                 _ => flat.out.entities.push(e.clone()),
             }
         }

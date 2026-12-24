@@ -9,41 +9,27 @@ use crate::drawing::{Fill, Path, Shape, nearest_index};
 use crate::drawing::Ink;
 
 /// The end of a leader, from the name of the block that draws it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Head {
     Arrow,
-    Dot,
+    /// Filled, with this radius in lengths of an arrow.
+    Dot(f64),
+    /// Drawn by a block of the file, one unit of it to the length of an arrow.
+    Block(String),
     None,
 }
 
 impl Head {
-    fn named(name: &str) -> Self {
-        match name.trim_start_matches('_').to_uppercase().as_str() {
-            "NONE" => Self::None,
-            "DOT" | "DOTSMALL" | "DOTBLANK" | "SMALL" | "ORIGIN" => Self::Dot,
-            _ => Self::Arrow,
-        }
-    }
-
-    fn shape(self, tip: DVec2, way: DVec2, size: f64) -> Option<Shape> {
-        match self {
-            Self::Arrow => {
-                let (back, side) = (tip - way * size, way.perp() * (size / 6.0));
-                Some(Shape::Solid([tip, back + side, back - side]))
-            }
-            Self::Dot => {
-                let r = DVec2::X * (0.25 * size);
-                Some(Shape::Fill(Fill::solid(vec![Path { vertices: vec![(tip - r, 1.0), (tip + r, 1.0)], closed: true }])))
-            }
-            Self::None => None,
-        }
+    /// How far it reaches along the line, in lengths of an arrow.
+    fn length(&self) -> f64 {
+        if let Self::Dot(r) = self { 2.0 * r } else { 1.0 }
     }
 }
 
 impl<'a, 'f> Build<'a, 'f> {
     /// A leader's line and its arrow; `points` start at the arrow.
     #[allow(clippy::too_many_arguments)]
-    fn arrow_line(&mut self, points: &[DVec3], curved: bool, head: Head, arrow: f64, place: &Place, look: Look, target: &mut Target) {
+    fn arrow_line(&mut self, points: &[DVec3], curved: bool, head: &Head, arrow: f64, place: &Place, look: Look, target: &mut Target) {
         let on = |p: DVec3| place.at.transform_point3(p).truncate();
         let mut line: Vec<DVec2> = points.iter().copied().map(on).collect();
         line.dedup();
@@ -55,21 +41,46 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         let reach = line[0].distance(line[1]);
         let way = (line[0] - line[1]).normalize_or_zero();
-        let arrow = arrow * place.at.matrix3.determinant().abs().cbrt();
+        let size = arrow * place.at.matrix3.determinant().abs().cbrt();
         let vertices = line.iter().map(|p| (*p, 0.0)).collect();
         let tip = line[0];
         self.add(target, look, Shape::Path(Path { vertices, closed: false }));
         // CAD programs leave the arrow off a line too short for it.
-        if arrow > 0.0 && (curved || reach >= 2.0 * arrow - 1e-9)
-            && let Some(s) = head.shape(tip, way, arrow)
-        {
-            self.add(target, look, s);
+        if size <= 0.0 || (!curved && reach < 2.0 * size * head.length() - 1e-9) {
+            return;
+        }
+        match head {
+            Head::Arrow => {
+                let (back, side) = (tip - way * size, way.perp() * (size / 6.0));
+                self.add(target, look, Shape::Solid([tip, back + side, back - side]));
+            }
+            Head::Dot(radius) => {
+                let r = DVec2::X * (radius * size);
+                let ring = Path { vertices: vec![(tip - r, 1.0), (tip + r, 1.0)], closed: true };
+                self.add(target, look, Shape::Fill(Fill::solid(vec![ring])));
+            }
+            Head::Block(name) => {
+                let way = (points[0] - points[1]).truncate();
+                let turned = DAffine3::from_translation(points[0]) * DAffine3::from_rotation_z(way.to_angle());
+                let at = place.at * turned * DAffine3::from_scale(DVec3::splat(arrow));
+                self.explode_with(name, &Place { at, ..*place }, look, &[], target);
+            }
+            Head::None => {}
         }
     }
 
+    /// The end of a leader, by the handle of the block that draws it.
     fn head(&self, handle: Option<&[u8]>) -> Head {
         let handle = handle.map(|h| self.letters.name(h).to_uppercase());
-        handle.and_then(|h| self.tables.block_names.get(&h)).map_or(Head::Arrow, |n| Head::named(n))
+        let Some(name) = handle.and_then(|h| self.tables.block_names.get(&h)) else { return Head::Arrow };
+        let name = name.to_uppercase();
+        match name.trim_start_matches('_') {
+            "NONE" => Head::None,
+            "DOT" => Head::Dot(0.5),
+            "DOTSMALL" => Head::Dot(0.125),
+            _ if self.has_block(&name) => Head::Block(name),
+            _ => Head::Arrow,
+        }
     }
 
     /// `LEADER`. Its text is an entity of its own.
@@ -94,7 +105,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let scale = sizes.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
         let head = if i.whole(71) == Some(0) { Head::None } else { self.head(sizes.head.as_deref()) };
         let arrow = sizes.arrow.unwrap_or(0.0) * scale;
-        self.arrow_line(&i.points(10), i.whole(72) == Some(1), head, arrow, place, look, target);
+        self.arrow_line(&i.points(10), i.whole(72) == Some(1), &head, arrow, place, look, target);
     }
 
     /// `MULTILEADER`: lines, arrows, and a text or a block, all in one.
@@ -140,7 +151,7 @@ impl<'a, 'f> Build<'a, 'f> {
                 if let (Some(end), Some(way)) = (end, landing) {
                     points.push(end + way * length);
                 }
-                self.arrow_line(&points, curved, head, arrow, place, line_look, target);
+                self.arrow_line(&points, curved, &head, arrow, place, line_look, target);
             }
         }
 

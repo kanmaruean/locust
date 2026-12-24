@@ -2,13 +2,13 @@
 
 use std::io::Write;
 
-use glam::DVec2;
+use glam::{DAffine2, DVec2};
 
 use super::annotations::{DimBlock, words};
 use super::{Dxf, STYLE_STANDARD_NAME, tidy};
 use crate::drawing::flat::mean_scale;
 use crate::drawing::text::text_size;
-use crate::drawing::{Align, AttributeDef, Block, Ink, Insert, VAlign};
+use crate::drawing::{Align, AttributeDef, Block, Ink, Insert, Shape, VAlign};
 use crate::error::Result;
 
 /// A block's record and entities, ready to be written.
@@ -53,7 +53,8 @@ impl<W: Write> Dxf<'_, W> {
             for a in &block.attributes {
                 flags |= HAS_ATTRIBUTES;
                 let layer = names.get(a.layer).map_or("0", |n| n);
-                inside.attribute("ATTDEF", layer, a, &a.default, record, a.at, a.height * block.drawing.plot_scale, a.angle)?;
+                let shown = a.text(&a.default, &DAffine2::IDENTITY, false);
+                inside.attribute("ATTDEF", layer, a, record, &shown, block.drawing.plot_scale)?;
             }
             self.next = inside.next;
         }
@@ -80,28 +81,21 @@ impl<W: Write> Dxf<'_, W> {
         }
         let m = insert.transform(scale);
         let height = insert.block.drawing.plot_scale * mean_scale(&m.matrix2);
+        let names = self.tables.layer_names(&insert.block.drawing);
         for a in attributes {
-            let along = m.transform_vector2(DVec2::from_angle(a.angle));
-            let at = m.transform_point2(a.at);
-            self.attribute("ATTRIB", layer, a, insert.value(a), owner, at, a.height * height, along.to_angle())?;
+            // What lies on layer 0 of the block goes where the insert lies.
+            let own = names.get(a.layer).filter(|n| *n != "0").map_or(layer, |n| n);
+            self.attribute("ATTRIB", own, a, owner, &insert.written(a, &m), height)?;
         }
         let h = self.free();
         self.part("SEQEND", h, owner, layer, &[])
     }
 
-    /// An attribute's definition in a block, or its value at an insert.
-    #[allow(clippy::too_many_arguments)]
-    fn attribute(
-        &mut self,
-        kind: &str,
-        layer: &str,
-        def: &AttributeDef,
-        text: &str,
-        owner: u32,
-        at: DVec2,
-        height: f64,
-        angle: f64,
-    ) -> Result<()> {
+    /// An attribute's definition in a block, or its value at an insert, shown as the text `shown`
+    /// `scale` times bigger than on paper.
+    fn attribute(&mut self, kind: &str, layer: &str, def: &AttributeDef, owner: u32, shown: &Shape, scale: f64) -> Result<()> {
+        let Shape::Text { at, height, text, angle, align, valign } = shown else { return Ok(()) };
+        let (at, height, angle) = (*at, height * scale, *angle);
         let h = self.free();
         let insert = self.ink;
         if def.ink != Ink::ByBlock {
@@ -109,22 +103,20 @@ impl<W: Write> Dxf<'_, W> {
         }
         self.part(kind, h, owner, layer, &["AcDbText"])?;
         self.ink = insert;
-        // An attribute is one line of text.
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let column = match def.align {
+        let column = match align {
             Align::Left => 0,
             Align::Center => 1,
             Align::Right => 2,
         };
-        let down = match def.valign {
+        let down = match valign {
             VAlign::Top => height,
             VAlign::Middle => 0.5 * height,
             VAlign::Base => 0.0,
         };
-        let left = -0.5 * f64::from(column) * text_size(&text).x * height;
+        let left = -0.5 * f64::from(column) * text_size(text).x * height;
         self.at3(10, (at + DVec2::from_angle(angle).rotate(DVec2::new(left, -down))).extend(0.0))?;
         self.num(40, height)?;
-        self.put(1, words(&text, false))?;
+        self.put(1, words(text, false))?;
         if angle != 0.0 {
             self.num(50, angle.to_degrees())?;
         }
@@ -138,7 +130,7 @@ impl<W: Write> Dxf<'_, W> {
         }
         self.put(2, tag(&def.tag))?;
         self.put(70, def.invisible as u8)?;
-        self.put(74, match def.valign {
+        self.put(74, match valign {
             VAlign::Top => 3,
             VAlign::Middle => 2,
             VAlign::Base => 0,

@@ -1,0 +1,134 @@
+//! Sheets as they plot: what each viewport shows moved, turned, scaled and cut off at its edges, and
+//! what is on the paper over it. SVG, PNG and the preview show a drawing with sheets this way.
+
+use std::borrow::Cow;
+
+use glam::DVec2;
+
+use super::clip::Window;
+use super::fill::hatch_pattern;
+use super::layouts::edge_layer;
+use super::sheet::{PAPER_EDGE, rectangle};
+use super::{Drawing, Entity, Fill, HATCH_SPACING, Layer, Layout, Linetype, Shape, Viewport, bad};
+use crate::error::Result;
+
+/// Room left between sheets shown side by side, in millimetres.
+const GAP: f64 = 20.0;
+
+/// How far chords may lie off an arc on the paper, where it can't stay an arc.
+const FINE: f64 = 0.01;
+
+/// The model as every viewport that hides the same layers sees it, and the corners of its shapes.
+struct Seen<'a> {
+    frozen: &'a [String],
+    model: Cow<'a, Drawing>,
+    corners: Vec<Option<(DVec2, DVec2)>>,
+}
+
+impl Drawing {
+    /// A sheet as it plots, in paper millimetres at a plot scale of 1, with the edge of the paper.
+    pub fn sheet_view(&self, index: usize) -> Result<Drawing> {
+        let layout = self.layouts.get(index).ok_or_else(|| {
+            bad(format!("there is no sheet {}: the drawing has {}", index + 1, self.layouts.len()))
+        })?;
+        self.check()?;
+        Ok(self.view_of(layout, &mut Vec::new()))
+    }
+
+    /// What there is to look at: the sheets side by side, or the drawing itself without any.
+    pub(super) fn shown(&self) -> Cow<'_, Drawing> {
+        if self.layouts.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut seen = Vec::new();
+        let mut views = self.layouts.iter().map(|l| self.view_of(l, &mut seen));
+        if self.layouts.len() == 1 {
+            return Cow::Owned(views.next().unwrap_or_default());
+        }
+        let mut out = Drawing { plot_scale: 1.0, ..Drawing::default() };
+        let mut left = 0.0;
+        for (view, layout) in views.zip(&self.layouts) {
+            out.add_moved(&view, DVec2::X * left);
+            left += layout.paper.size.x + GAP;
+        }
+        Cow::Owned(out)
+    }
+
+    fn view_of<'a>(&'a self, layout: &'a Layout, seen: &mut Vec<Seen<'a>>) -> Drawing {
+        let paper = layout.paper.size;
+        let mut out = Drawing { plot_scale: 1.0, page: Some((DVec2::ZERO, paper)), ..Drawing::default() };
+        let edge = out.layer(Layer::new(PAPER_EDGE, 8, Linetype::Continuous, 0));
+        out.push(edge, rectangle(DVec2::ZERO, paper));
+        for v in &layout.viewports {
+            let known = seen.iter().position(|s| s.frozen == v.frozen).unwrap_or_else(|| {
+                let finest = self.layouts.iter().flat_map(|l| &l.viewports).map(|v| v.scale).fold(f64::INFINITY, f64::min);
+                let model = self.flat_without(&|l| v.hides(l), Some(FINE * finest));
+                let usual = model.resolved_scale();
+                let corners = model.entities.iter().map(|e| e.shape.bounds(e.scale.unwrap_or(usual))).collect();
+                seen.push(Seen { frozen: &v.frozen, model, corners });
+                seen.len() - 1
+            });
+            out.look_through(v, &seen[known]);
+        }
+        for v in layout.viewports.iter().filter(|v| v.border) {
+            let edge = edge_layer(true, |n| self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)));
+            let edge = out.layer(edge);
+            let (lo, hi) = v.corners();
+            out.push(edge, rectangle(lo, hi));
+        }
+        // A layer both the model and the paper have is the model's, as in a file.
+        let sheet = layout.sheet.flat();
+        let layers = sheet.layers.iter().map(|l| self.layers.iter().find(|m| m.name.eq_ignore_ascii_case(&l.name)).unwrap_or(l));
+        let map: Vec<usize> = layers.map(|l| out.layer(l.clone())).collect();
+        out.entities.extend(sheet.entities.iter().map(|e| {
+            // Lines of blocks keep their width, whatever scale those are put on the paper at.
+            let sized = e.shape.on_paper() || matches!(e.shape, Shape::Hatch(_));
+            Entity { layer: map[e.layer], scale: e.scale.filter(|_| sized), ..e.clone() }
+        }));
+        out
+    }
+
+    /// Add what is seen through a viewport.
+    fn look_through(&mut self, v: &Viewport, seen: &Seen) {
+        let model = &*seen.model;
+        let usual = model.resolved_scale();
+        let to_paper = v.transform();
+        let (lo, hi) = v.corners();
+        let window = Window::new(lo, hi);
+        // Its box in the model, a little big when it is turned.
+        let to_model = to_paper.inverse();
+        let corners = |lo: DVec2, hi: DVec2| [lo, hi, DVec2::new(lo.x, hi.y), DVec2::new(hi.x, lo.y)];
+        let places = corners(lo, hi).map(|p| to_model.transform_point2(p));
+        let from = places.into_iter().fold(DVec2::splat(f64::INFINITY), DVec2::min);
+        let to = places.into_iter().fold(DVec2::splat(f64::NEG_INFINITY), DVec2::max);
+        let mut layers = vec![None; model.layers.len()];
+        for (e, bounds) in model.entities.iter().zip(&seen.corners) {
+            let Some((lo, hi)) = *bounds else { continue };
+            if lo.x > to.x || lo.y > to.y || hi.x < from.x || hi.y < from.y {
+                continue;
+            }
+            let layer = *layers[e.layer].get_or_insert_with(|| self.layer(model.layers[e.layer].clone()));
+            let whole = corners(lo, hi).iter().all(|p| window.holds(to_paper.transform_point2(*p)));
+            let paper = e.scale.unwrap_or(usual);
+            for part in e.shape.drawn(paper).iter() {
+                let placed = match part {
+                    // The lines of a hatch start from the model's origin and turn with it.
+                    Shape::Hatch(loops) => {
+                        let lines = vec![hatch_pattern(HATCH_SPACING * paper)];
+                        Shape::Fill(Fill { name: "ANSI31".into(), loops: loops.clone(), lines }).transformed(&to_paper, FINE)
+                    }
+                    part => part.transformed(&to_paper, FINE),
+                };
+                // Lines keep their width and dashes at any scale; text is made for one.
+                let sized = matches!(placed, Shape::Text { .. });
+                let scale = Some(paper / v.scale).filter(|s| sized && *s != 1.0);
+                let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen: e.pen, scale });
+                if whole {
+                    add(placed);
+                } else {
+                    window.cut(&placed, paper / v.scale).into_iter().for_each(&mut add);
+                }
+            }
+        }
+    }
+}

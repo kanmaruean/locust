@@ -160,7 +160,7 @@ impl Canvas {
     }
 }
 
-/// Draw `drawing` into a PNG of the given size in pixels.
+/// Draw `drawing` into a PNG of the given size in pixels: its sheets, when it has any.
 pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, writer: &mut W) -> Result<()> {
     if !(32..=4096).contains(&width) || !(32..=4096).contains(&height) {
         return Err(CoreError::InvalidParameter(format!(
@@ -168,6 +168,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         )));
     }
     drawing.check()?;
+    let drawing = &*drawing.shown();
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let (w, h) = (f64::from(width), f64::from(height));
     let size = (hi - lo).max(DVec2::splat(1e-9 * (hi - lo).length()));
@@ -221,7 +222,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                         }
                     }
                 }
-                Shape::Dimension(_) | Shape::Leader { .. } => unreachable!("drawn as lines and text above"),
+                Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
                 Shape::Hatch(loops) => {
                     let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
                     for (a, b) in hatch_lines(loops, spacing, tol) {

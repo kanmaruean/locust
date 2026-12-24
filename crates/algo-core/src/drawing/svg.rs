@@ -41,9 +41,10 @@ fn escape(text: &str) -> String {
 
 /// Write `drawing` as SVG. The page is the drawing's real size in millimetres, so it opens to
 /// scale; a sheet framed on paper is that paper's size, so it prints at the plot scale. Line
-/// widths and dashes are sized for the plot scale.
+/// widths and dashes are sized for the plot scale. A drawing with sheets shows those, side by side.
 pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     drawing.check()?;
+    let drawing = &*drawing.shown();
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let scale = drawing.resolved_scale();
     let margin = DVec2::splat(10.0 * scale);
@@ -213,7 +214,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             )?;
                         }
                     }
-                    Shape::Dimension(_) | Shape::Leader { .. } => unreachable!("drawn as lines and text above"),
+                    Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
                     Shape::Curve(_) => {
                         for (pts, closed) in shape.outlines(0.0) {
                             let p = Path { vertices: pts.into_iter().map(|p| (p, 0.0)).collect(), closed };

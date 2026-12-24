@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
+use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, join_sheets, layer_name, sheet};
 use algo_core::{Brep, BrepStats, Building, DataTree, MemberKind, Mesh, MeshStats, Value};
 use serde::Serialize;
 
@@ -321,7 +321,8 @@ impl EvalOutput {
     }
 
     /// One drawing of everything flat the outputs hold: their drawings (several are set side by
-    /// side), or, when there are none, their curves as they lie in space, a layer per node.
+    /// side, and those with sheets keep them all), or, when there are none, their curves as they
+    /// lie in space, a layer per node.
     pub fn collect_drawing(&self) -> std::result::Result<Drawing, String> {
         let items = || self.outputs.iter().flat_map(|(end, tree)| tree.iter_items().map(move |v| (end, v)));
         let drawings: Vec<&Drawing> = items().filter_map(|(_, v)| v.as_drawing().ok()).collect();
@@ -336,6 +337,7 @@ impl EvalOutput {
         match drawings[..] {
             [] => {}
             [one] => return Ok(one.clone()),
+            _ if drawings.iter().any(|d| !d.layouts.is_empty()) => return join_sheets(&drawings).map_err(|e| e.to_string()),
             _ => return sheet(&drawings, Arrange::Row, 0.0, &[], 0.0, None).map_err(|e| e.to_string()),
         }
         if curves == 0 {
@@ -1485,7 +1487,7 @@ fn closest_match<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
         .map(|(cand, _)| cand)
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
