@@ -645,6 +645,26 @@ impl<'a, 'f> Build<'a, 'f> {
         made
     }
 
+    /// A block as the file has it: in its own unit, whatever layers of the drawing are asked for.
+    pub fn whole_block(&mut self, key: &str) -> Option<Arc<Block>> {
+        static ALL: DxfOptions = DxfOptions { unit: None, scale: 1.0, layers: Vec::new(), skip_layers: Vec::new(), annotative: true };
+        if !self.has_block(key) {
+            return None;
+        }
+        let usual = (self.unit, self.options, self.exact, std::mem::take(&mut self.done), std::mem::take(&mut self.notes));
+        (self.unit, self.options, self.exact) = (1.0, &ALL, true);
+        let mut block = self.block(key).map(|b| b.0);
+        if let Some(b) = &mut block {
+            // Its dashes say what the file says of them alone.
+            let all = self.tables.number("$LTSCALE").filter(|k| *k > 0.0).unwrap_or(1.0);
+            for e in &mut Arc::make_mut(b).drawing.entities {
+                e.pen.dashes = e.pen.dashes.map(|k| k / all).filter(|k| (k - 1.0).abs() > 1e-9);
+            }
+        }
+        (self.unit, self.options, self.exact, self.done, self.notes) = usual;
+        block
+    }
+
     pub fn has_block(&self, key: &str) -> bool {
         self.file.blocks.contains_key(key)
     }

@@ -163,7 +163,7 @@ fn dimensions_are_written_and_laid_out_in_their_font() {
     let size = |letters: Letters| {
         let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
         let layer = d.layer(Layer::new("DIMENSIONS", 4, Linetype::Continuous, 18));
-        let style = DimStyle { ends: Ends::Tick, decimals: 0, text_height: 2.5 };
+        let style = DimStyle { ends: Ends::Tick, decimals: 0, text_height: 2.5, cad: None };
         let stations = vec![DVec2::ZERO, DVec2::new(14.0, 0.0)];
         let (dir, out) = (DVec2::X, DVec2::new(0.0, 10.0));
         let shape = Dimension::Linear { stations, dir, line: DVec2::ZERO, out, times: 1.0, texts: vec!["1200 mm".into()], style };

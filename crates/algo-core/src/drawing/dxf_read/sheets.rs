@@ -275,6 +275,7 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
     let paper = paper(page.size);
     drawing.push(edge, rectangle(DVec2::ZERO, paper.size));
     drawing.page = Some((DVec2::ZERO, paper.size));
+    drawing.dim_styles = build.dim_styles();
     notes.extend(build.notes.lines());
     Ok(DxfSheet { name: tab.name.clone(), names, paper, drawing, viewports, version, notes })
 }

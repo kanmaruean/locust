@@ -85,13 +85,14 @@ impl NodeOp for ImportDxfNode {
                 out_port("block_names", ValueType::Text, "Their names, in the same order"),
                 out_port("layers", ValueType::Text, "The names of the layers"),
                 out_port("base", ValueType::Point, "The point of the file that lands where it is referenced (INSBASE in CAD), nearly always 0,0: for `base` of `drawing_xref`"),
+                out_port("dimension_styles", ValueType::Text, "The names of its dimension styles, for `style` of `drawing_dimensions` with this node's `drawing` as `style_from`"),
                 out_port("report", ValueType::Text, "What was read: version, unit, size, and anything left out or changed"),
             ],
         }
     }
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
-        let outs = ["drawing", "blocks", "block_names", "layers", "base", "report"];
+        let outs = ["drawing", "blocks", "block_names", "layers", "base", "dimension_styles", "report"];
         per_branch_with(inputs, &["file", "unit", "scale", "annotative"], &["layers", "skip_layers"], &outs, |b, optional| {
             let text = file_text(single_item(b[0], "file")?)?;
             let name = single_item(b[1], "unit")?.as_text()?.trim().to_ascii_lowercase();
@@ -119,6 +120,7 @@ impl NodeOp for ImportDxfNode {
                 read.blocks.iter().map(|b| Value::Text(b.name.clone())).collect(),
                 names,
                 vec![Value::Point(read.base.extend(0.0))],
+                read.drawing.dim_styles.iter().map(|s| Value::Text(s.name.clone())).collect(),
                 vec![Value::Text(report(&read, unit.is_some()))],
             ])
         })

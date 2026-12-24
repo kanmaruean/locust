@@ -64,6 +64,11 @@ impl OwnStyles {
         match shape {
             Shape::Styled(t) => self.style(&t.style),
             Shape::Note(n) => n.given.iter().filter_map(|g| g.text.as_ref()).for_each(|t| self.style(&t.style)),
+            Shape::Dimension(d) => {
+                let style = d.style().cad.map(|c| c.style);
+                let all = style.into_iter().flat_map(|s| std::iter::once(s).chain(s.kinds.values()));
+                all.filter_map(|s| s.text.as_ref()).for_each(|t| self.style(t));
+            }
             Shape::Insert(i) => {
                 let all = i.block.attributes.iter().chain(i.own.iter().filter_map(|o| o.1.as_ref()));
                 all.filter_map(|a| a.styled.as_ref()).for_each(|t| self.style(&t.style));
@@ -90,7 +95,11 @@ impl OwnStyles {
         self.styles.len()
     }
 
-    fn name(&self, style: &Arc<TextStyle>) -> &str {
+    pub fn handle(&self, style: &Arc<TextStyle>) -> Option<u32> {
+        self.styles.iter().position(|s| s.0 == *style).map(|i| self.first.get() + i as u32)
+    }
+
+    pub fn name(&self, style: &Arc<TextStyle>) -> &str {
         self.styles.iter().find(|s| s.0 == *style).map_or(STYLE_STANDARD_NAME, |s| &s.1)
     }
 

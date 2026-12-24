@@ -85,7 +85,7 @@ impl<'a, 'f> Build<'a, 'f> {
                 lines.push(line);
             }
             let size = PatternSize { angle: after.real(52).unwrap_or(0.0).to_radians(), scale: after.real(41).unwrap_or(1.0) };
-            let size = Some(size).filter(|_| self.exact);
+            let size = self.exact.then_some(size);
             Fill { name: if name.is_empty() { "USER".into() } else { name }, loops, lines, size }
         };
         let height = i.point(10).map_or(0.0, |p| p.z);

@@ -220,7 +220,7 @@ fn external_references_name_their_file_and_layers_only() {
 
 #[test]
 fn views_for_other_scales_keep_their_text_size() {
-    let style = DimStyle { ends: Ends::Arrow, decimals: 0, text_height: 2.5 };
+    let style = DimStyle { ends: Ends::Arrow, decimals: 0, text_height: 2.5, cad: None };
     let mut d = Drawing { plot_scale: 50.0, ..Drawing::default() };
     let l = d.layer(Layer::new("DIM", 1, Linetype::Continuous, 18));
     let size = |line: f64| {

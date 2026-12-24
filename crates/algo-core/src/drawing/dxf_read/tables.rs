@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::dimstyles::Record;
 use super::letters::Letters;
 use super::pairs::{Item, Pair, Sections, items};
 use crate::drawing::font::{CAD_FONTS, is_bold_file};
@@ -54,6 +55,8 @@ pub(super) struct Tables<'a> {
     /// How much of what is behind shows through what lies on a layer, from 0 to 1, by its place.
     pub see_through: HashMap<usize, f64>,
     pub dimstyles: HashMap<String, DimSizes>,
+    /// Everything dimension styles say.
+    pub dim_records: Vec<Record<'a>>,
     /// Block names by the handle of their record.
     pub block_names: HashMap<String, String>,
     /// For the nameless blocks CAD programs make of a dynamic block, the handle of the block they
@@ -179,9 +182,10 @@ impl<'a> Tables<'a> {
                     t.styles.insert(name, Style { odd_font, thai_keys, lettering });
                 }
                 "DIMSTYLE" => {
-                    let name = letters.name(i.text(2).unwrap_or(b"")).to_uppercase();
+                    let name = letters.name(i.text(2).unwrap_or(b""));
+                    t.dim_records.push(Record { name: name.clone(), pairs: i.pairs.to_vec() });
                     let sizes = DimSizes { scale: i.real(40), arrow: i.real(41), head: i.text(341).map(<[u8]>::to_vec) };
-                    t.dimstyles.insert(name, sizes);
+                    t.dimstyles.insert(name.to_uppercase(), sizes);
                 }
                 "BLOCK_RECORD" => t.block_record(i, letters),
                 _ => {}

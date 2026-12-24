@@ -638,7 +638,7 @@ fn locusts_own_files_come_back_the_same() {
         out: v(0.0, -12.0),
         times: 1.0,
         texts: Vec::new(),
-        style: DimStyle { ends: Ends::Tick, decimals: 1, text_height: 2.5 },
+        style: DimStyle { ends: Ends::Tick, decimals: 1, text_height: 2.5, cad: None },
     }));
     on("LAMPS", Shape::Insert(Insert { scale: v(-2.0, 2.0), angle: 0.7, values: vec![("NO".into(), "L-7".into())], ..Insert::new(Arc::clone(&lamp), v(400.0, 100.0)) }));
     for turn in [1.0, 2.0, 3.0, 4.0, 5.0] {

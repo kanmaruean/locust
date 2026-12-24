@@ -12,6 +12,8 @@
 
 mod annotate;
 mod blocks;
+mod cad_dims;
+mod cad_style;
 mod clip;
 mod color;
 mod dxf;
@@ -60,6 +62,7 @@ pub use annotate::{
 };
 pub use blocks::{AttributeDef, Block, Insert, Link, clip_outline};
 pub(crate) use blocks::host_layer;
+pub use cad_style::{CadStyle, InUse};
 pub use color::{Ink, Pen, index_rgb, nearest_index};
 pub use dxf::write_dxf;
 pub use dxf_read::{DxfImport, DxfOptions, DxfSheet, SheetOptions, UNITS, read_dxf, read_dxf_sheet, read_dxf_with};
@@ -333,6 +336,11 @@ impl Shape {
         }
     }
 
+    /// How its texts are written where it says so itself, by its dimension style.
+    fn own_letters(&self) -> Option<Letters> {
+        if let Self::Dimension(d) = self { d.own_letters() } else { None }
+    }
+
     /// The colour and pen of one of the shapes it is [drawn](Self::drawn_in) with, when its own are
     /// `ink` and `pen`.
     fn look_of(&self, part: &Shape, ink: Ink, pen: Pen) -> (Ink, Pen) {
@@ -543,6 +551,7 @@ impl Shape {
                 }
             }
             Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Wide(_) => {
+                let letters = self.own_letters().unwrap_or(letters);
                 for (a, b) in self.drawn_in(scale, letters).iter().filter_map(|s| s.bounds_in(scale, letters)) {
                     add(a);
                     add(b);
@@ -597,6 +606,8 @@ pub struct Drawing {
     pub layouts: Vec<Layout>,
     /// How the sheet of a file is plotted, for a drawing that is what lies on one.
     pub plotting: Option<Arc<Plotting>>,
+    /// The dimension styles of the file it was read from, for new dimensions to use.
+    pub dim_styles: Arc<Vec<CadStyle>>,
 }
 
 /// The usual drawing scales, as model millimetres per paper millimetre.
@@ -814,6 +825,8 @@ fn unit(v: DVec3, what: &str) -> Result<DVec3> {
 mod annotate_tests;
 #[cfg(test)]
 mod block_tests;
+#[cfg(test)]
+mod cad_dims_tests;
 #[cfg(test)]
 mod font_tests;
 #[cfg(test)]
