@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use algo_core::drawing::{
-    Arrange, Layer, Linetype, Page, Paper, SectionSpec, Source, ViewFrame, ViewSpec, contour_curves, curves_drawing,
+    Arrange, Fill, Layer, Linetype, Page, Paper, SectionSpec, Source, ViewFrame, ViewSpec, contour_curves, curves_drawing,
     section_curves, section_drawing, sheet, view_drawing,
 };
 use algo_core::{CoreError, DataTree, Drawing, Polyline, Value, ValueType, zip_longest};
@@ -233,13 +233,15 @@ impl NodeOp for DrawingCurvesNode {
         NodeMeta {
             op: "drawing_curves".into(),
             category: "drawing".into(),
-            description: "Put curves on a drawing layer of their own, with its colour, line type and weight: grid lines, centre lines, contours, setting-out. Curves are projected as `view` sees them and nothing is hidden. Lay them over a view or section with `drawing_sheet` and `arrange: \"overlay\"`.".into(),
+            description: "Put curves on a drawing layer of their own, with its colour, line type and weight: grid lines, centre lines, contours, setting-out. `fill` fills closed curves with colour or hatching: a room on a key plan, trunking, a wall. Curves are projected as `view` sees them and nothing is hidden. Lay them over a view or section with `drawing_sheet` and `arrange: \"overlay\"`.".into(),
             inputs: vec![
                 port("curves", ValueType::Curve, ParamAccess::List, None, "The curves"),
                 port("layer", ValueType::Text, ParamAccess::Item, Some(json!("CURVES")), "Layer name"),
                 port("color", ValueType::Int, ParamAccess::Item, Some(json!(7)), "AutoCAD colour index, 1 to 255 (1 red, 2 yellow, 3 green, 4 cyan, 5 blue, 6 magenta, 7 black/white, 8 grey)"),
                 port("linetype", ValueType::Text, ParamAccess::Item, Some(json!("continuous")), "`continuous`, `hidden`, `dashed` or `center`"),
                 port("lineweight_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.25)), "Line thickness on paper, 0 to 2.11 mm"),
+                port("fill", ValueType::Text, ParamAccess::Item, Some(json!("none")), "Fill closed curves, in the layer's colour and under the lines: `none`, `solid`, `lines` (at 45 degrees) or `cross` (both ways). Each curve is filled whole, those inside others too"),
+                port("fill_spacing", ValueType::Number, ParamAccess::Item, Some(json!(25.0)), "Distance between the lines of the fill in mm at real size, so 25 is 0.5 mm on paper at 1:50"),
                 view,
                 direction,
             ],
@@ -250,7 +252,7 @@ impl NodeOp for DrawingCurvesNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         per_branch(
             inputs,
-            &["curves", "layer", "color", "linetype", "lineweight_mm", "view"],
+            &["curves", "layer", "color", "linetype", "lineweight_mm", "view", "fill", "fill_spacing"],
             &["direction"],
             &["drawing"],
             |b, direction| {
@@ -270,7 +272,24 @@ impl NodeOp for DrawingCurvesNode {
                 }
                 let layer = single_item(b[1], "layer")?.as_text()?;
                 let layer = Layer::new(layer, color, linetype, (weight * 100.0).round() as u16);
-                Ok(vec![vec![Value::Drawing(curves_drawing(&curves, &frame(b[5], direction)?, layer))]])
+                let mut drawing = curves_drawing(&curves, &frame(b[5], direction)?, layer);
+                let fill = single_item(b[6], "fill")?.as_text()?.trim();
+                if !matches!(fill, "" | "none") {
+                    let spacing = number(b[7], "fill_spacing")?;
+                    if !(spacing > 0.0 && spacing.is_finite()) {
+                        return Err(bad(format!("fill_spacing must be more than 0, got {spacing}")));
+                    }
+                    if let Some(open) = curves.iter().position(|c| !c.is_closed()) {
+                        return Err(bad(format!("curve {} (counted from 1) is open, and only closed curves can be filled: close it, or put open curves on the drawing with another `drawing_curves`", open + 1)));
+                    }
+                    match fill {
+                        "solid" => drawing.fill_paths(Fill::solid),
+                        "lines" => drawing.fill_paths(|l| Fill::lines(l, spacing)),
+                        "cross" => drawing.fill_paths(|l| Fill::cross(l, spacing)),
+                        other => return Err(bad(format!("unknown fill '{other}'; use none, solid, lines or cross"))),
+                    }
+                }
+                Ok(vec![vec![Value::Drawing(drawing)]])
             },
         )
     }
@@ -422,6 +441,42 @@ mod tests {
         let d = out.collect_drawing().unwrap();
         assert_eq!(d.layers, [Layer::new("AXIS", 1, Linetype::Center, 18)]);
         assert!(matches!(d.entities[0].shape, Shape::Line(a, b) if (b - a).abs_diff_eq(glam::DVec2::new(0.0, 3000.0), 1e-9)));
+    }
+
+    #[test]
+    fn closed_curves_are_filled_under_their_outlines() {
+        let graph = |fill: serde_json::Value| {
+            json!({ "version": "0.1", "nodes": [
+                { "id": "tray", "op": "rectangle", "inputs": { "width": 400.0, "depth": 100.0 } },
+                { "id": "d", "op": "drawing_curves", "inputs": fill }
+            ], "wires": [{ "from": "tray.curve", "to": "d.curves" }], "outputs": ["d.drawing"] })
+        };
+        for (fill, name, families) in [("solid", "SOLID", 0), ("lines", "ANSI31", 1), ("cross", "ANSI37", 2)] {
+            let d = run(graph(json!({ "layer": "TRAY", "color": 1, "fill": fill, "fill_spacing": 20.0 }))).collect_drawing().unwrap();
+            let [under, over] = &d.entities[..] else { panic!("{:?}", d.entities) };
+            let Shape::Fill(f) = &under.shape else { panic!("{under:?}") };
+            assert_eq!((f.name.as_str(), f.lines.len()), (name, families));
+            assert!(matches!(&over.shape, Shape::Path(p) if p.closed && f.loops == [p.clone()]));
+            for l in &f.lines {
+                let apart = l.step.dot(glam::DVec2::from_angle(l.angle).perp()).abs();
+                assert!((apart - 20.0).abs() < 1e-9 && l.step.dot(glam::DVec2::from_angle(l.angle)).abs() < 1e-9);
+            }
+        }
+        // CAD programs draw the hatch again from these when it is edited: 20 is 6.3 times 3.175.
+        let d = run(graph(json!({ "fill": "cross", "fill_spacing": 20.0 }))).collect_drawing().unwrap();
+        let mut file = Vec::new();
+        algo_core::drawing::write_dxf(&d, &mut file).unwrap();
+        let file = String::from_utf8(file).unwrap().replace("\r\n", "\n");
+        let hatch = &file[file.find("AcDbHatch").unwrap()..];
+        let times: f64 = hatch.split("\n 41\n").nth(1).unwrap().lines().next().unwrap().trim().parse().unwrap();
+        assert!(hatch.contains("ANSI37") && (times - 20.0 / 3.175).abs() < 1e-6, "{times}");
+
+        assert!(fails(graph(json!({ "fill": "dots" }))).contains("none, solid, lines or cross"));
+        assert!(fails(graph(json!({ "fill": "lines", "fill_spacing": 0.0 }))).contains("fill_spacing"));
+        let open = json!({ "version": "0.1", "nodes": [
+            { "id": "l", "op": "line", "inputs": { "start": [0.0, 0.0, 0.0], "end": [90.0, 0.0, 0.0] } }, { "id": "d", "op": "drawing_curves", "inputs": { "fill": "solid" } }
+        ], "wires": [{ "from": "l.curve", "to": "d.curves" }], "outputs": ["d.drawing"] });
+        assert!(fails(open).contains("curve 1 (counted from 1) is open"));
     }
 
     #[test]

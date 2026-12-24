@@ -1,10 +1,10 @@
 //! Hatching: regions filled with rows of lines, dashed or not, or with solid colour.
 
-use std::f64::consts::FRAC_PI_4;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use glam::DVec2;
 
-use super::Path;
+use super::{Drawing, Entity, Path, Shape};
 
 /// Paper distance between the lines of a [`super::Shape::Hatch`], in millimetres.
 pub(crate) const HATCH_SPACING: f64 = 2.5;
@@ -45,6 +45,18 @@ impl Fill {
         Self { name: "SOLID".into(), loops, lines: Vec::new() }
     }
 
+    /// Lines at 45 degrees inside `loops`, `spacing` apart in the drawing's units.
+    pub fn lines(loops: Vec<Path>, spacing: f64) -> Self {
+        Self { name: "ANSI31".into(), loops, lines: vec![hatch_pattern(spacing)] }
+    }
+
+    /// The same lines both ways.
+    pub fn cross(loops: Vec<Path>, spacing: f64) -> Self {
+        let one = hatch_pattern(spacing);
+        let other = PatternLine { angle: one.angle + FRAC_PI_2, step: one.step.perp(), ..one.clone() };
+        Self { name: "ANSI37".into(), loops, lines: vec![one, other] }
+    }
+
     pub fn is_solid(&self) -> bool {
         self.lines.is_empty()
     }
@@ -52,6 +64,19 @@ impl Fill {
     /// The pattern's lines inside the region; none for solid colour.
     pub(crate) fn pattern(&self, tol: f64) -> Vec<(DVec2, DVec2)> {
         self.lines.iter().flat_map(|l| l.inside(&self.loops, tol)).collect()
+    }
+}
+
+impl Drawing {
+    /// Fill what each closed path goes round, on the path's layer and under all lines. Paths that
+    /// overlap are each filled whole.
+    pub fn fill_paths(&mut self, fill: impl Fn(Vec<Path>) -> Fill) {
+        let filled = |e: &Entity| match &e.shape {
+            Shape::Path(p) if p.closed => Some(Entity { shape: Shape::Fill(fill(vec![p.clone()])), ..e.clone() }),
+            _ => None,
+        };
+        let fills: Vec<Entity> = self.entities.iter().filter_map(filled).collect();
+        self.entities.splice(0..0, fills);
     }
 }
 
