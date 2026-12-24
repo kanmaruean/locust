@@ -105,7 +105,11 @@ impl Tables {
             l.handle = if l.name == "0" { 0x10 } else { next };
             next += (l.name != "0") as u32;
         }
+        let shared = t.own.settle();
         t.fonts = Fonts::of(&t.layers, t.own.names());
+        for letters in shared {
+            t.fonts.style(letters);
+        }
         t
     }
 
@@ -193,17 +197,18 @@ impl Tables {
     /// The dash scale of an entity on a layer (group 48), when it needs one: `at` is how many units
     /// of the drawing its dashes count for one.
     pub fn dashes_of(&self, layer: &str, pen: Pen, at: f64) -> Option<f64> {
-        let own = pen.dashes.unwrap_or(1.0);
+        let by_layer = || self.layers.iter().find(|l| l.name == layer).map(|l| l.layer.linetype);
+        let linetype = pen.linetype.or_else(by_layer).unwrap_or(Linetype::Continuous);
+        let own = pen.longer(linetype);
         let k = match &self.plotting {
             None => own,
+            // As the file it came with has it.
+            Some(_) if pen.goes_by_sheet(linetype) => pen.dashes.unwrap_or(1.0),
             Some(p) if p.dashes_on_paper => own / p.dashes,
             Some(p) => own * at / p.dashes,
         };
-        let dashed = || {
-            let by_layer = || self.layers.iter().find(|l| l.name == layer).map(|l| l.layer.linetype);
-            pen.linetype.or_else(by_layer).is_some_and(|l| !l.pattern().is_empty())
-        };
-        (tidy(k) != 1.0 && k.is_finite() && k > 0.0 && (pen.dashes.is_some() || dashed())).then_some(k)
+        let is_dashed = !linetype.pattern().is_empty();
+        (tidy(k) != 1.0 && k.is_finite() && k > 0.0 && (pen.dashes.is_some() || is_dashed)).then_some(k)
     }
 
     /// Whether the file has external references.

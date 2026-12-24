@@ -2,8 +2,8 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::*;
 use crate::drawing::{
-    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Ink, Insert, Layer, LeaderEnd, LeaderMeets, Linetype, Link, Note, Path, Pen, Shape,
-    VAlign, write_dxf,
+    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Form, Ink, Insert, Layer, Layout, LeaderEnd, LeaderMeets, Linetype, Link, Note, Paper,
+    Path, Pen, Placing, Plotting, Shape, VAlign, Viewport, render_drawing_png, write_dxf,
 };
 use crate::random::Rng;
 
@@ -179,7 +179,11 @@ fn paragraphs_lose_their_codes_and_keep_their_lines() {
 41 100
 71 1
 1 {\fArial|b1|i0|c0|p34;Main\Pdoor} \pxqc;\W0.85;\C1;2.4 \S1/2; m \{x\}");
-    assert_eq!(texts(&got.drawing).join("\n"), "Main\ndoor 2.4 1/2 m {x}");
+    let Shape::Styled(text) = &got.drawing.entities[0].shape else { panic!("{:?}", got.drawing.entities) };
+    assert_eq!(text.words(), "Main\ndoor 2.4 1/2 m {x}");
+    // Every piece keeps its look: the first two lines are bold, the rest is red and narrow.
+    let looks: Vec<_> = text.runs().iter().map(|r| (r.letters.bold, r.letters.width, r.ink)).collect();
+    assert_eq!(looks, [(true, 1.0, None), (true, 1.0, None), (false, 0.85, Some(Ink::Index(1)))]);
 }
 
 /// A door of 900 on layer 0 and a leaf on `DOORS`, put in a row, mirrored and turned.
@@ -360,6 +364,63 @@ fn inserts_show_the_part_a_file_clips_them_to() {
         let far = i.clip.iter().flatten().zip(edge.iter().flatten()).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
         assert!(far < 1e-9, "{:?} and {edge:?}", i.clip);
     }
+}
+
+/// Texts of blocks keep their style, codes, column and anchor, and attributes stand as the file has
+/// them, mirrored ones too: in the drawing, in a file made of it, and where the block is put again.
+#[test]
+fn texts_of_blocks_go_from_file_to_file_unchanged() {
+    let style = "0 TABLE\n2 STYLE\n0 STYLE\n2 OFFICE\n70 0\n40 0\n41 0.9\n50 0\n71 0\n3 arialn.ttf\n4\n1001 ACAD\n1000 Arial Narrow\n1071 34\n0 ENDTAB";
+    let attribute = |kind: &str, at: [f64; 2], more: &str| {
+        format!("0 {kind}\n8 0\n10 {}\n20 {}\n40 2.5\n1 G-1\n41 0.9\n51 0\n7 OFFICE\n2 NO\n70 0\n{more}", at[0], at[1])
+    };
+    let block = format!(
+        "0 BLOCK\n2 GATE\n70 2\n10 0\n20 0\n0 MTEXT\n8 0\n10 20\n20 10\n40 3\n41 30\n71 5\n7 OFFICE\n1 {{\\fArial|b1|i0|c0|p34;\\C1;GATE}}\\PNORTH\n{}0 ENDBLK",
+        attribute("ATTDEF", [5.0, 2.0], "3 Number\n")
+    );
+    // Turned over, and its attribute with it: written backwards.
+    let model = format!("0 INSERT\n8 0\n66 1\n2 GATE\n10 100\n20 0\n41 -1\n42 1\n{}0 SEQEND\n8 0", attribute("ATTRIB", [95.0, 2.0], "71 2\n"));
+    let got = read(&file("9 $ACADVER\n1 AC1032", style, &block, &model));
+    let put = |d: &Drawing| match &d.entities[0].shape {
+        Shape::Insert(i) => i.clone(),
+        other => panic!("{other:?}"),
+    };
+    let first = put(&got.drawing);
+    let Shape::Styled(sign) = &first.block.drawing.entities[0].shape else { panic!("{:?}", first.block.drawing.entities) };
+    assert_eq!((sign.raw.as_str(), sign.style.name.as_str()), (r"{\fArial|b1|i0|c0|p34;\C1;GATE}\PNORTH", "OFFICE"));
+    assert!(matches!(sign.form, Form::Paragraph { width: 30.0, place: 5, .. }), "{:?}", sign.form);
+    let runs = sign.runs();
+    assert_eq!(runs.iter().map(|r| (r.letters.bold, r.ink)).collect::<Vec<_>>(), [(true, Some(Ink::Index(1))), (false, None)]);
+
+    let mut out = Vec::new();
+    write_dxf(&got.drawing, &mut out).unwrap();
+    let second = put(&read_dxf(&out).unwrap().drawing);
+    assert_eq!(second.block.drawing.entities[0].shape, first.block.drawing.entities[0].shape);
+    for insert in [&first, &second] {
+        let on_drawing = insert.attributes().next().unwrap().0.styled.as_ref().unwrap().transformed(&insert.transform(1.0));
+        let Form::Line { drawn, .. } = on_drawing.form else { panic!("{:?}", on_drawing.form) };
+        assert!(on_drawing.at.distance(DVec2::new(95.0, 2.0)) < 1e-9 && drawn == 2, "{on_drawing:?}");
+    }
+
+    // Put again with other words, on a layer and in a colour.
+    let mut d = Drawing::default();
+    let put_again = Placing {
+        points: vec![DVec2::new(300.0, 0.0)],
+        angles_deg: vec![0.0],
+        scales: vec![2.0],
+        mirror: vec![false],
+        layer: Some("SIGNS".into()),
+        color: Some(3),
+        on_paper: false,
+        values: vec!["NO=G-7".into()],
+    };
+    d.place_blocks(&[&Drawing::of_block(Arc::clone(&first.block))], &put_again).unwrap();
+    let flat = d.flat();
+    let said: Vec<_> = flat.entities.iter().filter_map(|e| if let Shape::Text { text, .. } = &e.shape { Some((text.as_str(), e.ink, flat.layers[e.layer].name.as_str())) } else { None }).collect();
+    let own = |t: &str| said.iter().find(|s| s.0 == t).unwrap_or_else(|| panic!("{t}: {said:?}"));
+    assert_eq!((own("G-7").2, own("GATE").2, own("GATE").1, own("NORTH").2), ("SIGNS", "SIGNS", Ink::Index(1), "SIGNS"));
+    let (lo, hi) = d.bounds().unwrap();
+    assert!(lo.x > 300.0 && hi.x < 400.0 && hi.y < 60.0, "{lo} to {hi}");
 }
 
 #[test]
@@ -749,7 +810,8 @@ fn locusts_own_files_come_back_the_same() {
             let scale = e.scale.unwrap_or(20.0);
             for shape in e.shape.drawn_in(scale, flat.letters_of(e)).iter() {
                 if let Shape::Text { height, text, .. } = shape {
-                    all.push((text.clone(), (height * scale * 1e3).round() as i64));
+                    // Texts of a file are shown line by line.
+                    all.extend(text.lines().map(|l| (l.to_string(), (height * scale * 1e3).round() as i64)));
                 }
             }
         }
@@ -797,4 +859,91 @@ fn references_inside_a_file_stay_references() {
     let link = got.blocks[0].link.as_ref().unwrap();
     assert_eq!((link.path.as_str(), link.overlay), ("..\\plans\\site.dwg", true));
     assert_eq!(link, &Link { path: link.path.clone(), overlay: true, ..Link::default() });
+}
+
+/// Dashes of a plan are as long as the sheet says that shows it, and like Locust's own where none does.
+#[test]
+fn dashes_of_a_plan_go_by_the_sheet_that_shows_it() {
+    let line = |name: &str, dashes: &[f64]| {
+        let all: String = dashes.iter().map(|d| format!("49 {d}\n74 0\n")).collect();
+        format!("0 LTYPE\n2 {name}\n70 0\n3 made up\n72 65\n73 {}\n40 {}\n{all}", dashes.len(), dashes.iter().map(|d| d.abs()).sum::<f64>())
+    };
+    let axis = [1.25, -0.25, 0.25, -0.25];
+    let tables = format!(
+        "0 TABLE\n2 LTYPE\n{}{}0 ENDTAB\n0 TABLE\n2 LAYER\n0 LAYER\n2 GRID\n70 0\n62 1\n6 AXIS\n0 ENDTAB",
+        line("AXIS", &axis),
+        line("FINE", &[0.125, -0.0625])
+    );
+    let model = "0 LINE\n8 GRID\n10 0\n20 0\n11 6000\n21 0\n0 LINE\n8 GRID\n6 FINE\n48 0.2\n10 0\n20 600\n11 6000\n21 600";
+    let plan = read(&file("9 $ACADVER\n1 AC1032", &tables, "", model)).drawing;
+    let on = |plotting: Option<Plotting>| {
+        let mut d = plan.clone();
+        let paper = Paper::from_name("A3").unwrap();
+        let view = Viewport {
+            at: DVec2::new(100.0, 100.0),
+            size: DVec2::new(200.0, 100.0),
+            look_at: DVec2::new(3000.0, 300.0),
+            scale: 60.0,
+            turn: 0.0,
+            frozen: Vec::new(),
+            border: true,
+            edge: None,
+        };
+        d.add_layout(Layout { name: "S-1".into(), paper, sheet: Drawing::default(), viewports: vec![view], plotting: plotting.map(Arc::new) }).unwrap();
+        d
+    };
+    // The dashes of the axis and of the fine line, in mm on paper.
+    let dashes = |d: &Drawing| -> [Vec<f64>; 2] {
+        let seen = d.sheet_view(0).unwrap();
+        let of = |nth: usize| {
+            let e = seen.entities.iter().filter(|e| matches!(&e.shape, Shape::Line(..))).nth(nth).unwrap();
+            let linetype = e.pen.linetype.unwrap_or(seen.layers[e.layer].linetype);
+            linetype.pattern().iter().map(|p| p.abs() * e.pen.longer(linetype)).collect()
+        };
+        [of(0), of(1)]
+    };
+    let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    let sheet = |dashes: f64, dashes_on_paper: bool| Plotting {
+        device: Default::default(),
+        styles: String::new(),
+        with_styles: true,
+        with_weights: true,
+        scaled_weights: false,
+        weights_on_screen: false,
+        dashes,
+        dashes_on_paper,
+        page: None,
+    };
+    let [grid, fine] = dashes(&on(Some(sheet(300.0, false))));
+    assert!(near(&grid, &[6.25, 1.25, 1.25, 1.25]) && near(&fine, &[0.125, 0.0625]), "{grid:?} {fine:?}");
+    let [grid, fine] = dashes(&on(Some(sheet(4.0, true))));
+    assert!(near(&grid, &[5.0, 1.0, 1.0, 1.0]) && near(&fine, &[0.1, 0.05]), "{grid:?} {fine:?}");
+    let fine = Pen { dashes: Some(1e-4), ..Pen::default() };
+    assert!(fine.dashed(Linetype::Center).is_empty(), "drawn as a line, not as thousands of dashes");
+    // In a picture of 8 pixels a millimetre the axis is 20 dashes, long and short by turns.
+    let mut png = Vec::new();
+    render_drawing_png(&on(Some(sheet(300.0, false))), 3360, 2376, &mut png).unwrap();
+    let mut reader = ::png::Decoder::new(&png[..]).read_info().unwrap();
+    let mut rgb = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut rgb).unwrap();
+    // The view is 200 x 100 mm at 100, 100, and the axis 5 mm below its middle.
+    let row = 2376 - 8 * 145;
+    let dark = |x: usize| (row - 3..row + 3).any(|y| rgb[3 * (y * 3360 + x) + 1] < 200);
+    let starts = (1201..1999).filter(|x| dark(*x) && !dark(x - 1)).count();
+    assert!((19..=21).contains(&starts), "{starts} dashes in 100 mm");
+    // Without a word on it they repeat as often as Locust's own kinds.
+    let [grid, fine] = dashes(&on(None));
+    let long = |l: Linetype| l.pattern().iter().map(|p| p.abs()).sum::<f64>();
+    let same = |a: &[f64], l: Linetype| (a.iter().sum::<f64>() - long(l)).abs() < 1e-9;
+    assert!(same(&grid, Linetype::Center) && same(&fine, Linetype::Hidden), "{grid:?} {fine:?}");
+
+    // And a file made of it says the same of each line as the one it came from.
+    let mut out = Vec::new();
+    write_dxf(&on(Some(sheet(300.0, false))), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let scale = out.split("$LTSCALE").nth(1).and_then(|r| r.lines().nth(2)).map(|n| n.trim().parse::<f64>());
+    assert_eq!(scale, Some(Ok(300.0)));
+    let back = read_dxf(out.as_bytes()).unwrap().drawing;
+    let pens = |d: &Drawing| d.flat().entities.iter().map(|e| (e.pen.linetype.map(|l| l.name().to_string()), e.pen.dashes)).collect::<Vec<_>>();
+    assert_eq!(pens(&back), pens(&plan));
 }

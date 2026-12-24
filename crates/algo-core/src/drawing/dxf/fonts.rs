@@ -7,7 +7,7 @@ use std::io::Write;
 use super::tables::FileLayer;
 use super::{Dxf, STYLE_STANDARD, STYLE_STANDARD_NAME, T_STYLE, dxf_text};
 use crate::drawing::font::is_thai;
-use crate::drawing::{Font, Letters, layer_name};
+use crate::drawing::{Font, Letters, TextStyle, layer_name};
 use crate::error::Result;
 
 /// The text styles a file needs besides `Standard`: those of its layers, then the ones its texts turn
@@ -104,6 +104,28 @@ pub(super) fn style_name(letters: Letters) -> String {
     if words.is_empty() { STYLE_STANDARD_NAME.to_string() } else { dxf_text(&words.join("-")) }
 }
 
+/// The file and the family of the text style for `letters`; in the usual font where nothing is Thai.
+fn font_of(letters: Letters) -> (&'static str, Option<(&'static str, u32)>) {
+    let class = |font: Font| font.class() | (letters.bold as u32) << 25;
+    match (letters.font, letters.bold) {
+        (Some(font), bold) => (font.file(bold), (!font.is_file()).then(|| (font.name(), class(font)))),
+        (None, false) => ("arial.ttf", None),
+        (None, true) => ("arialbd.ttf", None),
+    }
+}
+
+/// The letters whose text style here is just like one that came with a file, name and all.
+pub(super) fn same_style(style: &TextStyle) -> Option<Letters> {
+    let own = style.letters();
+    let plain = style.height == 0.0 && style.oblique == 0.0 && style.flags == [0, 0] && style.big_font.is_empty();
+    let family = style.family.as_ref().map(|f| (f.0.as_str(), f.1));
+    let same = |l: &Letters| {
+        let (file, name) = font_of(*l);
+        style.font.eq_ignore_ascii_case(file) && family == name.map(|n| (n.0, i64::from(n.1))) && style.name.eq_ignore_ascii_case(&style_name(*l))
+    };
+    [own, Letters { font: None, ..own }].into_iter().filter(|_| plain).find(same)
+}
+
 impl<W: Write> Dxf<'_, W> {
     /// The table of text styles. The usual font is Arial, unless something written into `bodies` in it
     /// has Thai letters, which Arial lacks: AutoCAD would show them as boxes. Microsoft Sans Serif has
@@ -126,19 +148,17 @@ impl<W: Write> Dxf<'_, W> {
             self.put(71, 0)?;
             self.num(42, 2.5)?;
             let (file, family) = match (letters.font, letters.bold) {
-                (Some(font), bold) => (font.file(bold), (!font.is_file()).then(|| font.name())),
-                (None, false) if thai => ("micross.ttf", Some("Microsoft Sans Serif")),
-                (None, true) if thai => ("tahomabd.ttf", Some("Tahoma")),
-                (None, false) => ("arial.ttf", None),
-                (None, true) => ("arialbd.ttf", None),
+                (None, false) if thai => ("micross.ttf", Some(("Microsoft Sans Serif", 34))),
+                (None, true) if thai => ("tahomabd.ttf", Some(("Tahoma", 34 | 1 << 25))),
+                _ => font_of(letters),
             };
             self.put(3, dxf_text(file))?;
             self.put(4, "")?;
-            if let Some(family) = family {
+            if let Some((family, kind)) = family {
                 // The name too, which AutoCAD goes by before the file.
                 self.put(1001, "ACAD")?;
                 self.put(1000, dxf_text(family))?;
-                self.put(1071, letters.font.map_or(34, Font::class) | (letters.bold as u32) << 25)?;
+                self.put(1071, kind)?;
             }
         }
         self.own_styles()?;

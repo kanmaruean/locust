@@ -28,6 +28,15 @@ impl Head {
     }
 }
 
+/// What the leaders of a note look like: how they end, how long an arrow is on the drawing, and their
+/// own colour and thickness.
+struct Leaders<'h> {
+    head: &'h Head,
+    arrow: f64,
+    ink: Option<Ink>,
+    lineweight: Option<u16>,
+}
+
 impl<'a, 'f> Build<'a, 'f> {
     /// A leader's line and its arrow; `points` start at the arrow.
     #[allow(clippy::too_many_arguments)]
@@ -87,7 +96,8 @@ impl<'a, 'f> Build<'a, 'f> {
 
     /// Put leaders and their text on the drawing as one note; the leaders start at their arrows. False
     /// for leaders no note has: those that end in a block, and those of which only some have arrows.
-    fn note(&mut self, leaders: Vec<Vec<DVec2>>, head: &Head, arrow: f64, pen: (Option<Ink>, Option<u16>), text: Option<StyledText>, look: Look, target: &mut Target) -> bool {
+    fn note(&mut self, leaders: Vec<Vec<DVec2>>, own: Leaders, text: Option<StyledText>, look: Look, target: &mut Target) -> bool {
+        let Leaders { head, arrow, ink, lineweight } = own;
         let long_enough = |l: &Vec<DVec2>| l[0].distance(l[1]) >= 2.0 * arrow * head.length() - 1e-9;
         let with = if arrow > 0.0 { leaders.iter().filter(|l| long_enough(l)).count() } else { 0 };
         let (end, arrow) = match head {
@@ -99,7 +109,6 @@ impl<'a, 'f> Build<'a, 'f> {
             Head::Block(_) => return false,
             Head::None => (LeaderEnd::Plain, arrow),
         };
-        let (ink, lineweight) = pen;
         let note = Note { ink: ink.unwrap_or(Ink::ByLayer), lineweight, ..Note::as_given(leaders, text, end, arrow) };
         self.put(target, look, Shape::Note(Box::new(note)), Some(1.0));
         true
@@ -129,7 +138,7 @@ impl<'a, 'f> Build<'a, 'f> {
         let arrow = sizes.arrow.unwrap_or(0.0) * scale;
         let (points, curved) = (i.points(10), i.whole(72) == Some(1));
         let (line, size) = on_drawing(&points, arrow, place);
-        if curved || line.len() < 2 || !self.note(vec![line], &head, size, (None, None), None, look, target) {
+        if curved || line.len() < 2 || !self.note(vec![line], Leaders { head: &head, arrow: size, ink: None, lineweight: None }, None, look, target) {
             self.arrow_line(&points, curved, &head, arrow, place, look, target);
         }
     }
@@ -205,7 +214,8 @@ impl<'a, 'f> Build<'a, 'f> {
         let ink = raw_color(own.whole(92));
         let is_whole = !curved && !lines.is_empty() && content.flags(296) == 0;
         let size = on(&Vec::new()).1;
-        if is_whole && self.note(lines, &head, size, (leader_ink.or(Some(look.ink)), weight), text.clone(), look.colored(ink), target) {
+        let with = Leaders { head: &head, arrow: size, ink: leader_ink.or(Some(look.ink)), lineweight: weight };
+        if is_whole && self.note(lines, with, text.clone(), look.colored(ink), target) {
             return;
         }
         for points in &leaders {
@@ -349,7 +359,7 @@ const NONSENSE: f64 = 1e13;
 /// Whether sizes or places of a multileader can't be.
 fn is_nonsense(context: &[Pair]) -> bool {
     let counts = |p: &&Pair| matches!(p.code, 10..=13 | 20..=23 | 40 | 41 | 43 | 140 | 145);
-    context.iter().filter(counts).filter_map(Pair::real).any(|x| !(x.abs() < NONSENSE))
+    context.iter().filter(counts).filter_map(Pair::real).any(|x| x.abs() >= NONSENSE)
 }
 
 /// The values of a block's attributes, in the block's order: each follows its number.

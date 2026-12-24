@@ -5,9 +5,11 @@ use std::cell::Cell;
 use std::io::Write;
 use std::sync::Arc;
 
+use super::fonts::same_style;
 use super::tables::Tables;
 use super::{Dxf, STYLE_STANDARD_NAME, T_LTYPE, T_STYLE, dxf_text};
-use crate::drawing::{AttributeDef, Form, Linetype, OwnLines, Shape, StyledText, TextStyle, WidePath, layer_name};
+use crate::drawing::font::is_thai;
+use crate::drawing::{AttributeDef, Form, Letters, Linetype, OwnLines, Shape, StyledText, TextStyle, WidePath, layer_name};
 use crate::error::Result;
 
 /// `wanted`, or with a number after it where that is `taken`.
@@ -55,12 +57,31 @@ impl OwnLineTypes {
 #[derive(Default)]
 pub(super) struct OwnStyles {
     styles: Vec<(Arc<TextStyle>, String)>,
+    /// Those that are just like the ones Locust has for these letters.
+    shared: Vec<(Arc<TextStyle>, Letters)>,
+    /// Something on the drawing has Thai letters, which can change Locust's usual font.
+    thai: bool,
     first: Cell<u32>,
 }
 
 impl OwnStyles {
     /// Add the styles of what a shape says.
     pub fn add(&mut self, shape: &Shape) {
+        let mut says = |text: &str| self.thai |= is_thai(text);
+        match shape {
+            Shape::Text { text, .. } | Shape::Leader { text, .. } => says(text),
+            Shape::Styled(t) => says(&t.raw),
+            Shape::Note(n) => {
+                says(&n.text);
+                n.given.iter().filter_map(|g| g.text.as_ref()).for_each(|t| says(&t.raw));
+            }
+            Shape::Dimension(d) => says(&d.own_texts()),
+            Shape::Insert(i) => {
+                i.values.iter().for_each(|v| says(&v.1));
+                i.block.attributes.iter().for_each(|a| says(&a.default));
+            }
+            _ => {}
+        }
         match shape {
             Shape::Styled(t) => self.style(&t.style),
             Shape::Note(n) => n.given.iter().filter_map(|g| g.text.as_ref()).for_each(|t| self.style(&t.style)),
@@ -81,10 +102,28 @@ impl OwnStyles {
         if self.styles.iter().any(|s| Arc::ptr_eq(&s.0, style) || s.0 == *style) {
             return;
         }
+        if let Some(letters) = same_style(style) {
+            return if !self.shared.iter().any(|s| s.0 == *style) { self.shared.push((Arc::clone(style), letters)) };
+        }
+        self.keep(style);
+    }
+
+    fn keep(&mut self, style: &Arc<TextStyle>) {
         // The usual style is Locust's; a file's own of that name is another.
         let taken = |n: &str| n.eq_ignore_ascii_case(STYLE_STANDARD_NAME) || self.styles.iter().any(|s| s.1.eq_ignore_ascii_case(n));
         let name = free_name(dxf_text(&layer_name(&style.name)), taken);
         self.styles.push((Arc::clone(style), name));
+    }
+
+    /// Once all styles are added: those in Locust's usual font stand alone when that can change.
+    /// Gives the letters of the shared ones.
+    pub fn settle(&mut self) -> Vec<Letters> {
+        let thai = self.thai;
+        let (alone, shared) = std::mem::take(&mut self.shared).into_iter().partition(|s| thai && s.1.font.is_none());
+        self.shared = shared;
+        let alone: Vec<(Arc<TextStyle>, Letters)> = alone;
+        alone.iter().for_each(|s| self.keep(&s.0));
+        self.shared.iter().map(|s| s.1).collect()
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -95,11 +134,15 @@ impl OwnStyles {
         self.styles.len()
     }
 
-    pub fn handle(&self, style: &Arc<TextStyle>) -> Option<u32> {
+    fn shared(&self, style: &Arc<TextStyle>) -> Option<Letters> {
+        self.shared.iter().find(|s| s.0 == *style).map(|s| s.1)
+    }
+
+    fn handle(&self, style: &Arc<TextStyle>) -> Option<u32> {
         self.styles.iter().position(|s| s.0 == *style).map(|i| self.first.get() + i as u32)
     }
 
-    pub fn name(&self, style: &Arc<TextStyle>) -> &str {
+    fn name(&self, style: &Arc<TextStyle>) -> &str {
         self.styles.iter().find(|s| s.0 == *style).map_or(STYLE_STANDARD_NAME, |s| &s.1)
     }
 
@@ -107,6 +150,17 @@ impl OwnStyles {
     pub fn number(&self, first: u32) -> u32 {
         self.first.set(first);
         first + self.len() as u32
+    }
+}
+
+impl Tables {
+    /// The name of a text style that came with a file.
+    pub fn text_style(&self, style: &Arc<TextStyle>) -> String {
+        self.own.shared(style).map_or_else(|| self.own.name(style).to_string(), |l| self.fonts.style(l))
+    }
+
+    pub fn text_style_handle(&self, style: &Arc<TextStyle>) -> Option<u32> {
+        self.own.shared(style).map(|l| self.fonts.handle(l)).or_else(|| self.own.handle(style))
     }
 }
 
@@ -188,7 +242,7 @@ impl<W: Write> Dxf<'_, W> {
         }
         self.put(1, piece)?;
         let tables: &Tables = self.tables;
-        self.put(7, tables.own.name(&text.style))?;
+        self.put(7, tables.text_style(&text.style))?;
         self.num(50, text.angle.to_degrees())?;
         self.put(73, spacing.0)?;
         self.num(44, spacing.1)
@@ -209,7 +263,7 @@ impl<W: Write> Dxf<'_, W> {
             self.num(51, oblique)?;
         }
         let tables: &Tables = self.tables;
-        self.put(7, tables.own.name(&text.style))?;
+        self.put(7, tables.text_style(&text.style))?;
         if drawn != 0 {
             self.put(71, drawn)?;
         }

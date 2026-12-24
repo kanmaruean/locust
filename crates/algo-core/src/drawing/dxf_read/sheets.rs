@@ -148,7 +148,7 @@ fn paper(size: DVec2) -> Paper {
 /// Read one sheet of a DXF file, to be put on paper again as it is.
 pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> {
     let sections = pairs::read(bytes)?;
-    let (letters, tables, version) = opened(&sections, true);
+    let (letters, tables, version) = opened(&sections);
     let file = File::of(&sections, &letters, &tables);
     let objects = items(&sections.objects);
     let mut tabs: Vec<Tab> = objects.iter().filter(|o| o.kind == "LAYOUT").filter_map(|o| Tab::of(o, &letters, &tables)).collect();

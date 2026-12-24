@@ -233,16 +233,24 @@ fn fonts_come_back_from_a_file_text_by_text() {
     d.push(0, Shape::Insert(Insert::new(block, DVec2::ZERO)));
     let back = read_dxf(dxf(&d).as_bytes()).unwrap();
     let texts = |d: &Drawing| -> Vec<(String, Letters)> {
-        let text = |e: &Entity| if let Shape::Text { text, .. } = &e.shape { Some((text.clone(), d.letters_of(e))) } else { None };
+        let text = |e: &Entity| match &e.shape {
+            Shape::Text { text, .. } => Some((text.clone(), d.letters_of(e))),
+            Shape::Styled(t) => Some((t.words(), t.style.letters())),
+            _ => None,
+        };
         d.entities.iter().filter_map(text).collect()
     };
-    assert_eq!(texts(&back.drawing), texts(&d));
+    // A text comes back with the font the file names, also where that is the usual one.
+    let named = |all: Vec<(String, Letters)>| -> Vec<_> {
+        all.into_iter().map(|(t, l)| (t, Letters { font: l.font.or(in_font("Arial").font), ..l })).collect()
+    };
+    assert_eq!(texts(&back.drawing), named(texts(&d)));
     // A layer whose texts are all alike says so itself, for what is added to it.
     let layer = |n: &str| back.drawing.layers.iter().find(|l| l.name == n).unwrap().letters;
     assert_eq!((layer("ALIKE"), layer("WORDS")), (narrow, Letters::default()));
     let block = &back.blocks[0];
     assert_eq!(texts(&block.drawing)[0].1, in_font("Browallia New"));
-    assert_eq!(block.letters_of(&block.attributes[0]), in_font("Cordia New"));
+    assert_eq!(block.attributes[0].styled.as_ref().unwrap().style.letters(), in_font("Cordia New"));
     // And out again, as they came.
     let again = styles(&dxf(&back.drawing));
     let mut first = styles(&dxf(&d));

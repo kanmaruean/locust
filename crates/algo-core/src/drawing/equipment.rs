@@ -335,6 +335,7 @@ impl Drawing {
             for (n, (tag, value)) in given.iter().cloned().enumerate() {
                 // A tag given twice is that of two attributes.
                 let turn = given[..n].iter().filter(|v| v.0 == tag).count();
+                let value = insert.kept(&tag, turn, value);
                 match insert.values.iter_mut().filter(|v| v.0.eq_ignore_ascii_case(&tag)).nth(turn) {
                     Some(v) => v.1 = value,
                     None => insert.values.push((tag, value)),

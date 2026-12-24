@@ -61,9 +61,9 @@ impl<'a> Bytes<'a> {
 
     /// Letters of two bytes up to a zero, filled up to four bytes.
     fn text(&mut self) -> Option<String> {
-        let end = self.0.chunks_exact(2).position(|c| c == [0, 0])?;
+        let end = self.0.as_chunks::<2>().0.iter().position(|c| *c == [0, 0])?;
         let raw = self.take((2 * (end + 1)).next_multiple_of(4).min(self.0.len()))?;
-        let letters = raw[..2 * end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+        let letters = raw[..2 * end].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
         Some(char::decode_utf16(letters).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
     }
 }
@@ -78,7 +78,7 @@ pub(super) fn preview(i: &Item) -> Option<Preview> {
         let digits: Option<Vec<u32>> = raw.iter().map(|b| char::from(*b).to_digit(16)).collect();
         // Text files have two digits for a byte.
         match digits {
-            Some(all) => data.extend(all.chunks_exact(2).map(|d| (16 * d[0] + d[1]) as u8)),
+            Some(all) => data.extend(all.as_chunks::<2>().0.iter().map(|[a, b]| (16 * a + b) as u8)),
             None => data.extend_from_slice(raw),
         }
     }

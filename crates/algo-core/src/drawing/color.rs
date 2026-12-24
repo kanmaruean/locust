@@ -25,9 +25,35 @@ pub struct Pen {
     pub weight_by_block: bool,
     /// How much longer its dashes are than its line type has them, where a file says so.
     pub dashes: Option<f64>,
+    /// And that is times as long as the drawing that shows it has all dashes of files: what files say
+    /// of single entities.
+    pub counted: bool,
 }
 
 impl Pen {
+    /// How much longer than `linetype` has them its dashes are on paper, where no sheet says how long
+    /// those of files are.
+    pub(super) fn longer(&self, linetype: super::Linetype) -> f64 {
+        match linetype {
+            super::Linetype::Own(l) if self.goes_by_sheet(linetype) => l.usual,
+            _ => self.dashes.unwrap_or(1.0),
+        }
+    }
+
+    /// Its dashes and, below zero, gaps in mm on paper; none where they are too fine to be told from
+    /// a line.
+    pub(super) fn dashed(&self, linetype: super::Linetype) -> Vec<f64> {
+        const FINEST: f64 = 0.01;
+        let longer = self.longer(linetype);
+        let all: Vec<f64> = linetype.pattern().iter().map(|x| x * longer).collect();
+        if all.iter().map(|x| x.abs()).sum::<f64>() < FINEST { Vec::new() } else { all }
+    }
+
+    /// Whether the sheet it is seen on says how long its dashes are.
+    pub(super) fn goes_by_sheet(&self, linetype: super::Linetype) -> bool {
+        self.counted || self.dashes.is_none() && matches!(linetype, super::Linetype::Own(_))
+    }
+
     /// What the entities of a layer have when they say nothing else.
     pub(super) fn of(layer: &super::Layer) -> Self {
         let (linetype, lineweight) = (Some(layer.linetype), Some(layer.lineweight));

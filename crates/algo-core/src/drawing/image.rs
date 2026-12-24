@@ -63,8 +63,8 @@ pub struct PictureLook {
     pub contrast: u8,
     /// The paper shows where the picture is clear.
     pub clear: bool,
-    /// What is behind it shows through, which only counts for what is drawn first: a fade stands for
-    /// it in DXF 2000.
+    /// What is behind it shows through. DXF 2000 has no word for that: there it is faded, and drawn
+    /// before everything else to cover nothing.
     pub see_through: bool,
 }
 
@@ -334,17 +334,23 @@ fn whole(size: [u32; 2], shown: [u32; 2], rgba: Vec<u8>) -> Result<Pixels> {
 }
 
 impl Drawing {
-    /// What is on the drawing in the order it is drawn: pictures first, so that a watermark or a
+    /// What is on the drawing in the order a DXF has it: pictures first, so that a watermark or a
     /// logo never covers lines and text, then the rest as it comes.
     pub(crate) fn back_to_front(&self) -> impl Iterator<Item = &Entity> {
         let (pictures, rest) = self.pictures_apart();
         pictures.into_iter().chain(rest)
     }
 
-    /// The pictures that go below everything else, and that. A picture that came with a file stays
-    /// where it is, unless what is behind it shows through, which only this keeps so.
+    /// The pictures that go below everything else in a DXF, and that. A picture that came with a
+    /// file stays where it is, unless what is behind it shows through, which only this keeps so.
     pub(crate) fn pictures_apart(&self) -> (Vec<&Entity>, Vec<&Entity>) {
         self.entities.iter().partition(|e| matches!(&e.shape, Shape::Image(p) if p.look.is_none_or(|l| l.see_through)))
+    }
+
+    /// The same where a picture can let show through what is behind it, as on screen and paper: all
+    /// that came with a file stay where they are.
+    pub(crate) fn pictures_behind(&self) -> (Vec<&Entity>, Vec<&Entity>) {
+        self.entities.iter().partition(|e| matches!(&e.shape, Shape::Image(p) if p.look.is_none()))
     }
 
     /// The pictures on the drawing, its blocks and its sheets, each file once: a DXF of it holds

@@ -295,3 +295,51 @@ fn a_watermark_lies_under_the_views_of_a_sheet() {
     assert!(matches!(view.entities[1].shape, Shape::Image(_)), "after the paper's edge");
     assert!(!d.display().lines.is_empty());
 }
+
+/// CAD programs plot the views of a sheet first and then what is on its paper, in its order: a picture
+/// of a file covers what comes before it, or lets it show through, and not what comes after.
+#[test]
+fn a_picture_of_a_file_stays_in_its_place_on_a_sheet() {
+    let sheet = |see_through: bool| {
+        let mut on_paper = placed(&four("logo.png"), if see_through { 60 } else { 0 });
+        on_paper.layers[0].lineweight = 200;
+        let Shape::Image(p) = &mut on_paper.entities[1].shape else { panic!() };
+        p.look = Some(PictureLook { brightness: 50, contrast: 50, clear: true, see_through });
+        // After the picture, over its blue half as the line before it is.
+        on_paper.push(0, Shape::Line(at(-10.0, 24.0), at(50.0, 24.0)));
+        on_paper.entities[0].shape = Shape::Line(at(-10.0, 21.0), at(50.0, 21.0));
+        let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
+        let layer = d.layer(Layer::new("PLAN", 7, Linetype::Continuous, 200));
+        d.push(layer, Shape::Line(at(0.0, 0.0), at(0.0, 50.0)));
+        let viewport = Viewport { at: at(5.0, 0.0), size: at(40.0, 50.0), look_at: at(5.0, 25.0), scale: 1.0, turn: 0.0, frozen: vec![], border: false, edge: None };
+        d.add_layout(Layout::new("S1", Paper::from_name("A4").unwrap(), None, &[&on_paper], vec![viewport]).unwrap()).unwrap();
+        d
+    };
+    let colors = |d: &Drawing| {
+        let mut file = Vec::new();
+        render_drawing_png(d, 1188, 840, &mut file).unwrap();
+        let mut reader = ::png::Decoder::new(&file[..]).read_info().unwrap();
+        let mut rgb = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut rgb).unwrap();
+        let look = |x: f64, y: f64| {
+            let i = 3 * ((840.0 - 4.0 * y) as usize * 1188 + (4.0 * x) as usize);
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        // The view's line and the paper's first under the picture, the paper's last, the picture alone.
+        [look(20.0, 22.5), look(15.0, 21.0), look(15.0, 24.0), look(25.0, 22.5)]
+    };
+    let see_through = sheet(true);
+    assert_eq!(colors(&see_through), [[0, 0, 102], [0, 0, 102], [0, 0, 0], [153, 153, 255]]);
+    assert_eq!(colors(&sheet(false)), [[0, 0, 255], [0, 0, 255], [0, 0, 0], [0, 0, 255]]);
+    // The same order in SVG, where a logo that covers what is under it shows as well.
+    for (d, opacity) in [(&see_through, r#" opacity="0.4""#), (&sheet(false), "")] {
+        let text = svg(d);
+        let place = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what} in {text}"));
+        let picture = place("<use ");
+        assert!(text[picture..].lines().next().unwrap().contains(opacity));
+        assert!(place(r#"d="M20 210L20 160""#) < picture && place(r#"M-10 189L50 189"#) < picture && picture < place(r#"M-10 186L50 186"#));
+    }
+    // DXF 2000 can only fade it: there it comes first, and covers nothing.
+    let kinds: Vec<String> = drawn(&dxf(&see_through)).iter().map(|d| d.0.to_string()).collect();
+    assert_eq!(kinds, ["LINE", "VIEWPORT", "IMAGE", "VIEWPORT", "LINE", "LINE"]);
+}
