@@ -4,6 +4,7 @@
 
 mod annotations;
 mod blocks;
+mod layouts;
 mod notes;
 mod tables;
 
@@ -14,6 +15,7 @@ use glam::{DVec2, DVec3};
 
 use annotations::DimBlock;
 use blocks::Definition;
+use layouts::{Space, Tab};
 use tables::Tables;
 
 use super::{Drawing, Fill, HATCH_SPACING, Ink, Linetype, Path, Shape, bad, tidy};
@@ -191,48 +193,6 @@ impl<'a, W: Write> Dxf<'a, W> {
         Ok(())
     }
 
-    fn layout(&mut self, name: &str, handle: u32, block: u32, order: u8, extents: (DVec2, DVec2)) -> Result<()> {
-        self.put(0, "LAYOUT")?;
-        self.handle(5, handle)?;
-        self.handle(330, LAYOUTS)?;
-        self.put(100, "AcDbPlotSettings")?;
-        self.put(1, "")?;
-        self.put(4, "A3")?;
-        self.put(6, "")?;
-        for (code, v) in [(40, 7.5), (41, 20.0), (42, 7.5), (43, 20.0), (44, 420.0), (45, 297.0)] {
-            self.num(code, v)?;
-        }
-        for code in [46, 47, 48, 49, 140, 141] {
-            self.num(code, 0.0)?;
-        }
-        self.num(142, 1.0)?;
-        self.num(143, 1.0)?;
-        self.put(70, if order == 0 { 1024 } else { 0 })?;
-        for (code, v) in [(72, 1), (73, 0), (74, 5)] {
-            self.put(code, v)?;
-        }
-        self.put(7, "")?;
-        self.put(75, 16)?;
-        self.num(147, 1.0)?;
-        self.num(148, 0.0)?;
-        self.num(149, 0.0)?;
-        self.put(100, "AcDbLayout")?;
-        self.put(1, name)?;
-        self.put(70, 1)?;
-        self.put(71, order)?;
-        self.at(10, DVec2::ZERO)?;
-        self.at(11, DVec2::new(420.0, 297.0))?;
-        self.at3(12, DVec3::ZERO)?;
-        self.at3(14, extents.0.extend(0.0))?;
-        self.at3(15, extents.1.extend(0.0))?;
-        self.num(146, 0.0)?;
-        self.at3(13, DVec3::ZERO)?;
-        self.at3(16, DVec3::X)?;
-        self.at3(17, DVec3::Y)?;
-        self.put(76, 0)?;
-        self.handle(330, block)
-    }
-
     fn lwpolyline(&mut self, layer: &str, path: &Path, elevation: f64) -> Result<()> {
         self.entity("LWPOLYLINE", layer, "AcDbPolyline")?;
         self.put(90, path.vertices.len())?;
@@ -403,15 +363,17 @@ impl<'a, W: Write> Dxf<'a, W> {
 /// Write `drawing` as DXF.
 pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     drawing.check()?;
-    let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
+    // Sheets can stand without a model, such as a cover.
+    let first = drawing.layouts.first();
+    let (lo, hi) = drawing
+        .bounds()
+        .or(first.map(|l| (DVec2::ZERO, l.paper.size)))
+        .ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let scale = drawing.resolved_scale();
 
     // Entities first, into memory, so the header can say which handles are taken.
     let tables = Tables::of(drawing);
     let styles = &tables.styles;
-    if !drawing.layouts.is_empty() {
-        return Err(bad("sheets can't be written to DXF yet"));
-    }
     let mut body = Vec::new();
     let mut dims = Vec::new();
     let zero = drawing.layers.iter().any(|l| l.name == "0");
@@ -419,6 +381,10 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let fixed = FIRST_FREE + (2 * named + styles.len()) as u32 + 16;
     let mut d = Dxf { w: &mut body, next: fixed, owner: MODEL, paper: false, ink: Ink::ByLayer, tables: &tables };
     d.entities(drawing, scale, &mut dims)?;
+    let mut sheets = d.paper_spaces(&drawing.layouts, &mut dims)?;
+    if sheets.is_empty() {
+        sheets.push(Space::empty());
+    }
     let mut blocks: Vec<Definition> = Vec::new();
     for b in &tables.blocks {
         blocks.push(d.definition(&b.name, &b.block, &mut dims)?);
@@ -440,16 +406,21 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.at3(10, lo.extend(0.0))?;
     d.put(9, "$EXTMAX")?;
     d.at3(10, hi.extend(0.0))?;
-    for (name, code, value) in [("$LTSCALE", 40, scale), ("$DIMSCALE", 40, scale), ("$TEXTSIZE", 40, 2.5 * scale)] {
+    // Dashes are sized for the plot scale, or on the sheets, where every viewport shows them alike.
+    let dashes = if first.is_some() { 1.0 } else { scale };
+    for (name, code, value) in [("$LTSCALE", 40, dashes), ("$DIMSCALE", 40, scale), ("$TEXTSIZE", 40, 2.5 * scale)] {
         d.put(9, name)?;
         d.num(code, value)?;
     }
     if let Some(style) = styles.iter().find(|s| s.for_dimensions()) {
         style.header(&mut d)?;
     }
-    // Millimetres, metric patterns, line weights shown, dashes sized in model units everywhere.
+    if let Some(layout) = first {
+        d.sheet_header(layout)?;
+    }
+    // Millimetres, metric patterns, line weights shown, dashes sized in model units without sheets.
     for (name, code, value) in
-        [("$INSUNITS", 70, 4), ("$MEASUREMENT", 70, 1), ("$LWDISPLAY", 290, 1), ("$PSLTSCALE", 70, 0), ("$LUNITS", 70, 2)]
+        [("$INSUNITS", 70, 4), ("$MEASUREMENT", 70, 1), ("$LWDISPLAY", 290, 1), ("$PSLTSCALE", 70, first.is_some() as u8), ("$LUNITS", 70, 2)]
     {
         d.put(9, name)?;
         d.put(code, value)?;
@@ -580,10 +551,12 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.dimstyle(h, T_DIMSTYLE, s)?;
     }
     d.put(0, "ENDTAB")?;
-    d.table("BLOCK_RECORD", T_BLOCK, 2 + blocks.len())?;
-    for (h, name, layout) in [(MODEL, "*Model_Space", MODEL_LAYOUT), (PAPER, "*Paper_Space", PAPER_LAYOUT)] {
-        d.record("BLOCK_RECORD", h, T_BLOCK, "AcDbBlockTableRecord", name)?;
-        d.handle(340, layout)?;
+    d.table("BLOCK_RECORD", T_BLOCK, 1 + sheets.len() + blocks.len())?;
+    d.record("BLOCK_RECORD", MODEL, T_BLOCK, "AcDbBlockTableRecord", "*Model_Space")?;
+    d.handle(340, MODEL_LAYOUT)?;
+    for s in &sheets {
+        d.record("BLOCK_RECORD", s.definition.record, T_BLOCK, "AcDbBlockTableRecord", &s.definition.name)?;
+        d.handle(340, s.layout)?;
     }
     for b in &blocks {
         d.record("BLOCK_RECORD", b.record, T_BLOCK, "AcDbBlockTableRecord", &b.name)?;
@@ -593,25 +566,17 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.put(0, "ENDSEC")?;
 
     d.section("BLOCKS")?;
-    let spaces = [(MODEL, MODEL_BEGIN, MODEL_END, "*Model_Space"), (PAPER, PAPER_BEGIN, PAPER_END, "*Paper_Space")];
-    let spaces = spaces.map(|(record, begin, end, name)| Definition {
-        record,
-        begin,
-        end,
-        name: name.into(),
-        base: DVec2::ZERO,
-        flags: 0,
-        path: String::new(),
-        body: Vec::new(),
-    });
-    for Definition { record: owner, begin, end, name, base, flags, path, body } in spaces.iter().chain(&blocks) {
+    let model = Definition::space(MODEL, MODEL_BEGIN, MODEL_END, "*Model_Space");
+    let papers = sheets.iter().map(|s| (&s.definition, true));
+    let all = std::iter::once((&model, false)).chain(papers).chain(blocks.iter().map(|b| (b, false)));
+    for (Definition { record: owner, begin, end, name, base, flags, path, body }, on_paper) in all {
         let (owner, begin, end) = (*owner, *begin, *end);
         for (kind, h, class) in [("BLOCK", begin, "AcDbBlockBegin"), ("ENDBLK", end, "AcDbBlockEnd")] {
             d.put(0, kind)?;
             d.handle(5, h)?;
             d.handle(330, owner)?;
             d.put(100, "AcDbEntity")?;
-            if owner == PAPER {
+            if on_paper {
                 d.put(67, 1)?;
             }
             d.put(8, "0")?;
@@ -644,7 +609,8 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         ],
     )?;
     d.dictionary(GROUPS, ROOT, &[])?;
-    d.dictionary(LAYOUTS, ROOT, &[("Model", MODEL_LAYOUT), ("Layout1", PAPER_LAYOUT)])?;
+    let tabs = std::iter::once(("Model", MODEL_LAYOUT)).chain(sheets.iter().map(|s| (s.name.as_str(), s.layout)));
+    d.dictionary(LAYOUTS, ROOT, &tabs.collect::<Vec<_>>())?;
     d.dictionary(MLINE_STYLES, ROOT, &[("Standard", MLINE_STANDARD)])?;
     d.put(0, "ACDBDICTIONARYWDFLT")?;
     d.handle(5, PLOT_STYLES)?;
@@ -674,8 +640,10 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(62, 256)?;
         d.put(6, "BYLAYER")?;
     }
-    d.layout("Model", MODEL_LAYOUT, MODEL, 0, (lo, hi))?;
-    d.layout("Layout1", PAPER_LAYOUT, PAPER, 1, (DVec2::ZERO, DVec2::new(420.0, 297.0)))?;
+    d.layout(&Tab { name: "Model", handle: MODEL_LAYOUT, block: MODEL, order: 0, paper: None, extents: (lo, hi), viewport: None })?;
+    for (i, s) in sheets.iter().enumerate() {
+        d.layout(&s.tab(i + 1))?;
+    }
     d.put(0, "ENDSEC")?;
     d.put(0, "EOF")?;
     Ok(())

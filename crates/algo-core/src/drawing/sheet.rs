@@ -77,6 +77,8 @@ pub struct Page {
     pub notes: Vec<String>,
 }
 
+/// The layer the edge of the paper is drawn on.
+pub(super) const PAPER_EDGE: &str = "PAPER";
 const TITLE_HEIGHT: f64 = 5.0;
 const SCALE_HEIGHT: f64 = 3.0;
 
@@ -300,7 +302,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
     let corner = middle - 0.5 * (plan.drawings.0 + plan.drawings.1) * scale;
     let on = |p: DVec2| corner + p * scale;
     let paper = page.paper.size;
-    let edge = out.layer(Layer::new("PAPER", 8, Linetype::Continuous, 0));
+    let edge = out.layer(Layer::new(PAPER_EDGE, 8, Linetype::Continuous, 0));
     out.push(edge, rectangle(on(DVec2::ZERO), on(paper)));
     let border = out.layer(Layer::new("BORDER", 7, Linetype::Continuous, 70));
     let inner = (DVec2::new(MARGIN[0], MARGIN[1]), paper - DVec2::splat(MARGIN[1]));
@@ -337,7 +339,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
     Ok(out)
 }
 
-fn rectangle(lo: DVec2, hi: DVec2) -> Shape {
+pub(super) fn rectangle(lo: DVec2, hi: DVec2) -> Shape {
     let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
     Shape::Path(Path { vertices: corners.map(|p| (p, 0.0)).to_vec(), closed: true })
 }

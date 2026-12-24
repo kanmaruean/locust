@@ -32,7 +32,7 @@ pub(crate) const CAPITAL: f64 = 0.716;
 pub(crate) const LINE_PITCH: f64 = 5.0 / 3.0;
 
 /// The width of a character in Arial, as a part of its capital height.
-fn advance(c: char) -> f64 {
+pub(crate) fn advance(c: char) -> f64 {
     let em = match c {
         // Thai vowels and tone marks above and below a letter.
         '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}' => 0.0,

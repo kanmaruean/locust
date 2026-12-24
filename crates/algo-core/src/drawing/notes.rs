@@ -402,15 +402,16 @@ impl Drawing {
         let scale = self.resolved_scale();
         let across = |n: &Note| n.tips.iter().map(|t| t.x).sum::<f64>() / n.tips.len() as f64;
         let bounds = self.geometry_bounds().or_else(|| self.bounds());
-        let (lo, hi) = bounds.unwrap_or_else(|| {
-            let x = || notes.iter().map(across);
-            (DVec2::splat(x().fold(f64::INFINITY, f64::min)), DVec2::splat(x().fold(f64::NEG_INFINITY, f64::max)))
-        });
+        let ends = |(lo, hi): (f64, f64), n: &Note| (lo.min(across(n)), hi.max(across(n)));
+        let (from, to) = bounds.map_or_else(
+            || notes.iter().fold((f64::INFINITY, f64::NEG_INFINITY), ends),
+            |(lo, hi)| (lo.x, hi.x),
+        );
+        let room = bounds.map_or(f64::INFINITY, |(lo, hi)| (hi.y - lo.y) / scale);
         let mut order: Vec<&mut Note> = notes.iter_mut().collect();
         order.sort_by(|a, b| across(a).total_cmp(&across(b)));
         let tall = |n: &[&mut Note]| n.iter().map(|n| n.reach().0 + n.reach().1 + n.space()).sum::<f64>();
-        let mut split = order.partition_point(|n| across(n) < 0.5 * (lo.x + hi.x));
-        let room = (hi.y - lo.y) / scale;
+        let mut split = order.partition_point(|n| across(n) < 0.5 * (from + to));
         while let (left, right) = order.split_at(split)
             && tall(left).max(tall(right)) > room
         {

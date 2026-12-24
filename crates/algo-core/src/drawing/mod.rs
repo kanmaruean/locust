@@ -12,6 +12,7 @@
 
 mod annotate;
 mod blocks;
+mod clip;
 mod color;
 mod dxf;
 mod equipment;
@@ -20,10 +21,12 @@ mod flat;
 mod image;
 mod layouts;
 mod merge;
+mod model_space;
 mod notes;
 mod png;
 mod section;
 mod sheet;
+mod sheet_view;
 mod source;
 mod svg;
 mod symbols;
@@ -53,6 +56,7 @@ pub use fill::{Fill, PatternLine};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
 pub use image::{Image, Picture};
 pub use layouts::{Layout, Viewport, matches_name};
+pub use model_space::{join_sheets, model_space};
 pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};
 pub use png::render_drawing_png;
 pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
@@ -613,12 +617,15 @@ impl Drawing {
             .entities
             .iter()
             .all(|e| e.shape.bounds(1.0).is_none_or(|(lo, hi)| lo.is_finite() && hi.is_finite()));
-        if finite { Ok(()) } else { Err(CoreError::NonFiniteCoordinate { context: "drawing" }) }
+        if finite && self.layouts_are_sound() { Ok(()) } else { Err(CoreError::NonFiniteCoordinate { context: "drawing" }) }
     }
 
     /// The straight pieces to show on screen: arcs as chords, hatches as their lines, text as
-    /// strokes, blocks as what they show.
+    /// strokes, blocks as what they show. A drawing with sheets shows those, side by side.
     pub fn display_lines(&self) -> Vec<(Vec<DVec2>, bool)> {
+        if !self.layouts.is_empty() {
+            return self.shown().display_lines();
+        }
         let Some((lo, hi)) = self.bounds() else { return Vec::new() };
         let tol = 2e-4 * (hi - lo).length();
         let usual = self.resolved_scale();
@@ -681,5 +688,7 @@ fn unit(v: DVec3, what: &str) -> Result<DVec3> {
 mod annotate_tests;
 #[cfg(test)]
 mod block_tests;
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod tests;

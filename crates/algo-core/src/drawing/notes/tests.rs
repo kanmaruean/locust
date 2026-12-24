@@ -1,7 +1,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use super::*;
-use crate::drawing::{Drawing, write_dxf};
+use crate::drawing::{Drawing, Entity, Layout, Paper, Viewport, write_dxf};
 use crate::random::Rng;
 
 fn note(tips: &[(f64, f64)], from: (f64, f64), out: (f64, f64)) -> Note {
@@ -249,6 +249,10 @@ fn columns_on_both_sides_take_the_notes_nearer_to_them() {
         assert!((laid.end.y - p.1).abs() < 1e-6, "level with its point: {}", laid.end);
         assert_eq!(laid.align, if n.leftward { Align::Right } else { Align::Left });
     }
+    // Nothing drawn yet: the middle of the points parts them.
+    let mut empty = Drawing { plot_scale: 50.0, ..Drawing::default() };
+    empty.add_notes(&spec(&[(0.0, 0.0), (100.0, 5.0), (900.0, 0.0)], NotePlace::Columns)).unwrap();
+    assert_eq!(notes(&empty).iter().map(|n| n.leftward).collect::<Vec<_>>(), [true, true, false]);
     // A leader without a text bends in a column where one with a text does.
     let mut bare = Drawing { entities: d.entities[..1].to_vec(), ..d.clone() };
     let s = spec(&[(8000.0, 6000.0), (8500.0, 5990.0)], NotePlace::Column(None));
@@ -293,4 +297,48 @@ fn dxf_ties_leaders_to_their_text() {
     let style = entity("DIMSTYLE").into_iter().find(|s| get(s, "2") == get(leaders[0], "3")).unwrap();
     assert_eq!(get(style, "341"), get(record, "5"));
     assert_eq!((get(style, "77"), get(style, "41")), (vec!["1".to_string()], vec!["5.0".to_string()]));
+}
+
+#[test]
+fn notes_keep_their_size_and_colours_on_sheets_and_in_viewports() {
+    // A square of the model with a note at 1:50, and the same note on the paper itself.
+    let look = |s: NotesSpec| NotesSpec { ink: Ink::Index(1), arrow: 4.0, lean_deg: 90.0, texts: vec!["SEE <SHEET>\nAT <SCALE>".into()], ..s };
+    let mut model = Drawing { plot_scale: 50.0, ..Drawing::default() };
+    let walls = model.layer(Layer::new("WALLS", 8, Linetype::Continuous, 25));
+    model.push(walls, Shape::Line(DVec2::ZERO, DVec2::new(2000.0, 0.0)));
+    model.add_notes(&look(spec(&[(1000.0, 0.0)], NotePlace::Offset(vec![DVec2::new(20.0, 30.0)])))).unwrap();
+    let mut paper = Drawing { plot_scale: 1.0, ..Drawing::default() };
+    paper.add_notes(&look(spec(&[(300.0, 200.0)], NotePlace::Offset(vec![DVec2::new(20.0, 30.0)])))).unwrap();
+    let view = |at: (f64, f64), scale| Viewport {
+        at: at.into(),
+        size: DVec2::new(100.0, 100.0),
+        look_at: DVec2::new(1000.0, 1000.0),
+        scale,
+        turn: 0.0,
+        frozen: Vec::new(),
+        border: false,
+    };
+    let a3 = Paper::from_name("A3").unwrap();
+    // The point of the first lies at (60, 40), and at twice the scale off the edge of its viewport.
+    let layout = Layout::new("AV-01", a3, None, &[&paper], vec![view((10.0, 10.0), 50.0)]).unwrap();
+    model.layouts = vec![layout];
+    let sheet = model.sheet_view(0).unwrap();
+    let placed = |e: &Entity| if let Shape::Text { at, height, text, .. } = &e.shape { Some((*at, height * e.scale.unwrap_or(1.0), text.clone())) } else { None };
+    let flat = sheet.flat();
+    let texts: Vec<_> = flat.entities.iter().filter_map(placed).collect();
+    assert_eq!(texts.len(), 2);
+    // From its tip the text of each is as far, and as high, on the paper.
+    for ((at, height, _), tip) in texts.iter().zip([(60.0, 40.0), (300.0, 200.0)]) {
+        assert!((*at - DVec2::from(tip) - DVec2::new(21.25, 31.25)).length() < 1e-6 && (height - 2.5).abs() < 1e-9, "{at}");
+    }
+    assert_eq!(texts[1].2, "SEE AV-01\nAT 1:50", "on the paper it knows its sheet");
+    let red = flat.entities.iter().filter(|e| e.ink == Ink::Index(1)).count();
+    assert_eq!(red, 6, "two lines and an arrow each");
+    // A note over the edge of a viewport is cut like the rest.
+    model.layouts[0].viewports = vec![view((10.0, 10.0), 200.0), view((150.0, 10.0), 20.0)];
+    let cut = model.sheet_view(0).unwrap();
+    for e in cut.flat().entities.iter().filter(|e| e.ink == Ink::Index(1)) {
+        let (lo, hi) = e.shape.bounds(1.0).unwrap();
+        assert!([(10.0, 10.0), (150.0, 10.0), (280.0, 180.0)].iter().any(|&(x, y)| lo.x > x - 1e-6 && lo.y > y - 1e-6 && hi.x < x + 100.0 + 1e-6 && hi.y < y + 100.0 + 1e-6), "{lo} {hi}");
+    }
 }

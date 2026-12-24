@@ -152,7 +152,14 @@ impl Drawing {
     /// out. Shapes of blocks carry the plot scale they are drawn at. Notes with leaders in a colour
     /// of their own are taken apart too.
     pub fn flat(&self) -> Cow<'_, Drawing> {
-        let plain = self.layers.iter().all(|l| !l.frozen)
+        self.flat_without(&|_| false, None)
+    }
+
+    /// [`Drawing::flat`] with the layers `hidden` names left out too, those of blocks and external
+    /// references by the names they have here. As in CAD programs, hiding the layer a block is put
+    /// on hides all of it. `tol` is how far chords may lie off an arc that a block stretches.
+    pub(super) fn flat_without(&self, hidden: &dyn Fn(&str) -> bool, tol: Option<f64>) -> Cow<'_, Drawing> {
+        let plain = self.layers.iter().all(|l| !l.frozen && !hidden(&l.name))
             && self.entities.iter().all(|e| match &e.shape {
                 Shape::Insert(_) => false,
                 Shape::Note(n) => n.ink == Ink::ByLayer,
@@ -162,7 +169,7 @@ impl Drawing {
             return Cow::Borrowed(self);
         }
         let scale = self.resolved_scale();
-        let tol = 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length());
+        let tol = tol.unwrap_or_else(|| 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length()));
         let mut out = Drawing {
             layers: self.layers.clone(),
             plot_scale: scale,
@@ -170,7 +177,18 @@ impl Drawing {
             page: self.page,
             ..Drawing::default()
         };
-        for e in self.entities.iter().filter(|e| !self.layers[e.layer].frozen) {
+        // Hidden layers count as frozen while the blocks are taken apart, and no longer.
+        let mut thaw = Vec::new();
+        for l in self.all_layers().into_iter().filter(|l| hidden(&l.name)) {
+            let i = out.layer(l);
+            if !std::mem::replace(&mut out.layers[i].frozen, true) {
+                thaw.push(i);
+            }
+        }
+        for e in &self.entities {
+            if out.layers[e.layer].frozen {
+                continue;
+            }
             match &e.shape {
                 Shape::Insert(i) => {
                     let scale = e.scale.unwrap_or(scale);
@@ -184,6 +202,7 @@ impl Drawing {
                 _ => out.entities.push(e.clone()),
             }
         }
+        thaw.into_iter().for_each(|i| out.layers[i].frozen = false);
         Cow::Owned(out)
     }
 
