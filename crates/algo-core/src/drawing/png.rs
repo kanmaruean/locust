@@ -208,9 +208,10 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                 Shape::Solid(p) => canvas.solid(p.map(at), color),
                 Shape::Text { at: p, height, text, angle, align, valign } => {
                     let h = height * scale;
-                    // The small letters of the pixel font have no Thai.
                     let thai = text.chars().any(|c| ('\u{0E01}'..='\u{0E5B}').contains(&c));
-                    if *angle == 0.0 && h * zoom < 10.0 && letters.width == 1.0 && !thai {
+                    // Letters of 7 pixels and more show every dot of the pixel font; smaller ones
+                    // would lose some. It has no Thai.
+                    if *angle == 0.0 && (7.0..10.0).contains(&(h * zoom)) && letters.width == 1.0 && !thai {
                         for (start, line) in lay_lines(text, *align, *valign) {
                             canvas.text(at(*p + DVec2::new(0.0, start.y + 1.0) * h), h * zoom, line, *align, color);
                         }
@@ -264,4 +265,36 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header().map_err(fail)?.write_image_data(&canvas.rgb).map_err(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drawing::{Layer, Linetype, VAlign};
+
+    /// The letters of a sheet's notes come out about 6 pixels high, where a pixel font would lose
+    /// a bar of the E in some places.
+    #[test]
+    fn small_letters_keep_all_their_strokes() {
+        for step in 0..10 {
+            let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
+            let layer = d.layer(Layer::new("0", 7, Linetype::Continuous, 1));
+            // Two hairlines hold the drawing at one unit a pixel.
+            for x in [0.0, 92.0] {
+                d.push(layer, Shape::Line(DVec2::new(x, 0.0), DVec2::new(x, 92.0)));
+            }
+            let at = DVec2::new(40.0, 40.0 + 0.1 * f64::from(step));
+            let text = "E".to_string();
+            d.push(layer, Shape::Text { at, height: 6.0, text, angle: 0.0, align: Align::Left, valign: VAlign::Base });
+            let mut file = Vec::new();
+            render_drawing_png(&d, 100, 100, &mut file).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
+            let mut rgb = vec![0; reader.output_buffer_size()];
+            reader.next_frame(&mut rgb).unwrap();
+            // Down through the right half of the letter: three dark bars with lighter gaps.
+            let dark: Vec<bool> = (40..65).map(|y| rgb[3 * (y * 100 + 46)] < 170).collect();
+            let bars = dark.windows(2).filter(|w| w[1] && !w[0]).count();
+            assert_eq!(bars, 3, "{at}: {dark:?}");
+        }
+    }
 }

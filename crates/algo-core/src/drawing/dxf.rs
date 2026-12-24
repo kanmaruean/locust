@@ -346,8 +346,16 @@ impl<'a, W: Write> Dxf<'a, W> {
         let name = if fill.is_solid() { "SOLID".to_string() } else { dxf_text(&super::layer_name(&fill.name)) };
         self.region(layer, &name, fill.is_solid(), &fill.loops)?;
         if !fill.is_solid() {
-            self.num(52, 0.0)?;
-            self.num(41, 1.0)?;
+            // Angle and scale of the patterns CAD programs have themselves: they draw the hatch again
+            // from its name and these when it is edited.
+            let (angle, times) = match (&name[..], &fill.lines[..]) {
+                ("ANSI31", [l]) | ("ANSI37", [l, _]) => {
+                    (l.angle.to_degrees() - 45.0, l.step.dot(DVec2::from_angle(l.angle).perp()).abs() / ANSI31_SPACING)
+                }
+                _ => (0.0, 1.0),
+            };
+            self.num(52, tidy(angle))?;
+            self.num(41, times)?;
             self.put(77, 0)?;
             self.put(78, fill.lines.len())?;
             for l in &fill.lines {
