@@ -308,11 +308,14 @@ fn thai_and_bold_letters_get_a_font_that_has_them() {
     assert_eq!(fonts(&says("แปลน", plain)), ["micross.ttf"]);
     assert_eq!(fonts(&says("Plan", bold)), ["arial.ttf", "arialbd.ttf"]);
     assert_eq!(fonts(&says("แปลน", bold)), ["micross.ttf", "tahomabd.ttf"]);
-    // Thai that is only on a sheet counts too.
+    // Thai that is only on the last sheet counts too.
     let mut d = says("Plan", plain);
     let view = Viewport { at: at(20.0, 20.0), size: at(50.0, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
-    d.add_layout(Layout::new("S", Paper::from_name("A4").unwrap(), None, &[&says("แปลน", plain)], vec![view]).unwrap()).unwrap();
-    assert_eq!(fonts(&d), ["micross.ttf"]);
+    for (name, words) in [("S1", "Plan"), ("S2", "แปลน")] {
+        let sheet = Layout::new(name, Paper::from_name("A4").unwrap(), None, &[&says(words, plain)], vec![view.clone()]).unwrap();
+        d.add_layout(sheet).unwrap();
+        assert_eq!(fonts(&d), [if name == "S1" { "arial.ttf" } else { "micross.ttf" }]);
+    }
 }
 
 #[test]
@@ -339,12 +342,15 @@ fn narrow_and_bold_letters_are_drawn_and_measured_so() {
 fn narrow_letters_at_a_viewports_edge_are_cut_where_they_stand() {
     let mut d = says("IIIIIIIIIIIIIIIIIIII", Letters { width: 0.5, ..Letters::default() });
     let (_, hi) = d.bounds().unwrap();
-    // A window that ends just past the narrow text: all of it shows.
-    let view = Viewport { at: at(20.0, 20.0), size: at(2.0 * hi.x + 1.0, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
-    d.add_layout(Layout::new("S", Paper::from_name("A4").unwrap(), None, &[], vec![view]).unwrap()).unwrap();
-    let shown = d.sheet_view(0).unwrap();
-    let letters: usize = texts(&shown).iter().map(|t| t.0.matches('I').count()).sum();
-    assert_eq!(letters, 20);
+    // One window ends just past the narrow text, the other just past its tenth letter.
+    for (width, want) in [(2.0 * hi.x + 1.0, 20), (hi.x + 0.1, 10)] {
+        let view = Viewport { at: at(20.0, 20.0), size: at(width, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
+        d.layouts.clear();
+        d.add_layout(Layout::new("S", Paper::from_name("A4").unwrap(), None, &[], vec![view]).unwrap()).unwrap();
+        let shown = d.sheet_view(0).unwrap();
+        let letters: usize = texts(&shown).iter().map(|t| t.0.matches('I').count()).sum();
+        assert_eq!(letters, want);
+    }
 }
 
 #[test]
