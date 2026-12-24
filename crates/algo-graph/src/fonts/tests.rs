@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use algo_core::Drawing;
-use algo_core::drawing::{Font, write_dxf};
+use algo_core::drawing::{Font, Ink, Shape, write_dxf};
 use serde_json::{Value as Json, json};
 
 use crate::{GraphDoc, default_registry, evaluate};
@@ -178,6 +178,73 @@ fn every_height_given_is_the_height_written() {
 }
 
 #[test]
+fn notes_can_have_narrow_letters() {
+    let widths = |more: Json| {
+        let mut note = json!({ "points": [[0, 0, 0]], "texts": ["JUNCTION BOX"], "letter_width": 0.85 });
+        note.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let d = chain(&[("title_symbol", json!({ "titles": ["HALL"] })), ("drawing_notes", note)])?;
+        Ok::<_, String>(d.entities.iter().filter_map(|e| e.letters).map(|l| (l.font.is_some(), l.width)).collect::<Vec<_>>())
+    };
+    assert_eq!(widths(json!({ "arrow": false })).unwrap(), [(false, 0.85)]);
+    assert_eq!(widths(json!({})).unwrap(), [(false, 0.85)]);
+    assert_eq!(widths(json!({ "elbow_angle_deg": 90.0, "font": "Tahoma" })).unwrap(), [(true, 0.85)]);
+    assert!(widths(json!({ "letter_width": 3.0 })).unwrap_err().contains("letter_width is 1 for the usual letters"));
+}
+
+#[test]
+fn notes_can_have_a_colour() {
+    let inks = |more: Json| {
+        let mut note = json!({ "points": [[0, 0, 0]], "texts": ["AV RACK"], "color": 1 });
+        note.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let d = chain(&[("title_symbol", json!({ "titles": ["HALL"] })), ("drawing_notes", note)])?;
+        Ok::<_, String>(d.entities[1..].iter().map(|e| e.ink).collect::<Vec<_>>())
+    };
+    for how in [json!({ "arrow": false }), json!({}), json!({ "elbow_angle_deg": 90.0 })] {
+        assert_eq!(inks(how).unwrap(), [Ink::Index(1)]);
+    }
+    assert_eq!(inks(json!({ "color": 0 })).unwrap(), [Ink::ByLayer]);
+    assert!(inks(json!({ "color": 300 })).unwrap_err().contains("color must be from 1 to 255"));
+}
+
+#[test]
+fn circles_of_marks_can_be_thicker_than_the_other_lines() {
+    let lines = |op: &str, more: Json| {
+        let mut mark = json!({ "points": [[0, 0, 0]], "numbers": ["1"], "sheets": ["A-2"] });
+        mark.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let d = chain(&[(op, mark)])?;
+        let Shape::Insert(i) = &d.entities[0].shape else { panic!("no block") };
+        let of = |circle: bool| i.block.drawing.entities.iter().filter(move |e| matches!(e.shape, Shape::Circle { .. }) == circle).map(|e| e.pen.lineweight);
+        assert!(of(false).all(|w| w.is_none()));
+        Ok::<_, String>((of(true).collect::<Vec<_>>(), i.block.name.clone()))
+    };
+    let (thin, usual) = lines("elevation_symbol", json!({})).unwrap();
+    let (thick, name) = lines("elevation_symbol", json!({ "circle_lineweight_mm": 0.25 })).unwrap();
+    assert_eq!((thin, thick), (vec![None], vec![Some(25)]));
+    // Two that look different can't share a block.
+    assert_ne!(usual, name);
+    assert_eq!(lines("title_symbol", json!({ "titles": ["HALL"], "circle_lineweight_mm": 0.35 })).unwrap().0, [Some(35)]);
+    assert!(lines("elevation_symbol", json!({ "circle_lineweight_mm": 5.0 })).unwrap_err().contains("from 0.01 to 2.11"));
+}
+
+/// The ports of an office's schematic: 0.39 mm on A3, read by zooming in.
+#[test]
+fn text_far_too_small_for_paper_is_written_as_asked() {
+    let note = |more: Json| {
+        let mut note = json!({ "points": [[0, 0, 0]], "texts": ["USB-C"], "arrow": false, "text_height_mm": 0.392 });
+        note.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        chain(&[("title_symbol", json!({ "titles": ["HALL"] })), ("drawing_notes", note)])
+    };
+    check_heights(&note(json!({})).unwrap(), &[("USB-C", 0.392)]);
+    let leader = note(json!({ "arrow": true, "arrow_mm": 0.3, "gap_mm": 0.1 })).unwrap();
+    check_heights(&leader, &[("USB-C", 0.392)]);
+    let table = json!({ "rows": ["01 | HDMI"], "separator": "|", "width_mm": 10.0, "text_height_mm": 0.392 });
+    check_heights(&chain(&[("drawing_table", table)]).unwrap(), &[("HDMI", 0.392)]);
+    // 2.5 mm typed in metres.
+    let e = note(json!({ "text_height_mm": 0.0025 })).err().unwrap();
+    assert!(e.contains("text_height_mm must be from 0.1 to 100, got 0.0025"), "{e}");
+}
+
+#[test]
 fn text_only_shrinks_where_it_may() {
     let table = |shrink: bool| {
         json!({
@@ -200,7 +267,7 @@ fn text_only_shrinks_where_it_may() {
         let e = block(more).err().unwrap();
         assert!(e.contains("AV-PLAN-LEVEL-02-105") && e.contains("written 5 mm high"), "{e}");
     }
-    for (heights, wanted) in [("nubmer: 3", "no text named `nubmer`"), ("number: big", "needs a number of millimetres"), ("number: 50", "from 0.5 to 20 mm")] {
+    for (heights, wanted) in [("nubmer: 3", "no text named `nubmer`"), ("number: big", "needs a number of millimetres"), ("number: 50", "from 0.1 to 20 mm")] {
         let e = block(json!({ "text_heights": [heights] })).err().unwrap();
         assert!(e.contains(wanted), "{e}");
     }

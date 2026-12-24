@@ -25,7 +25,7 @@ type Outputs = BTreeMap<String, DataTree<Value>>;
 
 const TOP_LEFT: &str = "Where its upper left corner goes on the paper, from the paper's lower left corner in mm. Stack things by wiring `bottom_left` of one to `top_left` of the next";
 
-const LETTERS: &str = "Width of the letters: 1 as the font has them, 0.85 for the narrow ones often used in tables";
+pub(crate) const LETTERS: &str = "Width of the letters: 1 as the font has them, 0.85 for the narrow ones often used in tables";
 
 const SHRINK: &str = "Write a text a little smaller where a word would not fit; false writes every text exactly as high as given, and says which one doesn't fit";
 const TITLE_HEIGHT: &str = "Height of the title's capitals; 0 for 1.1 times the texts'";

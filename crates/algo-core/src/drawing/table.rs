@@ -3,6 +3,7 @@
 
 use glam::DVec2;
 
+use super::annotate::SMALLEST;
 use super::text::{Fit, Set, fit, line_width, longest_piece, text_size};
 use super::{Align, Drawing, Entity, Fill, Layer, Letters, Linetype, Path, Shape, VAlign, bad, tidy};
 use crate::error::Result;
@@ -119,7 +120,7 @@ pub(crate) fn write(d: &mut Drawing, letters: Letters, text: Shape) {
 }
 
 /// Checks a `letter_width`: whole hundredths, so a layer's name tells it.
-pub(crate) fn check_letters(width: f64) -> Result<()> {
+pub fn check_letters(width: f64) -> Result<()> {
     if (0.5..=1.5).contains(&width) && (100.0 * width - (100.0 * width).round()).abs() < 1e-6 {
         return Ok(());
     }
@@ -186,8 +187,8 @@ impl Table {
             }
         }
         for h in [Some(self.text_height), self.title_height, self.heading_height].into_iter().flatten() {
-            if !(0.5..=50.0).contains(&h) {
-                return Err(bad(format!("the text of a table must be 0.5 to 50 mm high, got {h}")));
+            if !(SMALLEST..=50.0).contains(&h) {
+                return Err(bad(format!("the text of a table must be {SMALLEST} to 50 mm high, got {h}")));
             }
         }
         if !(1.0..=1000.0).contains(&self.drawing_height) {

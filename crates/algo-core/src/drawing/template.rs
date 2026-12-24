@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use glam::DVec2;
 
+use super::annotate::SMALLEST;
 use super::sheet::rectangle;
 use super::table::{Cell, Column, LEAST_TEXT, Laid, Table, check_letters, place, text, text_layer, too_long, write};
 use super::text::{Fit, LINE_PITCH, Set, fit, line_width};
@@ -582,7 +583,7 @@ impl SideBlock {
         }
         for (what, v, range) in [
             ("logo_height_mm", self.logo_height, 3.0..=200.0),
-            ("notes_text_height_mm", self.notes_height, 0.5..=10.0),
+            ("notes_text_height_mm", self.notes_height, SMALLEST..=10.0),
             ("key_plan_height_mm", self.key_plan_height, 0.0..=1000.0),
         ] {
             if !range.contains(&v) {
@@ -611,8 +612,8 @@ impl SideBlock {
                     HEIGHTS.join(", ")
                 )));
             }
-            if !(0.5..=20.0).contains(height) {
-                return Err(bad(format!("the height of `{name}` must be from 0.5 to 20 mm, got {height}")));
+            if !(SMALLEST..=20.0).contains(height) {
+                return Err(bad(format!("the height of `{name}` must be from {SMALLEST} to 20 mm, got {height}")));
             }
         }
         if let Some(s) = self.free_room.filter(|s| !self.shown(*s)) {

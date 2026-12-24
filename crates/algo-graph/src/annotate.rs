@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use algo_core::drawing::{
-    Along, CadStyle, DimStyle, Ends, Ink, LeaderEnd, LeaderMeets, LinearSpec, NotePlace, NotesSpec, RoundKind, RoundSpec, Side, Sizes, TitleBlock,
-    note_text,
+    Align, Along, CadStyle, DimStyle, Ends, Ink, LeaderEnd, LeaderMeets, Letters, LinearSpec, NotePlace, NotesSpec, RoundKind, RoundSpec, Side, Sizes, TitleBlock,
+    check_letters, note_text,
 };
 use algo_core::{CoreError, DataTree, Drawing, Value, ValueType};
 use glam::{DVec2, DVec3};
@@ -13,10 +13,11 @@ use serde_json::json;
 
 use crate::drawing::{bad, flag, number, texts};
 use crate::finish::{per_branch_with, points};
-use crate::fonts::{font_port, letters, size_of, size_port};
+use crate::fonts::{both, font_port, letters, size_of, size_port};
 use crate::lists::whole;
 use crate::nodes::single_item;
 use crate::registry::{NodeMeta, NodeOp, ParamAccess, PortSpec, optional_port, out_port, port};
+use crate::template::LETTERS;
 
 type Outputs = BTreeMap<String, DataTree<Value>>;
 
@@ -78,11 +79,31 @@ fn drawing_of(slice: &[Value]) -> Result<Drawing, CoreError> {
 
 /// Write what was added to a drawing after its first `before` entities in the font a port names.
 fn in_font(drawing: &mut Drawing, before: usize, font: &[Value]) -> Result<(), CoreError> {
-    let own = letters(font, "font")?;
-    if own.font.is_some() {
+    in_letters(drawing, before, letters(font, "font")?);
+    Ok(())
+}
+
+fn in_letters(drawing: &mut Drawing, before: usize, own: Letters) {
+    if own.font.is_some() || own.width != 1.0 {
         drawing.entities[before..].iter_mut().for_each(|e| e.letters = Some(own));
     }
-    Ok(())
+}
+
+/// The colour whose index a port gives; 0 for its `usual` one.
+fn ink_of(slice: &[Value], port: &str, usual: &str) -> Result<Ink, CoreError> {
+    match whole(single_item(slice, port)?, port)? {
+        0 => Ok(Ink::ByLayer),
+        c => u8::try_from(c).map(Ink::Index).map_err(|_| bad(format!("{port} must be from 1 to 255, or 0 for {usual}; got {c}"))),
+    }
+}
+
+/// The thickness of a line a port gives in millimetres, in hundredths of one; 0 for that of the layer.
+pub(crate) fn line_of(slice: &[Value], port: &str) -> Result<Option<u16>, CoreError> {
+    match size_of(slice, port)? {
+        None => Ok(None),
+        Some(w) if (0.01..=2.11).contains(&w) => Ok(Some((w * 100.0).round() as u16)),
+        Some(w) => Err(bad(format!("{port} must be from 0.01 to 2.11, or 0 for that of the layer; got {w}"))),
+    }
 }
 
 /// One of a few words, whatever its case.
@@ -293,15 +314,17 @@ impl NodeOp for DrawingNotesNode {
                 drawing_port(),
                 port("points", ValueType::Point, ParamAccess::List, None, "Points of the model the notes are about"),
                 port("texts", ValueType::Text, ParamAccess::List, None, "What to write, one per note (the last repeats), a note being one point unless `tips_per_note` says otherwise; an empty one is left out"),
-                port("arrow", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Draw an arrow to the point with the text at its end; off centres the text on the point"),
+                port("arrow", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Draw an arrow to the point with the text at its end; off centres the text on the point, or begins (`side` `right`) or ends it there (`left`)"),
                 port("offset_mm", ValueType::Vector, ParamAccess::List, Some(json!([12.0, 12.0, 0.0])), "From the point to the end of its arrow on paper, right and up, one per note (the last repeats)"),
                 port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.5)), "Height of capitals on paper in mm"),
                 font_port(),
+                port("letter_width", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), LETTERS),
                 port("width_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Wrap the text into lines no wider than this on paper; 0 breaks lines only where the text does"),
                 port("align", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "How the lines of a text line up: `auto` at the end near its leader, so at their ends for a text left of its points; `left` at their beginnings on either side"),
-                port("side", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "`left` or `right` of the points; `auto` goes by where `offset_mm`, `text_at` or `column_x` puts the text, and puts a column on the right. With `column` also `both`: a column on each side, every note in the one nearer to its points"),
+                port("side", ValueType::Text, ParamAccess::Item, Some(json!("auto")), "`left` or `right` of the points; `auto` goes by where `offset_mm`, `text_at` or `column_x` puts the text, and puts a column on the right. With `column` also `both`: a column on each side, every note in the one nearer to its points. With `arrow` off, `right` begins the text at its point and `left` ends it there"),
                 port("ends", ValueType::Text, ParamAccess::Item, Some(json!("arrow")), "What a leader has at its point: `arrow`, `dot` (for a point on a surface, not at an edge) or `none`"),
                 port("arrow_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Length of the arrows on paper, a third as wide; dots are half that across. 0 makes them as long as the text is high, up to 3.5 mm"),
+                port("color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "Colour index of the texts, 1 to 255 (1 red), and of their leaders where `leader_color` says no other; 0 for that of layer `NOTES`"),
                 port("leader_color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "Colour index of the leaders, 1 to 255 (1 red), for leaders that stand out from their text; 0 draws both in the colour of layer `NOTES`"),
                 size_port("leader_lineweight_mm", "Thickness of the leaders on paper in mm, such as 0.05; 0 for that of layer `NOTES`"),
                 optional_port("gap_mm", ValueType::Number, ParamAccess::Item, "Between the end of a leader and its text on paper, 0 or more; half a letter's height when left out"),
@@ -323,13 +346,15 @@ impl NodeOp for DrawingNotesNode {
         let ports = [
             "drawing", "points", "texts", "arrow", "offset_mm", "text_height_mm", "width_mm", "ends", "leader_meets", "side",
             "elbow_angle_deg", "column", "align", "bare_leaders", "arrow_mm", "leader_color", "font", "leader_lineweight_mm",
+            "letter_width", "color",
         ];
         let optional = ["elbow_at", "text_at", "tips_per_note", "column_x", "gap_mm", "dogleg_mm"];
         per_branch_with(inputs, &ports, &optional, &["drawing"], |b, optional| {
             let mut drawing = drawing_of(b[0])?;
             let (points, texts) = (points(b[1])?, texts(b[2])?);
             let (width, height) = (number(b[6], "width_mm")?, number(b[5], "text_height_mm")?);
-            let font = letters(b[16], "font")?;
+            let font = both(b[16], b[16], b[18])?.0;
+            check_letters(font.width)?;
             let end = choice(b[7], "ends", &[("arrow", LeaderEnd::Arrow), ("dot", LeaderEnd::Dot), ("none", LeaderEnd::Plain)])?;
             let meets = [
                 ("first_line", LeaderMeets::FirstLine), ("underline", LeaderMeets::Underline), ("between", LeaderMeets::Between),
@@ -341,15 +366,15 @@ impl NodeOp for DrawingNotesNode {
             let column = flag(b[11], "column")? || !optional[3].is_empty();
             let flush_left = choice(b[12], "align", &[("auto", false), ("left", true)])?;
             let (bare, arrow) = (flag(b[13], "bare_leaders")?, number(b[14], "arrow_mm")?);
-            let ink = match whole(single_item(b[15], "leader_color")?, "leader_color")? {
-                0 => Ink::ByLayer,
-                c => u8::try_from(c).map(Ink::Index).map_err(|_| bad(format!("leader_color must be from 1 to 255, or 0 for the colour of the text; got {c}")))?,
+            let ink = ink_of(b[15], "leader_color", "the colour of the text")?;
+            let (before, own) = (drawing.entities.len(), ink_of(b[19], "color", "that of the layer")?);
+            let painted = |mut d: Drawing| {
+                if own != Ink::ByLayer {
+                    d.entities[before..].iter_mut().for_each(|e| e.ink = own);
+                }
+                vec![vec![Value::Drawing(d)]]
             };
-            let lineweight = match size_of(b[17], "leader_lineweight_mm")? {
-                None => None,
-                Some(w) if (0.01..=2.11).contains(&w) => Some((w * 100.0).round() as u16),
-                Some(w) => return Err(bad(format!("leader_lineweight_mm must be from 0.01 to 2.11, or 0 for that of the layer; got {w}"))),
-            };
+            let lineweight = line_of(b[17], "leader_lineweight_mm")?;
             let given = |i: usize| if optional[i].is_empty() { Ok(None) } else { number(optional[i], ["gap_mm", "dogleg_mm"][i - 4]).map(Some) };
             let (gap, landing) = (given(4)?, given(5)?);
             if side == "both" && (!column || !optional[3].is_empty()) {
@@ -364,11 +389,12 @@ impl NodeOp for DrawingNotesNode {
                     return Err(bad("with `arrow` off a text is centred on its point, which leaves no use for `column`, `column_x`, `text_at`, `elbow_at` and `tips_per_note`: leave them out, or set `ends` to `none` for leaders without arrows"));
                 }
                 let texts = texts.iter().map(|t| note_text(t, width, height, font)).collect::<Result<Vec<_>, _>>()?;
-                return write_notes(drawing, &points, &texts, None, height, b[16]);
+                let align = leftward.map_or(Align::Center, |left| if left { Align::Right } else { Align::Left });
+                return write_notes(drawing, &points, &texts, Err(align), height, font).map(painted);
             }
             let offsets: Vec<DVec2> = b[4].iter().map(|v| Ok(v.as_vector()?.truncate())).collect::<Result<_, CoreError>>()?;
             if !bent {
-                return write_notes(drawing, &points, &texts, Some(&offsets), height, b[16]);
+                return write_notes(drawing, &points, &texts, Ok(&offsets), height, font).map(painted);
             }
             let [elbows, text_at] = [optional[0], optional[1]].map(crate::finish::points);
             let place = match (text_at?, column) {
@@ -410,31 +436,33 @@ impl NodeOp for DrawingNotesNode {
                 height,
                 letters: font,
             })?;
-            Ok(vec![vec![Value::Drawing(drawing)]])
+            Ok(painted(drawing))
         })
     }
 }
 
-/// Notes with an arrow each, straight to the text, or (without `offsets`) centred on their points.
+/// Notes with an arrow each, straight to the text at `offsets`, or without arrows, lined up with their points.
 fn write_notes(
     mut drawing: Drawing,
     points: &[DVec3],
     texts: &[String],
-    offsets: Option<&[DVec2]>,
+    offsets: Result<&[DVec2], Align>,
     height: f64,
-    font: &[Value],
-) -> Result<Vec<Vec<Value>>, CoreError> {
+    font: Letters,
+) -> Result<Drawing, CoreError> {
     let before = drawing.entities.len();
     if texts.len() > points.len() {
         return Err(bad(format!("{} texts for {} point(s); give one per point at most", texts.len(), points.len())));
     }
     for (i, &p) in points.iter().enumerate() {
         let Some(text) = texts.get(i).or(texts.last()) else { break };
-        let out = offsets.map(|o| o.get(i).or(o.last()).copied().unwrap_or(DVec2::splat(12.0)));
-        drawing.add_note(p, text, out, height)?;
+        match offsets {
+            Ok(o) => drawing.add_note(p, text, Some(o.get(i).or(o.last()).copied().unwrap_or(DVec2::splat(12.0))), height)?,
+            Err(align) => drawing.add_label(p, text, height, align)?,
+        }
     }
-    in_font(&mut drawing, before, font)?;
-    Ok(vec![vec![Value::Drawing(drawing)]])
+    in_letters(&mut drawing, before, font);
+    Ok(drawing)
 }
 
 pub(crate) struct TitleBlockNode;
@@ -590,6 +618,12 @@ mod tests {
         assert_eq!(n.iter().map(|n| (n.arrow, n.ink, n.leftward)).collect::<Vec<_>>(), [(4.0, Ink::Index(1), false), (4.0, Ink::Index(1), false)]);
         let one = notes_with(json!({ "points": [[-40.0, 20.0, 5.0], [45.0, -20.0, 5.0]], "texts": ["A"], "column": true, "side": "both" })).unwrap();
         assert_eq!(notes(&one).iter().map(|n| n.leftward).collect::<Vec<_>>(), [true, false]);
+        // Without arrows, `side` says which end of the text is at the point.
+        for (side, wanted) in [("auto", Align::Center), ("right", Align::Left), ("left", Align::Right)] {
+            let label = notes_with(json!({ "points": [0.0, 0.0, 5.0], "texts": ["TO RACK\nPORT 1"], "arrow": false, "side": side })).unwrap();
+            let Shape::Text { at, align, .. } = &label.entities.last().unwrap().shape else { panic!("{side}") };
+            assert_eq!((*align, at.x), (wanted, 0.0), "{side}");
+        }
         // Without arrows a text stands on its point, wrapped all the same.
         let names = notes_with(json!({ "points": [0.0, 0.0, 5.0], "texts": ["CONTROL ROOM AND STORE"], "arrow": false, "width_mm": 20.0 })).unwrap();
         assert!(names.entities.iter().any(|e| matches!(&e.shape, Shape::Text { text, .. } if text.lines().count() > 1)));

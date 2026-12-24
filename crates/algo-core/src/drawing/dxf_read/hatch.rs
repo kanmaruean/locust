@@ -8,13 +8,20 @@ use super::build::{Build, Look, Place, Target};
 use super::curves::{Spline, chord_tolerance, chorded, size, through};
 use super::outlines::sweep;
 use super::pairs::{Item, Pair, points};
-use crate::drawing::{Fill, Path, PatternLine, PatternSize, Shape};
+use crate::drawing::{Fill, Ink, Path, PatternLine, PatternSize, Shape, nearest_index};
 
 /// Loops of one hatch looked at for lying inside each other.
 const MOST_NESTED: usize = 400;
 
 /// A piece of a boundary: points with the bulge to the next, the last one with none.
 type Piece = Vec<(DVec2, f64)>;
+
+/// The colour between those a gradient runs through; the hatch's own says nothing about them.
+fn gradient_ink(pairs: &[Pair]) -> Option<Ink> {
+    let colors: Vec<i64> = pairs.iter().filter(|p| p.code == 421).filter_map(Pair::whole).collect();
+    let mean = |shift: u32| colors.iter().map(|c| (c >> shift) & 0xFF).sum::<i64>().checked_div(colors.len() as i64);
+    Some(Ink::Index(nearest_index([mean(16)? as u8, mean(8)? as u8, mean(0)? as u8])))
+}
 
 fn reversed(piece: &[(DVec2, f64)]) -> Piece {
     let n = piece.len();
@@ -68,8 +75,10 @@ impl<'a, 'f> Build<'a, 'f> {
             loops.retain(|_| keep.next().unwrap_or(true));
         }
         let solid = i.flags(70) == 1 || after.has(450) && after.flags(450) == 1;
+        let mut look = look;
         if after.flags(450) == 1 {
             self.notes.count("# colour gradients are shown as one colour");
+            look = look.colored(gradient_ink(after.pairs));
         }
         let name = self.letters.name(i.text(2).unwrap_or(b"")).to_uppercase();
         let fill = if solid {

@@ -12,7 +12,7 @@ use super::text::{line_width, text_size};
 use super::view::along_axis;
 use super::cad_dims;
 use super::cad_style::InUse;
-use super::{Align, Drawing, Ink, Layer, Letters, Linetype, Pen, Shape, VAlign, ViewFrame, bad, bulge_arc};
+use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Pen, Shape, VAlign, ViewFrame, bad, bulge_arc};
 use crate::error::{CoreError, Result};
 
 /// How the ends of a linear dimension line are marked.
@@ -74,8 +74,12 @@ impl DimStyle {
     }
 }
 
+/// The smallest text and arrows on paper, in mm. Offices do plot text too small to read on paper: the
+/// ports of a schematic at 0.39 mm on A3, to be zoomed into on screen. A height given in metres is still caught.
+pub(crate) const SMALLEST: f64 = 0.1;
+
 pub fn check_text_height(h: f64) -> Result<()> {
-    if (0.5..=100.0).contains(&h) { Ok(()) } else { Err(bad(format!("text_height_mm must be from 0.5 to 100, got {h}"))) }
+    if (SMALLEST..=100.0).contains(&h) { Ok(()) } else { Err(bad(format!("text_height_mm must be from {SMALLEST} to 100, got {h}"))) }
 }
 
 /// A size as it is written: at most `decimals` places, no zeros at the end.
@@ -948,6 +952,15 @@ impl Drawing {
             Some(out) => Shape::Leader { tip: at, out, height, text },
             None => Shape::Text { at, height, text, angle: 0.0, align: Align::Center, valign: VAlign::Middle },
         });
+        Ok(())
+    }
+
+    /// Write `text` level with a point of the model: beginning there, ending there or centred on it.
+    pub fn add_label(&mut self, at: DVec3, text: &str, height: f64, align: Align) -> Result<()> {
+        self.add_note(at, text, None, height)?;
+        if let Some(Entity { shape: Shape::Text { align: how, .. }, .. }) = self.entities.last_mut().filter(|_| !text.trim().is_empty()) {
+            *how = align;
+        }
         Ok(())
     }
 }
