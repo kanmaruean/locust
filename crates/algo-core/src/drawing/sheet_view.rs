@@ -84,7 +84,7 @@ impl Drawing {
             out.look_through(v, &seen[known]);
         }
         for v in layout.viewports.iter().filter(|v| v.border) {
-            let edge = edge_layer(true, |n| self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)));
+            let edge = edge_layer(true, |n| self.layers.iter().chain(&sheet.layers).find(|l| l.name.eq_ignore_ascii_case(n)));
             let edge = out.layer(edge);
             let (lo, hi) = v.corners();
             out.push(edge, rectangle(lo, hi));

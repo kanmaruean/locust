@@ -14,10 +14,13 @@ use crate::error::Result;
 
 /// Largest picture file, in bytes.
 const MAX_FILE: usize = 32 * 1024 * 1024;
-/// Most pixels of one picture: A3 at 450 dots to the inch.
-const MAX_PIXELS: u64 = 40_000_000;
-/// Longest side in pixels.
-const MAX_SIDE: u32 = 32_768;
+/// Most pixels shown of one picture: A3 at 450 dots to the inch. Bigger ones, such as logos made for
+/// posters, are read smaller; a DXF file still has their own size and file.
+const MAX_SHOWN: u64 = 40_000_000;
+/// Most pixels of a picture that is read smaller.
+const MAX_PIXELS: u64 = 400_000_000;
+/// Longest side in pixels, the longest a JPEG can have.
+const MAX_SIDE: u32 = 65_535;
 
 /// A picture file.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +32,9 @@ pub struct Image {
     pub file: Vec<u8>,
     /// Width and height in pixels.
     pub pixels: [u32; 2],
-    /// Its pixels, row by row from the top: red, green, blue and opacity.
+    /// Width and height of what is shown of it here: fewer pixels when the file has very many.
+    pub shown: [u32; 2],
+    /// The pixels shown, row by row from the top: red, green, blue and opacity.
     pub rgba: Vec<u8>,
 }
 
@@ -143,11 +148,11 @@ impl Image {
         };
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
         let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string();
-        let (pixels, rgba) = match kind {
+        let Pixels { size, shown, rgba } = match kind {
             Kind::Png => read_png(&file)?,
             Kind::Jpeg => read_jpeg(&file)?,
         };
-        Ok(Self { name, path, file, pixels, rgba })
+        Ok(Self { name, path, file, pixels: size, shown, rgba })
     }
 
     /// Whether any of it lets the paper show through.
@@ -182,65 +187,115 @@ fn fingerprint(file: &[u8]) -> u32 {
     file.iter().fold(0x811c_9dc5, |h: u32, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
 }
 
-fn check_size(w: u32, h: u32) -> Result<()> {
+/// The size of a picture, and of what is shown of it.
+struct Pixels {
+    size: [u32; 2],
+    shown: [u32; 2],
+    rgba: Vec<u8>,
+}
+
+/// How many times smaller a picture of `w` x `h` pixels has to be read: 1, 2, 4 or 8.
+fn times_smaller(w: u32, h: u32) -> Result<u32> {
     if w == 0 || h == 0 {
         return Err(bad("the picture has no pixels"));
     }
-    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) > MAX_PIXELS {
+    let all = u64::from(w) * u64::from(h);
+    if w > MAX_SIDE || h > MAX_SIDE || all > MAX_PIXELS {
         return Err(bad(format!(
             "the picture is {w} x {h} pixels; at most {} million pixels and {MAX_SIDE} on a side can be used. Make it smaller: 300 pixels to the inch is plenty on paper",
             MAX_PIXELS / 1_000_000
         )));
     }
-    Ok(())
+    if all <= MAX_SHOWN {
+        return Ok(1);
+    }
+    Ok([2, 4].into_iter().find(|k| all / (k * k) <= MAX_SHOWN / 4).unwrap_or(8) as u32)
 }
-
-type Pixels = ([u32; 2], Vec<u8>);
 
 fn read_png(file: &[u8]) -> Result<Pixels> {
     let fail = |e: png::DecodingError| bad(format!("the PNG file can't be read: {e}"));
-    let limits = png::Limits { bytes: 8 * MAX_PIXELS as usize };
+    let limits = png::Limits { bytes: 8 * MAX_SHOWN as usize };
     let mut decoder = png::Decoder::new_with_limits(file, limits);
     // Palettes, few bits and 16 bits all become 8 bits a channel, transparent colours opacity.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(fail)?;
-    let [w, h] = [reader.info().width, reader.info().height];
-    check_size(w, h)?;
-    let mut data = vec![0; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut data).map_err(fail)?;
-    data.truncate(frame.buffer_size());
-    let rgba = match frame.color_type {
+    let size = [reader.info().width, reader.info().height];
+    let by = times_smaller(size[0], size[1])?;
+    let kind = reader.output_color_type().0;
+    if by == 1 {
+        let mut data = vec![0; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut data).map_err(fail)?;
+        data.truncate(frame.buffer_size());
+        return whole(size, size, rgba_of(kind, data));
+    }
+    if reader.info().interlaced {
+        return Err(bad(format!("the PNG file is interlaced, and with {} x {} pixels too big for that; save it without interlacing", size[0], size[1])));
+    }
+    // A few rows at a time, so that the whole never has to fit in memory.
+    let (w, by) = (size[0] as usize, by as usize);
+    let (mut rgba, mut rows) = (Vec::new(), Vec::new());
+    loop {
+        let row = reader.next_row().map_err(fail)?;
+        if let Some(row) = &row {
+            rows.extend(rgba_of(kind, row.data().to_vec()));
+        }
+        if !rows.is_empty() && (row.is_none() || rows.len() == 4 * w * by) {
+            let tall = rows.len() / (4 * w);
+            rgba.extend(averaged(&rows, [w, tall], [by, by]).0);
+            rows.clear();
+        }
+        if row.is_none() {
+            break;
+        }
+    }
+    whole(size, size.map(|n| n.div_ceil(by as u32)), rgba)
+}
+
+/// Pixels of a PNG file with 8 bits a channel, as red, green, blue and opacity.
+fn rgba_of(kind: png::ColorType, data: Vec<u8>) -> Vec<u8> {
+    match kind {
         png::ColorType::Rgba => data,
         png::ColorType::Rgb => data.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
         png::ColorType::GrayscaleAlpha => data.as_chunks().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect(),
         _ => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-    };
-    whole([w, h], rgba)
+    }
 }
 
 fn read_jpeg(file: &[u8]) -> Result<Pixels> {
-    use zune_jpeg::JpegDecoder;
-    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    use jpeg_decoder::{Decoder, PixelFormat};
 
-    let fail = |e: zune_jpeg::errors::DecodeErrors| bad(format!("the JPEG file can't be read: {e}"));
-    let options = DecoderOptions::default()
-        .set_max_width(MAX_SIDE as usize)
-        .set_max_height(MAX_SIDE as usize)
-        .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
-    decoder.decode_headers().map_err(fail)?;
-    let (w, h) = decoder.dimensions().ok_or_else(|| bad("the JPEG file doesn't say how big it is"))?;
-    let (w, h) = (w as u32, h as u32);
-    check_size(w, h)?;
+    let fail = |e: jpeg_decoder::Error| bad(format!("the JPEG file can't be read: {e}"));
+    let mut decoder = Decoder::new(file);
+    decoder.set_max_decoding_buffer_size(4 * MAX_SHOWN as usize);
+    decoder.read_info().map_err(fail)?;
+    let info = decoder.info().ok_or_else(|| bad("the JPEG file doesn't say how big it is"))?;
+    let size = [info.width, info.height];
+    let by = times_smaller(size[0].into(), size[1].into())? as u16;
+    let (w, h) = decoder.scale(size[0].div_ceil(by), size[1].div_ceil(by)).map_err(fail)?;
     let data = decoder.decode().map_err(fail)?;
-    whole([w, h], data.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect())
+    let rgba = match info.pixel_format {
+        PixelFormat::RGB24 => data.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        PixelFormat::L8 => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        // Inks of a picture made for print, 255 being all of it.
+        PixelFormat::CMYK32 => data
+            .as_chunks()
+            .0
+            .iter()
+            .flat_map(|&[c, m, y, k]| {
+                let left = |ink: u8| ((255 - u32::from(ink)) * (255 - u32::from(k)) / 255) as u8;
+                [left(c), left(m), left(y), 255]
+            })
+            .collect(),
+        PixelFormat::L16 => return Err(bad("the JPEG file has 16 bits a pixel; save it as PNG and give that")),
+    };
+    whole(size.map(u32::from), [w, h].map(u32::from), rgba)
 }
 
-fn whole(size: [u32; 2], rgba: Vec<u8>) -> Result<Pixels> {
-    if rgba.len() as u64 != 4 * u64::from(size[0]) * u64::from(size[1]) {
+fn whole(size: [u32; 2], shown: [u32; 2], rgba: Vec<u8>) -> Result<Pixels> {
+    if rgba.len() as u64 != 4 * u64::from(shown[0]) * u64::from(shown[1]) {
         return Err(bad("the picture file ends before the picture does"));
     }
-    Ok((size, rgba))
+    Ok(Pixels { size, shown, rgba })
 }
 
 impl Drawing {
@@ -300,12 +355,18 @@ fn add_picture(list: &mut Vec<Arc<Image>>, image: &Arc<Image>) -> Result<()> {
     Ok(())
 }
 
-/// Averages of blocks of pixels: a picture made smaller by whole factors.
+/// A picture made smaller by whole factors.
 fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
-    let [w, h] = image.pixels.map(|n| n as usize);
+    let size = image.shown.map(|n| n as usize);
     if by == [1, 1] {
-        return (Cow::Borrowed(&image.rgba), [w, h]);
+        return (Cow::Borrowed(&image.rgba), size);
     }
+    let (rgba, size) = averaged(&image.rgba, size, by);
+    (Cow::Owned(rgba), size)
+}
+
+/// Averages of blocks of pixels.
+fn averaged(rgba: &[u8], [w, h]: [usize; 2], by: [usize; 2]) -> (Vec<u8>, [usize; 2]) {
     let size = [w.div_ceil(by[0]), h.div_ceil(by[1])];
     let mut out = Vec::with_capacity(4 * size[0] * size[1]);
     for y in 0..size[1] {
@@ -314,7 +375,7 @@ fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
             for row in y * by[1]..((y + 1) * by[1]).min(h) {
                 let start = 4 * (row * w + x * by[0]);
                 let end = 4 * (row * w + ((x + 1) * by[0]).min(w));
-                for &[r, g, b, a] in image.rgba[start..end].as_chunks().0 {
+                for &[r, g, b, a] in rgba[start..end].as_chunks().0 {
                     let a = u64::from(a);
                     // Clear pixels have no colour to add.
                     for (s, c) in sum.iter_mut().zip([r, g, b]) {
@@ -328,5 +389,5 @@ fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
             out.extend([part(sum[0]), part(sum[1]), part(sum[2]), ((sum[3] + count / 2) / count.max(1)) as u8]);
         }
     }
-    (Cow::Owned(out), size)
+    (out, size)
 }

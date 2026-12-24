@@ -353,7 +353,7 @@ impl NodeOp for InsertBlocksNode {
                 port("mirror", ValueType::Bool, ParamAccess::List, Some(json!(false)), "Turned over left to right before it is turned round, one per point (the last repeats): for the handed one of a pair"),
                 optional_port("values", ValueType::Text, ParamAccess::List, "What the attributes say, one line per point, or one line for all: `ID=SP-01; MODEL=X12`. A line without a tag (`SP-01`) fills the first attribute; attributes not named keep their value"),
                 port("layer", ValueType::Text, ParamAccess::Item, Some(json!("")), LAYER),
-                port("color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "AutoCAD colour index of that layer, 1 to 255 (1 red, 5 blue), when the drawing doesn't have the layer yet; what the block draws on layers or in colours of its own keeps them. 0 keeps the block's"),
+                port("color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "AutoCAD colour index the blocks are put in, 1 to 255 (1 red, 5 blue): a new layer gets it, and on a layer of another colour it is the blocks' own. What a block draws in colours of its own keeps them. 0 goes by the layer"),
                 port("on_paper", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "The block is drawn in paper millimetres and keeps that size at every plot scale: for symbols. Those of `title_symbol` and `elevation_symbol` always do"),
                 optional_port("drawing", ValueType::Drawing, ParamAccess::Item, "The drawing to put them on: a plan, elevation or sheet; without one they make a drawing of their own"),
                 view_port(),

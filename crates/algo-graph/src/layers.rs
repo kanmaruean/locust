@@ -39,7 +39,7 @@ impl NodeOp for DrawingLayersNode {
                 optional_port("like", ValueType::Drawing, ParamAccess::Item, "A drawing with the layers to use: `drawing` of `import_dxf`. What is drawn on it doesn't matter"),
                 optional_port("move", ValueType::Text, ParamAccess::List, "One line per layer: `LAYER=NEW LAYER`. `*` in the first stands for any letters (`AV-*=E-DEVICES`), and the first line that fits counts. With `like`, the new layer must be one of its layers or of the drawing's"),
                 optional_port("lineweight_mm", ValueType::Number, ParamAccess::Item, "Line thickness on paper of every layer that `like` doesn't have, 0 to 2.11 mm (many offices use 0.05 for all). Unwired: they keep theirs"),
-                port("keep_look", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Lines, hatches and texts that looked different before keep their colour, line type and thickness as their own, such as 0.25 mm conduits on a layer of 0.05 mm. Blocks always follow the layer"),
+                port("keep_look", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "What looked different before keeps its colour, line type and thickness as its own, such as 0.25 mm conduits on a layer of 0.05 mm, or red devices on a blue layer"),
             ],
             outputs: vec![
                 out_port("drawing", ValueType::Drawing, "The drawing on its new layers"),
