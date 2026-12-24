@@ -9,6 +9,7 @@ pub mod error;
 pub mod eval;
 pub mod fabrication;
 mod finish;
+mod fonts;
 pub mod frame;
 pub mod groups;
 pub mod import;

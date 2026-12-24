@@ -251,3 +251,27 @@ fn fonts_come_back_from_a_file_text_by_text() {
     again.sort();
     assert_eq!(first, again);
 }
+
+#[test]
+fn a_usual_font_reaches_blocks_once_each_and_leaves_references() {
+    let usual = Letters::named("Verdana Bold").unwrap();
+    assert_eq!((usual.font.map(Font::name), usual.bold), (Some("Verdana"), true));
+    assert_eq!(Letters::named("Arial Rounded MT Bold").unwrap().font.map(Font::name), Some("Arial Rounded MT Bold"));
+    let lamp = Arc::new(Block::new("LAMP", DVec2::ONE, says(&[("in it", Letters::default())]), vec![]));
+    let mut outer = says(&[]);
+    outer.push(0, Shape::Insert(Insert::new(Arc::clone(&lamp), DVec2::ZERO)));
+    let outer = Arc::new(Block::new("OUTER", DVec2::ZERO, outer, vec![]));
+    let plan = Block::new("PLAN", DVec2::ZERO, says(&[("elsewhere", Letters::default())]), vec![]);
+    let plan = Arc::new(plan.linked(Link { path: "plan.dwg".into(), ..Link::default() }));
+    let mut d = says(&[("own", in_font("Tahoma"))]);
+    for block in [&lamp, &outer, &plan, &lamp] {
+        d.push(0, Shape::Insert(Insert::new(Arc::clone(block), DVec2::ZERO)));
+    }
+    let changed = d.with_font(usual);
+    let font = |block: &Block, i: usize| block.drawing.letters_of(&block.drawing.entities[i]).font.map(Font::name);
+    let blocks = changed.blocks();
+    assert_eq!(blocks.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["LAMP", "OUTER", "PLAN"]);
+    assert_eq!((font(&blocks[0], 0), blocks[0].base, font(&blocks[2], 0)), (Some("Verdana"), DVec2::ONE, None));
+    assert_eq!(changed.letters_of(&changed.entities[0]), in_font("Tahoma"));
+    assert_eq!(changed.with_font(in_font("Georgia")), changed, "what has a font keeps it");
+}

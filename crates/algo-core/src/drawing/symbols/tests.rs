@@ -31,7 +31,7 @@ fn mark<'a>(number: &'a str, sheet: &'a str, angle_deg: f64) -> Pointer<'a> {
 #[test]
 fn numbers_fit_their_circles() {
     for (number, sheet) in [("1", ""), ("01", "AV-07"), ("12", "AV 107"), ("A10", "ELV-107"), ("100", "A-101-B2")] {
-        let texts = words(&elevation_symbol(&[mark(number, sheet, 90.0)], 6.0).unwrap());
+        let texts = words(&elevation_symbol(&[mark(number, sheet, 90.0)], 6.0, Letters::default()).unwrap());
         assert_eq!(texts.len(), if sheet.is_empty() { 1 } else { 2 });
         for (middle, half, text) in texts {
             assert!((middle.abs() + half).length() < 6.0 - 0.2, "{text} sticks out");
@@ -46,7 +46,7 @@ fn numbers_fit_their_circles() {
 #[test]
 fn marks_lie_on_a_triangle_that_points_the_way_they_look() {
     for deg in [0.0, 90.0, 180.0, 270.0, 37.5] {
-        let fill = fills(&elevation_symbol(&[mark("1", "A-1", deg)], 6.0).unwrap()).remove(0);
+        let fill = fills(&elevation_symbol(&[mark("1", "A-1", deg)], 6.0, Letters::default()).unwrap()).remove(0);
         let way = DVec2::from_angle(f64::to_radians(deg));
         assert!(fill.iter().any(|p| p.distance(way * 6.0 * 2f64.sqrt()) < 1e-9), "{deg}: its tip");
         // Nothing of it is under the circle, or behind its middle.
@@ -66,7 +66,7 @@ fn a_mark_can_point_at_two_elevations() {
         (0.0, 0.0, (0.0, 8.48528)),
         (85.0, 95.0, (8.48528, 0.0)),
     ] {
-        let symbol = elevation_symbol(&[mark("1", "A-1", a), mark("2", "A-2", b)], 6.0).unwrap();
+        let symbol = elevation_symbol(&[mark("1", "A-1", a), mark("2", "A-2", b)], 6.0, Letters::default()).unwrap();
         let c = circles(&symbol);
         assert!(c[0].0.distance(first.into()) < 1e-4, "{a} {b}: {}", c[0].0);
         assert!(c[0].0.distance(c[1].0) > 12.0 - 1e-9, "circles don't overlap");
@@ -78,11 +78,11 @@ fn a_mark_can_point_at_two_elevations() {
         assert_eq!(words(&symbol).iter().map(|w| w.2.as_str()).collect::<Vec<_>>(), ["1", "A-1", "2", "A-2"]);
     }
     let four = [0.0, 90.0, 180.0, 270.0].map(|a| mark("1", "", a));
-    assert_eq!(circles(&elevation_symbol(&four, 6.0).unwrap()).len(), 4);
+    assert_eq!(circles(&elevation_symbol(&four, 6.0, Letters::default()).unwrap()).len(), 4);
     let close = [0.0, 10.0, 20.0].map(|a| mark("1", "", a));
-    let err = elevation_symbol(&close, 6.0).unwrap_err().to_string();
+    let err = elevation_symbol(&close, 6.0, Letters::default()).unwrap_err().to_string();
     assert!(err.contains("at least 60 degrees apart"), "{err}");
-    assert!(elevation_symbol(&[], 6.0).is_err());
+    assert!(elevation_symbol(&[], 6.0, Letters::default()).is_err());
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn titles_have_a_line_as_long_as_they_need() {
         assert_eq!((from, to.y), (DVec2::X * 13.0, 0.0));
         to.x - from.x
     };
-    let title = |t: &str, scale: &str| title_symbol("1", "A-1", t, scale, 4.0).unwrap();
+    let title = |t: &str, scale: &str| title_symbol("1", "A-1", t, scale, 4.0, Letters::default()).unwrap();
     for t in ["PLAN", "KEY PLAN", "GROUND FLOOR PLAN", "GROUND FLOOR PLAN OF THE EAST WING"] {
         let symbol = title(t, "SCALE 1:50");
         let line = long(&symbol);
@@ -121,7 +121,7 @@ fn titles_have_a_line_as_long_as_they_need() {
 fn symbols_keep_their_size_on_paper() {
     for scale in [1.0, 50.0, 200.0] {
         let mut d = Drawing { plot_scale: scale, ..Drawing::default() };
-        let symbol = elevation_symbol(&[mark("1", "", 90.0)], 6.0).unwrap();
+        let symbol = elevation_symbol(&[mark("1", "", 90.0)], 6.0, Letters::default()).unwrap();
         d.add_symbol(symbol, DVec2::new(1000.0, 500.0), &symbol_layer("SYMBOLS"));
         let of = |s: &Shape| if let Shape::Circle { center, radius } = s { Some((*center, *radius)) } else { None };
         let circle = d.flat().entities.iter().find_map(|e| of(&e.shape));
@@ -133,7 +133,7 @@ fn symbols_keep_their_size_on_paper() {
 fn section_marks_end_the_cutting_line_outside_it() {
     let mut d = Drawing { plot_scale: 100.0, ..Drawing::default() };
     let (from, to) = (DVec2::ZERO, DVec2::new(5000.0, 0.0));
-    let mark = SectionMark { from, to, look: None, number: "A", sheet: "A-2", radius: 6.0 };
+    let mark = SectionMark { from, to, look: None, number: "A", sheet: "A-2", radius: 6.0, letters: Letters::default() };
     let layer = symbol_layer("SYMBOLS");
     d.add_section_mark(&mark, &layer).unwrap();
     d.add_section_mark(&SectionMark { look: Some(DVec2::new(3.0, -1.0)), ..mark.clone() }, &layer).unwrap();
@@ -161,7 +161,7 @@ fn a_symbol_goes_under_the_middle_of_a_drawing() {
     let mut d = Drawing { plot_scale: 50.0, ..Drawing::default() };
     let l = d.layer(symbol_layer("WALLS"));
     d.push(l, Shape::Line(DVec2::new(1000.0, 200.0), DVec2::new(9000.0, 5000.0)));
-    let title = title_symbol("1", "", "PLAN", "1:50", 4.0).unwrap();
+    let title = title_symbol("1", "", "PLAN", "1:50", 4.0, Letters::default()).unwrap();
     let at = d.below_for(&title);
     d.add_symbol(title, at, &symbol_layer("SYMBOLS"));
     let Shape::Insert(i) = &d.entities[1].shape else { unreachable!() };

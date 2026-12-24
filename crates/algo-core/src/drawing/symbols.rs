@@ -7,7 +7,7 @@ use glam::DVec2;
 
 use super::text::line_width;
 use super::{
-    Align, AttributeDef, Block, Drawing, Fill, Insert, Layer, Linetype, Path, Shape, VAlign, bad, check_text_height, tidy,
+    Align, AttributeDef, Block, Drawing, Fill, Insert, Layer, Letters, Linetype, Path, Shape, VAlign, bad, check_text_height, tidy,
 };
 use crate::error::Result;
 
@@ -22,8 +22,8 @@ fn one_line(text: &str) -> String {
 
 /// The height, up to `usual`, at which a text fits a circle or one half of it, and how far its
 /// middle then lies from the circle's; all as parts of the radius.
-fn fitted(text: &str, usual: f64, half: bool) -> (f64, f64) {
-    let wide = line_width(&one_line(text));
+fn fitted(text: &str, usual: f64, half: bool, letters: Letters) -> (f64, f64) {
+    let wide = line_width(&one_line(text)) * letters.stretch_of(text);
     // As wide as the circle is where the far corners of the letters are.
     let fits = |h: f64, off: f64| {
         let far = off + 0.5 * h;
@@ -42,13 +42,14 @@ struct Symbol {
     attributes: Vec<AttributeDef>,
     values: Vec<(String, String)>,
     name: String,
+    letters: Letters,
 }
 
 impl Symbol {
-    fn new(name: String) -> Self {
+    fn new(name: String, letters: Letters) -> Self {
         let mut drawing = Drawing { plot_scale: 1.0, ..Drawing::default() };
         drawing.layer(symbol_layer("0"));
-        Self { drawing, attributes: Vec::new(), values: Vec::new(), name }
+        Self { drawing, attributes: Vec::new(), values: Vec::new(), name, letters }
     }
 
     fn draw(&mut self, shape: Shape) {
@@ -57,7 +58,8 @@ impl Symbol {
 
     fn write(&mut self, tag: String, value: &str, at: DVec2, height: f64, align: Align, valign: VAlign) {
         self.values.push((tag.clone(), one_line(value)));
-        self.attributes.push(AttributeDef { prompt: tag.clone(), align, valign, ..AttributeDef::new(tag, at, height) });
+        let letters = self.letters.unless(Letters::default());
+        self.attributes.push(AttributeDef { prompt: tag.clone(), align, valign, letters, ..AttributeDef::new(tag, at, height) });
     }
 
     /// The symbol on its own, its base point at the origin.
@@ -76,7 +78,7 @@ impl Symbol {
         }
         let parts = [("NUMBER", number, 1.0, if halves { 0.5 } else { 0.7 }), ("SHEET", sheet, -1.0, 0.36)];
         for (tag, value, up, usual) in parts.into_iter().take(1 + halves as usize) {
-            let (height, off) = fitted(value, usual, halves);
+            let (height, off) = fitted(value, usual, halves, self.letters);
             // Smaller letters make another block, whose name says so.
             if height < usual {
                 self.name += &format!("-{}{}", &tag[..1], in_name(height * radius));
@@ -134,17 +136,18 @@ pub fn scale_text(scale: &str) -> String {
 
 /// The title of a view: a circle with its number (over that of the sheet it is on), and a line
 /// as long as the title over it needs, with the scale under it. The base point is the left end.
-pub fn title_symbol(number: &str, sheet: &str, title: &str, scale: &str, height: f64) -> Result<Insert> {
+pub fn title_symbol(number: &str, sheet: &str, title: &str, scale: &str, height: f64, letters: Letters) -> Result<Insert> {
     check_text_height(height)?;
     let radius = 1.625 * height;
     let [title, scale] = [title, scale].map(one_line);
     let small = 0.625 * height;
     // In steps, so that titles of about one length share a block.
-    let wide = (line_width(&title) * height).max(line_width(&scale) * small) + height;
+    let wide = |text: &str, height: f64| line_width(text) * height * letters.stretch_of(text);
+    let wide = wide(&title, height).max(wide(&scale, small)) + height;
     let long = 5.0 * (wide / 5.0).ceil();
     let usual = if height == 4.0 { String::new() } else { format!("-H{}", in_name(height)) };
     let kind = if sheet.trim().is_empty() { "VIEW-TITLE" } else { "VIEW-TITLE-SHEET" };
-    let mut s = Symbol::new(format!("{kind}-{}{usual}", in_name(long)));
+    let mut s = Symbol::new(format!("{kind}-{}{usual}", in_name(long)), letters);
     s.numbered(DVec2::X * radius, radius, number, sheet, "");
     let from = DVec2::X * (2.0 * radius);
     s.draw(Shape::Line(from, from + DVec2::X * long));
@@ -166,14 +169,14 @@ pub struct Pointer<'a> {
 /// An elevation mark: a circle with the number of the elevation (over that of its sheet), on a
 /// filled triangle that points the way it looks. The base point is the middle of the circle. A mark for
 /// several elevations has a circle for each, side by side round the base point.
-pub fn elevation_symbol(pointers: &[Pointer], radius: f64) -> Result<Insert> {
+pub fn elevation_symbol(pointers: &[Pointer], radius: f64, letters: Letters) -> Result<Insert> {
     check_radius(radius)?;
     if pointers.is_empty() || pointers.iter().any(|p| !p.angle_deg.is_finite()) {
         return Err(bad("a mark needs a finite angle for each elevation it points at"));
     }
     let angles: Vec<f64> = pointers.iter().map(|p| whole_turn(p.angle_deg)).collect();
     let sheet = pointers.iter().map(|p| p.sheet.trim()).find(|s| !s.is_empty()).unwrap_or_default();
-    let mut s = Symbol::new(mark_name("ELEVATION-MARK", sheet, radius, &angles));
+    let mut s = Symbol::new(mark_name("ELEVATION-MARK", sheet, radius, &angles), letters);
     let way = |deg: f64| DVec2::from_angle(deg.to_radians());
     // The smallest angle between two that look apart.
     let apart = (0..angles.len())
@@ -220,9 +223,9 @@ fn mark_name(kind: &str, sheet: &str, radius: f64, angles: &[f64]) -> String {
 /// The mark at one end of a cutting line that comes from the direction opposite `out_deg`: a
 /// circle past the end, on a filled triangle that points along `look_deg`. The base point is the end of the
 /// line, which thus stops at the circle at every plot scale.
-fn section_end(number: &str, sheet: &str, out_deg: f64, look_deg: f64, radius: f64) -> Insert {
+fn section_end(number: &str, sheet: &str, out_deg: f64, look_deg: f64, radius: f64, letters: Letters) -> Insert {
     let (out, look) = (whole_turn(out_deg), whole_turn(look_deg));
-    let mut s = Symbol::new(mark_name("SECTION-MARK", sheet, radius, &[out, look]));
+    let mut s = Symbol::new(mark_name("SECTION-MARK", sheet, radius, &[out, look]), letters);
     let center = DVec2::from_angle(out.to_radians()) * radius;
     s.pointer(center, radius, look.to_radians());
     s.numbered(center, radius, number, sheet, "");
@@ -240,6 +243,7 @@ pub struct SectionMark<'a> {
     pub number: &'a str,
     pub sheet: &'a str,
     pub radius: f64,
+    pub letters: Letters,
 }
 
 impl Drawing {
@@ -268,7 +272,7 @@ impl Drawing {
         self.push(line, Shape::Line(mark.from, mark.to));
         let deg = |v: DVec2| v.to_angle().to_degrees();
         for (at, out) in [(mark.from, -along), (mark.to, along)] {
-            let end = section_end(mark.number, mark.sheet, deg(out), deg(look), mark.radius);
+            let end = section_end(mark.number, mark.sheet, deg(out), deg(look), mark.radius, mark.letters);
             self.add_symbol(end, at, layer);
         }
         Ok(())
