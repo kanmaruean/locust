@@ -3,7 +3,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use algo_core::drawing::{Drawing, Image, render_drawing_png, write_dxf, write_svg};
+use algo_core::drawing::{Drawing, Image, render_drawing_png, write_dxf, write_pdf, write_svg};
 use algo_core::export::{write_glb, write_mesh_step_faceted, write_obj, write_stl_binary};
 use algo_core::ifc::write_ifc;
 use algo_core::{RenderOptions, render_mesh_png, write_step};
@@ -17,6 +17,7 @@ pub enum ExportKind {
     Step,
     Dxf,
     Svg,
+    Pdf,
     Ifc,
     /// Tables: parts lists and panel lists.
     Csv,
@@ -39,10 +40,11 @@ impl ExportKind {
             Some("step" | "stp") => Ok(Self::Step),
             Some("dxf") => Ok(Self::Dxf),
             Some("svg") => Ok(Self::Svg),
+            Some("pdf") => Ok(Self::Pdf),
             Some("ifc") => Ok(Self::Ifc),
             Some("csv") => Ok(Self::Csv),
             other => Err(format!(
-                "unsupported or missing export format {:?}; use obj, stl, glb, step, ifc, dxf, svg, or csv",
+                "unsupported or missing export format {:?}; use obj, stl, glb, step, ifc, dxf, svg, pdf, or csv",
                 other
             )),
         }
@@ -84,7 +86,7 @@ impl StepWritten {
 }
 
 /// Export an evaluated graph's geometry to `out_path` and explicitly flush the file buffer.
-/// `sheet` picks one sheet of a drawing for SVG, which shows them all otherwise.
+/// `sheet` picks one sheet of a drawing for PDF and SVG, which show them all otherwise.
 /// Returns what kind of STEP file was written, or `None` for the mesh formats.
 pub fn export_eval_output(
     eval_output: &EvalOutput,
@@ -127,7 +129,7 @@ fn drawing_of(eval_output: &EvalOutput, sheet: Option<&str>) -> Result<Drawing, 
 
 /// Said when one sheet was asked for but the file holds them all.
 fn sheet_note(kind: ExportKind, sheet: Option<&str>) -> Option<String> {
-    sheet.filter(|_| kind == ExportKind::Dxf).map(|_| "a DXF file holds every sheet of the drawing; one alone can be written as SVG or PNG".to_string())
+    sheet.filter(|_| kind == ExportKind::Dxf).map(|_| "a DXF file holds every sheet of the drawing; one alone can be written as PDF, SVG or PNG".to_string())
 }
 
 /// What a PNG render of a graph shows: its solids and meshes, or its drawing when it outputs
@@ -191,12 +193,13 @@ pub fn ifc_left_out(eval_output: &EvalOutput) -> Option<String> {
 }
 
 /// What else to know about a file just written to `path`: what an IFC file leaves out, that a DXF
-/// has more than the `sheet` asked for, and the pictures it only names, which are written next to
-/// it here.
+/// has more than the `sheet` asked for, the pictures it only names, which are written next to it
+/// here, and those a PDF can't show.
 pub fn after_export(eval_output: &EvalOutput, kind: ExportKind, path: &Path, sheet: Option<&str>) -> Option<String> {
     let notes = match kind {
         ExportKind::Ifc => [ifc_left_out(eval_output), None],
         ExportKind::Dxf => [sheet_note(kind, sheet), write_pictures(&pictures(eval_output), path)],
+        ExportKind::Pdf => [missing_pictures(eval_output, sheet), None],
         _ => [None, None],
     };
     notes.into_iter().flatten().reduce(|a, b| format!("{a}. {b}"))
@@ -206,6 +209,7 @@ pub fn after_export(eval_output: &EvalOutput, kind: ExportKind, path: &Path, she
 pub fn after_download(eval_output: &EvalOutput, kind: ExportKind) -> Option<String> {
     match kind {
         ExportKind::Ifc => ifc_left_out(eval_output),
+        ExportKind::Pdf => missing_pictures(eval_output, None),
         ExportKind::Dxf => {
             let paths: Vec<String> = pictures(eval_output).iter().map(|p| p.path.clone()).collect();
             (!paths.is_empty()).then(|| {
@@ -221,6 +225,18 @@ pub fn after_download(eval_output: &EvalOutput, kind: ExportKind) -> Option<Stri
 
 fn pictures(eval_output: &EvalOutput) -> Vec<Arc<Image>> {
     eval_output.collect_drawing().ok().and_then(|d| d.pictures().ok()).unwrap_or_default()
+}
+
+/// Which pictures a PDF is printed without, as nobody gave their files.
+fn missing_pictures(eval_output: &EvalOutput, sheet: Option<&str>) -> Option<String> {
+    let pictures = drawing_of(eval_output, sheet).ok()?.pictures().ok()?;
+    let paths: Vec<&str> = pictures.iter().filter(|p| p.is_missing()).map(|p| p.path.as_str()).collect();
+    (!paths.is_empty()).then(|| {
+        format!(
+            "these pictures were not given, so the PDF doesn't show them: {}; wire them to `pictures` of `dxf_sheet` with `drawing_image`",
+            paths.join(", ")
+        )
+    })
 }
 
 /// Write each picture where the DXF at `dxf` looks for it, if that is in the DXF's own folder.
@@ -290,14 +306,15 @@ fn write_beside(folder: &Path, parts: &[&str], bytes: &[u8]) -> io::Result<bool>
     }
 }
 
-/// The geometry one export writes: a drawing for DXF and SVG, a building for IFC, exact solids for
-/// STEP when there are any, otherwise one mesh.
+/// The geometry one export writes: a drawing for DXF, SVG and PDF, a building for IFC, exact solids
+/// for STEP when there are any, otherwise one mesh.
 /// A STEP export of a graph that outputs both solids and meshes is refused, since the exact
 /// file can hold only the solids and the meshes would be left out without a word.
 enum ExportGeometry<'a> {
     Breps(Vec<&'a algo_core::Brep>),
     Mesh(algo_core::Mesh),
-    Drawing(Drawing),
+    /// With the graph's name, for the title of a PDF.
+    Drawing(Drawing, String),
     /// With the graph's name, for the project.
     Building(algo_core::Building, String),
     Table(String),
@@ -310,17 +327,17 @@ impl<'a> ExportGeometry<'a> {
         step: StepRequirement,
         sheet: Option<&str>,
     ) -> Result<Self, String> {
+        let name = || eval_output.graph_name.clone().unwrap_or_default();
         match (kind, sheet) {
-            (ExportKind::Svg, _) => return drawing_of(eval_output, sheet).map(Self::Drawing),
-            (ExportKind::Dxf, _) => return eval_output.collect_drawing().map(Self::Drawing),
+            (ExportKind::Svg | ExportKind::Pdf, _) => return drawing_of(eval_output, sheet).map(|d| Self::Drawing(d, name())),
+            (ExportKind::Dxf, _) => return eval_output.collect_drawing().map(|d| Self::Drawing(d, name())),
             (_, Some(name)) => {
-                return Err(format!("sheet '{name}' can be picked for SVG and PNG only; the other formats hold no sheets"));
+                return Err(format!("sheet '{name}' can be picked for PDF, SVG and PNG only; the other formats hold no sheets"));
             }
             _ => {}
         }
         if kind == ExportKind::Ifc {
-            let project = eval_output.graph_name.clone().unwrap_or_default();
-            return eval_output.collect_building().map(|b| Self::Building(b, project));
+            return eval_output.collect_building().map(|b| Self::Building(b, name()));
         }
         if kind == ExportKind::Csv {
             return eval_output.collect_table().map(Self::Table);
@@ -364,16 +381,17 @@ impl<'a> ExportGeometry<'a> {
                 let faces = breps.iter().map(|b| b.stats().face_count).sum();
                 Ok(Some(StepWritten { mode: "advanced_nurbs_brep", faces }))
             }
-            (Self::Drawing(d), ExportKind::Svg) => write_svg(d, writer).map_err(fail).map(|_| None),
-            (Self::Drawing(d), _) => write_dxf(d, writer).map_err(fail).map(|_| None),
+            (Self::Drawing(d, _), ExportKind::Svg) => write_svg(d, writer).map_err(fail).map(|_| None),
+            (Self::Drawing(d, title), ExportKind::Pdf) => write_pdf(d, title, writer).map_err(fail).map(|_| None),
+            (Self::Drawing(d, _), _) => write_dxf(d, writer).map_err(fail).map(|_| None),
             (Self::Building(b, project), _) => write_ifc(b, project, writer).map_err(fail).map(|_| None),
             (Self::Table(t), _) => {
                 // Spreadsheets take a file with other letters for UTF-8 only when it starts with this mark.
                 let mark = if t.is_ascii() { "" } else { "\u{feff}" };
                 write!(writer, "{mark}{t}").map_err(|e| format!("export failed: {e}")).map(|_| None)
             }
-            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg | ExportKind::Ifc | ExportKind::Csv) => {
-                unreachable!("DXF and SVG take drawings, IFC a building, CSV a table")
+            (Self::Mesh(_), ExportKind::Dxf | ExportKind::Svg | ExportKind::Pdf | ExportKind::Ifc | ExportKind::Csv) => {
+                unreachable!("DXF, SVG and PDF take drawings, IFC a building, CSV a table")
             }
             (Self::Mesh(mesh), ExportKind::Step) => {
                 write_mesh_step_faceted(mesh, writer).map_err(fail)?;
@@ -554,12 +572,22 @@ mod tests {
         };
         assert!(write("svg", Some("b")).unwrap().contains(r#"width="210mm" height="297mm""#));
         assert!(write("svg", None).unwrap().contains(r#"width="670mm""#), "both side by side");
+        // A PDF has a page for each, as big as its paper: A3 across and A4 upright, in points.
+        let pages = |sheet: Option<&str>| {
+            let mut file = Vec::new();
+            ExportGeometry::collect(&out, ExportKind::Pdf, StepRequirement::Auto, sheet)?.write(ExportKind::Pdf, &mut file)?;
+            let text = String::from_utf8_lossy(&file).into_owned();
+            Ok::<Vec<String>, String>(text.split("/MediaBox[0 0 ").skip(1).map(|p| p[..p.find(']').unwrap()].to_string()).collect())
+        };
+        assert_eq!(pages(None).unwrap(), ["1190.5512 841.8898", "595.2756 841.8898"]);
+        assert_eq!(pages(Some("b")).unwrap(), ["595.2756 841.8898"]);
+        assert!(pages(Some("C")).unwrap_err().contains("the sheets are A, B"));
         // DXF keeps both, and says so.
         assert_eq!(write("dxf", Some("B")).unwrap().matches("AcDbPlotSettings").count(), 3, "with the model's tab");
         assert!(sheet_note(ExportKind::Dxf, Some("B")).unwrap().contains("every sheet"));
         assert_eq!((sheet_note(ExportKind::Dxf, None), sheet_note(ExportKind::Svg, Some("B"))), (None, None));
         assert!(write("svg", Some("C")).unwrap_err().contains("the sheets are A, B"));
-        assert!(write("glb", Some("A")).unwrap_err().contains("SVG and PNG only"));
+        assert!(write("glb", Some("A")).unwrap_err().contains("PDF, SVG and PNG only"));
         assert!(!path("svg").exists() && !path("glb").exists());
         let Picture::Drawing(d) = Picture::of(&out, Some("A")).unwrap() else { panic!() };
         assert_eq!(d.layouts.len(), 1);
@@ -621,6 +649,24 @@ mod tests {
         let note = write_pictures(&logo, &dir.join("sheet.dxf")).unwrap();
         assert!(note.contains(r"next to it: .\art\logo.png") && !note.contains("not given"), "{note}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The office's template names a logo that isn't given: a PDF says it is printed without it.
+    #[test]
+    fn a_pdf_says_which_pictures_it_lacks() {
+        let mut lacks = with_pictures("logo.png", "mark.png");
+        assert_eq!(after_export(&lacks, ExportKind::Pdf, Path::new("sheet.pdf"), None), None);
+        let Some((_, tree)) = lacks.outputs.first_mut() else { panic!() };
+        let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
+        let layer = d.layer(algo_core::drawing::Layer::new("0", 7, algo_core::drawing::Linetype::Continuous, 25));
+        let image = Arc::new(Image::missing(r"..\logo.jpg", [4, 4]));
+        let picture = algo_core::drawing::Picture { image, at: glam::DVec2::ZERO, across: glam::DVec2::X, up: glam::DVec2::Y, fade: 0, window: None, look: None };
+        d.push(layer, algo_core::drawing::Shape::Image(picture));
+        *tree = algo_core::DataTree::singleton(algo_core::Value::Drawing(d));
+        for note in [after_export(&lacks, ExportKind::Pdf, Path::new("sheet.pdf"), None), after_download(&lacks, ExportKind::Pdf)] {
+            let note = note.unwrap();
+            assert!(note.contains(r"doesn't show them: ..\logo.jpg; wire") && !note.contains("mark.png"), "{note}");
+        }
     }
 
     #[test]

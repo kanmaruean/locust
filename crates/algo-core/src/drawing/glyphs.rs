@@ -1,4 +1,5 @@
-//! Letters as filled outlines, for where Locust draws text itself: PNG pictures and the preview.
+//! Letters as filled outlines, for where Locust draws text itself: PNG pictures and the preview. A
+//! PDF gets the same letters in the same places, as text in the fonts themselves.
 //!
 //! The fonts come with Locust (`fonts/`), so a picture is the same on every computer: Liberation
 //! Sans, whose letters are exactly as wide as Arial's, and Noto Sans Thai Looped, whose letters
@@ -8,7 +9,7 @@ use std::sync::{LazyLock, OnceLock};
 
 use glam::DVec2;
 use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
-use rustybuzz::{Direction, Face, ShapePlan, UnicodeBuffer, script};
+use rustybuzz::{Direction, Face, GlyphInfo, GlyphPosition, ShapePlan, UnicodeBuffer, script};
 
 use super::text::{Align, CAPITAL, VAlign, advance, is_thai, lay_lines, line_width};
 use super::{Font, Letters};
@@ -25,20 +26,20 @@ struct Fonts {
     thin_thai: FontFile,
 }
 
+macro_rules! font {
+    ($name:literal) => {
+        FontFile::new($name, include_bytes!(concat!("../../fonts/", $name, ".ttf")))
+    };
+}
+
 static FONTS: LazyLock<Fonts> = LazyLock::new(|| Fonts {
-    latin: [
-        FontFile::new(include_bytes!("../../fonts/LiberationSans-Regular.ttf")),
-        FontFile::new(include_bytes!("../../fonts/LiberationSans-Bold.ttf")),
-    ],
-    thai: [
-        FontFile::new(include_bytes!("../../fonts/NotoSansThaiLooped-Regular.ttf")),
-        FontFile::new(include_bytes!("../../fonts/NotoSansThaiLooped-Bold.ttf")),
-    ],
-    thin_thai: FontFile::new(include_bytes!("../../fonts/NotoSansThaiLooped-Light.ttf")),
+    latin: [font!("LiberationSans-Regular"), font!("LiberationSans-Bold")],
+    thai: [font!("NotoSansThaiLooped-Regular"), font!("NotoSansThaiLooped-Bold")],
+    thin_thai: font!("NotoSansThaiLooped-Light"),
 });
 
 /// The sign to draw in place of one the fonts lack.
-fn alike(c: char) -> Option<char> {
+pub(crate) fn alike(c: char) -> Option<char> {
     Some(match c {
         '⌀' | '∅' => 'Ø',
         '\u{2011}' => '-',
@@ -48,15 +49,27 @@ fn alike(c: char) -> Option<char> {
     })
 }
 
-struct FontFile {
-    face: Face<'static>,
+pub(crate) struct FontFile {
+    /// Its name in the way of PostScript.
+    pub name: &'static str,
+    pub face: Face<'static>,
     /// How the font sets Thai: gathered once, as that takes longer than setting a text.
     plan: OnceLock<ShapePlan>,
     /// One unit of the font, across and up, in capital heights. A text is as wide as Arial's at
     /// its size, and its capitals are as high as it says: Liberation's own are a little lower.
-    unit: DVec2,
+    pub unit: DVec2,
     /// Every glyph's outline, read when it is first drawn.
     glyphs: Vec<OnceLock<Glyph>>,
+}
+
+/// A glyph on a line, in capital heights.
+struct Step {
+    glyph: GlyphId,
+    /// How far it is off its place, and the room it takes.
+    off: DVec2,
+    room: f64,
+    /// Where in the text the letters start that it belongs to.
+    from: usize,
 }
 
 /// The outline of a letter in capital heights, from its left end on the line it stands on.
@@ -72,44 +85,48 @@ struct Glyph {
 pub type Solid = (Vec<DVec2>, Vec<[u32; 3]>);
 
 impl FontFile {
-    fn new(file: &'static [u8]) -> Self {
+    fn new(name: &'static str, file: &'static [u8]) -> Self {
         let face = Face::from_slice(file, 0).expect("the fonts of Locust can be read");
         let capital = face.capital_height().expect("the fonts of Locust have capitals");
         let unit = DVec2::new(1.0 / (CAPITAL * f64::from(face.units_per_em())), 1.0 / f64::from(capital));
         let glyphs = (0..face.number_of_glyphs()).map(|_| OnceLock::new()).collect();
-        Self { face, plan: OnceLock::new(), unit, glyphs }
+        Self { name, face, plan: OnceLock::new(), unit, glyphs }
     }
 
     fn advance(&self, glyph: GlyphId) -> f64 {
         self.unit.x * f64::from(self.face.glyph_hor_advance(glyph).unwrap_or(0))
     }
 
-    /// The glyphs of a stretch of letters, how far each is off its place, and the room it takes.
-    fn run(&self, letters: &str) -> Vec<(GlyphId, DVec2, f64)> {
+    /// The glyphs of a stretch of letters.
+    fn run(&self, letters: &str) -> Vec<Step> {
         let own = |c| self.face.glyph_index(c);
-        let glyph = |c| match own(c).or_else(|| own(alike(c)?)) {
-            Some(glyph) => (glyph, DVec2::ZERO, self.advance(glyph)),
+        let glyph = |(from, c)| match own(c).or_else(|| own(alike(c)?)) {
+            Some(glyph) => Step { glyph, off: DVec2::ZERO, room: self.advance(glyph), from },
             // A sign the font lacks shows as the font's box, so it is seen to be there.
-            None => (GlyphId(0), DVec2::new(0.5 * (advance(c) - self.advance(GlyphId(0))), 0.0), advance(c)),
+            None => {
+                let off = DVec2::new(0.5 * (advance(c) - self.advance(GlyphId(0))), 0.0);
+                Step { glyph: GlyphId(0), off, room: advance(c), from }
+            }
         };
-        letters.chars().map(glyph).collect()
+        letters.char_indices().map(glyph).collect()
     }
 
     /// The same for a stretch of Thai: the font's own rules put the marks above and below the
     /// letters, and on each other.
-    fn thai_run(&self, letters: &str) -> Vec<(GlyphId, DVec2, f64)> {
+    fn thai_run(&self, letters: &str) -> Vec<Step> {
         let plan = self.plan.get_or_init(|| ShapePlan::new(&self.face, Direction::LeftToRight, Some(script::THAI), None, &[]));
         let mut buffer = UnicodeBuffer::new();
         buffer.push_str(letters);
         buffer.set_direction(Direction::LeftToRight);
         buffer.set_script(script::THAI);
         let set = rustybuzz::shape_with_plan(&self.face, plan, buffer);
-        let glyphs = set.glyph_infos().iter().map(|g| GlyphId(g.glyph_id as u16));
-        let places = set.glyph_positions().iter();
-        glyphs
-            .zip(places)
-            .map(|(g, p)| (g, DVec2::new(p.x_offset.into(), p.y_offset.into()) * self.unit, self.unit.x * f64::from(p.x_advance)))
-            .collect()
+        let step = |(g, p): (&GlyphInfo, &GlyphPosition)| Step {
+            glyph: GlyphId(g.glyph_id as u16),
+            off: DVec2::new(p.x_offset.into(), p.y_offset.into()) * self.unit,
+            room: self.unit.x * f64::from(p.x_advance),
+            from: g.cluster as usize,
+        };
+        set.glyph_infos().iter().zip(set.glyph_positions()).map(step).collect()
     }
 
     fn glyph(&self, id: GlyphId) -> &Glyph {
@@ -229,29 +246,33 @@ fn turns_around(loops: &[Vec<DVec2>], p: DVec2) -> i32 {
         .sum()
 }
 
-/// A letter in its place: its left end on its line, and how many times as wide as the font has it.
-struct Placed {
-    glyph: &'static Glyph,
-    at: DVec2,
-    wide: f64,
+/// Letters of one font in a row, in capital heights from the text's position, before it is turned.
+pub(crate) struct Stretch<'a> {
+    pub font: &'static FontFile,
+    /// How many times as wide as the font has them they are.
+    pub wide: f64,
+    pub text: &'a str,
+    /// Each glyph, where its left end stands on its line, and where in `text` its letters start.
+    pub glyphs: Vec<(GlyphId, DVec2, usize)>,
 }
 
-impl Placed {
-    /// A point of the letter where it stands.
-    fn on(&self, p: DVec2) -> DVec2 {
-        self.at + DVec2::new(self.wide * p.x, p.y)
+impl Stretch<'_> {
+    /// The outlines of its glyphs, a point of each put where it stands.
+    fn outlines(&self) -> impl Iterator<Item = (&'static Glyph, impl Fn(DVec2) -> DVec2 + use<>)> + '_ {
+        let (font, wide) = (self.font, self.wide);
+        self.glyphs.iter().map(move |&(id, at, _)| (font.glyph(id), move |p: DVec2| at + DVec2::new(wide * p.x, p.y)))
     }
 }
 
 /// The letters of a text in capital heights from its position, before it is turned. Every picture
 /// of a text is made from this, so this is where its font is chosen.
-fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed> {
+pub(crate) fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Stretch<'_>> {
     let bold = letters.is_bold();
     let latin = &FONTS.latin[usize::from(bold)];
     let thin = !bold && letters.font.is_some_and(Font::is_thin_thai);
     let thai = if thin { &FONTS.thin_thai } else { &FONTS.thai[usize::from(bold)] };
     let arial = Letters { bold, ..Letters::default() }.stretch();
-    let mut out: Vec<Placed> = Vec::new();
+    let mut out: Vec<Stretch> = Vec::new();
     for (start, line) in lay_lines(text, Align::Left, valign) {
         let first = out.len();
         let mut at = start;
@@ -260,23 +281,25 @@ fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed
             let (run, after) = rest.split_at(rest.find(|d| is_thai(d) != is_thai(c)).unwrap_or(rest.len()));
             rest = after;
             let font = if is_thai(c) { thai } else { latin };
-            let glyphs = if is_thai(c) { font.thai_run(run) } else { font.run(run) };
-            let natural: f64 = glyphs.iter().map(|g| g.2).sum();
+            let steps = if is_thai(c) { font.thai_run(run) } else { font.run(run) };
+            let natural: f64 = steps.iter().map(|g| g.room).sum();
             // The letters stand in for those of the font a CAD program takes, in the room those
             // have: Liberation's are as wide as Arial's, and Noto's Thai is a little wider than most.
             let own = if is_thai(c) { natural / line_width(run).max(1e-9) } else { arial };
             let wide = if own > 0.0 { letters.stretch_of(run) / own } else { letters.width };
-            for (glyph, off, room) in glyphs {
-                out.push(Placed { glyph: font.glyph(glyph), at: at + off * DVec2::new(wide, 1.0), wide });
-                at.x += wide * room;
-            }
+            let place = |s: Step| {
+                let here = at + s.off * DVec2::new(wide, 1.0);
+                at.x += wide * s.room;
+                (s.glyph, here, s.from)
+            };
+            out.push(Stretch { font, wide, text: run, glyphs: steps.into_iter().map(place).collect() });
         }
         let before = match align {
             Align::Left => 0.0,
             Align::Center => 0.5 * at.x,
             Align::Right => at.x,
         };
-        out[first..].iter_mut().for_each(|p| p.at.x -= before);
+        out[first..].iter_mut().flat_map(|s| &mut s.glyphs).for_each(|g| g.1.x -= before);
     }
     out
 }
@@ -292,7 +315,7 @@ pub(crate) fn letter_room(c: char, letters: Letters) -> (f64, [f64; 2]) {
     let bold = letters.is_bold();
     let font = &FONTS.latin[usize::from(bold)];
     let wide = letters.stretch_of(word) / Letters { bold, ..Letters::default() }.stretch();
-    let Some(&(glyph, off, room)) = font.run(word).first() else { return (0.0, [0.0; 2]) };
+    let Some(&Step { glyph, off, room, .. }) = font.run(word).first() else { return (0.0, [0.0; 2]) };
     let xs = || font.glyph(glyph).loops.iter().flatten().map(|c| off.x + c[1].x);
     let empty = xs().reduce(f64::min).zip(xs().reduce(f64::max)).map_or([0.0; 2], |(from, to)| [from, room - to]);
     (room * wide, empty.map(|e| e * wide))
@@ -302,16 +325,18 @@ pub(crate) fn letter_room(c: char, letters: Letters) -> (f64, [f64; 2]) {
 /// other way round leaves a hole), curves within `tol`; in capital heights from the text's position.
 pub(crate) fn outlines(text: &str, align: Align, valign: VAlign, letters: Letters, tol: f64) -> Vec<Vec<Vec<DVec2>>> {
     let set = set(text, align, valign, letters);
-    set.iter().map(|p| p.glyph.points(tol).map(|l| l.into_iter().map(|q| p.on(q)).collect()).collect()).collect()
+    let glyphs = set.iter().flat_map(Stretch::outlines);
+    glyphs.map(|(glyph, on)| glyph.points(tol).map(|l| l.into_iter().map(&on).collect()).collect()).collect()
 }
 
 /// The same letters as triangles.
 pub(crate) fn solid(text: &str, align: Align, valign: VAlign, letters: Letters) -> Solid {
     let mut out = Solid::default();
-    for p in set(text, align, valign, letters) {
-        let (corners, triangles) = p.glyph.solid.get_or_init(|| p.glyph.filled());
+    let set = set(text, align, valign, letters);
+    for (glyph, on) in set.iter().flat_map(Stretch::outlines) {
+        let (corners, triangles) = glyph.solid.get_or_init(|| glyph.filled());
         let base = out.0.len() as u32;
-        out.0.extend(corners.iter().map(|&q| p.on(q)));
+        out.0.extend(corners.iter().map(|&q| on(q)));
         out.1.extend(triangles.iter().map(|t| t.map(|i| base + i)));
     }
     out

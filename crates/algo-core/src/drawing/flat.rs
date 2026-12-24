@@ -1,5 +1,5 @@
 //! A drawing taken apart to plain shapes: blocks replaced by what they show, for everything that
-//! draws one (SVG, PNG, the preview, the sheets' viewports).
+//! draws one (SVG, PDF, PNG, the preview, the sheets' viewports).
 
 use std::borrow::Cow;
 use std::collections::HashMap;

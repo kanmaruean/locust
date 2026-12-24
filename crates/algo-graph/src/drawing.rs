@@ -1,5 +1,5 @@
 //! Drawing nodes: sections and contours as curves, and 2D drawings (plans, elevations, sections)
-//! on layers, for DXF and SVG export. The work is done by `algo_core::drawing`.
+//! on layers, for DXF, SVG and PDF export. The work is done by `algo_core::drawing`.
 
 use std::collections::BTreeMap;
 
@@ -145,7 +145,7 @@ impl NodeOp for DrawingViewNode {
         NodeMeta {
             op: "drawing_view".into(),
             category: "drawing".into(),
-            description: "A 2D drawing of solids, meshes and curves seen from one side, at real size, with hidden lines removed or dashed: a plan, elevation or isometric for DXF or SVG export. Visible lines go on layer `VISIBLE`, hidden ones on `HIDDEN`. A B-Rep's straight edges, circles and the outlines of its cylinders, cones and spheres are exact lines, arcs and ellipses; freeform faces give polylines. Overlapping lines are drawn once. Drawing coordinates are the model's own (a plan keeps x and y).".into(),
+            description: "A 2D drawing of solids, meshes and curves seen from one side, at real size, with hidden lines removed or dashed: a plan, elevation or isometric for DXF, SVG or PDF export. Visible lines go on layer `VISIBLE`, hidden ones on `HIDDEN`. A B-Rep's straight edges, circles and the outlines of its cylinders, cones and spheres are exact lines, arcs and ellipses; freeform faces give polylines. Overlapping lines are drawn once. Drawing coordinates are the model's own (a plan keeps x and y).".into(),
             inputs: vec![
                 port("geometry", ValueType::Any, ParamAccess::List, None, GEOMETRY),
                 view,

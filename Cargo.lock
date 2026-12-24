@@ -85,6 +85,7 @@ dependencies = [
  "base64 0.22.1",
  "glam",
  "jpeg-decoder",
+ "miniz_oxide 0.8.9",
  "png 0.17.16",
  "ruststep",
  "rustybuzz",

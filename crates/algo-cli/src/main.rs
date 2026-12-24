@@ -63,7 +63,7 @@ enum Commands {
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
-        /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf or .svg for drawings and curves;
+        /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf, .svg or .pdf for drawings and curves;
         /// .ifc for buildings from `building_frame`, `building_walls` and `building_slabs`; .csv for the tables of
         /// `parts_list` and `cutting_sheets`).
         #[arg(short, long)]
@@ -75,8 +75,9 @@ enum Commands {
         /// for meshes; `exact` fails instead of writing a faceted file.
         #[arg(long, value_enum, default_value_t = CliStep::Auto)]
         step: CliStep,
-        /// Show only this sheet of a drawing with sheets (from `drawing_layout`), as an SVG of the paper's
-        /// size. All sheets go side by side without it; a DXF file always holds them all.
+        /// Show only this sheet of a drawing with sheets (from `drawing_layout`), as a PDF or SVG of the
+        /// paper's size. Without it a PDF has a page for each sheet, and an SVG shows them side by side;
+        /// a DXF file always holds them all.
         #[arg(long, value_name = "NAME", requires = "out")]
         sheet: Option<String>,
         /// Output structured JSON inspection report.
@@ -263,6 +264,7 @@ enum ExportFormat {
     Step,
     Dxf,
     Svg,
+    Pdf,
     Ifc,
     Csv,
 }
@@ -276,6 +278,7 @@ impl ExportFormat {
             ExportFormat::Step => "step",
             ExportFormat::Dxf => "dxf",
             ExportFormat::Svg => "svg",
+            ExportFormat::Pdf => "pdf",
             ExportFormat::Ifc => "ifc",
             ExportFormat::Csv => "csv",
         }

@@ -185,7 +185,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_graph",
-            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf or .svg (drawings from `drawing_view`, `drawing_section`, `drawing_sheet` and `drawing_layout`, or curves), or .ifc (frames, walls and slabs from the `building_` nodes, for BIM programs), or .csv (tables from `parts_list` and `cutting_sheets`).",
+            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf, .svg or .pdf (drawings from `drawing_view`, `drawing_section`, `drawing_sheet` and `drawing_layout`, or curves), or .ifc (frames, walls and slabs from the `building_` nodes, for BIM programs), or .csv (tables from `parts_list` and `cutting_sheets`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,7 +199,7 @@ fn tool_definitions() -> Value {
                     },
                     "out_path": {
                         "type": "string",
-                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, .svg, .ifc, or .csv)."
+                        "description": "Optional output file path (.obj, .stl, .glb, .step/.stp, .dxf, .svg, .pdf, .ifc, or .csv)."
                     },
                     "show_in_preview": {
                         "type": "boolean",
@@ -212,12 +212,12 @@ fn tool_definitions() -> Value {
                     },
                     "format": {
                         "type": "string",
-                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg", "ifc", "csv"],
+                        "enum": ["obj", "stl", "glb", "step", "dxf", "svg", "pdf", "ifc", "csv"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
                     },
                     "sheet": {
                         "type": "string",
-                        "description": "Optional name of one sheet of a drawing with sheets (from `drawing_layout`), to write only that one as .svg, at the paper's size. All go side by side without it; a .dxf always holds every sheet."
+                        "description": "Optional name of one sheet of a drawing with sheets (from `drawing_layout`), to write only that one as .pdf or .svg, at the paper's size. Without it a .pdf has a page for each sheet and an .svg shows them side by side; a .dxf always holds every sheet."
                     },
                     "step": {
                         "type": "string",
@@ -1028,6 +1028,11 @@ mod tests {
         let svg = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(svg.contains(r#"width="420mm" height="297mm""#));
+        let path = path.with_extension("pdf");
+        assert_eq!(call("eval_graph", json!({ "out_path": path }))["isError"], false);
+        let pdf = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/MediaBox[0 0 1190.5512 841.8898]"));
     }
 
     #[test]

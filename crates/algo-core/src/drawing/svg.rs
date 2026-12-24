@@ -10,25 +10,14 @@ use super::glyphs::letter_room;
 use super::sheet::PAPER_EDGE;
 use super::text::lay_lines;
 use super::{
-    Align, Drawing, Entity, Font, HATCH_SPACING, Ink, Letters, Path, Pen, Picture, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
-    color::plotted_rgb,
+    Align, Drawing, Entity, Font, HATCH_SPACING, Ink, Letters, Path, Pen, Picture, Shape, THINNEST, bulge_arc, hatch_lines, tidy,
+    color::paper_rgb,
 };
 use crate::error::{CoreError, Result};
 
-/// An AutoCAD colour index on white paper: the named ones a little darker than on screen, black
-/// for 7, grey for white. `plotted` gives them as they come out of a plotter instead.
+/// An AutoCAD colour index on white paper, as [`paper_rgb`] has it.
 fn css_color(index: u8, plotted: bool) -> String {
-    let [r, g, b] = match index {
-        i if plotted => plotted_rgb(i),
-        2 => [0xc8, 0xa8, 0x00],
-        3 => [0x00, 0xa0, 0x00],
-        4 => [0x00, 0xa0, 0xa0],
-        6 => [0xc0, 0x00, 0xc0],
-        7 => [0x00; 3],
-        9 => [0xa0; 3],
-        0 | 255 => [0x60; 3],
-        i => index_rgb(i),
-    };
+    let [r, g, b] = paper_rgb(index, plotted);
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 

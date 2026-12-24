@@ -25,7 +25,7 @@ pub enum ValueType {
     Curve,
     Mesh,
     Brep,
-    /// Flat geometry on named layers, for DXF and SVG export.
+    /// Flat geometry on named layers, for DXF, SVG and PDF export.
     Drawing,
     /// Beams, columns, braces, walls and slabs with their materials, for IFC export.
     Building,
