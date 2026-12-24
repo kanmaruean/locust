@@ -5,7 +5,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use glam::{DAffine2, DVec2, DVec3};
 
-use super::annotate::arrow;
+use super::annotate::{SMALLEST, arrow};
 use super::text::{LINE_PITCH, line_width, text_size, wrap};
 use super::{Align, Drawing, Entity, Fill, Ink, Layer, Letters, Linetype, Path, Shape, StyledText, VAlign, bad, check_text_height};
 use crate::error::Result;
@@ -372,8 +372,8 @@ impl Drawing {
         if !(0.0..=90.0).contains(&spec.lean_deg) {
             return Err(bad(format!("elbow_angle_deg must be from 0 to 90, got {}", spec.lean_deg)));
         }
-        if spec.arrow != 0.0 && !(0.5..=20.0).contains(&spec.arrow) {
-            return Err(bad(format!("arrow_mm must be from 0.5 to 20, or 0 for arrows as long as the text is high; got {}", spec.arrow)));
+        if spec.arrow != 0.0 && !(SMALLEST..=20.0).contains(&spec.arrow) {
+            return Err(bad(format!("arrow_mm must be from {SMALLEST} to 20, or 0 for arrows as long as the text is high; got {}", spec.arrow)));
         }
         for (what, v) in [("gap_mm", spec.gap), ("dogleg_mm", spec.landing)] {
             if let Some(v) = v.filter(|v| !(0.0..=200.0).contains(v)) {

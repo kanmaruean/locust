@@ -74,8 +74,12 @@ impl DimStyle {
     }
 }
 
+/// The smallest text and arrows on paper, in mm. Offices do plot text too small to read on paper: the
+/// ports of a schematic at 0.39 mm on A3, to be zoomed into on screen. A height given in metres is still caught.
+pub(crate) const SMALLEST: f64 = 0.1;
+
 pub fn check_text_height(h: f64) -> Result<()> {
-    if (0.5..=100.0).contains(&h) { Ok(()) } else { Err(bad(format!("text_height_mm must be from 0.5 to 100, got {h}"))) }
+    if (SMALLEST..=100.0).contains(&h) { Ok(()) } else { Err(bad(format!("text_height_mm must be from {SMALLEST} to 100, got {h}"))) }
 }
 
 /// A size as it is written: at most `decimals` places, no zeros at the end.

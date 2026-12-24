@@ -177,6 +177,24 @@ fn every_height_given_is_the_height_written() {
     check_heights(&chain(&[("drawing_table", table)]).unwrap(), &[("RACK", 2.043), ("ITEM", 1.835), ("AMPLIFIER", 1.986)]);
 }
 
+/// The ports of an office's schematic: 0.39 mm on A3, read by zooming in.
+#[test]
+fn text_far_too_small_for_paper_is_written_as_asked() {
+    let note = |more: Json| {
+        let mut note = json!({ "points": [[0, 0, 0]], "texts": ["USB-C"], "arrow": false, "text_height_mm": 0.392 });
+        note.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        chain(&[("title_symbol", json!({ "titles": ["HALL"] })), ("drawing_notes", note)])
+    };
+    check_heights(&note(json!({})).unwrap(), &[("USB-C", 0.392)]);
+    let leader = note(json!({ "arrow": true, "arrow_mm": 0.3, "gap_mm": 0.1 })).unwrap();
+    check_heights(&leader, &[("USB-C", 0.392)]);
+    let table = json!({ "rows": ["01 | HDMI"], "separator": "|", "width_mm": 10.0, "text_height_mm": 0.392 });
+    check_heights(&chain(&[("drawing_table", table)]).unwrap(), &[("HDMI", 0.392)]);
+    // 2.5 mm typed in metres.
+    let e = note(json!({ "text_height_mm": 0.0025 })).err().unwrap();
+    assert!(e.contains("text_height_mm must be from 0.1 to 100, got 0.0025"), "{e}");
+}
+
 #[test]
 fn text_only_shrinks_where_it_may() {
     let table = |shrink: bool| {
@@ -200,7 +218,7 @@ fn text_only_shrinks_where_it_may() {
         let e = block(more).err().unwrap();
         assert!(e.contains("AV-PLAN-LEVEL-02-105") && e.contains("written 5 mm high"), "{e}");
     }
-    for (heights, wanted) in [("nubmer: 3", "no text named `nubmer`"), ("number: big", "needs a number of millimetres"), ("number: 50", "from 0.5 to 20 mm")] {
+    for (heights, wanted) in [("nubmer: 3", "no text named `nubmer`"), ("number: big", "needs a number of millimetres"), ("number: 50", "from 0.1 to 20 mm")] {
         let e = block(json!({ "text_heights": [heights] })).err().unwrap();
         assert!(e.contains(wanted), "{e}");
     }

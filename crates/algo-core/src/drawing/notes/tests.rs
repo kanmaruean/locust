@@ -167,7 +167,7 @@ fn text_is_wrapped_and_put_where_it_is_asked_for() {
 
     for (change, says) in [
         (NotesSpec { counts: vec![2], ..spec(&[(0.0, 0.0)], NotePlace::Offset(vec![])) }, "count each of the 1 point(s) once"),
-        (NotesSpec { arrow: 0.1, ..spec(&[(0.0, 0.0)], NotePlace::Offset(vec![])) }, "from 0.5 to 20"),
+        (NotesSpec { arrow: 0.05, ..spec(&[(0.0, 0.0)], NotePlace::Offset(vec![])) }, "from 0.1 to 20"),
         (NotesSpec { lean_deg: 91.0, ..spec(&[(0.0, 0.0)], NotePlace::Offset(vec![])) }, "from 0 to 90"),
         (NotesSpec { width: 5.0, ..spec(&[(0.0, 0.0)], NotePlace::Offset(vec![])) }, "at least four times"),
         (spec(&[(0.0, 0.0), (9.0, 0.0)], NotePlace::At(vec![DVec3::ZERO])), "1 points in `text_at` for 2 note(s)"),
