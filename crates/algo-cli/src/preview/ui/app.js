@@ -1196,9 +1196,10 @@ function decodeScene(buf) {
       l.mesh.indices = view(Uint32Array, l.mesh.indices);
       l.mesh.colors = view(Uint8Array, l.mesh.colors);
     }
-    if (l.lines) {
-      l.lines.positions = view(Float32Array, l.lines.positions);
-      l.lines.indices = view(Uint32Array, l.lines.indices);
+    for (const flat of [l.lines, l.solids]) {
+      if (!flat) continue;
+      flat.positions = view(Float32Array, flat.positions);
+      flat.indices = view(Uint32Array, flat.indices);
     }
     if (l.points) l.points.positions = view(Float32Array, l.points.positions);
   }
@@ -1252,7 +1253,7 @@ function renderLayers(layers) {
   const host = $('layers');
   host.replaceChildren();
   if (!layers) { host.append(el('p', { class: 'empty', text: 'Fix the problems below to see the model.' })); return; }
-  const drawable = layers.filter((l) => l.mesh || l.lines || l.points || (l.notes && l.notes.length));
+  const drawable = layers.filter((l) => l.mesh || l.lines || l.solids || l.points || (l.notes && l.notes.length));
   if (!drawable.length) { host.append(el('p', { class: 'empty', text: 'Nothing to draw.' })); return; }
   layers.forEach((layer, k) => {
     if (!drawable.includes(layer)) return;
@@ -1617,6 +1618,7 @@ const viewer = (() => {
         objs = [];
         if (layer.mesh && layer.mesh.positions) objs.push(meshObject(layer));
         if (layer.lines && layer.lines.positions) objs.push(lineObject(layer.endpoint, layer.lines.positions, layer.lines.indices, null, 'lines'));
+        if (layer.solids && layer.solids.positions) objs.push(lineObject(layer.endpoint, layer.solids.positions, layer.solids.indices, null, 'solids'));
         if (layer.points && layer.points.positions) objs.push(lineObject(layer.endpoint, layer.points.positions, null, null, 'points'));
       }
       // Colours follow the layer's place in the list, so they are set on every run.
@@ -1757,7 +1759,7 @@ const viewer = (() => {
       gl.uniform1f(lineProg.u.uRound, o.kind === 'points' ? 1 : 0);
       gl.uniform1f(lineProg.u.uPointSize, pointSize);
       gl.bindVertexArray(o.vao);
-      const mode = o.kind === 'points' ? gl.POINTS : gl.LINES;
+      const mode = { points: gl.POINTS, solids: gl.TRIANGLES }[o.kind] || gl.LINES;
       if (o.indexed) gl.drawElements(mode, o.count, gl.UNSIGNED_INT, 0);
       else gl.drawArrays(mode, 0, o.count);
     };
@@ -1801,7 +1803,8 @@ const viewer = (() => {
       for (const o of visible) if (o.kind === 'mesh') { const e = edgeObject(o); if (e) lineCall(e, 1); }
       gl.depthMask(true);
     }
-    for (const o of visible) if (o.kind === 'lines') lineCall(o, 1);
+    // The letters and arrowheads of drawings are filled in the colour of their lines.
+    for (const o of visible) if (o.kind === 'lines' || o.kind === 'solids') lineCall(o, 1);
     for (const o of visible) if (o.kind === 'points') lineCall(o, 7 * dpr);
     // Nearer than the surface they lie on, which would cover half of each on a slope, and than the
     // tubes they are inside of in a frame.

@@ -45,6 +45,7 @@ fn spec(points: &[(f64, f64)], place: NotePlace) -> NotesSpec {
         ink: Ink::ByLayer,
         width: 0.0,
         height: 2.5,
+        letters: Letters::default(),
     }
 }
 
@@ -318,6 +319,7 @@ fn notes_keep_their_size_and_colours_on_sheets_and_in_viewports() {
         turn: 0.0,
         frozen: Vec::new(),
         border: false,
+        edge: None,
     };
     let a3 = Paper::from_name("A3").unwrap();
     // The point of the first lies at (60, 40), and at twice the scale off the edge of its viewport.

@@ -7,7 +7,6 @@ use glam::DVec2;
 
 use super::clip::Window;
 use super::fill::hatch_pattern;
-use super::layouts::edge_layer;
 use super::sheet::{PAPER_EDGE, rectangle};
 use super::{Drawing, Entity, Fill, HATCH_SPACING, Layer, Layout, Linetype, Shape, Viewport, bad};
 use crate::error::Result;
@@ -92,7 +91,7 @@ impl Drawing {
             out.look_through(v, &seen[known], in_model);
         }
         for v in layout.viewports.iter().filter(|v| v.border) {
-            let edge = edge_layer(true, |n| self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)));
+            let edge = v.edge_layer(|n| sheet.layers.iter().chain(&self.layers).find(|l| l.name.eq_ignore_ascii_case(n)));
             let edge = out.layer(edge);
             let (lo, hi) = v.corners();
             out.push(edge, rectangle(lo, hi));

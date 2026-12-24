@@ -59,7 +59,7 @@ fn rectangle(lo: DVec2, hi: DVec2) -> Path {
 }
 
 fn viewport(corner: DVec2, size: DVec2, look_at: DVec2, scale: f64) -> Viewport {
-    Viewport { at: corner, size, look_at, scale, turn: 0.0, frozen: Vec::new(), border: false }
+    Viewport { at: corner, size, look_at, scale, turn: 0.0, frozen: Vec::new(), border: false, edge: None }
 }
 
 fn frozen(names: &[&str], v: Viewport) -> Viewport {
@@ -464,7 +464,7 @@ fn pictures_of_a_set_show_its_sheets() {
     assert!(text.contains(r#"width="420mm" height="297mm" viewBox="0 0 420 297""#), "{}", &text[..300]);
     assert!(text.contains(r#"data-layer="CABLES""#) && !text.contains(r#"data-layer="UNDERLAY""#));
     // The preview's lines are the sheet's.
-    let lines = one.display_lines();
+    let lines = one.display().lines;
     let (lo, hi) = lines.iter().flat_map(|l| &l.0).fold((DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
     assert_eq!((lo, hi), (DVec2::ZERO, at(420.0, 297.0)));
     let err = d.with_sheet("S-9").unwrap_err().to_string();

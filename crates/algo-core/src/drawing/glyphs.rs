@@ -1,0 +1,402 @@
+//! Letters as filled outlines, for where Locust draws text itself: PNG pictures and the preview.
+//!
+//! The fonts come with Locust (`fonts/`), so a picture is the same on every computer: Liberation
+//! Sans, whose letters are exactly as wide as Arial's, and Noto Sans Thai.
+
+use std::sync::{LazyLock, OnceLock};
+
+use glam::DVec2;
+use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
+use rustybuzz::{Direction, Face, ShapePlan, UnicodeBuffer, script};
+
+use super::text::{Align, CAPITAL, VAlign, advance, is_thai, lay_lines, line_width};
+use super::Letters;
+use crate::ring_fill::fill;
+
+/// How far the preview's letters may be off their curves, in capital heights.
+const PREVIEW_TOL: f64 = 0.015;
+
+/// Liberation Sans and Noto Sans Thai, plain and then bold.
+static FONTS: LazyLock<[[Font; 2]; 2]> = LazyLock::new(|| {
+    [
+        [
+            Font::new(include_bytes!("../../fonts/LiberationSans-Regular.ttf")),
+            Font::new(include_bytes!("../../fonts/NotoSansThai-Regular.ttf")),
+        ],
+        [
+            Font::new(include_bytes!("../../fonts/LiberationSans-Bold.ttf")),
+            Font::new(include_bytes!("../../fonts/NotoSansThai-Bold.ttf")),
+        ],
+    ]
+});
+
+/// The sign to draw in place of one the fonts lack.
+fn alike(c: char) -> Option<char> {
+    Some(match c {
+        '⌀' | '∅' => 'Ø',
+        '\u{2011}' => '-',
+        '\u{FEFF}' => '\u{200B}',
+        c if c.is_control() => ' ',
+        _ => return None,
+    })
+}
+
+struct Font {
+    face: Face<'static>,
+    /// How the font sets Thai: gathered once, as that takes longer than setting a text.
+    plan: OnceLock<ShapePlan>,
+    /// One unit of the font, across and up, in capital heights. A text is as wide as Arial's at
+    /// its size, and its capitals are as high as it says: Liberation's own are a little lower.
+    unit: DVec2,
+    /// Every glyph's outline, read when it is first drawn.
+    glyphs: Vec<OnceLock<Glyph>>,
+}
+
+/// The outline of a letter in capital heights, from its left end on the line it stands on.
+#[derive(Default)]
+struct Glyph {
+    /// Closed loops of curves, each a control point and an end; it starts where the last one ends.
+    loops: Vec<Vec<[DVec2; 2]>>,
+    /// Corners and triangles, for the preview.
+    solid: OnceLock<Solid>,
+}
+
+/// A filled shape as corners and triangles.
+pub type Solid = (Vec<DVec2>, Vec<[u32; 3]>);
+
+impl Font {
+    fn new(file: &'static [u8]) -> Self {
+        let face = Face::from_slice(file, 0).expect("the fonts of Locust can be read");
+        let capital = face.capital_height().expect("the fonts of Locust have capitals");
+        let unit = DVec2::new(1.0 / (CAPITAL * f64::from(face.units_per_em())), 1.0 / f64::from(capital));
+        let glyphs = (0..face.number_of_glyphs()).map(|_| OnceLock::new()).collect();
+        Self { face, plan: OnceLock::new(), unit, glyphs }
+    }
+
+    fn advance(&self, glyph: GlyphId) -> f64 {
+        self.unit.x * f64::from(self.face.glyph_hor_advance(glyph).unwrap_or(0))
+    }
+
+    /// The glyphs of a stretch of letters, how far each is off its place, and the room it takes.
+    fn run(&self, letters: &str) -> Vec<(GlyphId, DVec2, f64)> {
+        let own = |c| self.face.glyph_index(c);
+        let glyph = |c| match own(c).or_else(|| own(alike(c)?)) {
+            Some(glyph) => (glyph, DVec2::ZERO, self.advance(glyph)),
+            // A sign the font lacks shows as the font's box, so it is seen to be there.
+            None => (GlyphId(0), DVec2::new(0.5 * (advance(c) - self.advance(GlyphId(0))), 0.0), advance(c)),
+        };
+        letters.chars().map(glyph).collect()
+    }
+
+    /// The same for a stretch of Thai: the font's own rules put the marks above and below the
+    /// letters, and on each other.
+    fn thai_run(&self, letters: &str) -> Vec<(GlyphId, DVec2, f64)> {
+        let plan = self.plan.get_or_init(|| ShapePlan::new(&self.face, Direction::LeftToRight, Some(script::THAI), None, &[]));
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(letters);
+        buffer.set_direction(Direction::LeftToRight);
+        buffer.set_script(script::THAI);
+        let set = rustybuzz::shape_with_plan(&self.face, plan, buffer);
+        let glyphs = set.glyph_infos().iter().map(|g| GlyphId(g.glyph_id as u16));
+        let places = set.glyph_positions().iter();
+        glyphs
+            .zip(places)
+            .map(|(g, p)| (g, DVec2::new(p.x_offset.into(), p.y_offset.into()) * self.unit, self.unit.x * f64::from(p.x_advance)))
+            .collect()
+    }
+
+    fn glyph(&self, id: GlyphId) -> &Glyph {
+        self.glyphs[usize::from(id.0)].get_or_init(|| {
+            let mut pen = Pen { unit: self.unit, ..Pen::default() };
+            // None for a space, which has no outline.
+            let _ = self.face.outline_glyph(id, &mut pen);
+            Glyph { loops: pen.loops, solid: OnceLock::new() }
+        })
+    }
+}
+
+/// Takes down a glyph's outline as the font file is read.
+#[derive(Default)]
+struct Pen {
+    unit: DVec2,
+    loops: Vec<Vec<[DVec2; 2]>>,
+    start: DVec2,
+    at: DVec2,
+}
+
+impl Pen {
+    fn point(&self, x: f32, y: f32) -> DVec2 {
+        DVec2::new(x.into(), y.into()) * self.unit
+    }
+
+    fn curve(&mut self, control: DVec2, end: DVec2) {
+        if let Some(last) = self.loops.last_mut() {
+            last.push([control, end]);
+        }
+        self.at = end;
+    }
+}
+
+impl OutlineBuilder for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.start = self.point(x, y);
+        self.at = self.start;
+        self.loops.push(Vec::new());
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let end = self.point(x, y);
+        self.curve(0.5 * (self.at + end), end);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.curve(self.point(x1, y1), self.point(x, y));
+    }
+
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+        unreachable!("TrueType outlines have no cubic curves");
+    }
+
+    fn close(&mut self) {
+        if self.at != self.start {
+            self.curve(0.5 * (self.at + self.start), self.start);
+        }
+    }
+}
+
+impl Glyph {
+    /// Its loops as points, no further than `tol` off the curves.
+    fn points(&self, tol: f64) -> impl Iterator<Item = Vec<DVec2>> + '_ {
+        self.loops.iter().map(move |curves| {
+            let mut points = Vec::new();
+            let mut from = curves.last().map_or(DVec2::ZERO, |c| c[1]);
+            for &[control, end] in curves {
+                // The middle of a curve is this far off its chord, and a quarter of it for halves.
+                let bend = 0.25 * (from - 2.0 * control + end).length();
+                let steps = (bend / tol).sqrt().ceil().clamp(1.0, 64.0) as u32;
+                points.extend((1..=steps).map(|k| {
+                    let t = f64::from(k) / f64::from(steps);
+                    from.lerp(control, t).lerp(control.lerp(end, t), t)
+                }));
+                from = end;
+            }
+            points
+        })
+    }
+
+    fn filled(&self, tol: f64) -> Solid {
+        let loops: Vec<_> = self.points(tol).collect();
+        let whole = |loops: &[Vec<DVec2>]| fill(loops, |p| turns_around(loops, p) != 0);
+        if let Some(triangles) = whole(&loops) {
+            return (loops.concat(), triangles);
+        }
+        // The hook of a `Ç` lies over the letter: fill each part by itself, with its own holes.
+        let (holes, parts): (Vec<_>, Vec<_>) = loops.into_iter().partition(|l| area(l) > 0.0);
+        let mut out = Solid::default();
+        for part in parts {
+            let part = [part];
+            let its = holes.iter().filter(|h| h.iter().all(|&p| turns_around(&part, p) != 0));
+            let loops: Vec<_> = part.iter().chain(its).cloned().collect();
+            let base = out.0.len() as u32;
+            out.1.extend(whole(&loops).unwrap_or_default().iter().map(|t| t.map(|i| base + i)));
+            out.0.extend(loops.concat());
+        }
+        out
+    }
+}
+
+/// Positive for a loop that runs counterclockwise: a hole, in these fonts.
+fn area(l: &[DVec2]) -> f64 {
+    l.iter().zip(l.iter().cycle().skip(1)).map(|(a, b)| 0.5 * a.perp_dot(*b)).sum()
+}
+
+/// How many times the loops go round a point: not at all when it is in a letter's hole.
+fn turns_around(loops: &[Vec<DVec2>], p: DVec2) -> i32 {
+    let sides = loops.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)));
+    sides
+        .filter(|(a, b)| (a.y <= p.y) != (b.y <= p.y) && ((*b - *a).perp_dot(p - *a) > 0.0) == (b.y > a.y))
+        .map(|(a, b)| if b.y > a.y { 1 } else { -1 })
+        .sum()
+}
+
+/// A letter in its place: its left end on its line, and how many times as wide as the font has it.
+struct Placed {
+    glyph: &'static Glyph,
+    at: DVec2,
+    wide: f64,
+}
+
+impl Placed {
+    /// A point of the letter where it stands.
+    fn on(&self, p: DVec2) -> DVec2 {
+        self.at + DVec2::new(self.wide * p.x, p.y)
+    }
+}
+
+/// The letters of a text in capital heights from its position, before it is turned. Every picture
+/// of a text is made from this, so this is where its font is chosen.
+fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed> {
+    let bold = letters.is_bold();
+    let [latin, thai] = &FONTS[usize::from(bold)];
+    let arial = Letters { bold, ..Letters::default() }.stretch();
+    let mut out: Vec<Placed> = Vec::new();
+    for (start, line) in lay_lines(text, Align::Left, valign) {
+        let first = out.len();
+        let mut at = start;
+        let mut rest = line;
+        while let Some(c) = rest.chars().next() {
+            let (run, after) = rest.split_at(rest.find(|d| is_thai(d) != is_thai(c)).unwrap_or(rest.len()));
+            rest = after;
+            let font = if is_thai(c) { thai } else { latin };
+            let glyphs = if is_thai(c) { font.thai_run(run) } else { font.run(run) };
+            let natural: f64 = glyphs.iter().map(|g| g.2).sum();
+            // The letters stand in for those of the font a CAD program takes, in the room those
+            // have: Liberation's are as wide as Arial's, and Noto's Thai is a little wider than most.
+            let own = if is_thai(c) { natural / line_width(run).max(1e-9) } else { arial };
+            let wide = if own > 0.0 { letters.stretch_of(run) / own } else { letters.width };
+            for (glyph, off, room) in glyphs {
+                out.push(Placed { glyph: font.glyph(glyph), at: at + off * DVec2::new(wide, 1.0), wide });
+                at.x += wide * room;
+            }
+        }
+        let before = match align {
+            Align::Left => 0.0,
+            Align::Center => 0.5 * at.x,
+            Align::Right => at.x,
+        };
+        out[first..].iter_mut().for_each(|p| p.at.x -= before);
+    }
+    out
+}
+
+/// The outlines of a text's letters, each a few closed loops around what is inked (a loop the
+/// other way round leaves a hole), curves within `tol`; in capital heights from the text's position.
+pub(crate) fn outlines(text: &str, align: Align, valign: VAlign, letters: Letters, tol: f64) -> Vec<Vec<Vec<DVec2>>> {
+    let set = set(text, align, valign, letters);
+    set.iter().map(|p| p.glyph.points(tol).map(|l| l.into_iter().map(|q| p.on(q)).collect()).collect()).collect()
+}
+
+/// The same letters as triangles.
+pub(crate) fn solid(text: &str, align: Align, valign: VAlign, letters: Letters) -> Solid {
+    let mut out = Solid::default();
+    for p in set(text, align, valign, letters) {
+        let (corners, triangles) = p.glyph.solid.get_or_init(|| p.glyph.filled(PREVIEW_TOL));
+        let base = out.0.len() as u32;
+        out.0.extend(corners.iter().map(|&q| p.on(q)));
+        out.1.extend(triangles.iter().map(|t| t.map(|i| base + i)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drawing::Font;
+
+    /// The corners of a text's letters, taken together.
+    fn points(text: &str, letters: Letters) -> Vec<DVec2> {
+        outlines(text, Align::Left, VAlign::Base, letters, 0.01).concat().concat()
+    }
+
+    fn sizes(text: &str, letters: Letters) -> [DVec2; 2] {
+        let points = points(text, letters);
+        [points.iter().copied().fold(DVec2::INFINITY, DVec2::min), points.iter().copied().fold(DVec2::NEG_INFINITY, DVec2::max)]
+    }
+
+    #[test]
+    fn capitals_are_as_high_as_the_text_says_and_as_wide_as_arials() {
+        let plain = Letters::default();
+        for letters in [plain, Letters { bold: true, ..plain }] {
+            let [lo, hi] = sizes("H", letters);
+            assert!(lo.y.abs() < 1e-9 && (hi.y - 1.0).abs() < 1e-9, "{letters:?}: {lo} to {hi}");
+        }
+        // Arial's letters are 1479 (H), 1139 (0) and 1706 (M) of 2048 wide, at a size of 1 / 0.716.
+        let from = |text: &str| sizes(text, plain)[0].x;
+        for (c, units) in [('H', 1479.0), ('0', 1139.0), ('M', 1706.0)] {
+            let step = from(&format!("{c}I")) - from("I");
+            assert!(step <= 1e-9, "the first letter is further left");
+            let second = points(&format!("{c}I"), plain).iter().map(|p| p.x).fold(f64::MIN, f64::max);
+            let alone = sizes("I", plain)[1].x;
+            assert!((second - alone - units / 2048.0 / 0.716).abs() < 1e-9, "{c}");
+        }
+        let named = |name: &str, bold: bool| Letters { font: Font::named(name).unwrap(), bold, width: 1.0 };
+        let wide = |letters: Letters, times: f64, of: Letters| {
+            let [a, b] = [letters, of].map(|l| sizes("WALL 200", l)[1]);
+            assert!((a.x - times * b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9, "{letters:?}: {a} and {b}");
+        };
+        wide(Letters { width: 0.85, ..plain }, 0.85, plain);
+        wide(named("Arial", false), 1.0, plain);
+        wide(named("Arial Narrow", false), 0.82, plain);
+        wide(named("Arial Narrow", true), 0.886 / 1.08, Letters { bold: true, ..plain });
+        // A font of lines has no bold letters.
+        assert_eq!(points("A", named("isocp.shx", true)), points("A", plain));
+    }
+
+    #[test]
+    fn small_letters_and_signs_are_their_own() {
+        let plain = Letters::default();
+        let shape = |c: char| points(&c.to_string(), plain);
+        assert!(shape('m') != shape('M'));
+        // Drawn as what they look like, or as a box when nothing does.
+        assert_eq!(shape('⌀'), shape('Ø'));
+        let boxed = shape('漢').len();
+        assert_eq!(boxed, 8);
+        for c in "–×Ø²³°±“”‘’…•µ½éüñЖΩ≤≥→฿".chars() {
+            assert!(shape(c).len() >= 4 && shape(c).len() != boxed || "–".contains(c), "{c}");
+        }
+        for c in [' ', '\u{A0}', '\u{200B}', '\t'] {
+            assert!(shape(c).is_empty(), "{c:?}");
+        }
+        assert_eq!(points("a\u{200B}b", plain), points("ab", plain));
+    }
+
+    #[test]
+    fn thai_marks_stand_on_each_other_and_take_no_room() {
+        let plain = Letters::default();
+        let top = |text: &str| sizes(text, plain)[1].y;
+        let low = |text: &str| sizes(text, plain)[0].y;
+        assert_eq!(line_width("ที่"), line_width("ท"));
+        // As wide in the picture as in the file, whatever stands on the letters.
+        let end = |text: &str| sizes(&format!("{text}I"), plain)[1].x - sizes("I", plain)[1].x;
+        for text in ["ห้องประชุมชั้นที่", "น้ำ", "ปู่"] {
+            assert!((end(text) - line_width(text)).abs() < 1e-9, "{text}");
+        }
+        // The Thai fonts of Windows run wider at the same capital height.
+        let browallia = Letters::of(Font::named("Browallia New").unwrap());
+        let [a, b] = [browallia, plain].map(|l| sizes("ห้อง", l)[1]);
+        assert!(a.x > 1.1 * b.x && a.y == b.y);
+        // A tone mark goes up for a vowel under it, and for the ring of the vowel after it.
+        assert!(top("ที่") > top("ท่") + 0.1 && top("น้ำ") > top("น้") + 0.1);
+        // Beside a tall stem, not across it: the mark moves left.
+        let mark = |text: &str| outlines(text, Align::Left, VAlign::Base, plain, 0.01).pop().unwrap().concat().iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!(mark("ป่") < mark("บ่") - 0.05);
+        // A letter with a foot loses it to the vowel below.
+        assert!(outlines("ญุ", Align::Left, VAlign::Base, plain, 0.01).len() == 2 && low("ญุ") <= low("กุ") + 1e-9);
+        // Every letter and mark of Thai is in the font.
+        for c in ('\u{0E01}'..='\u{0E3A}').chain('\u{0E3F}'..='\u{0E5B}') {
+            assert!(FONTS[0][1].face.glyph_index(c).is_some() && FONTS[1][1].face.glyph_index(c).is_some(), "U+{:04X}", c as u32);
+        }
+        // Its lines start where they should, whatever its letters are.
+        let [lo, hi] = [Align::Left, Align::Right].map(|a| outlines("ห้อง 12", a, VAlign::Base, plain, 0.01).concat().concat());
+        assert!(lo.iter().all(|p| p.x > -0.2) && hi.iter().all(|p| p.x < 0.2));
+    }
+
+    #[test]
+    fn letters_are_filled_for_the_preview() {
+        let mut left_out = Vec::new();
+        for font in FONTS.iter().flatten() {
+            for id in (0..font.face.number_of_glyphs()).map(GlyphId) {
+                let glyph = font.glyph(id);
+                let (corners, triangles) = glyph.filled(PREVIEW_TOL);
+                let filled: f64 = triangles.iter().map(|t| area(&t.map(|i| corners[i as usize]))).sum();
+                let around: f64 = glyph.points(PREVIEW_TOL).map(|l| area(&l)).sum();
+                // An accent that lies over its letter counts twice.
+                if (filled - around.abs()).abs() > 1e-9 {
+                    left_out.extend((' '..='\u{FFFF}').filter(|&c| font.face.glyph_index(c) == Some(id)));
+                }
+            }
+        }
+        // A circle whose outline touches itself.
+        assert_eq!(left_out, ['◕']);
+    }
+}

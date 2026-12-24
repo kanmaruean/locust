@@ -7,7 +7,7 @@ use glam::{DAffine2, DVec2, DVec3};
 
 use super::annotate::arrow;
 use super::text::{LINE_PITCH, line_width, text_size, wrap};
-use super::{Align, Drawing, Fill, Ink, Layer, Letters, Linetype, Path, Shape, StyledText, VAlign, bad, check_text_height};
+use super::{Align, Drawing, Entity, Fill, Ink, Layer, Letters, Linetype, Path, Shape, StyledText, VAlign, bad, check_text_height};
 use crate::error::Result;
 
 /// What a leader has at its tip.
@@ -308,10 +308,11 @@ pub struct NotesSpec {
     /// Longest line in paper millimetres; zero breaks lines only where the text does.
     pub width: f64,
     pub height: f64,
+    pub letters: Letters,
 }
 
 /// `text` broken into lines no wider than `width` paper millimetres, unless that is zero.
-pub fn note_text(text: &str, width: f64, height: f64) -> Result<String> {
+pub fn note_text(text: &str, width: f64, height: f64, letters: Letters) -> Result<String> {
     check_text_height(height)?;
     if width == 0.0 {
         return Ok(text.trim().to_string());
@@ -319,7 +320,7 @@ pub fn note_text(text: &str, width: f64, height: f64) -> Result<String> {
     if !width.is_finite() || width < 4.0 * height {
         return Err(bad(format!("width_mm must be at least four times the text height ({} mm here), or 0 to leave lines as they are; got {width}", 4.0 * height)));
     }
-    Ok(wrap(text.trim(), width / height).join("\n"))
+    Ok(wrap(text.trim(), width / height / letters.stretch_of(text)).join("\n"))
 }
 
 /// From the line between the first line of a text and the rest, up to the top of the first: in the
@@ -368,7 +369,7 @@ impl Drawing {
             let mine = first..first + count;
             first += count;
             let Some(text) = texts.get(i).or(texts.last()) else { break };
-            let text = note_text(text, spec.width, *height)?;
+            let text = note_text(text, spec.width, *height, spec.letters)?;
             if text.is_empty() && !spec.bare {
                 continue;
             }
@@ -409,17 +410,19 @@ impl Drawing {
             });
         }
         match spec.place {
-            NotePlace::Column(x) => self.line_up(notes.iter_mut().collect(), x, spec.leftward)?,
+            NotePlace::Column(x) => self.line_up(notes.iter_mut().collect(), x, spec.leftward, spec.letters)?,
             NotePlace::Columns => {
                 let (left, right) = self.by_side(&mut notes);
-                self.line_up(left, None, Some(true))?;
-                self.line_up(right, None, Some(false))?;
+                self.line_up(left, None, Some(true), spec.letters)?;
+                self.line_up(right, None, Some(false), spec.letters)?;
             }
             _ => {}
         }
         if !notes.is_empty() {
             let layer = self.layer(Layer::new("NOTES", 7, Linetype::Continuous, 18));
-            notes.into_iter().for_each(|n| self.push(layer, Shape::Note(Box::new(n))));
+            let letters = spec.letters.unless(self.layers[layer].letters);
+            let on_layer = |n| Entity { letters, ..Entity::new(layer, Shape::Note(Box::new(n))) };
+            self.entities.extend(notes.into_iter().map(on_layer));
         }
         Ok(())
     }
@@ -456,7 +459,7 @@ impl Drawing {
 
     /// Put notes under one another beside the drawing (`leftward`: on its left), or with their
     /// leaders ending at `x`.
-    fn line_up(&self, mut notes: Vec<&mut Note>, x: Option<f64>, leftward: Option<bool>) -> Result<()> {
+    fn line_up(&self, mut notes: Vec<&mut Note>, x: Option<f64>, leftward: Option<bool>, letters: Letters) -> Result<()> {
         let scale = self.resolved_scale();
         let tips = || notes.iter().flat_map(|n| n.tips.iter().copied());
         let Some((lo, hi)) = tips().map(|p| (p, p)).reduce(|(a, b), (c, d)| (a.min(c), b.max(d))) else {
@@ -505,7 +508,7 @@ impl Drawing {
         }
         let middle = 0.5 * (lo.y + hi.y);
         // Lines that start below each other do so all down the column.
-        let width = |n: &Note| text_size(&n.text).x * n.height;
+        let width = |n: &Note| text_size(&n.text).x * n.height * letters.stretch_of(&n.text);
         let widest = notes.iter().map(|n| width(n)).fold(0.0, f64::max);
         for (n, level) in notes.iter_mut().zip(levels) {
             n.leftward = left;

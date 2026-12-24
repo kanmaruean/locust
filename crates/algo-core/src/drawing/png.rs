@@ -4,10 +4,9 @@ use std::io::Write;
 
 use glam::DVec2;
 
-use super::text::{lay_lines, strokes};
-use super::{Align, Drawing, HATCH_SPACING, Ink, Shape, hatch_lines, index_rgb};
+use super::glyphs::outlines;
+use super::{Drawing, HATCH_SPACING, Ink, Shape, THINNEST, hatch_lines, index_rgb};
 use crate::error::{CoreError, Result};
-use crate::render::glyph_5x7;
 
 /// Coverage of each pixel, darkest line first.
 struct Canvas {
@@ -17,7 +16,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// A line `width` pixels thick with soft edges, dashed by `pattern` starting `phase` along.
+    /// A line `width` pixels thick with soft edges (one thinner than a pixel is fainter instead), dashed by `pattern` starting `phase` along.
     fn line(&mut self, a: DVec2, b: DVec2, width: f64, color: [u8; 3], pattern: &[f64], phase: f64) {
         let length = a.distance(b);
         let dir = (b - a).normalize_or_zero();
@@ -74,24 +73,59 @@ impl Canvas {
         }
     }
 
-    /// A filled triangle.
-    fn solid(&mut self, p: [DVec2; 3], color: [u8; 3]) {
-        let around = (p[1] - p[0]).perp_dot(p[2] - p[0]);
-        if around.abs() < 1e-12 {
+    /// What `loops` go around, each pixel as dark as the exact share of it that is covered. A loop
+    /// the other way round inside another leaves a hole, as in letters.
+    fn solid(&mut self, loops: &[Vec<DVec2>], color: [u8; 3]) {
+        let points = || loops.iter().flatten().copied();
+        let lo = points().fold(DVec2::INFINITY, DVec2::min).floor().max(DVec2::ZERO);
+        let hi = points().fold(DVec2::NEG_INFINITY, DVec2::max).ceil().min(DVec2::new(self.w as f64, self.h as f64));
+        if !(lo.x < hi.x && lo.y < hi.y) {
             return;
         }
-        let lo = p[0].min(p[1]).min(p[2]).floor().max(DVec2::ZERO);
-        let hi = p[0].max(p[1]).max(p[2]).ceil().min(DVec2::new(self.w as f64, self.h as f64));
-        for y in lo.y as usize..hi.y.max(0.0) as usize {
-            for x in lo.x as usize..hi.x.max(0.0) as usize {
-                // Covered by a quarter for each of four points of the pixel inside.
-                let inside = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().filter(|&(u, v)| {
-                    let c = DVec2::new(x as f64 + u, y as f64 + v);
-                    (0..3).all(|k| (p[(k + 1) % 3] - p[k]).perp_dot(c - p[k]) * around >= 0.0)
-                });
-                let cover = inside.count() as f64 / 4.0;
-                if cover > 0.0 {
-                    self.blend(x, y, color, cover);
+        let (w, h) = ((hi.x - lo.x) as usize, (hi.y - lo.y) as usize);
+        // Each side covers what is to its right, counted off again by the side it ends at. Kept as
+        // the change from one pixel to the next, so that a side only touches the pixels it is on.
+        let mut change = vec![0.0; (w + 2) * h];
+        for l in loops {
+            for (a, b) in l.iter().zip(l.iter().cycle().skip(1)) {
+                let (a, b) = (*a - lo, *b - lo);
+                if a.y == b.y {
+                    continue;
+                }
+                let (top, bottom, way) = if a.y < b.y { (a, b, 1.0) } else { (b, a, -1.0) };
+                let slope = (bottom.x - top.x) / (bottom.y - top.y);
+                for y in top.y.max(0.0) as usize..(bottom.y.ceil().max(0.0) as usize).min(h) {
+                    let (from, to) = (top.y.max(y as f64), bottom.y.min(y as f64 + 1.0));
+                    let [p, q] = [from, to].map(|y| (top.x + slope * (y - top.y)).clamp(0.0, w as f64));
+                    let (left, right) = (p.min(q), p.max(q));
+                    // The mean room between the side and an upright line to its right, along the row.
+                    let room = |x: f64| {
+                        if x >= right {
+                            x - 0.5 * (left + right)
+                        } else if x > left {
+                            0.5 * (x - left).powi(2) / (right - left)
+                        } else {
+                            0.0
+                        }
+                    };
+                    let mut before = 0.0;
+                    let (first, last) = (left as usize, right as usize);
+                    for (x, pixel) in change[y * (w + 2)..][first..=last + 1].iter_mut().enumerate() {
+                        let x = (first + x) as f64;
+                        let share = room(x + 1.0) - room(x);
+                        *pixel += way * (to - from) * (share - before);
+                        before = share;
+                    }
+                }
+            }
+        }
+        for (y, row) in change.chunks(w + 2).enumerate() {
+            let mut covered: f64 = 0.0;
+            for (x, by) in row[..w].iter().enumerate() {
+                covered += by;
+                let share = covered.abs().min(1.0);
+                if share > 1e-6 {
+                    self.blend(lo.x as usize + x, lo.y as usize + y, color, share);
                 }
             }
         }
@@ -130,34 +164,6 @@ impl Canvas {
             }
         }
     }
-
-    /// Upright text as sharp pixels, its middle, left or right end at `top.x`.
-    fn text(&mut self, top: DVec2, height: f64, text: &str, align: Align, color: [u8; 3]) {
-        let px = height / 7.0;
-        let width = px * (6.0 * text.chars().count() as f64 - 1.0);
-        let before = match align {
-            Align::Left => 0.0,
-            Align::Center => 0.5 * width,
-            Align::Right => width,
-        };
-        for (k, ch) in text.chars().enumerate() {
-            let left = top.x - before + 6.0 * px * k as f64;
-            for (row, bits) in glyph_5x7(ch.to_ascii_uppercase()).into_iter().enumerate() {
-                for col in (0..5).filter(|c| bits >> (4 - c) & 1 == 1) {
-                    let lo = DVec2::new(left + px * col as f64, top.y + px * row as f64);
-                    let hi = lo + DVec2::splat(px);
-                    let range = |a: f64, b: f64, n: usize| {
-                        (a.round().max(0.0) as usize).min(n)..(b.round().max(0.0) as usize).min(n)
-                    };
-                    for y in range(lo.y, hi.y, self.h) {
-                        for x in range(lo.x, hi.x, self.w) {
-                            self.blend(x, y, color, 1.0);
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Draw `drawing` into a PNG of the given size in pixels: its sheets, when it has any.
@@ -168,6 +174,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         )));
     }
     drawing.check()?;
+    let sheets = drawing.page.is_some() || !drawing.layouts.is_empty();
     let drawing = &*drawing.shown();
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let (w, h) = (f64::from(width), f64::from(height));
@@ -179,6 +186,11 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     let at = |p: DVec2| DVec2::new(0.5 * w + (p.x - mid.x) * zoom, 0.5 * h - (p.y - mid.y) * zoom);
     let usual = drawing.resolved_scale();
     let tol = 0.1 / zoom;
+    // Pixels for a millimetre of a pen's width: as on a sheet about 1000 pixels across, whatever the
+    // plot scale. On sheets of paper it is the true width, but not under four pixels, or thick and
+    // thin lines would look the same in a small picture.
+    let by_picture = w.min(h) / 200.0;
+    let pens = if sheets { by_picture.min(4.0).max(usual * zoom) } else { by_picture };
     let mut canvas = Canvas { w: width as usize, h: height as usize, rgb: vec![255; width as usize * height as usize * 3] };
     let flat = drawing.flat();
     for e in flat.back_to_front() {
@@ -199,37 +211,19 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
             0 | 8 | 9 | 255 => [120, 120, 120],
             i => index_rgb(i),
         };
-        // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
-        let letters = layer.letters;
-        let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight)) / 25.0 * w.min(h) / 800.0;
+        let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight).max(THINNEST)) / 100.0 * pens;
         let longer = scale * zoom * e.pen.dashes.unwrap_or(1.0);
         let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * longer).collect();
-        for shape in e.shape.drawn(scale).iter() {
+        let letters = flat.letters_of(e);
+        for shape in e.shape.drawn_in(scale, letters).iter() {
             match shape {
-                Shape::Solid(p) => canvas.solid(p.map(at), color),
+                Shape::Solid(p) => canvas.solid(&[p.map(at).to_vec()], color),
                 Shape::Text { at: p, height, text, angle, align, valign } => {
-                    let h = height * scale;
-                    let thai = text.chars().any(|c| ('\u{0E01}'..='\u{0E5B}').contains(&c));
-                    // Letters of 7 pixels and more show every dot of the pixel font; smaller ones
-                    // would lose some. It has no Thai.
-                    if *angle == 0.0 && (7.0..10.0).contains(&(h * zoom)) && letters.width == 1.0 && !thai {
-                        for (start, line) in lay_lines(text, *align, *valign) {
-                            canvas.text(at(*p + DVec2::new(0.0, start.y + 1.0) * h), h * zoom, line, *align, color);
-                        }
-                    } else {
-                        let turn = DVec2::from_angle(*angle) * h;
-                        // Thai has rings and marks that a thick pen would fill.
-                        let pen = match (thai, letters.bold) {
-                            (false, false) => 0.12,
-                            (false, true) => 0.18,
-                            (true, false) => 0.085,
-                            (true, true) => 0.11,
-                        };
-                        let thick = (pen * h * zoom).max(1.0);
-                        let wide = DVec2::new(letters.stretch(), 1.0);
-                        for (a, b) in strokes(text, *align, *valign) {
-                            canvas.line(at(*p + turn.rotate(a * wide)), at(*p + turn.rotate(b * wide)), thick, color, &[], 0.0);
-                        }
+                    let turn = DVec2::from_angle(*angle) * height * scale;
+                    let tol = 0.05 / (height * scale * zoom);
+                    for mut letter in outlines(text, *align, *valign, letters, tol) {
+                        letter.iter_mut().flatten().for_each(|q| *q = at(*p + turn.rotate(*q)));
+                        canvas.solid(&letter, color);
                     }
                 }
                 Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Styled(_) | Shape::Wide(_) => {
@@ -278,7 +272,82 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drawing::{Layer, Linetype, VAlign};
+    use crate::drawing::{Align, Layer, Linetype, Path, VAlign};
+
+    /// How dark each pixel of a `w` x `h` picture is, from 0 to 1, with `loops` filled in black.
+    fn shares(w: usize, h: usize, loops: &[Vec<DVec2>]) -> Vec<f64> {
+        let mut canvas = Canvas { w, h, rgb: vec![255; 3 * w * h] };
+        canvas.solid(loops, [0, 0, 0]);
+        canvas.rgb.chunks(3).map(|p| 1.0 - f64::from(p[0]) / 255.0).collect()
+    }
+
+    #[test]
+    fn pixels_are_as_dark_as_they_are_covered() {
+        let p = DVec2::new;
+        let close = |got: &[f64], want: &[f64]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.003);
+        // Upright and level sides, on the edges of pixels and between them, either way round.
+        let square = vec![p(1.0, 0.5), p(2.25, 0.5), p(2.25, 2.0), p(1.0, 2.0)];
+        let square = [square];
+        let back = [square[0].iter().rev().copied().collect::<Vec<_>>()];
+        let want = [0.0, 0.5, 0.125, 0.0, 0.0, 1.0, 0.25, 0.0];
+        assert!(close(&shares(4, 2, &square), &want) && close(&shares(4, 2, &back), &want));
+        // Going round twice the same way still fills once, and the other way round leaves a hole.
+        assert!(shares(4, 2, &[square.clone(), square.clone()].concat())[5] == 1.0);
+        assert!(shares(4, 2, &[square, back].concat()).iter().all(|&s| s == 0.0));
+        // Slanted sides: half of each pixel on the diagonal, and across three pixels of one row.
+        assert!(close(&shares(2, 2, &[vec![p(0.0, 0.0), p(2.0, 2.0), p(0.0, 2.0)]]), &[0.5, 0.0, 1.0, 0.5]));
+        let wedge = vec![p(0.0, 0.0), p(3.0, 1.0), p(0.0, 1.0)];
+        assert!(close(&shares(3, 1, &[wedge]), &[5.0 / 6.0, 0.5, 1.0 / 6.0]));
+        // What sticks out of the picture is cut off.
+        let wide = vec![p(-3.0, -2.0), p(9.0, -2.0), p(9.0, 1.5), p(-3.0, 1.5)];
+        assert!(close(&shares(3, 2, &[wide]), &[1.0, 1.0, 1.0, 0.5, 0.5, 0.5]));
+        assert!(shares(3, 2, &[vec![p(-3.0, 0.0), p(-1.0, 0.0), p(-1.0, 2.0)]]).iter().all(|&s| s == 0.0));
+    }
+
+    /// How dark each pixel of a drawing's picture is, from 0 to 1.
+    fn ink(d: &Drawing, w: u32, h: u32) -> Vec<f64> {
+        let mut file = Vec::new();
+        render_drawing_png(d, w, h, &mut file).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
+        let mut rgb = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut rgb).unwrap();
+        rgb.chunks(3).map(|p| 1.0 - f64::from(p[0]) / 255.0).collect()
+    }
+
+    #[test]
+    fn lines_of_a_sheet_are_as_wide_as_on_paper() {
+        let weights = [0, 5, 13, 25, 100];
+        let sheet = |size: DVec2| {
+            let mut d = Drawing { plot_scale: 1.0, page: Some((DVec2::ZERO, size)), ..Drawing::default() };
+            let corners = [DVec2::ZERO, DVec2::X * size, size, DVec2::Y * size].map(|p| (p, 0.0)).to_vec();
+            let edge = d.layer(Layer::new("EDGE", 7, Linetype::Continuous, 0));
+            d.push(edge, Shape::Path(Path { vertices: corners, closed: true }));
+            for (i, weight) in weights.into_iter().enumerate() {
+                let layer = d.layer(Layer::new(format!("{weight}"), 7, Linetype::Continuous, weight));
+                let y = size.y * (i as f64 + 1.03) / 6.0;
+                d.push(layer, Shape::Line(DVec2::new(0.2 * size.x, y), DVec2::new(0.8 * size.x, y)));
+            }
+            d
+        };
+        // The ink on an upright line through the picture, near each of the lines.
+        let widths = |size: DVec2, w: usize, h: usize| {
+            let ink = ink(&sheet(size), w as u32, h as u32);
+            let zoom = 0.99 * w as f64 / size.x;
+            weights.map(|weight| {
+                let i = weights.iter().position(|x| *x == weight).unwrap() as f64;
+                let y = 0.5 * h as f64 + (0.5 - (i + 1.03) / 6.0) * size.y * zoom;
+                (y as usize - 12..y as usize + 12).map(|y| ink[y * w + w / 2]).sum::<f64>()
+            })
+        };
+        // 420 mm in 3640 pixels: a line of 0.05 mm is less than half a pixel, and so much fainter.
+        let a3 = widths(DVec2::new(420.0, 297.0), 3640, 2574);
+        for (got, mm) in a3.into_iter().zip([0.05, 0.05, 0.13, 0.25, 1.0]) {
+            assert!((got - mm * 0.99 * 3640.0 / 420.0).abs() < 0.02, "{mm} mm: {got} pixels");
+        }
+        // A quick look: thin lines can still be seen, and thick ones are thicker.
+        let small = widths(DVec2::new(420.0, 297.0), 800, 566);
+        assert!(small[1] > 0.3 && small[1] < small[2] && small[3] < small[4], "{small:?}");
+    }
 
     /// The letters of a sheet's notes come out about 6 pixels high, where a pixel font would lose
     /// a bar of the E in some places.
@@ -294,14 +363,10 @@ mod tests {
             let at = DVec2::new(40.0, 40.0 + 0.1 * f64::from(step));
             let text = "E".to_string();
             d.push(layer, Shape::Text { at, height: 6.0, text, angle: 0.0, align: Align::Left, valign: VAlign::Base });
-            let mut file = Vec::new();
-            render_drawing_png(&d, 100, 100, &mut file).unwrap();
-            let mut reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
-            let mut rgb = vec![0; reader.output_buffer_size()];
-            reader.next_frame(&mut rgb).unwrap();
+            let ink = ink(&d, 100, 100);
             // Down through the right half of the letter: three dark bars with lighter gaps.
-            let dark: Vec<bool> = (40..65).map(|y| rgb[3 * (y * 100 + 46)] < 170).collect();
-            let bars = dark.windows(2).filter(|w| w[1] && !w[0]).count();
+            let dark: Vec<f64> = (40..65).map(|y| ink[y * 100 + 46]).collect();
+            let bars = dark.windows(3).filter(|w| w[1] > 0.3 && w[1] > w[0] && w[1] >= w[2]).count();
             assert_eq!(bars, 3, "{at}: {dark:?}");
         }
     }

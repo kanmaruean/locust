@@ -59,8 +59,9 @@ pub struct Table {
     pub frame: bool,
     /// What its lines are drawn on.
     pub lines: Layer,
-    /// Width of the letters, as in [`Letters`].
-    pub letter_width: f64,
+    /// How it is written, and its title and headings where that is another way.
+    pub letters: Letters,
+    pub heading: Option<Letters>,
 }
 
 impl Default for Table {
@@ -77,7 +78,8 @@ impl Default for Table {
             rules: true,
             frame: true,
             lines: Layer::new("TABLE", 7, Linetype::Continuous, 18),
-            letter_width: 1.0,
+            letters: Letters::default(),
+            heading: None,
         }
     }
 }
@@ -90,13 +92,21 @@ pub struct Laid {
 }
 
 /// The layer writing on a sheet goes on: `TEXT`, or `TEXT-BOLD`, `TEXT-W85` and `TEXT-BOLD-W85` for
-/// bold and narrow letters.
+/// bold and narrow letters. Fonts share these: a text says itself which one it is in.
 pub(crate) fn text_layer(d: &mut Drawing, letters: Letters) -> usize {
+    let letters = Letters { font: None, ..letters };
     let mut name = String::from(if letters.bold { "TEXT-BOLD" } else { "TEXT" });
     if letters.width != 1.0 {
         name += &format!("-W{}", (100.0 * letters.width).round());
     }
     d.layer(Layer { letters, ..Layer::new(name, 7, Linetype::Continuous, 25) })
+}
+
+/// Put a text on its [`text_layer`].
+pub(crate) fn write(d: &mut Drawing, letters: Letters, text: Shape) {
+    let layer = text_layer(d, letters);
+    let own = letters.unless(d.layers[layer].letters);
+    d.entities.push(Entity { letters: own, ..Entity::new(layer, text) });
 }
 
 /// Checks a `letter_width`: whole hundredths, so a layer's name tells it.
@@ -150,6 +160,7 @@ struct Row<'a> {
     height: f64,
     /// Height of its tallest text.
     text: f64,
+    letters: Letters,
     cells: Vec<Content<'a>>,
 }
 
@@ -179,7 +190,7 @@ impl Table {
                 if n == 1 { "" } else { "s" }
             )));
         }
-        check_letters(self.letter_width)?;
+        check_letters(self.letters.width)?;
         let widths = self.widths()?;
         // Rows with drawings are all as high as the biggest of them needs, so they stand evenly;
         // a mere piece of line asks for no height.
@@ -194,10 +205,10 @@ impl Table {
         let headings: Vec<Cell> = self.columns.iter().map(|c| Cell::Text(c.heading.clone())).collect();
         let mut rows = Vec::new();
         if headed {
-            rows.push(self.row(&headings, &widths, 0.0, LEAST_HEADING, "the headings")?);
+            rows.push(self.row(&headings, &widths, 0.0, LEAST_HEADING, "the headings", self.heading())?);
         }
         for (i, r) in self.rows.iter().enumerate() {
-            rows.push(self.row(r, &widths, tallest, LEAST_TEXT, &format!("row {}", i + 1))?);
+            rows.push(self.row(r, &widths, tallest, LEAST_TEXT, &format!("row {}", i + 1), self.letters)?);
         }
         // Rows from here on run down the paper.
         if self.upward {
@@ -206,7 +217,7 @@ impl Table {
 
         let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
         let lines = d.layer(self.lines.clone());
-        let words = text_layer(&mut d, self.letters());
+        text_layer(&mut d, self.letters);
         let width: f64 = widths.iter().sum();
         let edges: Vec<f64> = std::iter::once(0.0)
             .chain(widths.iter().scan(0.0, |x, w| {
@@ -217,13 +228,12 @@ impl Table {
         let mut y = 0.0;
         if !self.title.trim().is_empty() {
             let height = TITLE * self.text_height;
-            let letters = Letters { bold: true, ..self.letters() };
+            let letters = Letters { bold: true, ..self.heading() };
             let room =
-                Fit { width: width - 2.0 * PAD, height, least: LEAST_TEXT.min(height), lines: 2, stretch: letters.stretch() };
+                Fit { width: width - 2.0 * PAD, height, least: LEAST_TEXT.min(height), lines: 2, stretch: letters.stretch_of(&self.title) };
             let set = fit(&self.title, room).ok_or_else(|| too_long("the title", &self.title, room.width))?;
             let (x, align) = if self.rules || self.frame { (0.5 * width, Align::Center) } else { (0.0, Align::Left) };
-            let bold = text_layer(&mut d, letters);
-            d.push(bold, text(DVec2::new(x, y - PAD_TEXT * height), &set, align, VAlign::Top));
+            write(&mut d, letters, text(DVec2::new(x, y - PAD_TEXT * height), &set, align, VAlign::Top));
             y -= set.size().y + 2.0 * PAD_TEXT * height;
         }
         let top = y;
@@ -244,7 +254,7 @@ impl Table {
                             Align::Right => (right - PAD, Align::Right),
                         };
                         // First lines are level in all cells of a row.
-                        d.push(words, text(DVec2::new(x, middle + 0.5 * r.text), set, align, VAlign::Top));
+                        write(&mut d, r.letters, text(DVec2::new(x, middle + 0.5 * r.text), set, align, VAlign::Top));
                     }
                     Content::Drawing(drawing) => {
                         place(&mut d, drawing, DVec2::new(0.5 * (left + right), middle), self.room(right - left), false)?;
@@ -264,8 +274,9 @@ impl Table {
         Ok(Laid { drawing: d, size: DVec2::new(width, -y) })
     }
 
-    fn letters(&self) -> Letters {
-        Letters { width: self.letter_width, ..Letters::default() }
+    /// The letters of the title and the headings.
+    fn heading(&self) -> Letters {
+        self.heading.unwrap_or(self.letters)
     }
 
     /// The room for a drawing in a cell of a column this wide.
@@ -274,13 +285,21 @@ impl Table {
     }
 
     /// Set the texts of a row. A row that holds a drawing has room for one `drawing` high.
-    fn row<'a>(&self, cells: &'a [Cell], widths: &[f64], drawing: f64, least: f64, what: &str) -> Result<Row<'a>> {
-        let mut row = Row { height: self.row_height, text: self.text_height, cells: Vec::new() };
+    fn row<'a>(
+        &self,
+        cells: &'a [Cell],
+        widths: &[f64],
+        drawing: f64,
+        least: f64,
+        what: &str,
+        letters: Letters,
+    ) -> Result<Row<'a>> {
+        let mut row = Row { height: self.row_height, text: self.text_height, letters, cells: Vec::new() };
         for (cell, width) in cells.iter().zip(widths) {
             match cell {
                 Cell::Text(t) => {
                     let least = least.min(self.text_height);
-                    let stretch = self.letters().stretch();
+                    let stretch = letters.stretch_of(t);
                     let room = Fit { width: width - 2.0 * PAD, height: self.text_height, least, lines: 1000, stretch };
                     let set = fit(t, room).ok_or_else(|| too_long(what, t, room.width))?;
                     row.text = row.text.max(set.size().y);
@@ -300,17 +319,19 @@ impl Table {
 
     /// The width of each column: as given, the others sharing the rest by what they hold.
     fn widths(&self) -> Result<Vec<f64>> {
-        let h = self.text_height * self.letters().stretch();
+        let h = self.text_height * self.letters.stretch();
+        let high = |letters: Letters, text: &str| self.text_height * letters.stretch_of(text);
         // What a column needs at least, and to have nothing wrapped.
         let needs = |j: usize| {
             let heading = &self.columns[j].heading;
-            let mut least = longest_piece(heading) * h;
-            let mut most = heading.split('\n').map(line_width).fold(0.0, f64::max) * h;
+            let of_heading = high(self.heading(), heading);
+            let mut least = longest_piece(heading) * of_heading;
+            let mut most = heading.split('\n').map(line_width).fold(0.0, f64::max) * of_heading;
             for cell in self.rows.iter().filter_map(|r| r.get(j)) {
                 match cell {
                     Cell::Text(t) => {
-                        least = least.max(longest_piece(t) * h);
-                        most = most.max(text_size(t).x * h);
+                        least = least.max(longest_piece(t) * high(self.letters, t));
+                        most = most.max(text_size(t).x * high(self.letters, t));
                     }
                     Cell::Drawing(d) => {
                         let size = d.bounds().map_or(DVec2::ONE, |(lo, hi)| hi - lo);
@@ -395,8 +416,9 @@ pub struct LegendStyle {
     pub text_height: f64,
     /// Whether it has a frame and lines.
     pub rules: bool,
-    /// Width of the letters, as in [`Letters`].
-    pub letter_width: f64,
+    /// How it is written, and its title and headings where that is another way.
+    pub letters: Letters,
+    pub heading: Option<Letters>,
 }
 
 /// Symbols with what they stand for.
@@ -421,9 +443,10 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
     }
     if counted {
         // Just wide enough for the numbers; descriptions get the rest.
-        let widest = items.iter().map(|i| line_width(&i.quantity)).fold(0.0, f64::max);
-        let heading = line_width(&columns[2].heading);
-        columns[2].width = (widest.max(heading) * style.text_height * style.letter_width + 2.0 * PAD).max(3.0);
+        let wide = |l: Letters, text: &str| line_width(text) * style.text_height * l.stretch_of(text);
+        let widest = items.iter().map(|i| wide(style.letters, &i.quantity)).fold(0.0, f64::max);
+        let heading = wide(style.heading.unwrap_or(style.letters), &columns[2].heading);
+        columns[2].width = (widest.max(heading) + 2.0 * PAD).max(3.0);
     }
     let rows = items
         .into_iter()
@@ -445,7 +468,8 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
         drawing_height: style.symbol.y,
         rules: style.rules,
         frame: style.rules,
-        letter_width: style.letter_width,
+        letters: style.letters,
+        heading: style.heading,
         ..Table::default()
     }
     .draw()?;
@@ -453,9 +477,8 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
         // Beside the title, over the numbers: without lines there is no row of headings.
         let height = TITLE * style.text_height;
         let at = DVec2::new(laid.size.x - PAD, -PAD_TEXT * height);
-        let words = text_layer(&mut laid.drawing, Letters { width: style.letter_width, ..Letters::default() });
         let heading = Set { lines: vec!["QTY".into()], height: style.text_height };
-        laid.drawing.push(words, text(at, &heading, Align::Right, VAlign::Top));
+        write(&mut laid.drawing, style.heading.unwrap_or(style.letters), text(at, &heading, Align::Right, VAlign::Top));
     }
     Ok(laid)
 }

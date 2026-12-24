@@ -110,7 +110,7 @@ impl NodeOp for DxfSheetNode {
         NodeMeta {
             op: "dxf_sheet".into(),
             category: "import".into(),
-            description: "Take a paper sheet (a layout) out of a DXF file as it is, to draw on an office's own template: border, title block, logos, notes and symbols come with their fonts, sizes, colours, line weights and places, and go into a new DXF unchanged. Wire `drawing` to `sheet` of `drawing_layout` (without a `title_block`: it brings its own) and `paper` to its `paper`; `corners`, `widths_mm`, `heights_mm`, `scales`, `look_at`, `turns_deg`, `frozen_layers` and `borders` are the sheet's viewports, for the ports of the same names. Leave out what belongs to that one sheet with `clear`, `skip_blocks` and `skip_layers`. Its layers keep their look: a layer of the same name in the model takes it over. DWG files can't be read: save a DXF copy from the CAD program. Give the file with `--file NODE.file=template.dxf`, the MCP `files` argument, or the Open file button in the preview.".into(),
+            description: "Take a paper sheet (a layout) out of a DXF file as it is, to draw on an office's own template: border, title block, logos, notes and symbols come with their fonts, sizes, colours, line weights and places, and go into a new DXF unchanged. Wire `drawing` to `sheet` of `drawing_layout` (without a `title_block`: it brings its own) and `paper` to its `paper`; `corners`, `widths_mm`, `heights_mm`, `scales`, `look_at`, `turns_deg`, `frozen_layers` and `border_layers` are the sheet's viewports, for the ports of the same names. Leave out what belongs to that one sheet with `clear`, `skip_blocks` and `skip_layers`. Its layers keep their look: a layer of the same name in the model takes it over. DWG files can't be read: save a DXF copy from the CAD program. Give the file with `--file NODE.file=template.dxf`, the MCP `files` argument, or the Open file button in the preview.".into(),
             inputs: vec![
                 port("file", ValueType::Text, ParamAccess::Item, Some(json!("")), "The DXF file's contents: its text, or a `data:...;base64,` URL for a binary file (as `--file` gives it)"),
                 port("sheet", ValueType::Text, ParamAccess::Item, Some(json!("")), "The name on the sheet's tab; empty takes the first. `sheets` lists them all"),
@@ -128,7 +128,7 @@ impl NodeOp for DxfSheetNode {
                 out_port("look_at", ValueType::Point, "The point of the file's model in the middle of each"),
                 out_port("turns_deg", ValueType::Number, "How far the model is turned in each, counterclockwise"),
                 out_port("frozen_layers", ValueType::Text, "The layers hidden in each, with commas between them. A `?` after a name lets a drawing without that layer pass"),
-                out_port("borders", ValueType::Bool, "Whether the edge of each is plotted"),
+                out_port("border_layers", ValueType::Text, "The layer the edge of each lies on, which says how it is plotted, or not at all"),
                 out_port("paper", ValueType::Text, "The paper, as `drawing_layout` takes it"),
                 out_port("sheets", ValueType::Text, "The names of all sheets of the file"),
                 out_port("report", ValueType::Text, "What is on the sheet: counts, blocks and their places, pictures to give, and anything left out or changed"),
@@ -138,7 +138,7 @@ impl NodeOp for DxfSheetNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let outs = [
-            "drawing", "corners", "widths_mm", "heights_mm", "scales", "look_at", "turns_deg", "frozen_layers", "borders", "paper",
+            "drawing", "corners", "widths_mm", "heights_mm", "scales", "look_at", "turns_deg", "frozen_layers", "border_layers", "paper",
             "sheets", "report",
         ];
         per_branch_with(inputs, &["file", "sheet"], &["skip_blocks", "skip_layers", "clear", "pictures"], &outs, |b, optional| {
@@ -174,7 +174,7 @@ impl NodeOp for DxfSheetNode {
                 views.iter().map(|v| point(v.look_at)).collect(),
                 views.iter().map(|v| Value::Number(v.turn.to_degrees())).collect(),
                 views.iter().map(|v| Value::Text(v.frozen.join(", "))).collect(),
-                views.iter().map(|v| Value::Bool(v.border)).collect(),
+                views.iter().map(|v| Value::Text(v.edge.clone().unwrap_or_default())).collect(),
                 vec![Value::Text(sheet.paper.name.clone())],
                 sheet.names.iter().map(|n| Value::Text(n.clone())).collect(),
                 vec![Value::Text(report(&sheet))],

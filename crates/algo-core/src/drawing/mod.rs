@@ -20,7 +20,9 @@ mod equipment;
 mod fill;
 mod flat;
 mod font;
+mod glyphs;
 mod image;
+mod layers;
 mod layouts;
 mod merge;
 mod model_space;
@@ -37,7 +39,6 @@ mod symbols;
 mod table;
 mod template;
 mod text;
-mod thai;
 mod view;
 mod wide;
 
@@ -51,7 +52,7 @@ use crate::error::{CoreError, Result};
 use crate::geometry::Polyline;
 
 use annotate::leader_parts;
-use text::{strokes, text_size};
+use text::text_size;
 
 pub use annotate::{
     Along, DimStyle, Dimension, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, check_text_height, size_text,
@@ -65,7 +66,9 @@ pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSi
 pub use fill::{Fill, PatternLine, PatternSize};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
 pub use font::Font;
+pub use glyphs::Solid;
 pub use image::{Image, Picture, PictureLook};
+pub use layers::Relayer;
 pub use layouts::{Layout, PageSetup, Plotting, Viewport, matches_name};
 pub use model_space::{join_sheets, model_space};
 pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};
@@ -125,6 +128,9 @@ impl Linetype {
     }
 }
 
+/// How thick a line of thickness 0 is drawn, in hundredths of a millimetre: as thin as they come.
+pub(crate) const THINNEST: u16 = 5;
+
 /// A drawing layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
@@ -132,7 +138,7 @@ pub struct Layer {
     /// AutoCAD colour index, 1 to 255 (7 is black on white and white on black).
     pub color: u8,
     pub linetype: Linetype,
-    /// Line thickness on paper in hundredths of a millimetre.
+    /// Line thickness on paper in hundredths of a millimetre; 0 for the thinnest there is.
     pub lineweight: u16,
     /// The file it came with leaves its thickness to the CAD program, which usually takes the 0.25 mm
     /// `lineweight` then says.
@@ -312,12 +318,8 @@ impl Shape {
     }
 
     /// Dimensions, notes and what a file formatted as the lines, arrows and text they are drawn
-    /// with at a plot scale; any other shape as it is.
-    fn drawn(&self, scale: f64) -> Cow<'_, [Shape]> {
-        self.drawn_in(scale, Letters::default())
-    }
-
-    /// The same with texts in `letters`, whose width decides where some of them stand.
+    /// with at a plot scale; any other shape as it is. The width of `letters` decides where some
+    /// texts stand.
     fn drawn_in(&self, scale: f64, letters: Letters) -> Cow<'_, [Shape]> {
         match self {
             Self::Dimension(d) => d.drawn(scale, letters).into_iter().flat_map(|d| d.parts).collect(),
@@ -329,7 +331,7 @@ impl Shape {
         }
     }
 
-    /// The colour of one of the shapes it is [drawn](Self::drawn) with, when its own is `ink`.
+    /// The colour of one of the shapes it is [drawn](Self::drawn_in) with, when its own is `ink`.
     fn ink_of(&self, part: &Shape, ink: Ink) -> Ink {
         match self {
             Self::Note(n) if n.ink != Ink::ByLayer && !matches!(part, Self::Text { .. }) => n.ink,
@@ -664,11 +666,6 @@ impl Drawing {
         Some(self.letters_of(e)).filter(|own| e.shape.on_paper() && *own != onto.letters)
     }
 
-    /// How much wider than plain letters those of a layer run.
-    pub(crate) fn stretch(&self, layer: usize) -> f64 {
-        self.layers.get(layer).map_or(1.0, |l| l.letters.stretch())
-    }
-
     /// Corners of the geometry alone, without text, dimensions and notes.
     fn geometry_bounds(&self) -> Option<(DVec2, DVec2)> {
         self.bounds_at(1.0, |s| !s.on_paper())
@@ -728,38 +725,50 @@ impl Drawing {
         if finite && self.layouts_are_sound() { Ok(()) } else { Err(CoreError::NonFiniteCoordinate { context: "drawing" }) }
     }
 
-    /// The straight pieces to show on screen: arcs as chords, hatches as their lines, text as
-    /// strokes, blocks as what they show. A drawing with sheets shows those, side by side.
-    pub fn display_lines(&self) -> Vec<(Vec<DVec2>, bool)> {
+    /// What to show on screen: arcs as chords, hatches as their lines, letters and arrowheads
+    /// filled, blocks as what they show. A drawing with sheets shows those, side by side.
+    pub fn display(&self) -> Display {
         if !self.layouts.is_empty() {
-            return self.shown().display_lines();
+            return self.shown().display();
         }
-        let Some((lo, hi)) = self.bounds() else { return Vec::new() };
+        let mut out = Display::default();
+        let Some((lo, hi)) = self.bounds() else { return out };
         let tol = 2e-4 * (hi - lo).length();
         let usual = self.resolved_scale();
-        let pieces = |lines: Vec<(DVec2, DVec2)>| lines.into_iter().map(|(a, b)| (vec![a, b], false)).collect();
-        let lines = |s: &Shape, scale: f64, stretch: f64| match s {
-            Shape::Hatch(loops) => pieces(hatch_lines(loops, HATCH_SPACING * scale, tol)),
-            Shape::Fill(f) if !f.is_solid() => pieces(f.pattern(tol)),
-            Shape::Text { at, height, text, angle, align, valign } => {
-                let turn = DVec2::from_angle(*angle) * height * scale;
-                strokes(text, *align, *valign)
-                    .into_iter()
-                    .map(|(a, b)| [a, b].map(|p| *at + turn.rotate(p * DVec2::new(stretch, 1.0))))
-                    .map(|line| (line.to_vec(), false))
-                    .collect()
-            }
-            s => s.outlines(tol),
-        };
-        let mut out = Vec::new();
         let flat = self.flat();
         for e in &flat.entities {
             let scale = e.scale.unwrap_or(usual);
-            let stretch = flat.stretch(e.layer);
-            out.extend(e.shape.drawn(scale).iter().flat_map(|s| lines(s, scale, stretch)));
+            let letters = flat.letters_of(e);
+            let parts = e.shape.drawn_in(scale, letters);
+            // Triangles of a drawing's own can lie under other things, so only arrowheads are filled.
+            let own = matches!(parts, Cow::Borrowed(_));
+            for shape in parts.iter() {
+                let mut pieces = |lines: Vec<(DVec2, DVec2)>| out.lines.extend(lines.into_iter().map(|(a, b)| (vec![a, b], false)));
+                match shape {
+                    Shape::Hatch(loops) => pieces(hatch_lines(loops, HATCH_SPACING * scale, tol)),
+                    Shape::Fill(f) if !f.is_solid() => pieces(f.pattern(tol)),
+                    Shape::Text { at, height, text, angle, align, valign } => {
+                        let turn = DVec2::from_angle(*angle) * height * scale;
+                        let (mut corners, triangles) = glyphs::solid(text, *align, *valign, letters);
+                        corners.iter_mut().for_each(|p| *p = *at + turn.rotate(*p));
+                        out.solids.push((corners, triangles));
+                    }
+                    Shape::Solid(p) if !own => out.solids.push((p.to_vec(), vec![[0, 1, 2]])),
+                    s => out.lines.extend(s.outlines(tol)),
+                }
+            }
         }
         out
     }
+}
+
+/// A drawing as the preview shows it.
+#[derive(Debug, Clone, Default)]
+pub struct Display {
+    /// Points to join up, and whether the last is joined to the first.
+    pub lines: Vec<(Vec<DVec2>, bool)>,
+    /// Texts and arrowheads, each as corners and the triangles between them.
+    pub solids: Vec<Solid>,
 }
 
 /// `1:50`, or `2:1` for an enlargement.

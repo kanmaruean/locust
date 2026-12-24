@@ -217,6 +217,7 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
     let number = |name: &str| tables.number(name);
     let plot = part(&tab.plot);
     let plotting = Plotting {
+        device: [2, 4].map(|code| plot.text(code).map(|t| letters.name(t)).unwrap_or_default()),
         styles: plot.text(7).map(|t| letters.name(t)).unwrap_or_default(),
         with_styles: plot.flags(70) & 32 != 0,
         scaled_weights: plot.flags(70) & 64 != 0,
@@ -292,6 +293,10 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
 
     let viewports = views(&here, &mut build, &page, model_unit);
     let mut drawing = target.drawing;
+    for v in &viewports {
+        let edge = build.tables.layers.iter().find(|l| Some(&l.name) == v.edge.as_ref()).cloned();
+        edge.map(|l| drawing.layer(l));
+    }
     drawing.plotting = Some(Arc::new(plotting));
     // As a framed sheet, whose border is its own.
     let edge = drawing.layer(Layer::new(PAPER_EDGE, 8, Linetype::Continuous, 0));
@@ -362,6 +367,7 @@ fn views(here: &[Item], build: &mut Build, page: &Page, model_unit: f64) -> Vec<
             turn: twist,
             frozen,
             border: layer.plotted && !layer.frozen && !layer.off,
+            edge: Some(layer.name.clone()),
         });
     }
     out

@@ -10,7 +10,7 @@ use super::images::Pictures;
 use super::own::{OwnLineTypes, OwnStyles};
 use super::{FIRST_FREE, dxf_text, tidy};
 use crate::drawing::layouts::edge_layer;
-use crate::drawing::{Block, Drawing, Layer, Letters, Linetype, Link, Pen, Plotting, Shape, host_layer, layer_name};
+use crate::drawing::{Block, Drawing, Layer, Letters, Linetype, Link, Pen, Plotting, Shape, Viewport, host_layer, layer_name};
 
 /// A layer of the file.
 pub(super) struct FileLayer {
@@ -87,7 +87,7 @@ impl Tables {
         drawing.layouts.iter().filter(|l| l.plotting.is_none()).for_each(|l| t.add(&l.sheet));
         t.plotting = drawing.layouts.iter().find_map(|l| l.plotting.clone());
         for border in [false, true] {
-            let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border));
+            let used = drawing.layouts.iter().any(|l| !border || l.viewports.iter().any(|v| v.border && v.edge.is_none()));
             if used {
                 let layer = edge_layer(border, |n| t.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)).map(|l| &l.layer));
                 t.edges[border as usize].clone_from(&layer.name);
@@ -204,8 +204,9 @@ impl Tables {
     }
 
     /// The layer the edge of a viewport lies on, plotted or not.
-    pub fn edge(&self, border: bool) -> &str {
-        &self.edges[border as usize]
+    pub fn edge(&self, v: &Viewport) -> &str {
+        let own = v.edge.as_ref().and_then(|e| self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(e)));
+        own.map_or(&self.edges[v.border as usize], |l| &l.name)
     }
 
     pub fn block_name(&self, block: &Arc<Block>) -> &str {

@@ -141,6 +141,7 @@ impl<'a, W: Write> Dxf<'a, W> {
             at: corner,
             size: paper,
             look_at: corner + 0.5 * paper,
+            edge: None,
             scale: 1.0,
             turn: 0.0,
             frozen: Vec::new(),
@@ -167,7 +168,7 @@ impl<'a, W: Write> Dxf<'a, W> {
 
     fn viewport(&mut self, v: &Viewport, number: usize) -> Result<u32> {
         let tables = self.tables;
-        let handle = self.entity("VIEWPORT", tables.edge(v.border), "AcDbViewport")?;
+        let handle = self.entity("VIEWPORT", tables.edge(v), "AcDbViewport")?;
         self.at3(10, (v.at + 0.5 * v.size).extend(0.0))?;
         self.num(40, v.size.x)?;
         self.num(41, v.size.y)?;
@@ -233,8 +234,10 @@ impl<'a, W: Write> Dxf<'a, W> {
         self.put(1, "")?;
         match tab.paper {
             Some(paper) => {
-                self.put(2, PLOTTER)?;
-                self.put(4, media(paper))?;
+                let own = tab.plotting.filter(|p| p.page.is_some()).map(|p| p.device.each_ref().map(|d| dxf_text(d)));
+                let [plotter, media] = own.unwrap_or_else(|| [PLOTTER.into(), media(paper)]);
+                self.put(2, plotter)?;
+                self.put(4, media)?;
             }
             None => self.put(4, "A3")?,
         }

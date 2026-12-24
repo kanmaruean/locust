@@ -1,5 +1,7 @@
 //! Showing pictures: in place, turned and faded, in SVG and in the PNG of a drawing.
 
+use std::borrow::Cow;
+
 use base64::Engine;
 use glam::{DMat2, DVec2};
 
@@ -16,12 +18,30 @@ impl Image {
     /// [`Picture::svg`].
     pub(crate) fn svg(&self) -> String {
         let [w, h] = self.pixels;
-        let mime = Kind::of(&self.file).map_or("image/png", Kind::mime);
-        let data = base64::engine::general_purpose::STANDARD.encode(&self.file);
+        // Browsers show nothing of a picture with too many pixels: then what is shown here goes in.
+        let (mime, file) = match self.shown == self.pixels {
+            true => (Kind::of(&self.file).map_or("image/png", Kind::mime), Cow::Borrowed(&self.file)),
+            false => ("image/png", Cow::Owned(self.shown_as_png())),
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(&*file);
         format!(
             r#"<image id="{}" width="{w}" height="{h}" preserveAspectRatio="none" href="data:{mime};base64,{data}"/>"#,
             self.svg_name()
         )
+    }
+}
+
+impl Image {
+    fn shown_as_png(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, self.shown[0], self.shown[1]);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // Writing to memory with as many pixels as it says can't fail.
+        if let Ok(mut writer) = encoder.write_header() {
+            let _ = writer.write_image_data(&self.rgba);
+        }
+        out
     }
 }
 
@@ -64,7 +84,7 @@ impl Picture {
             return;
         }
         let back = sides.inverse();
-        let pixels = self.image.pixels.map(f64::from);
+        let pixels = self.image.shown.map(f64::from);
         // Whole factors first, then points between pixels.
         let by = [0, 1].map(|k| (pixels[k] / sides.col(k).length().max(1e-9)).floor().clamp(1.0, pixels[k]) as usize);
         let (rgba, [w, h]) = shrunk(&self.image, by);

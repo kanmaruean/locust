@@ -161,7 +161,7 @@ fn tables_say_what_does_not_fit() {
     assert!(table(columns(&[("A", 20.0)]), &[&["1", "2"]]).contains("row 1 of the table has 2 cells, but the table has 1 column"));
     let e = table(columns(&[("A", 8.0)]), &[&["Unbreakableword"]]);
     assert!(e.contains("Unbreakableword") && e.contains("row 1"), "{e}");
-    let odd = Table { letter_width: 0.853, columns: columns(&[("A", 9.0)]), ..Table::default() };
+    let odd = Table { letters: Letters { width: 0.853, ..Letters::default() }, columns: columns(&[("A", 9.0)]), ..Table::default() };
     assert!(odd.draw().unwrap_err().to_string().contains("whole hundredths"));
 }
 
@@ -171,7 +171,7 @@ fn legends_list_symbols_and_the_look_of_layers() {
     let cable = Layer::new("CABLE", 5, Linetype::Dashed, 35);
     let item = |symbol, text: &str, n: &str| LegendItem { symbol: Some(symbol), description: text.into(), quantity: n.into() };
     let items = vec![item(symbol(5.0), "Loudspeaker", "4"), item(layer_sample(&cable, 9.0, 0.0), "Cable", ""), item(layer_sample(&duct, 9.0, 1.5), "Duct", "")];
-    let style = LegendStyle { title: "LEGEND".into(), width: 60.0, symbol: at(12.0, 6.0), text_height: 2.0, rules: true, letter_width: 1.0 };
+    let style = LegendStyle { title: "LEGEND".into(), width: 60.0, symbol: at(12.0, 6.0), text_height: 2.0, rules: true, letters: Letters::default(), heading: None };
     let laid = legend(items, &style).unwrap();
     assert!((laid.size.x - 60.0).abs() < 1e-9);
     check_apart(&laid.drawing, at(0.0, -laid.size.y), at(60.0, 0.0));
@@ -256,7 +256,7 @@ fn a_template_says_what_does_not_fit() {
 fn a_sheet_gets_one_border_and_its_scale() {
     let template = block().draw().unwrap().drawing;
     let paper = Paper::from_name("A3").unwrap();
-    let view = |scale: f64| Viewport { at: at(20.0, 20.0), size: at(100.0, 100.0), look_at: DVec2::ZERO, scale, turn: 0.0, frozen: vec![], border: false };
+    let view = |scale: f64| Viewport { at: at(20.0, 20.0), size: at(100.0, 100.0), look_at: DVec2::ZERO, scale, turn: 0.0, frozen: vec![], border: false, edge: None };
     let borders = |l: &Layout| {
         let wide = |e: &&Entity| e.shape.bounds(1.0).is_some_and(|(lo, hi)| (hi - lo).x > 390.0 && !matches!(e.shape, Shape::Image(_)));
         l.sheet.flat().entities.iter().filter(wide).count()
@@ -310,7 +310,7 @@ fn thai_and_bold_letters_get_a_font_that_has_them() {
     assert_eq!(fonts(&says("แปลน", bold)), ["micross.ttf", "tahomabd.ttf"]);
     // Thai that is only on the last sheet counts too.
     let mut d = says("Plan", plain);
-    let view = Viewport { at: at(20.0, 20.0), size: at(50.0, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
+    let view = Viewport { at: at(20.0, 20.0), size: at(50.0, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false, edge: None };
     for (name, words) in [("S1", "Plan"), ("S2", "แปลน")] {
         let sheet = Layout::new(name, Paper::from_name("A4").unwrap(), None, &[&says(words, plain)], vec![view.clone()]).unwrap();
         d.add_layout(sheet).unwrap();
@@ -344,7 +344,7 @@ fn narrow_letters_at_a_viewports_edge_are_cut_where_they_stand() {
     let (_, hi) = d.bounds().unwrap();
     // One window ends just past the narrow text, the other just past its tenth letter.
     for (width, want) in [(2.0 * hi.x + 1.0, 20), (hi.x + 0.1, 10)] {
-        let view = Viewport { at: at(20.0, 20.0), size: at(width, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false };
+        let view = Viewport { at: at(20.0, 20.0), size: at(width, 50.0), look_at: DVec2::ZERO, scale: 1.0, turn: 0.0, frozen: vec![], border: false, edge: None };
         d.layouts.clear();
         d.add_layout(Layout::new("S", Paper::from_name("A4").unwrap(), None, &[], vec![view]).unwrap()).unwrap();
         let shown = d.sheet_view(0).unwrap();

@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::drawing::{bad, flag, number, texts};
 use crate::finish::per_branch_with;
+use crate::fonts::{both, font_port, heading_port};
 use crate::import::Cache;
 use crate::lists::whole;
 use crate::nodes::single_item;
@@ -224,6 +225,8 @@ impl NodeOp for DrawingTableNode {
                 port("heading_at", ValueType::Text, ParamAccess::Item, Some(json!("top")), "`top`, the rows running down, or `bottom`, the rows running up from it"),
                 optional_port("drawings", ValueType::Drawing, ParamAccess::List, "Drawings or blocks for cells of `<1>`, `<2>`, ..."),
                 port("drawing_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(8.0)), "The most height a drawing in a cell takes"),
+                font_port(),
+                heading_port(),
                 port("letter_width", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), LETTERS),
                 port("lines", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Lines between rows and columns"),
                 port("border", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "A line round the table"),
@@ -237,6 +240,7 @@ impl NodeOp for DrawingTableNode {
         let ports = [
             "heading_row", "separator", "title", "width_mm", "align", "text_height_mm", "row_height_mm", "empty_rows",
             "heading_at", "drawing_height_mm", "lines", "border", "top_left", "letter_width",
+            "font", "heading_font",
         ];
         per_branch_with(inputs, &ports, &["rows", "headings", "column_widths_mm", "drawings"], &STACKED, |b, optional| {
             let mut rows = split_rows(&texts(optional[0])?, single_item(b[1], "separator")?.as_text()?)?;
@@ -285,6 +289,7 @@ impl NodeOp for DrawingTableNode {
                 .map(|r| r.into_iter().map(|c| cell(c, &shown)).collect::<Result<Vec<_>, _>>())
                 .collect::<Result<Vec<_>, _>>()?;
             cells.resize(cells.len() + empty, Vec::new());
+            let (letters, heading) = both(b[14], b[15], b[13])?;
             let laid = Table {
                 title: single_item(b[2], "title")?.as_text()?.to_string(),
                 columns,
@@ -296,7 +301,8 @@ impl NodeOp for DrawingTableNode {
                 upward: upward(b[8], "heading_at", ["top", "bottom"])?,
                 rules: flag(b[10], "lines")?,
                 frame: flag(b[11], "border")?,
-                letter_width: number(b[13], "letter_width")?,
+                letters,
+                heading,
                 ..Table::default()
             }
             .draw()?;
@@ -334,6 +340,8 @@ impl NodeOp for DrawingLegendNode {
                 port("symbol_width_mm", ValueType::Number, ParamAccess::Item, Some(json!(12.0)), "The most width a symbol takes"),
                 port("symbol_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(6.0)), "The most height a symbol takes"),
                 port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.0)), "Height of capitals"),
+                font_port(),
+                heading_port(),
                 port("letter_width", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), LETTERS),
                 port("lines", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "Draw it as a table with lines and a row of headings"),
                 port("top_left", ValueType::Point, ParamAccess::Item, Some(json!([0.0, 0.0, 0.0])), TOP_LEFT),
@@ -343,7 +351,10 @@ impl NodeOp for DrawingLegendNode {
     }
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
-        let ports = ["title", "width_mm", "symbol_width_mm", "symbol_height_mm", "text_height_mm", "lines", "top_left", "letter_width"];
+        let ports = [
+            "title", "width_mm", "symbol_width_mm", "symbol_height_mm", "text_height_mm", "lines", "top_left", "letter_width",
+            "font", "heading_font",
+        ];
         let optional = ["symbols", "descriptions", "quantities", "layers_of", "layer_descriptions", "layer_bars_mm"];
         per_branch_with(inputs, &ports, &optional, &STACKED, |b, optional| {
             let symbols = drawings(optional[0])?;
@@ -383,13 +394,15 @@ impl NodeOp for DrawingLegendNode {
             } else if !optional[4].is_empty() || !optional[5].is_empty() {
                 return Err(bad("`layer_descriptions` and `layer_bars_mm` tell about the layers of a drawing: wire it to `layers_of`"));
             }
+            let (letters, heading) = both(b[8], b[9], b[7])?;
             let style = LegendStyle {
                 title: single_item(b[0], "title")?.as_text()?.to_string(),
                 width: number(b[1], "width_mm")?,
                 symbol: DVec2::new(width, number(b[3], "symbol_height_mm")?),
                 text_height: number(b[4], "text_height_mm")?,
                 rules: flag(b[5], "lines")?,
-                letter_width: number(b[7], "letter_width")?,
+                letters,
+                heading,
             };
             stacked(legend(items, &style)?, b[6])
         })
@@ -468,6 +481,8 @@ impl NodeOp for TitleBlockSideNode {
                 text("frame", "single", "`single` or `double` lines round the sheet and the status stamp; of the double one the outer line is 1 mm outside the margins"),
                 size("lineweight_mm", 0.25, "Thickness of the lines between boxes; 0.13 is the thinnest usual one"),
                 size("frame_lineweight_mm", 0.7, "Thickness of the lines round the sheet and round the column"),
+                font_port(),
+                heading_port(),
                 size("letter_width", 1.0, LETTERS),
             ],
             outputs: vec![
@@ -488,6 +503,7 @@ impl NodeOp for TitleBlockSideNode {
             "notes_text_height_mm", "key_plan_at", "key_plan_width_mm", "key_plan_height_mm", "revision_headings", "revision_rows", "newest_revision",
             "status", "title", "drawn_by", "checked_by", "approved_by", "scale", "date", "number", "sheet", "revision",
             "align", "frame", "lineweight_mm", "letter_width", "status_color", "frame_lineweight_mm",
+            "font", "heading_font",
         ];
         let optional = ["left_margin_mm", "logos", "fields", "notes", "legend", "revisions", "labels", "watermark"];
         let outs = [
@@ -533,6 +549,7 @@ impl NodeOp for TitleBlockSideNode {
                 w if (0.0..=2.11).contains(&w) => Ok((w * 100.0).round() as u16),
                 w => Err(bad(format!("{port} must be from 0 to 2.11, got {w}"))),
             };
+            let (letters, heading) = both(slot("font"), slot("heading_font"), slot("letter_width"))?;
             let block = SideBlock {
                 paper,
                 margin,
@@ -583,7 +600,8 @@ impl NodeOp for TitleBlockSideNode {
                 centered: upward(slot("align"), "align", ["left", "center"])?,
                 double_frame: upward(slot("frame"), "frame", ["single", "double"])?,
                 lineweight: weight("lineweight_mm")?,
-                letter_width: size("letter_width")?,
+                letters,
+                heading,
             };
             let template = block.draw()?;
             let point = |p: DVec2| vec![Value::Point(p.extend(0.0))];

@@ -30,6 +30,8 @@ pub struct Layout {
 /// plot alike.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plotting {
+    /// The plotter and the paper in it, by the names it has for them.
+    pub device: [String; 2],
     /// The table of pens it is plotted with, such as `office.ctb`.
     pub styles: String,
     /// Whether that table and the thickness of lines count, and whether thickness grows with the
@@ -77,6 +79,9 @@ pub struct Viewport {
     pub frozen: Vec<String>,
     /// Whether its edge is drawn when the sheet is plotted.
     pub border: bool,
+    /// The layer its edge lies on, by name. None for Locust's own, or when the sheet has no such
+    /// layer.
+    pub edge: Option<String>,
 }
 
 impl Layout {
@@ -116,13 +121,22 @@ impl Viewport {
     }
 }
 
+impl Viewport {
+    /// The layer its edge lies on, of those `taken` finds by name.
+    pub(crate) fn edge_layer<'a>(&self, taken: impl Fn(&str) -> Option<&'a Layer>) -> Layer {
+        self.edge.as_deref().and_then(&taken).cloned().unwrap_or_else(|| edge_layer(self.border, taken))
+    }
+}
+
 /// The layer the edges of viewports lie on: one that is not plotted, unless `border` is set. A
 /// name `taken` gives a layer for that does the opposite is not used.
 pub(crate) fn edge_layer<'a>(border: bool, taken: impl Fn(&str) -> Option<&'a Layer>) -> Layer {
     let (name, color) = if border { ("VIEWPORT-BORDERS", 7) } else { ("VIEWPORTS", 8) };
     let free = |n: &String| taken(n).is_none_or(|l| l.plotted == border && !l.frozen);
-    let name = std::iter::once(name.to_string()).chain((2..).map(|k| format!("{name}_{k}"))).find(free);
-    Layer { plotted: border, ..Layer::new(name.unwrap_or_default(), color, Linetype::Continuous, 25) }
+    let name = std::iter::once(name.to_string()).chain((2..).map(|k| format!("{name}_{k}"))).find(free).unwrap_or_default();
+    // One that is there already keeps its look.
+    let new = || Layer { plotted: border, ..Layer::new(name.as_str(), color, Linetype::Continuous, 25) };
+    taken(&name).cloned().unwrap_or_else(new)
 }
 
 impl Layout {

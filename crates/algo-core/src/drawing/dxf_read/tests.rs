@@ -60,7 +60,7 @@ fn measure(d: &Drawing, layer: &str) -> (f64, DVec2, DVec2) {
     let flat = d.flat();
     let mut out = (0.0, DVec2::INFINITY, DVec2::NEG_INFINITY);
     for e in flat.entities.iter().filter(|e| flat.layers[e.layer].name == layer) {
-        for shape in e.shape.drawn(e.scale.unwrap_or(flat.resolved_scale())).iter() {
+        for shape in e.shape.drawn_in(e.scale.unwrap_or(flat.resolved_scale()), flat.letters_of(e)).iter() {
             for (points, closed) in shape.outlines(1e-4) {
                 out.0 += points.windows(2).map(|w| w[0].distance(w[1])).sum::<f64>();
                 out.0 += if closed { points[0].distance(points[points.len() - 1]) } else { 0.0 };
@@ -585,9 +585,10 @@ fn locusts_own_files_come_back_the_same() {
     }
     let sizes = |d: &Drawing| {
         let mut all: Vec<(String, i64)> = Vec::new();
-        for e in &d.flat().entities {
+        let flat = d.flat();
+        for e in &flat.entities {
             let scale = e.scale.unwrap_or(20.0);
-            for shape in e.shape.drawn(scale).iter() {
+            for shape in e.shape.drawn_in(scale, flat.letters_of(e)).iter() {
                 if let Shape::Text { height, text, .. } = shape {
                     all.push((text.clone(), (height * scale * 1e3).round() as i64));
                 }
