@@ -1,7 +1,6 @@
 //! The paper sheets of a file (its layouts), to be used as a template: everything on one stays the
 //! way the file has it, and where it plots.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{DAffine3, DVec2, DVec3};
@@ -146,38 +145,11 @@ fn paper(size: DVec2) -> Paper {
     }
 }
 
-/// The entities of a sheet in the order they are drawn: that of the file, unless it notes another.
-fn ordered<'a, 'f>(mut all: Vec<Item<'a, 'f>>, objects: &[Item<'a, '_>], record: Option<&str>, letters: &Letters) -> Vec<Item<'a, 'f>> {
-    let number = |raw: &[u8]| u64::from_str_radix(letters.name(raw).as_str(), 16).ok();
-    let Some(record) = record.and_then(|r| u64::from_str_radix(r, 16).ok()) else { return all };
-    let table = objects.iter().filter(|o| o.kind == "SORTENTSTABLE").find_map(|o| {
-        let own = &o.pairs[o.pairs.iter().position(|p| p.code == 100)?..];
-        (part(own).text(330).and_then(number) == Some(record)).then_some(own)
-    });
-    let Some(table) = table else { return all };
-    let mut places = HashMap::new();
-    let mut entity = None;
-    for p in table {
-        match p.code {
-            331 => entity = number(p.text()),
-            5 => {
-                places.extend(entity.take().zip(number(p.text())));
-            }
-            _ => {}
-        }
-    }
-    all.sort_by_cached_key(|i| {
-        let own = i.text(5).and_then(number).unwrap_or(0);
-        places.get(&own).copied().unwrap_or(own)
-    });
-    all
-}
-
 /// Read one sheet of a DXF file, to be put on paper again as it is.
 pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> {
     let sections = pairs::read(bytes)?;
     let (letters, tables, version) = opened(&sections, true);
-    let file = File::of(&sections, &letters);
+    let file = File::of(&sections, &letters, &tables);
     let objects = items(&sections.objects);
     let mut tabs: Vec<Tab> = objects.iter().filter(|o| o.kind == "LAYOUT").filter_map(|o| Tab::of(o, &letters, &tables)).collect();
     tabs.retain(|t| !t.space.starts_with("*MODEL") && !t.space.starts_with("$MODEL"));
@@ -212,7 +184,7 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
         let known = owner.as_ref().filter(|o| tables.block_names.contains_key(*o));
         known.map_or(open, |o| Some(o) == record.as_ref())
     }).cloned());
-    let here = ordered(here, &objects, record.as_deref(), &letters);
+    file.sort(&tab.space, &mut here);
 
     let number = |name: &str| tables.number(name);
     let plot = part(&tab.plot);

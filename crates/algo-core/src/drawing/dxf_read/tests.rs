@@ -205,6 +205,49 @@ fn blocks_are_shared_and_stand_where_they_were_put() {
     assert!(near(a, DVec2::new(1000.0, 0.0)) && near(b, DVec2::new(1000.0, -900.0)), "{a} {b}");
 }
 
+/// The two diagonals of a box and a white fill over them, which the file says to draw first, and the
+/// box itself, about which it says nothing.
+#[test]
+fn things_are_drawn_in_the_order_a_file_notes() {
+    let line = |handle: &str, x: f64| format!("0 LINE\n5 {handle}\n8 0\n10 {x}\n20 0\n11 50\n21 100\n");
+    let things = |k: u32| {
+        let h = |n: u32| format!("{:X}", 16 * k + n);
+        let fill = "8 0\n62 255\n2 SOLID\n70 1\n91 1\n92 3\n72 0\n73 1\n93 4\n10 0\n20 0\n10 100\n20 0\n10 100\n20 100\n10 0\n20 100";
+        let circle = format!("0 CIRCLE\n5 {}\n8 0\n10 50\n20 50\n40 9\n", h(1));
+        format!("{circle}{}{}0 HATCH\n5 {}\n{fill}\n", line(&h(2), 0.0), line(&h(3), 100.0), h(4))
+    };
+    // The fill takes the place of the first line, and each line moves up by one.
+    let table = |k: u32, owner: &str| {
+        let h = |n: u32| format!("{:X}", 16 * k + n);
+        let rows = [(4, 2), (2, 3), (3, 4)].map(|(own, place)| format!("331 {}\n5 {}\n", h(own), h(place)));
+        format!("0 SORTENTSTABLE\n5 FF{k}\n330 EE\n100 AcDbSortentsTable\n330 {owner}\n{}", rows.concat())
+    };
+    let records = "0 BLOCK_RECORD\n5 A1\n2 *Model_Space\n0 BLOCK_RECORD\n5 A2\n2 *Paper_Space\n0 BLOCK_RECORD\n5 A3\n2 BOX\n";
+    let block = format!("0 BLOCK\n2 BOX\n10 0\n20 0\n{}0 ENDBLK", things(3));
+    let paper = things(2).replace("8 0\n", "67 1\n8 0\n");
+    let model = format!("{}{paper}0 INSERT\n5 1F\n8 0\n2 BOX\n10 0\n20 0", things(1));
+    let layout = "0 LAYOUT\n5 B1\n100 AcDbPlotSettings\n44 420\n45 297\n100 AcDbLayout\n1 S-1\n71 1\n330 A2\n";
+    let objects = [table(1, "A1"), table(2, "A2"), "331 21\n5 0\n".into(), table(3, "A3"), layout.into()].concat();
+    let text = file("9 $ACADVER\n1 AC1032", &format!("0 TABLE\n2 BLOCK_RECORD\n{records}0 ENDTAB"), &block, &model);
+    let text = text.replace("0\nEOF\n", &pairs(&format!("0 SECTION\n2 OBJECTS\n{objects}0 ENDSEC\n0 EOF")));
+    let kinds = |d: &Drawing| -> String {
+        let kind = |e: &Entity| match &e.shape {
+            Shape::Circle { .. } => 'o',
+            Shape::Fill(_) => '#',
+            Shape::Line(a, _) if a.x == 0.0 => '/',
+            Shape::Line(..) => '\\',
+            Shape::Insert(_) => 'B',
+            _ => '?',
+        };
+        d.entities.iter().map(kind).collect()
+    };
+    let got = read(&text);
+    assert_eq!((kinds(&got.drawing).as_str(), kinds(&got.blocks[0].drawing).as_str()), ("o#/\\B", "o#/\\"));
+    let sheet = read_dxf_sheet(text.as_bytes(), &SheetOptions::default()).unwrap();
+    // A place of 0 is the last, and then only comes the edge of the paper.
+    assert_eq!(kinds(&sheet.drawing), "#/\\o?");
+}
+
 #[test]
 fn attributes_say_what_each_copy_says() {
     let block = "0 BLOCK\n8 0\n2 TAG\n70 2\n10 0\n20 0\n0 CIRCLE\n8 0\n10 0\n20 0\n40 5\n0 ATTDEF\n8 0\n10 0\n20 0\n40 2\n1 ?\n3 Number\n2 NO\n70 0\n0 ENDBLK";

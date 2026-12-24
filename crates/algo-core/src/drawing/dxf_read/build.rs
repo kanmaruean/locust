@@ -52,11 +52,25 @@ pub(super) struct File<'a, 'f> {
     pub model: Vec<Item<'a, 'f>>,
     /// What lies on the sheets that have blocks of their own, by the names of those in upper case.
     pub sheets: HashMap<String, Vec<Item<'a, 'f>>>,
+    /// The places in which the entities of blocks are drawn, where a file notes them: by the names of
+    /// the blocks in upper case and the handles of the entities.
+    drawn: HashMap<String, HashMap<u64, u64>>,
+}
+
+/// A handle, which files write with the digits of 16.
+pub(super) fn handle(raw: &[u8]) -> Option<u64> {
+    u64::from_str_radix(std::str::from_utf8(raw.trim_ascii()).ok()?, 16).ok()
 }
 
 impl<'a, 'f> File<'a, 'f> {
-    pub fn of(sections: &'f Sections<'a>, letters: &Letters) -> Self {
-        let mut out = Self { blocks: HashMap::new(), order: Vec::new(), model: items(&sections.entities), sheets: HashMap::new() };
+    pub fn of(sections: &'f Sections<'a>, letters: &Letters, tables: &Tables) -> Self {
+        let drawn = orders(sections, letters, tables);
+        let mut out = Self { blocks: HashMap::new(), order: Vec::new(), model: items(&sections.entities), sheets: HashMap::new(), drawn };
+        // What is on the sheet open in the file is among the model's.
+        let (paper, mut model): (Vec<_>, Vec<_>) = std::mem::take(&mut out.model).into_iter().partition(|i| i.flags(67) == 1);
+        out.sort("*MODEL_SPACE", &mut model);
+        model.extend(paper);
+        out.model = model;
         let mut open: Option<RawBlock> = None;
         for i in items(&sections.blocks) {
             match i.kind {
@@ -66,8 +80,9 @@ impl<'a, 'f> File<'a, 'f> {
                     open = Some(RawBlock { name, base: i.point(10).unwrap_or(DVec3::ZERO), flags: i.flags(70), path, items: Vec::new() });
                 }
                 "ENDBLK" => {
-                    let Some(b) = open.take() else { continue };
+                    let Some(mut b) = open.take() else { continue };
                     let key = b.name.to_uppercase();
+                    out.sort(&key, &mut b.items);
                     // The model and the sheets are blocks too.
                     let space = ["*MODEL_SPACE", "*PAPER_SPACE", "$MODEL_SPACE", "$PAPER_SPACE"].iter().any(|s| key.starts_with(s));
                     if space {
@@ -86,6 +101,37 @@ impl<'a, 'f> File<'a, 'f> {
         }
         out
     }
+
+    /// Put the entities of a block in the order they are drawn in, which is that of the file unless
+    /// it notes another. One it says nothing about goes by its own handle.
+    pub fn sort(&self, block: &str, all: &mut [Item<'a, 'f>]) {
+        let Some(places) = self.drawn.get(block) else { return };
+        all.sort_by_cached_key(|i| {
+            let own = i.text(5).and_then(handle).unwrap_or(0);
+            // In CAD programs a place of 0 is the last one.
+            places.get(&own).copied().unwrap_or(own).wrapping_sub(1)
+        });
+    }
+}
+
+fn orders(sections: &Sections, letters: &Letters, tables: &Tables) -> HashMap<String, HashMap<u64, u64>> {
+    let mut out: HashMap<String, HashMap<u64, u64>> = HashMap::new();
+    for o in items(&sections.objects).iter().filter(|o| o.kind == "SORTENTSTABLE") {
+        // The owner of the table itself comes before its own part, that of the entities in it.
+        let own = o.pairs.iter().position(|p| p.code == 100).map_or(&[][..], |n| &o.pairs[n..]);
+        let record = own.iter().find(|p| p.code == 330).map(|p| letters.name(p.text()).to_uppercase());
+        let Some(name) = record.and_then(|r| tables.block_names.get(&r)) else { continue };
+        let places = out.entry(name.to_uppercase()).or_default();
+        let mut entity = None;
+        for p in own {
+            match p.code {
+                331 => entity = handle(p.text()),
+                5 => places.extend(entity.take().zip(handle(p.text()))),
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// Where the entities being read go: from the file's coordinates to the drawing's.

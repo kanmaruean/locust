@@ -184,6 +184,7 @@ impl<'a, 'f> Build<'a, 'f> {
                 brightness: i.whole(281).unwrap_or(50).clamp(0, 100) as u8,
                 contrast: i.whole(282).unwrap_or(50).clamp(0, 100) as u8,
                 clear: i.flags(70) & CLEAR != 0,
+                see_through: through > 0.0,
             }),
         };
         let cut: Vec<DVec2> = points(i.pairs, 14).into_iter().map(DVec3::truncate).collect();
