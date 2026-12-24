@@ -284,6 +284,7 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
 fn views(here: &[Item], build: &mut Build, page: &Page, model_unit: f64) -> Vec<Viewport> {
     const OFF: i64 = 0x20000;
     const CUT: i64 = 0x10000;
+    const SMALLEST: f64 = 1e-6;
     let all: Vec<&Item> = here.iter().filter(|i| i.kind == "VIEWPORT").collect();
     // The sheet's own has the number 1. In files that count them anew it is the first of the file.
     let first = |i: &&&Item| i.text(5).and_then(|h| u64::from_str_radix(&build.letters.name(h), 16).ok()).unwrap_or(u64::MAX);
@@ -303,7 +304,7 @@ fn views(here: &[Item], build: &mut Build, page: &Page, model_unit: f64) -> Vec<
             build.notes.count("# viewports without a size are left out");
             continue;
         };
-        if !(width > 0.0 && height > 0.0 && tall > 0.0) {
+        if width.min(height).min(tall) < SMALLEST {
             build.notes.count("# viewports without a size are left out");
             continue;
         }
@@ -332,7 +333,7 @@ fn views(here: &[Item], build: &mut Build, page: &Page, model_unit: f64) -> Vec<
                 }
             }
         }
-        out.push(Viewport {
+        let whole = Viewport {
             at: middle.truncate() * page.scale + page.shift - 0.5 * size,
             size,
             look_at: look_at * model_unit,
@@ -341,7 +342,19 @@ fn views(here: &[Item], build: &mut Build, page: &Page, model_unit: f64) -> Vec<
             frozen,
             border: layer.plotted && !layer.frozen && !layer.off,
             edge: Some(layer.name.clone()),
-        });
+        };
+        // On paper a view ends where the paper does.
+        let (lo, hi) = whole.corners();
+        let (from, to) = (lo.max(DVec2::ZERO), hi.min(page.size));
+        if (to - from).min_element() < SMALLEST {
+            build.notes.count("# viewports that lie outside the paper are left out");
+        } else if (from - lo).max_element() > SMALLEST || (hi - to).max_element() > SMALLEST {
+            build.notes.count("# viewports that reach off the paper end at its edge here");
+            let look_at = whole.transform().inverse().transform_point2(0.5 * (from + to));
+            out.push(Viewport { at: from, size: to - from, look_at, ..whole });
+        } else {
+            out.push(whole);
+        }
     }
     out
 }

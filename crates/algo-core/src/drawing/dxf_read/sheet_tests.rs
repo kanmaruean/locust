@@ -160,6 +160,32 @@ fn a_view_has_its_edge_on_the_layer_the_file_says() {
 }
 
 #[test]
+fn views_end_where_the_paper_does() {
+    // The first view goes 20 mm to the left, 10 of them off the paper; the second one leaves it.
+    let moved = |text: String, from: &str, to: &str| {
+        assert_eq!(text.matches(from).count(), 1, "{from:?}");
+        text.replace(from, to)
+    };
+    let text = moved(office(), "10\n95\n20\n93\n40\n180\n", "10\n75\n20\n93\n40\n180\n");
+    let text = moved(text, "51\n90\n", "51\n30\n");
+    let read = |text: &str| read_dxf_sheet(text.as_bytes(), &SheetOptions::default()).unwrap();
+    let s = read(&text);
+    let view = &s.viewports[0];
+    assert!(near(view.at, V(0.0, 40.0)) && near(view.size, V(170.0, 120.0)) && view.scale == 50.0, "{view:?}");
+    // Its left end is cut off, so its middle is 5 mm further right, 250 mm in the model.
+    assert!(near(view.look_at, V(1450.0, 500.0)), "{view:?}");
+    assert!(s.notes.iter().any(|n| n == "1 viewports that reach off the paper end at its edge here"), "{:?}", s.notes);
+    // Turned, the middle moves along the turned view.
+    let turned = &read(&text.replace("10\n235\n20\n60\n40\n60\n", "10\n280\n20\n60\n40\n60\n")).viewports[1];
+    let whole = &s.viewports[1];
+    let same = |v: &Viewport, p: DVec2| v.transform().inverse().transform_point2(p);
+    assert!(turned.size.x < 60.0 && near(same(turned, turned.at) - same(whole, turned.at), same(whole, V(0.0, 0.0)) - same(whole, V(45.0, 0.0))));
+    let gone = read(&text.replace("10\n235\n20\n60\n40\n60\n", "10\n935\n20\n60\n40\n60\n"));
+    assert_eq!(gone.viewports.len(), 1);
+    assert!(gone.notes.iter().any(|n| n == "1 viewports that lie outside the paper are left out"), "{:?}", gone.notes);
+}
+
+#[test]
 fn parts_of_a_sheet_can_stay_away() {
     let with = |options: SheetOptions| sheet(&options);
     let bare = with(SheetOptions { skip_blocks: vec!["TIT*".into()], ..Default::default() });
