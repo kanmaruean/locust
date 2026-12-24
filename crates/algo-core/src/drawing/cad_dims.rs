@@ -426,7 +426,7 @@ pub(super) fn angular(vertex: DVec2, a: DVec2, b: DVec2, r: f64, text: &str, cad
     let free = over || !inside;
     let out = if free { r + gap + 0.5 * h } else { r };
     if inside || s.is_on(172) {
-        let cut = (!free).then(|| (mid - room / r, mid + room / r));
+        let cut = (!free).then_some((mid - room / r, mid + room / r));
         for (from, to) in joined(vec![(arc[0], arc[1])], cut) {
             parts.add(line_look, Shape::Arc { center: vertex, radius: r, start: from, end: to });
         }
