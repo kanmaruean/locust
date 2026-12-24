@@ -167,9 +167,22 @@ impl Insert {
     /// Its attributes as they are here, with what they say.
     pub(crate) fn attributes(&self) -> impl Iterator<Item = (&AttributeDef, &str)> + '_ {
         let all = &self.block.attributes;
+        let value = move |n: usize| all.get(n).map_or_else(|| self.values.get(n).map_or("", |v| &v.1), |def| self.value(def));
+        self.attributes_by_number().into_iter().map(move |(n, def)| (def, value(n)))
+    }
+
+    /// Its attributes as they are here, with their places in [`Insert::all_values`].
+    pub(super) fn attributes_by_number(&self) -> Vec<(usize, &AttributeDef)> {
+        let all = &self.block.attributes;
         let here = |n: usize, def| self.own.iter().find(|o| o.0 == n).map_or(Some(def), |o| o.1.as_ref());
-        let more = self.own.iter().filter(|o| o.0 >= all.len()).filter_map(|o| o.1.as_ref()).map(|a| (a, self.value(a)));
-        all.iter().enumerate().filter_map(move |(n, def)| here(n, def).map(|a| (a, self.value(def)))).chain(more)
+        let more = self.own.iter().filter(|o| o.0 >= all.len()).filter_map(|o| o.1.as_ref().map(|a| (o.0, a)));
+        all.iter().enumerate().filter_map(|(n, def)| here(n, def).map(|a| (n, a))).chain(more).collect()
+    }
+
+    /// What its attributes say here: one value for each the block has, then those of others.
+    pub(super) fn all_values(&self) -> Vec<(String, String)> {
+        let all = self.block.attributes.iter().map(|a| (a.tag.clone(), self.value(a).to_string()));
+        all.chain(self.values.iter().skip(self.block.attributes.len()).filter(|_| !self.own.is_empty()).cloned()).collect()
     }
 
     /// Those that show.

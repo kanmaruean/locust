@@ -1,17 +1,18 @@
 //! A paper sheet out of a DXF file, to draw on with the title block, fonts and symbols of whoever
 //! made it. The work is done by `algo_core::drawing`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use algo_core::drawing::{DxfSheet, Image, Shape, SheetOptions, read_dxf_sheet};
+use algo_core::drawing::{DxfSheet, Image, Said, Shape, SheetOptions, read_dxf_sheet};
 use algo_core::import::file_bytes;
-use algo_core::{CoreError, DataTree, Drawing, Value, ValueType};
+use algo_core::{CoreError, DataTree, Value, ValueType};
 use glam::DVec2;
 use serde_json::json;
 
 use crate::drawing::{bad, texts};
+use crate::eval::levenshtein;
 use crate::finish::{per_branch_with, points};
 use crate::import::file_text;
 use crate::nodes::single_item;
@@ -104,6 +105,30 @@ fn report(sheet: &DxfSheet) -> String {
     lines.join("\n")
 }
 
+/// A text as `texts` gives and takes it, on one line.
+fn on_one_line(said: &Said) -> String {
+    let words = said.words.lines().map(str::trim_end).collect::<Vec<_>>().join("\\P");
+    said.tag.as_ref().map_or(words.clone(), |tag| format!("#{tag}={words}"))
+}
+
+/// Tell which texts there are that are nearly what a change looks for.
+fn no_such_text(change: &str, all: &[String]) -> CoreError {
+    const SHOWN: usize = 5;
+    let old = change.rsplit_once('=').map_or(change, |(old, _)| old).trim();
+    if !change.contains('=') {
+        return bad(format!("`texts`: '{change}' has no `=`: write the text to change, `=` and what it is to say, as `DRAWN BY=A. B.`"));
+    }
+    let own = |text: &str| if old.starts_with('#') { text.split('=').next().unwrap_or(text).to_uppercase() } else { text.to_uppercase() };
+    let mut near: Vec<(usize, &String)> = all.iter().map(|t| (levenshtein(&old.to_uppercase(), &own(t)), t)).collect();
+    near.sort_by_key(|n| n.0);
+    near.dedup_by_key(|n| n.1);
+    let near: Vec<String> = near.iter().take(SHOWN).map(|(_, t)| format!("'{t}'")).collect();
+    bad(format!(
+        "`texts`: no text on the sheet says just '{old}'. The nearest are {}. Give a whole text as the output `texts` has it, or `#TAG=` for an attribute",
+        near.join(", ")
+    ))
+}
+
 pub(crate) struct DxfSheetNode;
 impl NodeOp for DxfSheetNode {
     fn meta(&self) -> NodeMeta {
@@ -114,6 +139,7 @@ impl NodeOp for DxfSheetNode {
             inputs: vec![
                 port("file", ValueType::Text, ParamAccess::Item, Some(json!("")), "The DXF file's contents: its text, or a `data:...;base64,` URL for a binary file (as `--file` gives it)"),
                 port("sheet", ValueType::Text, ParamAccess::Item, Some(json!("")), "The name on the sheet's tab; empty takes the first. `sheets` lists them all"),
+                optional_port("texts", ValueType::Text, ParamAccess::List, "What texts are to say instead, one per item or line: `A-01=A-07` changes every text that says just `A-01`, `#SHEETNUMBER=A-07` the attributes with that tag; `\\P` starts a new line, and nothing after `=` takes the text away. Font, size, colour and place stay. The output `texts` lists all there are"),
                 optional_port("skip_blocks", ValueType::Text, ParamAccess::List, "Leave out these blocks, such as the symbols of that one sheet; `*` stands for any letters. `report` names all there are"),
                 optional_port("skip_layers", ValueType::Text, ParamAccess::List, "Leave out what lies on these layers, in blocks too; `*` stands for any letters"),
                 optional_port("clear", ValueType::Point, ParamAccess::List, "Parts of the paper to empty, each given by two opposite corners in mm from its lower left corner: what lies wholly inside is left out. Pictures stay, as watermarks do"),
@@ -121,6 +147,7 @@ impl NodeOp for DxfSheetNode {
             ],
             outputs: vec![
                 out_port("drawing", ValueType::Drawing, "What lies on the paper, for `sheet` of `drawing_layout`"),
+                out_port("texts", ValueType::Text, "All its texts as the file has them, to copy into the input `texts`: attributes as `#TAG=what it says`, `\\P` where a new line starts"),
                 out_port("corners", ValueType::Point, "Lower left corner of each viewport, in mm from the paper's"),
                 out_port("widths_mm", ValueType::Number, "Their widths on paper"),
                 out_port("heights_mm", ValueType::Number, "Their heights on paper"),
@@ -138,10 +165,10 @@ impl NodeOp for DxfSheetNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let outs = [
-            "drawing", "corners", "widths_mm", "heights_mm", "scales", "look_at", "turns_deg", "frozen_layers", "border_layers", "paper",
+            "drawing", "texts", "corners", "widths_mm", "heights_mm", "scales", "look_at", "turns_deg", "frozen_layers", "border_layers", "paper",
             "sheets", "report",
         ];
-        per_branch_with(inputs, &["file", "sheet"], &["skip_blocks", "skip_layers", "clear", "pictures"], &outs, |b, optional| {
+        per_branch_with(inputs, &["file", "sheet"], &["skip_blocks", "skip_layers", "clear", "pictures", "texts"], &outs, |b, optional| {
             let text = file_text(single_item(b[0], "file")?)?;
             let patterns = |values: &[Value]| -> Result<Vec<String>, CoreError> {
                 Ok(texts(values)?.into_iter().filter(|t| !t.trim().is_empty()).collect())
@@ -163,10 +190,26 @@ impl NodeOp for DxfSheetNode {
                 pictures,
             };
             let sheet = read(text, &options)?;
+            let mut said: Vec<String> = sheet.drawing.said().iter().map(on_one_line).collect();
+            let changes = texts(optional[4])?;
+            let changes: Vec<String> = changes.iter().flat_map(|t| t.lines()).filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+            let drawing = match changes.is_empty() {
+                true => sheet.drawing.clone(),
+                false => {
+                    let (drawing, unfit) = sheet.drawing.reworded(&changes);
+                    if let Some(change) = unfit.first() {
+                        return Err(no_such_text(change, &said));
+                    }
+                    drawing
+                }
+            };
+            let mut seen = BTreeSet::new();
+            said.retain(|t| seen.insert(t.clone()));
             let views = &sheet.viewports;
             let point = |p: DVec2| Value::Point(p.extend(0.0));
             Ok(vec![
-                vec![Value::Drawing(Drawing::clone(&sheet.drawing))],
+                vec![Value::Drawing(drawing)],
+                said.into_iter().map(Value::Text).collect(),
                 views.iter().map(|v| point(v.at)).collect(),
                 views.iter().map(|v| Value::Number(v.size.x)).collect(),
                 views.iter().map(|v| Value::Number(v.size.y)).collect(),
