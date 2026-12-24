@@ -28,7 +28,7 @@ const WIDEST: f64 = 40.0;
 pub enum Cell {
     Text(String),
     /// A drawing or block, scaled to fit the column and the table's `drawing_height`.
-    Drawing(Drawing),
+    Drawing(Box<Drawing>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -428,7 +428,7 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
     let rows = items
         .into_iter()
         .map(|i| {
-            let symbol = i.symbol.map_or(Cell::Text(String::new()), Cell::Drawing);
+            let symbol = i.symbol.map_or(Cell::Text(String::new()), |d| Cell::Drawing(Box::new(d)));
             let mut row = vec![symbol, Cell::Text(i.description)];
             if counted {
                 row.push(Cell::Text(i.quantity));

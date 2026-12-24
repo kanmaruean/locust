@@ -197,7 +197,7 @@ fn cell(text: String, drawings: &[Drawing]) -> Result<Cell, CoreError> {
     let Some(n) = number else { return Ok(Cell::Text(text)) };
     let found = n.checked_sub(1).and_then(|i| drawings.get(i));
     found
-        .map(|d| Cell::Drawing(d.clone()))
+        .map(|d| Cell::Drawing(Box::new(d.clone())))
         .ok_or_else(|| bad(format!("a cell asks for drawing <{n}>, and `drawings` has {}; they count from 1", drawings.len())))
 }
 

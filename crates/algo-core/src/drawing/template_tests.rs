@@ -137,7 +137,7 @@ fn a_revision_table_grows_upwards_from_its_headings() {
 fn drawings_in_cells_fit_and_stand_in_the_middle() {
     let table = Table {
         columns: columns(&[("", 12.0), ("", 30.0)]),
-        rows: vec![vec![Cell::Drawing(symbol(400.0)), Cell::Text("big".into())], vec![Cell::Drawing(symbol(4.0)), Cell::Text("as it is".into())]],
+        rows: vec![vec![Cell::Drawing(Box::new(symbol(400.0))), Cell::Text("big".into())], vec![Cell::Drawing(Box::new(symbol(4.0))), Cell::Text("as it is".into())]],
         drawing_height: 6.0,
         ..Table::default()
     };

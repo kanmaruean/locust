@@ -324,7 +324,7 @@ fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
                     count += 1;
                 }
             }
-            let part = |s: u64| if sum[3] == 0 { 255 } else { ((s + sum[3] / 2) / sum[3]) as u8 };
+            let part = |s: u64| (s + sum[3] / 2).checked_div(sum[3]).unwrap_or(255) as u8;
             out.extend([part(sum[0]), part(sum[1]), part(sum[2]), ((sum[3] + count / 2) / count.max(1)) as u8]);
         }
     }

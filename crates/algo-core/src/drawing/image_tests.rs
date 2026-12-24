@@ -164,7 +164,7 @@ fn dxf_has_one_definition_for_a_picture_placed_twice() {
         // Its reactor points back, and the definition knows that one.
         let reactors = records(&text, "IMAGEDEF_REACTOR");
         let own = reactors.iter().find(|r| value(r, 5) == value(i, 360)).unwrap();
-        assert_eq!(own.iter().filter(|p| p.0 == 330).next_back().unwrap().1, value(i, 5));
+        assert_eq!(own.iter().rfind(|p| p.0 == 330).unwrap().1, value(i, 5));
         assert!(def.contains(&(330, value(i, 360))));
     }
     let faded: Vec<&str> = images.iter().map(|i| value(i, 283)).collect();
