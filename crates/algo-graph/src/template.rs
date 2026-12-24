@@ -450,7 +450,8 @@ impl NodeOp for TitleBlockSideNode {
                 port("revision_headings", ValueType::Text, ParamAccess::List, Some(json!(["REV.", "DATE", "DESCRIPTION", "BY"])), "Headings of the revision table"),
                 port("revision_rows", ValueType::Int, ParamAccess::Item, Some(json!(4)), "Rows the revision table has at least, the empty ones to fill in later; 0 for no table without revisions"),
                 text("newest_revision", "top", "`top`: the headings at the bottom and the newest revision over the older ones, so a sheet reads the same when one is added; `bottom`: the headings over them, the newest last"),
-                text("status", "", "A stamp such as `FOR APPROVAL`, in red"),
+                text("status", "", "A stamp such as `FOR APPROVAL`"),
+                port("status_color", ValueType::Int, ParamAccess::Item, Some(json!(1)), "AutoCAD colour index of the stamp, 1 to 255 (1 red, 7 black)"),
                 text("title", "", "What the sheet shows"),
                 text("drawn_by", "", "Who drew it"),
                 text("checked_by", "", "Who checked it"),
@@ -465,6 +466,7 @@ impl NodeOp for TitleBlockSideNode {
                 text("align", "left", "Texts of the boxes at their `left` or in their `center`"),
                 text("frame", "single", "`single` or `double` lines round the sheet and the status stamp; of the double one the outer line is 1 mm outside the margins"),
                 size("lineweight_mm", 0.25, "Thickness of the lines between boxes; 0.13 is the thinnest usual one"),
+                size("frame_lineweight_mm", 0.7, "Thickness of the lines round the sheet and round the column"),
                 size("letter_width", 1.0, LETTERS),
             ],
             outputs: vec![
@@ -484,7 +486,7 @@ impl NodeOp for TitleBlockSideNode {
             "paper", "margin_mm", "width_mm", "sections", "free_room", "logo_height_mm", "company", "client", "project",
             "notes_text_height_mm", "key_plan_at", "key_plan_width_mm", "key_plan_height_mm", "revision_headings", "revision_rows", "newest_revision",
             "status", "title", "drawn_by", "checked_by", "approved_by", "scale", "date", "number", "sheet", "revision",
-            "align", "frame", "lineweight_mm", "letter_width",
+            "align", "frame", "lineweight_mm", "letter_width", "status_color", "frame_lineweight_mm",
         ];
         let optional = ["left_margin_mm", "logos", "fields", "notes", "legend", "revisions", "labels", "watermark"];
         let outs = [
@@ -525,10 +527,11 @@ impl NodeOp for TitleBlockSideNode {
                 bad(format!("unknown place '{key_plan_at}' for the key plan; use column, top_left, top_right, bottom_left or bottom_right"))
             })?;
             let revision_rows = whole(single_item(slot("revision_rows"), "revision_rows")?, "revision_rows")?;
-            let weight = size("lineweight_mm")?;
-            if !(0.0..=2.11).contains(&weight) {
-                return Err(bad(format!("lineweight_mm must be from 0 to 2.11, got {weight}")));
-            }
+            let status_color = whole(single_item(slot("status_color"), "status_color")?, "status_color")?;
+            let weight = |port: &str| match size(port)? {
+                w if (0.0..=2.11).contains(&w) => Ok((w * 100.0).round() as u16),
+                w => Err(bad(format!("{port} must be from 0 to 2.11, got {w}"))),
+            };
             let block = SideBlock {
                 paper,
                 margin,
@@ -557,7 +560,11 @@ impl NodeOp for TitleBlockSideNode {
                 revision_rows: usize::try_from(revision_rows)
                     .map_err(|_| bad(format!("revision_rows can't be negative, got {revision_rows}")))?,
                 newest_on_top: !upward(slot("newest_revision"), "newest_revision", ["top", "bottom"])?,
+                frame_lineweight: weight("frame_lineweight_mm")?,
                 status: word("status")?,
+                status_color: u8::try_from(status_color).ok().filter(|c| *c > 0).ok_or_else(|| {
+                    bad(format!("status_color must be from 1 to 255, got {status_color}"))
+                })?,
                 title: word("title")?,
                 drawn_by: word("drawn_by")?,
                 checked_by: word("checked_by")?,
@@ -574,7 +581,7 @@ impl NodeOp for TitleBlockSideNode {
                 watermark: one(7)?,
                 centered: upward(slot("align"), "align", ["left", "center"])?,
                 double_frame: upward(slot("frame"), "frame", ["single", "double"])?,
-                lineweight: (weight * 100.0).round() as u16,
+                lineweight: weight("lineweight_mm")?,
                 letter_width: size("letter_width")?,
             };
             let template = block.draw()?;
@@ -694,6 +701,19 @@ mod tests {
         assert_eq!(block("key_plan_width_mm").as_number().unwrap(), 0.0);
         let [w, h] = [block("area_width_mm"), block("area_height_mm")].map(|v| v.as_number().unwrap());
         assert!(close([w, h], [420.0 - 20.0 - 70.0, 277.0]), "{w} {h}");
+
+        let plain = run("title_block_side", json!({ "status": "AS BUILT" })).unwrap()("drawing").as_drawing().unwrap().clone();
+        let own = json!({ "status": "AS BUILT", "status_color": 7, "frame_lineweight_mm": 0.25, "frame": "double" });
+        let own = run("title_block_side", own).unwrap()("drawing").as_drawing().unwrap().clone();
+        let look = |d: &Drawing, name: &str| {
+            let blocks = d.blocks();
+            let all = d.layers.iter().chain(blocks.iter().flat_map(|b| &b.drawing.layers));
+            all.filter(|l| l.name == name).map(|l| (l.color, l.lineweight)).collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!((look(&plain, "STATUS"), look(&plain, "BORDER")), ([(1, 50)].into(), [(7, 70)].into()));
+        assert_eq!((look(&own, "STATUS"), look(&own, "BORDER")), ([(7, 50)].into(), [(7, 25)].into()));
+        assert!(error("title_block_side", json!({ "status_color": 0 })).contains("status_color must be from 1 to 255"));
+        assert!(error("title_block_side", json!({ "frame_lineweight_mm": 3.0 })).contains("frame_lineweight_mm must be from 0 to 2.11"));
 
         let e = error("title_block_side", json!({ "sections": ["titel"] }));
         assert!(e.contains("unknown section 'titel'") && e.contains("PHASE=2 | ZONE=B"), "{e}");

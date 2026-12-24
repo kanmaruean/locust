@@ -176,6 +176,10 @@ pub struct SideBlock {
     /// The newest revision over the older ones, with the headings at the bottom.
     pub newest_on_top: bool,
     pub status: String,
+    /// Thickness of the lines round the sheet, in 1/100 mm.
+    pub frame_lineweight: u16,
+    /// Colour index of the status stamp.
+    pub status_color: u8,
     pub title: String,
     pub drawn_by: String,
     pub checked_by: String,
@@ -235,6 +239,8 @@ impl Default for SideBlock {
             revision_rows: 3,
             newest_on_top: true,
             status: none(),
+            frame_lineweight: 70,
+            status_color: 1,
             title: none(),
             drawn_by: none(),
             checked_by: none(),
@@ -973,11 +979,11 @@ struct Boxes {
 impl Boxes {
     fn new(of: &SideBlock) -> Self {
         let mut drawing = Drawing { plot_scale: 1.0, ..Drawing::default() };
-        let border = drawing.layer(Layer::new("BORDER", 7, Linetype::Continuous, 70));
+        let border = drawing.layer(Layer::new("BORDER", 7, Linetype::Continuous, of.frame_lineweight));
         let thin = drawing.layer(of.thin());
         let words = text_layer(&mut drawing, of.letters(false));
         let bold = text_layer(&mut drawing, of.letters(true));
-        let stamp = Layer { letters: of.letters(true), ..Layer::new("STATUS", 1, Linetype::Continuous, 50) };
+        let stamp = Layer { letters: of.letters(true), ..Layer::new("STATUS", of.status_color, Linetype::Continuous, 50) };
         let status = drawing.layer(stamp);
         Self { drawing, attributes: Vec::new(), values: Vec::new(), border, thin, words, bold, status }
     }

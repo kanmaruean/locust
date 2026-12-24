@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3};
 
 use super::text::LINE_PITCH;
 use super::{
-    Align, AttributeDef, Block, Drawing, Entity, Insert, Layer, Linetype, Shape, Source, VAlign, ViewFrame, ViewSpec, bad,
+    Align, AttributeDef, Block, Drawing, Entity, Ink, Insert, Layer, Linetype, Shape, Source, VAlign, ViewFrame, ViewSpec, bad,
     check_text_height, layer_name, view_drawing,
 };
 use crate::error::Result;
@@ -211,6 +211,8 @@ pub struct Placing {
     pub mirror: Vec<bool>,
     /// The layer they go on, or that of each block.
     pub layer: Option<String>,
+    /// The colour of that layer, when the drawing doesn't have it yet, instead of the block's.
+    pub color: Option<u8>,
     pub on_paper: bool,
     /// What the attributes say, such as `ID=SP-01; MODEL=X12`: none, one line for all, or one
     /// per point.
@@ -338,8 +340,9 @@ impl Drawing {
                 Some(name) => Layer { name: layer_name(name), frozen: false, ..usual.clone() },
                 None => usual.clone(),
             };
-            let layer = self.layer(layer);
-            self.entities.push(Entity { ink: *ink, ..Entity::new(layer, Shape::Insert(insert)) });
+            let layer = self.layer(Layer { color: put.color.unwrap_or(layer.color), ..layer });
+            let ink = if put.color.is_some() { Ink::ByLayer } else { *ink };
+            self.entities.push(Entity { ink, ..Entity::new(layer, Shape::Insert(insert)) });
         }
         Ok(())
     }

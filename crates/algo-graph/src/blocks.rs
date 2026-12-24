@@ -353,6 +353,7 @@ impl NodeOp for InsertBlocksNode {
                 port("mirror", ValueType::Bool, ParamAccess::List, Some(json!(false)), "Turned over left to right before it is turned round, one per point (the last repeats): for the handed one of a pair"),
                 optional_port("values", ValueType::Text, ParamAccess::List, "What the attributes say, one line per point, or one line for all: `ID=SP-01; MODEL=X12`. A line without a tag (`SP-01`) fills the first attribute; attributes not named keep their value"),
                 port("layer", ValueType::Text, ParamAccess::Item, Some(json!("")), LAYER),
+                port("color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "AutoCAD colour index of that layer, 1 to 255 (1 red, 5 blue), when the drawing doesn't have the layer yet; what the block draws on layers or in colours of its own keeps them. 0 keeps the block's"),
                 port("on_paper", ValueType::Bool, ParamAccess::Item, Some(json!(false)), "The block is drawn in paper millimetres and keeps that size at every plot scale: for symbols. Those of `title_symbol` and `elevation_symbol` always do"),
                 optional_port("drawing", ValueType::Drawing, ParamAccess::Item, "The drawing to put them on: a plan, elevation or sheet; without one they make a drawing of their own"),
                 view_port(),
@@ -362,14 +363,17 @@ impl NodeOp for InsertBlocksNode {
     }
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
-        let ports = ["block", "points", "angles_deg", "scales", "mirror", "layer", "on_paper", "view"];
+        let ports = ["block", "points", "angles_deg", "scales", "mirror", "layer", "on_paper", "view", "color"];
         per_branch_with(inputs, &ports, &["values", "drawing"], &["drawing"], |b, optional| {
             let blocks: Vec<&Drawing> = b[0].iter().map(Value::as_drawing).collect::<Result<_, _>>()?;
             if blocks.is_empty() {
                 return Err(bad("nothing is wired to `block`, or its list is empty: an `equipment_blocks` node only fills the outputs its `views` name"));
             }
             let mut drawing = host(optional[1], b[7])?;
+            let color = whole(single_item(b[8], "color")?, "color")?;
+            let color = u8::try_from(color).map_err(|_| bad(format!("color must be from 1 to 255, or 0 for the block's own, got {color}")))?;
             let put = Placing {
+                color: (color > 0).then_some(color),
                 points: drawing.points_on(&points(b[1])?),
                 angles_deg: numbers(b[2])?,
                 scales: numbers(b[3])?,

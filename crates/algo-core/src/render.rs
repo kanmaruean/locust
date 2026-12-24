@@ -496,6 +496,15 @@ fn draw_label(fb: &mut Framebuffer, x0: usize, y0: usize, text: &str, color: [u8
 }
 
 pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
+    // Other forms of the same sign, which word processors put in by themselves.
+    let ch = match ch {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}' | '\u{2019}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{2033}' => '"',
+        '\u{00A0}' => ' ',
+        '\u{00F8}' | '\u{2300}' => 'Ø',
+        c => c,
+    };
     match ch {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
@@ -574,6 +583,13 @@ pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_forms_of_a_sign_are_drawn_as_it() {
+        for (typed, plain) in [('–', '-'), ('—', '-'), ('−', '-'), ('’', '\''), ('“', '"'), ('”', '"'), ('\u{A0}', ' '), ('⌀', 'Ø')] {
+            assert_eq!(glyph_5x7(typed), glyph_5x7(plain), "{typed}");
+        }
+    }
 
     #[test]
     fn renders_valid_png_for_quad_and_iso_views() {
