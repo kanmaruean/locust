@@ -85,7 +85,7 @@ pub use source::Source;
 pub use styled::{Form, Stored, StyledText, TextStyle};
 pub use svg::write_svg;
 pub use symbols::{MarkSizes, Pointer, SectionMark, TitleSizes, elevation_symbol, scale_text, symbol_layer, title_symbol};
-pub use table::{Cell, Column, Laid, LegendItem, LegendStyle, Table, layer_sample, legend};
+pub use table::{Cell, Column, Laid, LegendItem, LegendStyle, Table, check_letters, layer_sample, legend};
 pub use template::{KeyPlanAt, Labelled, Section, SideBlock, Template};
 pub use text::{Align, VAlign};
 pub use view::{SquareEnd, ViewFrame, ViewSpec, curves_drawing, view_drawing};

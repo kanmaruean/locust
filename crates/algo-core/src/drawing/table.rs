@@ -120,7 +120,7 @@ pub(crate) fn write(d: &mut Drawing, letters: Letters, text: Shape) {
 }
 
 /// Checks a `letter_width`: whole hundredths, so a layer's name tells it.
-pub(crate) fn check_letters(width: f64) -> Result<()> {
+pub fn check_letters(width: f64) -> Result<()> {
     if (0.5..=1.5).contains(&width) && (100.0 * width - (100.0 * width).round()).abs() < 1e-6 {
         return Ok(());
     }

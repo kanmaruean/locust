@@ -26,6 +26,8 @@ fn one_line(text: &str) -> String {
 pub struct MarkSizes {
     pub number: Option<f64>,
     pub sheet: Option<f64>,
+    /// Thickness of the circle in hundredths of a millimetre, where it is not the layer's.
+    pub line: Option<u16>,
 }
 
 /// Sizes of a view's title in paper millimetres. Those not given go by the height of the title.
@@ -108,6 +110,12 @@ impl Symbol {
     /// after the names of the attributes, for a second pair of them.
     fn numbered(&mut self, center: DVec2, radius: f64, number: &str, sheet: &str, more: &str) {
         self.draw(Shape::Circle { center, radius });
+        if let (Some(w), Some(circle)) = (self.sizes.line, self.drawing.entities.last_mut()) {
+            circle.pen.lineweight = Some(w);
+            if more.is_empty() {
+                self.name += &format!("-W{w}");
+            }
+        }
         let halves = !sheet.trim().is_empty();
         if halves {
             self.draw(Shape::Line(center - DVec2::X * radius, center + DVec2::X * radius));

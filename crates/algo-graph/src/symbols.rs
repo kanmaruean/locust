@@ -8,6 +8,7 @@ use algo_core::{CoreError, DataTree, Drawing, Value, ValueType};
 use glam::{DVec2, DVec3};
 use serde_json::json;
 
+use crate::annotate::line_of;
 use crate::blocks::{host, view_port};
 use crate::drawing::{bad, number, texts};
 use crate::finish::{per_branch_with, points};
@@ -40,15 +41,17 @@ fn numbered(given: &[Value], count: usize) -> Result<Vec<String>, CoreError> {
 }
 
 /// The ports for the heights of the texts in a circle.
-fn mark_ports() -> [PortSpec; 2] {
+fn mark_ports() -> [PortSpec; 3] {
     [
         size_port("number_height_mm", "Height of the capitals of the number in the circle in mm, written exactly so; 0 goes by the size of the circle, and gets smaller where the number would not fit"),
         size_port("sheet_height_mm", "The same for the number of the sheet under it"),
+        size_port("circle_lineweight_mm", "Thickness of the circle's line on paper in mm, such as 0.25 for one that stands out from thin lines; 0 for that of the layer"),
     ]
 }
 
-fn mark_sizes(number: &[Value], sheet: &[Value]) -> Result<MarkSizes, CoreError> {
-    Ok(MarkSizes { number: size_of(number, "number_height_mm")?, sheet: size_of(sheet, "sheet_height_mm")? })
+fn mark_sizes([number, sheet, line]: [&[Value]; 3]) -> Result<MarkSizes, CoreError> {
+    let line = line_of(line, "circle_lineweight_mm")?;
+    Ok(MarkSizes { number: size_of(number, "number_height_mm")?, sheet: size_of(sheet, "sheet_height_mm")?, line })
 }
 
 fn nth(list: &[String], i: usize) -> &str {
@@ -72,7 +75,7 @@ fn places(given: &[Value], count: usize, drawing: &Drawing) -> Result<Option<Vec
 pub(crate) struct TitleSymbolNode;
 impl NodeOp for TitleSymbolNode {
     fn meta(&self) -> NodeMeta {
-        let [number_height, sheet_height] = mark_ports();
+        let [number_height, sheet_height, circle_line] = mark_ports();
         NodeMeta {
             op: "title_symbol".into(),
             category: "drawing".into(),
@@ -88,6 +91,7 @@ impl NodeOp for TitleSymbolNode {
                 size_port("circle_mm", "Diameter of the circle on paper in mm; 0 for 3.25 times the height of the title"),
                 number_height,
                 sheet_height,
+                circle_line,
                 font_port(),
                 layer_port(),
                 optional_port("drawing", ValueType::Drawing, ParamAccess::Item, DRAWING),
@@ -98,7 +102,7 @@ impl NodeOp for TitleSymbolNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let optional = ["numbers", "sheets", "scales", "points", "drawing"];
-        let ports = ["titles", "text_height_mm", "layer", "font", "scale_height_mm", "circle_mm", "number_height_mm", "sheet_height_mm"];
+        let ports = ["titles", "text_height_mm", "layer", "font", "scale_height_mm", "circle_mm", "number_height_mm", "sheet_height_mm", "circle_lineweight_mm"];
         per_branch_with(inputs, &ports, &optional, &["drawing"], |b, optional| {
             let titles = texts(b[0])?;
             let numbers = numbered(optional[0], titles.len())?;
@@ -111,7 +115,7 @@ impl NodeOp for TitleSymbolNode {
                 title: number(b[1], "text_height_mm")?,
                 scale: size_of(b[4], "scale_height_mm")?,
                 circle: size_of(b[5], "circle_mm")?,
-                mark: mark_sizes(b[6], b[7])?,
+                mark: mark_sizes([b[6], b[7], b[8]])?,
             };
             for (i, title) in titles.iter().enumerate() {
                 let scale = scale_text(nth(&scales, i));
@@ -127,7 +131,7 @@ impl NodeOp for TitleSymbolNode {
 pub(crate) struct ElevationSymbolNode;
 impl NodeOp for ElevationSymbolNode {
     fn meta(&self) -> NodeMeta {
-        let [number_height, sheet_height] = mark_ports();
+        let [number_height, sheet_height, circle_line] = mark_ports();
         NodeMeta {
             op: "elevation_symbol".into(),
             category: "drawing".into(),
@@ -141,6 +145,7 @@ impl NodeOp for ElevationSymbolNode {
                 port("circle_mm", ValueType::Number, ParamAccess::Item, Some(json!(12.0)), "Diameter of the circle on paper in mm; the texts keep in proportion unless they have heights of their own"),
                 number_height,
                 sheet_height,
+                circle_line,
                 font_port(),
                 layer_port(),
                 optional_port("drawing", ValueType::Drawing, ParamAccess::Item, DRAWING),
@@ -152,7 +157,7 @@ impl NodeOp for ElevationSymbolNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let optional = ["points", "numbers", "sheets", "drawing", "elevations_per_mark"];
-        let ports = ["angles_deg", "circle_mm", "layer", "view", "font", "number_height_mm", "sheet_height_mm"];
+        let ports = ["angles_deg", "circle_mm", "layer", "view", "font", "number_height_mm", "sheet_height_mm", "circle_lineweight_mm"];
         per_branch_with(inputs, &ports, &optional, &["drawing"], |b, optional| {
             let angles = numbers(b[0])?;
             let mut counts = Vec::new();
@@ -172,7 +177,7 @@ impl NodeOp for ElevationSymbolNode {
             let mut drawing = host(optional[3], b[3])?;
             let (at, layer) = (places(optional[0], counts.len(), &drawing)?, layer_of(b[2])?);
             let (radius, font) = (0.5 * number(b[1], "circle_mm")?, letters(b[4], "font")?);
-            let sizes = mark_sizes(b[5], b[6])?;
+            let sizes = mark_sizes([b[5], b[6], b[7]])?;
             let pointers: Vec<Pointer> = labels
                 .iter()
                 .enumerate()
@@ -195,7 +200,7 @@ impl NodeOp for ElevationSymbolNode {
 pub(crate) struct SectionSymbolNode;
 impl NodeOp for SectionSymbolNode {
     fn meta(&self) -> NodeMeta {
-        let [number_height, sheet_height] = mark_ports();
+        let [number_height, sheet_height, circle_line] = mark_ports();
         NodeMeta {
             op: "section_symbol".into(),
             category: "drawing".into(),
@@ -209,6 +214,7 @@ impl NodeOp for SectionSymbolNode {
                 port("circle_mm", ValueType::Number, ParamAccess::Item, Some(json!(12.0)), "Diameter of the circles on paper in mm; the texts keep in proportion unless they have heights of their own"),
                 number_height,
                 sheet_height,
+                circle_line,
                 font_port(),
                 layer_port(),
                 optional_port("drawing", ValueType::Drawing, ParamAccess::Item, DRAWING),
@@ -219,7 +225,7 @@ impl NodeOp for SectionSymbolNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let optional = ["direction", "numbers", "sheets", "drawing"];
-        let ports = ["from", "to", "circle_mm", "layer", "font", "number_height_mm", "sheet_height_mm"];
+        let ports = ["from", "to", "circle_mm", "layer", "font", "number_height_mm", "sheet_height_mm", "circle_lineweight_mm"];
         per_branch_with(inputs, &ports, &optional, &["drawing"], |b, optional| {
             let (from, to) = (points(b[0])?, points(b[1])?);
             if from.len() != to.len() {
@@ -240,7 +246,7 @@ impl NodeOp for SectionSymbolNode {
                     number: label,
                     sheet: nth(&sheets, i),
                     radius: 0.5 * number(b[2], "circle_mm")?,
-                    sizes: mark_sizes(b[5], b[6])?,
+                    sizes: mark_sizes([b[5], b[6], b[7]])?,
                     letters: letters(b[4], "font")?,
                 };
                 drawing.add_section_mark(&mark, &layer)?;
