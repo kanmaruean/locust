@@ -228,8 +228,15 @@ fn pictures(eval_output: &EvalOutput) -> Vec<Arc<Image>> {
 fn write_pictures(pictures: &[Arc<Image>], dxf: &Path) -> Option<String> {
     let folder = dxf.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let (mut there, mut elsewhere, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    let mut unknown = Vec::new();
     for p in pictures {
         let path = p.path.as_str();
+        // A picture of a DXF that was read, whose own file nobody gave.
+        if let Some(parts) = p.beside_drawing().filter(|_| p.is_missing()) {
+            let is_there = parts.iter().fold(folder.to_path_buf(), |f, part| f.join(part)).is_file();
+            if is_there { there.push(path) } else { unknown.push(path) }
+            continue;
+        }
         match p.beside_drawing().map(|parts| write_beside(folder, &parts, &p.file)) {
             None => elsewhere.push(path),
             Some(Ok(true)) => there.push(path),
@@ -247,6 +254,12 @@ fn write_pictures(pictures: &[Arc<Image>], dxf: &Path) -> Option<String> {
         notes.push(format!(
             "the DXF looks for pictures outside its own folder, where nothing was written; seen from the DXF, they have to be at {}",
             elsewhere.join(", ")
+        ));
+    }
+    if !unknown.is_empty() {
+        notes.push(format!(
+            "these pictures were not given, so the DXF names them and they are not there: {}; put the files there, seen from the DXF, or wire them to `pictures` of `dxf_sheet` with `drawing_image`",
+            unknown.join(", ")
         ));
     }
     notes.extend(problems);
@@ -593,6 +606,20 @@ mod tests {
         assert_eq!(after_export(&out, ExportKind::Svg, &dir.join("sheet.svg"), None), None);
         // A download names what to put next to it.
         assert!(after_download(&out, ExportKind::Dxf).unwrap().contains(r"logo.png, shared\mark.png"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_nobody_gave_are_not_written_as_empty_files() {
+        let dir = folder("pictures_missing");
+        let logo = [Arc::new(Image::missing(r".\art\logo.png", [40, 20]))];
+        let note = write_pictures(&logo, &dir.join("sheet.dxf")).unwrap();
+        assert!(note.contains("not given") && note.contains(r".\art\logo.png") && !note.contains("next to it"), "{note}");
+        assert!(!dir.join("art").exists());
+        fs::create_dir(dir.join("art")).unwrap();
+        fs::write(dir.join("art").join("logo.png"), "the logo").unwrap();
+        let note = write_pictures(&logo, &dir.join("sheet.dxf")).unwrap();
+        assert!(note.contains(r"next to it: .\art\logo.png") && !note.contains("not given"), "{note}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
