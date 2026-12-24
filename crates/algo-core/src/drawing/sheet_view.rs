@@ -1,5 +1,6 @@
 //! Sheets as they plot: what each viewport shows moved, turned, scaled and cut off at its edges, and
-//! what is on the paper over it. SVG, PNG and the preview show a drawing with sheets this way.
+//! what is on the paper over it. SVG, PDF, PNG and the preview show a drawing with sheets
+//! this way.
 
 use std::borrow::Cow;
 
@@ -34,13 +35,18 @@ impl Drawing {
         Ok(self.view_of(layout, &mut Vec::new()))
     }
 
+    /// Every sheet as it plots, one after the other: together they take less work than each alone.
+    pub(super) fn sheet_views(&self) -> impl Iterator<Item = Drawing> + '_ {
+        let mut seen = Vec::new();
+        self.layouts.iter().map(move |l| self.view_of(l, &mut seen))
+    }
+
     /// What there is to look at: the sheets side by side, or the drawing itself without any.
     pub(super) fn shown(&self) -> Cow<'_, Drawing> {
         if self.layouts.is_empty() {
             return Cow::Borrowed(self);
         }
-        let mut seen = Vec::new();
-        let mut views = self.layouts.iter().map(|l| self.view_of(l, &mut seen));
+        let mut views = self.sheet_views();
         if self.layouts.len() == 1 {
             return Cow::Owned(views.next().unwrap_or_default());
         }

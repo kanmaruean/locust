@@ -114,6 +114,22 @@ pub(super) fn plotted_rgb(index: u8) -> [u8; 3] {
     if index == 7 { [0; 3] } else { index_rgb(index) }
 }
 
+/// An index on white paper where it has to read well: the named ones a little darker than on screen,
+/// black for 7, grey for white. `plotted` gives them as they come out of a plotter instead.
+pub(super) fn paper_rgb(index: u8, plotted: bool) -> [u8; 3] {
+    match index {
+        i if plotted => plotted_rgb(i),
+        2 => [0xc8, 0xa8, 0x00],
+        3 => [0x00, 0xa0, 0x00],
+        4 => [0x00, 0xa0, 0xa0],
+        6 => [0xc0, 0x00, 0xc0],
+        7 => [0x00; 3],
+        9 => [0xa0; 3],
+        0 | 255 => [0x60; 3],
+        i => index_rgb(i),
+    }
+}
+
 /// The index nearest a colour, for files that can't hold true colours. 7 stands for black, which it is
 /// on paper, and never for white: that is 255, in which CAD programs plot nothing.
 pub fn nearest_index(rgb: [u8; 3]) -> u8 {

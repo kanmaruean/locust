@@ -325,7 +325,7 @@ fn shows_and_exports_drawings() {
     let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
     let layer = &body["layers"][0];
     assert_eq!(layer["lines"]["indices"].as_array().unwrap().len(), 8, "four sides: {layer}");
-    for (format, start) in [("dxf", "999"), ("svg", "<?xml")] {
+    for (format, start) in [("dxf", "999"), ("svg", "<?xml"), ("pdf", "%PDF-1.7")] {
         let r = handle(&state, post(&format!("/api/export?format={format}"), json!({ "graph": graph })));
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         assert!(String::from_utf8_lossy(&r.body).starts_with(start));

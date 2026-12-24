@@ -326,6 +326,43 @@ fn read_jpeg(file: &[u8]) -> Result<Pixels> {
     whole(size.map(u32::from), [w, h].map(u32::from), rgba)
 }
 
+/// Whether a picture's file is a JPEG that other programs show in the same colours when it is put
+/// in their file as it is, and then whether it is grey. Not one that is read smaller, nor one in
+/// inks or with its colours written in a way that has to be guessed.
+pub(crate) fn jpeg_as_it_is(image: &Image) -> Option<bool> {
+    let file = &image.file;
+    if image.shown != image.pixels || !matches!(Kind::of(file), Ok(Kind::Jpeg)) {
+        return None;
+    }
+    let (mut at, mut usual) = (2, false);
+    // Parts of a mark, a length and data, up to the one that says what the pixels are.
+    loop {
+        while file.get(at) == Some(&0xFF) && file.get(at + 1) == Some(&0xFF) {
+            at += 1;
+        }
+        let &[0xFF, mark, a, b] = file.get(at..at + 4)? else { return None };
+        let part = file.get(at + 4..at + 2 + usize::from(u16::from_be_bytes([a, b])))?;
+        match mark {
+            0xE0 if part.starts_with(b"JFIF\0") => usual = true,
+            // Adobe's programs say how the colours are written: 1 is the usual way.
+            0xEE if part.starts_with(b"Adobe") => match part.get(11)? {
+                1 => usual = true,
+                _ => return None,
+            },
+            0xC0..=0xC2 => {
+                return match part {
+                    [8, _, _, _, _, 1, ..] => Some(true),
+                    [8, _, _, _, _, 3, one, _, _, two, _, _, three, ..] if usual || [*one, *two, *three] == [1, 2, 3] => Some(false),
+                    _ => None,
+                };
+            }
+            0xC3..=0xCF if mark != 0xC4 && mark != 0xC8 && mark != 0xCC => return None,
+            _ => {}
+        }
+        at += 2 + usize::from(u16::from_be_bytes([a, b]));
+    }
+}
+
 fn whole(size: [u32; 2], shown: [u32; 2], rgba: Vec<u8>) -> Result<Pixels> {
     if rgba.len() as u64 != 4 * u64::from(shown[0]) * u64::from(shown[1]) {
         return Err(bad("the picture file ends before the picture does"));
@@ -399,7 +436,7 @@ fn add_picture(list: &mut Vec<Arc<Image>>, image: &Arc<Image>) -> Result<()> {
 }
 
 /// A picture made smaller by whole factors.
-fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
+pub(crate) fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
     let size = image.shown.map(|n| n as usize);
     if by == [1, 1] {
         return (Cow::Borrowed(&image.rgba), size);

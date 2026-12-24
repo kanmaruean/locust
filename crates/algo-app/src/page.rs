@@ -62,13 +62,14 @@ pub const VIEWS: [PageItem; 5] = [
     ("Front", "view('front')", None),
     ("Right", "view('right')", None),
 ];
-pub const EXPORTS: [PageItem; 8] = [
+pub const EXPORTS: [PageItem; 9] = [
     ("GLB…", "exportAs('glb')", None),
     ("STEP…", "exportAs('step')", None),
     ("STL…", "exportAs('stl')", None),
     ("OBJ…", "exportAs('obj')", None),
     ("DXF Drawing…", "exportAs('dxf')", None),
     ("SVG Drawing…", "exportAs('svg')", None),
+    ("PDF Drawing…", "exportAs('pdf')", None),
     ("IFC Building…", "exportAs('ifc')", None),
     ("CSV Lists…", "exportAs('csv')", None),
 ];

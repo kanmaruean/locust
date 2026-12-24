@@ -1,5 +1,5 @@
 //! 2D drawings: sections, plan and elevation views with hidden lines removed, laid out side by
-//! side and written as DXF or SVG.
+//! side and written as DXF, SVG or PDF.
 //!
 //! A [`Drawing`] is flat geometry at real size (1 unit = 1 mm) on named layers. Lines, arcs,
 //! circles and ellipses of exact solids stay exact entities; only freeform curves become
@@ -30,6 +30,7 @@ mod merge;
 mod model_space;
 mod notes;
 mod own_lines;
+mod pdf;
 mod png;
 mod section;
 mod reword;
@@ -76,6 +77,7 @@ pub use layers::Relayer;
 pub use layouts::{Layout, PageSetup, Plotting, Viewport, matches_name};
 pub use model_space::{join_sheets, model_space};
 pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};
+pub use pdf::write_pdf;
 pub use png::render_drawing_png;
 pub use reword::Said;
 pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};

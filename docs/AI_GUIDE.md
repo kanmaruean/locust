@@ -23,7 +23,7 @@ Always follow this closed-loop workflow so you catch errors and verify geometry 
    - MCP: `optimize_graph`
    - With two or more `objectives` the same command returns the trade-off (Pareto front) instead of one best design.
 5. **Export final CAD/3D artifact**:
-   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf` or `.svg` for drawings, `.ifc` for buildings, and `.csv` for parts lists)
+   - CLI: `locust eval graph.json --out model.step --json` (also `.glb`, `.stl`, `.obj`, `.dxf`, `.svg` or `.pdf` for drawings, `.ifc` for buildings, and `.csv` for parts lists)
    - MCP: `eval_graph`
 
 ## 2. Graph JSON Schema
@@ -104,11 +104,11 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Buildings for BIM programs: steel, timber or concrete frames, walls with doors and windows, floors and roofs | `building_frame` with `frame_section`, next to `frame_analysis` or `truss_analysis`; `building_walls`, `building_slabs`, `building_join` | `.ifc` (columns, beams, braces, walls, slabs, openings, doors, windows), `.glb` |
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids), `import_mesh` (OBJ/STL), `import_ifc` (makers' products and buildings) or `import_revit` (Revit families), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
-| 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves` on `brep_*` solids or meshes; `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_notes`; `drawing_sheet` with a `title_block` | `.dxf`, `.svg`, `.png` via `render` |
-| A set of sheets that show one model at several scales, with a key plan | `drawing_model`, then one `drawing_layout` per sheet | `.dxf` with layout tabs, `.svg`, `.png` |
-| Equipment as CAD blocks with IDs on plans and elevations, shop drawing notes and symbols | `equipment_blocks` or `dxf_block`, `insert_blocks`; `drawing_notes` with `column`; `title_symbol`, `elevation_symbol` | `.dxf`, `.svg` |
-| A drawing sheet with a title block down its right side, logos, legend, revisions, watermark | `title_block_side` with `drawing_image`, `drawing_legend`, `drawing_table`, then `drawing_layout` for the viewports | `.dxf`, `.svg` |
-| Shop drawings on an office's own template, over an architect's plan | `dxf_sheet` for the template, `import_dxf` with `drawing_xref` for the plan, `drawing_layers`, then `drawing_layout` | `.dxf`, `.svg` |
+| 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves` on `brep_*` solids or meshes; `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_notes`; `drawing_sheet` with a `title_block` | `.dxf`, `.svg`, `.pdf`, `.png` via `render` |
+| A set of sheets that show one model at several scales, with a key plan | `drawing_model`, then one `drawing_layout` per sheet | `.dxf` with layout tabs, `.pdf` with a page per sheet, `.svg`, `.png` |
+| Equipment as CAD blocks with IDs on plans and elevations, shop drawing notes and symbols | `equipment_blocks` or `dxf_block`, `insert_blocks`; `drawing_notes` with `column`; `title_symbol`, `elevation_symbol` | `.dxf`, `.svg`, `.pdf` |
+| A drawing sheet with a title block down its right side, logos, legend, revisions, watermark | `title_block_side` with `drawing_image`, `drawing_legend`, `drawing_table`, then `drawing_layout` for the viewports | `.dxf`, `.svg`, `.pdf` |
+| Shop drawings on an office's own template, over an architect's plan | `dxf_sheet` for the template, `import_dxf` with `drawing_xref` for the plan, `drawing_layers`, then `drawing_layout` | `.dxf`, `.svg`, `.pdf` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Panelled facades, roofs and canopies; a part repeated over a surface | `surface_grid`, then `surface_panels` or `place_in_cells` | `.glb`, `.stl`, `.obj`; `.step` with exact solids placed `rigid` or `fit` |
@@ -148,7 +148,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Fabrication**: `parts_list` (members with lengths and weights as CSV), `cutting_sheets` (panels laid flat, labelled and packed on sheets)
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
-- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `drawing_model`, `drawing_layout` (sheets with viewports), `title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image` (sheet templates, tables, logos and watermarks), `equipment_blocks`, `drawing_block`, `dxf_block`, `insert_blocks` (CAD blocks with attributes), `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_layers` (an office's layers), `drawing_font` (one font for all texts that have none of their own), `import_dxf`, `drawing_xref` (plans from DXF files, references to DWG files), `dxf_sheet` (a sheet of an office's own template), `section_curves`, `contour_curves` (cuts as curves in space)
+- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF, SVG and PDF), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `drawing_model`, `drawing_layout` (sheets with viewports), `title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image` (sheet templates, tables, logos and watermarks), `equipment_blocks`, `drawing_block`, `dxf_block`, `insert_blocks` (CAD blocks with attributes), `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_layers` (an office's layers), `drawing_font` (one font for all texts that have none of their own), `import_dxf`, `drawing_xref` (plans from DXF files, references to DWG files), `dxf_sheet` (a sheet of an office's own template), `section_curves`, `contour_curves` (cuts as curves in space)
 - **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes), `import_ifc` (IFC → coloured meshes with names, types, materials and properties), `import_revit` (Revit families → coloured meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
@@ -311,7 +311,7 @@ Take a design to the workshop: members as a list, panels flat on sheets. See `sh
 
 ### 2D Drawings (`drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet`, `section_curves`, `contour_curves`)
 
-Plans, elevations, sections and isometrics as flat line work at real size (1 unit = 1 mm) on CAD layers, exported with `--out sheet.dxf` (AutoCAD 2000 format) or `.svg`. A drawing travels on its own `drawing` wires.
+Plans, elevations, sections and isometrics as flat line work at real size (1 unit = 1 mm) on CAD layers, exported with `--out sheet.dxf` (AutoCAD 2000 format), `.svg` or `.pdf`. A drawing travels on its own `drawing` wires.
 
 - **`drawing_view`**: `geometry` (solids, meshes and curves in one list) seen from a named `view` or along `direction`. Visible lines go on layer `VISIBLE`, hidden ones dashed on `HIDDEN` (off with `hidden_lines: false`). Overlapping lines are drawn once, so there is nothing to clean up in CAD.
 - **`drawing_section`**: cut by the plane through `origin`, square to `direction`, which is the way you look: `[0, 0, -1]` for a floor plan (origin 1200 above the floor), `[0, 1, 0]` for a section seen from the front, `[1, 0, 0]` from the left. Cut outlines go on `CUT` (closed polylines and circles), hatching on `HATCH`, and what lies behind on `VISIBLE`; `depth` limits how far behind, `beyond: false` leaves only the cut. Each item is cut and hatched on its own. A plane exactly on a flat face takes the material behind it; if a section comes out empty, move the plane a little or turn `direction` round.
@@ -332,7 +332,7 @@ Each of the first four takes a `drawing` and gives it back with something added,
 - **`drawing_angle_dimensions`**: at `vertex`, counterclockwise on the drawing from `from` to `to`; swap them for the other angle.
 - **`drawing_notes`**: text on an arrow to each point, or centred on it with `arrow: false` (room names). `\n` in a text starts a new line.
 - **Sheets**: `drawing_sheet` with `paper` (`A3`, `A4 portrait`, `594x420`) draws the paper's edge and a border, puts the `title_block` in the lower right corner and numbered `notes` beside it, and picks the largest usual scale that fits. A `plot_scale` that does not fit is refused, naming one that does. `title_block` fills in the scale and paper size itself; `more: ["Client: ACME"]` adds boxes.
-- **In CAD**: DXF gets true `DIMENSION` entities (linear, radius, diameter, angular) with dimension styles named `LOCUST-...`, and `LEADER`s. Moving or stretching them measures again. The frame is in model space at real size: plot the border's window at the sheet's scale. A framed SVG is the size of the paper and prints at scale.
+- **In CAD**: DXF gets true `DIMENSION` entities (linear, radius, diameter, angular) with dimension styles named `LOCUST-...`, and `LEADER`s. Moving or stretching them measures again. The frame is in model space at real size: plot the border's window at the sheet's scale. A framed SVG or PDF is the size of the paper and prints at scale.
 - **Slanted views** (isometrics, and any `direction` not along an axis) show most lengths shorter than they are. `along: "aligned"` writes the true length from the first point to the last all the same: a 100 mm edge on an isometric reads 100. In DXF its dimension style carries the factor (`DIMLFAC`), so CAD programs measure the true length too. `horizontal` and `vertical` sizes, overall sizes and angles are written where the view shows them as they are, such as heights on an elevation or the front of a building turned in plan that you look at square on, and refused elsewhere.
 - **Limits**: text is not moved off lines of the drawing it lands on: look at a render and adjust.
 
@@ -362,13 +362,22 @@ For a set of sheets that show one model at several scales, as CAD programs do wi
 - What is on the paper itself goes in `sheet`, in millimetres from the paper's lower left corner at `plot_scale` 1: `drawing_curves` for borders and rules, `drawing_notes` with `arrow: false` for titles. Several drawings are laid over each other (`merge_lists`). `title_block` takes a `title_block` node and draws the border too. `<SCALE>`, `<PAPER>` and `<SHEET>` in the texts are filled in; viewports of different scales give `AS SHOWN`.
 - `examples/drawing_layouts.json` has two sheets with a plan at 1:200, details at 1:60, 1:50 and 1:40, and a key plan at 1:1000.
 
-**Output.** `--out set.dxf` holds the model and every sheet as a layout tab, opens on the first one, and plots 1:1 in mm. `--out set.svg`, `locust render` and the preview show the sheets, not the model, side by side. `--sheet AV-01` (MCP: `sheet`) picks one; its SVG is exactly as big as the paper. Render one sheet at a time to check it: side by side they are too small to read. Several drawing outputs with sheets go into one file with all sheets; a model they share is there once.
+**Output.** `--out set.dxf` holds the model and every sheet as a layout tab, opens on the first one, and plots 1:1 in mm. `--out set.svg`, `locust render` and the preview show the sheets, not the model, side by side. `--sheet AV-01` (MCP: `sheet`) picks one; its SVG is exactly as big as the paper. `--out set.pdf` has every sheet as a page of its own, ready to print; see below. Render one sheet at a time to check it: side by side they are too small to read. Several drawing outputs with sheets go into one file with all sheets; a model they share is there once.
+
+**PDF.** `--out set.pdf` (MCP: `out_path`, or Export in the preview) needs no CAD program.
+- One page per sheet, in the order they were added, each as big as its own paper, so A3 and A1 can be in one file. Bookmarks have the sheets' names. `--sheet AV-01` writes that page alone.
+- Print at 100% ("Actual size") for true scale: Acrobat starts out with that, other programs may fit the page to the printer's margins.
+- It shows what `locust render --sheet` shows, but as lines, fills and letters, sharp at any size: line weights, dashes, hatches, plotted colours, cut and turned viewports, frozen layers, faded and clear pictures. Black and greys are written as greys, which most printers make of black ink alone.
+- Letters are text to search and copy, Thai too, in Locust's own fonts, which come with the file: see "Text in pictures". Its colours are those of a colour plot style; an office's `.ctb` is only for the CAD program.
+- A picture of a `dxf_sheet` template that was not wired to `pictures` is missing in the PDF; the export says which.
+- A drawing without sheets gives one page: the paper of its `title_block`, or the drawing at its plot scale with 10 mm around it.
+- The same graph gives the same file: there is no date in it.
 
 **Limits.**
 - Viewports are rectangles that look straight down on the drawing.
-- In SVG and PNG a text that crosses a viewport's edge keeps only the letters that are whole inside; CAD programs cut through the letter.
+- In SVG, PDF and PNG a text that crosses a viewport's edge keeps only the letters that are whole inside; CAD programs cut through the letter.
 - On the Model tab dashed lines can look solid: dashes are sized for the sheets (PSLTSCALE 1, LTSCALE 1), where they look the same at every scale.
-- Sheets are set up for `DWG To PDF.pc3`. It has A0 to A4 without margins; for another size, choose the paper when plotting.
+- To plot from a CAD program instead, sheets are set up for `DWG To PDF.pc3`. It has A0 to A4 without margins; for another size, choose the paper when plotting.
 - LibreDWG up to 0.15 loses the frozen layers of viewports in `dxf2dwg`. Save as DWG from a CAD program instead.
 
 #### Sheet templates, tables, legends and pictures (`title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image`)
@@ -384,7 +393,7 @@ A shop drawing sheet is a template on paper with viewports in the room it leaves
 - **`drawing_table`**: `rows` as text, cells apart by `separator` (`|`), with `headings` or `heading_row`. Columns share `width_mm` by what they hold unless `column_widths_mm` says otherwise; text wraps and rows grow. `<1>` in a cell puts the first of `drawings` there, scaled to fit. Stack tables by wiring `bottom_left` to the next one's `top_left`. A revision table is `heading_at: "bottom"` with `empty_rows` to fill in by hand; `title_block_side` makes its own from `revisions` (`A | 2026-03-02 | FOR APPROVAL | KM`, oldest first).
 - **`drawing_legend`**: `symbols` with `descriptions` and optional `quantities`; or `layers_of` a drawing, whose layers are shown by their colour and line type. `layer_descriptions` (`AV-CABLE: Speaker cable`) picks and names them, `layer_bars_mm` draws a filled bar of true width instead of a line, as for trunking. Wire one or more to `legend` of `title_block_side`, with `width_mm` as wide as the column.
 - **`drawing_image`**: a PNG or JPEG by `--file NODE.file=logo.png` (or the MCP `files` argument). Give `width_mm` or `height_mm`; it is never stretched. For a watermark set `fade` to 80 or so and `angle_deg`, and wire it to `watermark`. Pictures lie under all lines and text, and a watermark on a sheet lies under the viewports.
-  - SVG and PNG hold the pictures. **A DXF holds only their `path`**: `locust eval --out sheet.dxf` and the MCP export write the files next to the DXF and say so. They never overwrite a different file, and write nothing outside the DXF's folder: for a `path` such as `..\..\logo.png` put the picture there yourself. Send the pictures along with the DXF.
+  - SVG, PDF and PNG hold the pictures. **A DXF holds only their `path`**: `locust eval --out sheet.dxf` and the MCP export write the files next to the DXF and say so. They never overwrite a different file, and write nothing outside the DXF's folder: for a `path` such as `..\..\logo.png` put the picture there yourself. Send the pictures along with the DXF.
 - **Thai**: DXF files with Thai text use Microsoft Sans Serif (Tahoma for bold), which Windows has and which hold both Latin and Thai letters; other files keep Arial. Thai has no spaces to wrap at, so mark places to break with U+200B (or `\n`).
 - `letter_width: 0.85` writes narrow lettering.
 
@@ -521,7 +530,7 @@ Wires: `tpl.drawing` to `page.sheet`, `tpl.paper` to `page.paper`, the model to 
 
 #### How pictures of drawings look
 
-- **Text in pictures**: `locust render` and the preview draw text in letters like those of the font it is set in: Arial and most others as Liberation Sans (the same widths), Arial Narrow as the same letters at 0.82 of the width, Thai as Noto Sans Thai Looped. Bold, width, height and place are right; the letter shapes of other fonts, such as Times New Roman or SHX fonts, are not. DXF and SVG files name the real font, and the program that opens them needs to have it. A sign that Locust's fonts lack shows as a box in pictures only.
+- **Text in pictures**: `locust render`, PDF files and the preview draw text in letters like those of the font it is set in: Arial and most others as Liberation Sans (the same widths), Arial Narrow as the same letters at 0.82 of the width, Thai as Noto Sans Thai Looped. Bold, width, height and place are right; the letter shapes of other fonts, such as Times New Roman or SHX fonts, are not. DXF and SVG files name the real font, and the program that opens them needs to have it. A sign that Locust's fonts lack shows as a box in pictures and PDF files only.
 - **Line widths in pictures**: in a PNG of a sheet, lines are as wide as they are on paper. A 0.05 mm line on A3 is under half a pixel wide at 3640 pixels, so it looks light grey. To judge thin lines, render at 3640 x 2574 or more (about 220 dpi) and look at it at full size.
 - **Colours**: a sheet with viewports is shown as a plotter with a colour plot style prints it: the pure colours of the index, 7 black, 255 white and covering what lies under it, and the picture is exactly the paper. Other drawings have slightly darker colours that read well on a screen. DXF files hold only the index.
 
@@ -662,7 +671,7 @@ Runs newline-delimited JSON-RPC 2.0 over stdio:
 - `catalog`: `{ "category": "brep" }` (optional filter)
 - `validate_graph`: `{ "graph": { ... } }`
 - `render_graph`: `{ "graph": { ... }, "view": "quad" | "hero" | "iso" | "front" | "back" | "right" | "left" | "top", "width": 800, "height": 800, "wireframe": true, "out_path": "optional.png" }`
-- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg" | "ifc" | "csv", "step": "auto" | "exact" }`
+- `eval_graph`: `{ "graph": { ... }, "out_path": "out/part.step", "format": "step" | "glb" | "stl" | "obj" | "dxf" | "svg" | "pdf" | "ifc" | "csv", "step": "auto" | "exact" }`
 - `validate_graph`, `eval_graph`, `render_graph` and `optimize_graph` also take `"files": { "NODE.PORT": "/abs/path/file" }`: each file is loaded into that input for the run, like `--file` (STEP, STL, OBJ for the import nodes; EPW text for `weather_data`).
 - `optimize_graph`: `{ "graph": { ... }, "spec": { ... } (optional if the graph has `optimize`), "method": "evolutionary" | "annealing", "seed": 1, "max_evaluations": 2000, "out_path": "optional/best.json" }`; returns the report and `best_graph`. With several `objectives` it returns the Pareto front report and `balanced_graph` (`out_path` writes that one); add `"out_dir": "front/"` to write every front design or `"include_front_graphs": true` to return them as `front_graphs` (both refused for a single objective). With no feasible design it returns `least_violating_graph` instead and writes no front files
 - `list_groups`: `{ "name": "column" }` (optional): the user's saved node groups with their inputs and outputs; with `name`, also the definition to copy into a graph's `groups`
