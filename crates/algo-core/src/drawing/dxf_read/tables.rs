@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::letters::Letters;
 use super::pairs::{Item, Pair, Sections, items};
-use crate::drawing::{Ink, Layer, Linetype, Pen, nearest_index};
+use crate::drawing::{Ink, Layer, Letters as Lettering, Linetype, Pen, nearest_index};
 
 /// Fonts AutoCAD comes with that show Latin letters as what they are.
 const USUAL_FONTS: [&str; 32] = [
@@ -21,6 +21,8 @@ pub(super) struct Style {
     pub odd_font: Option<String>,
     /// Its font draws the letters of a Thai keyboard's keys.
     pub thai_keys: bool,
+    /// How bold and wide it is.
+    pub lettering: Lettering,
 }
 
 /// What a dimension style says about the arrows of leaders.
@@ -99,6 +101,20 @@ fn odd_font(file: &str) -> Option<String> {
     (!USUAL_FONTS.contains(&stem)).then(|| format!("{}.shx", name.get(..stem.len()).unwrap_or(name)))
 }
 
+/// Whether a text style's font is a bold one, by what CAD programs note next to it or by the name of
+/// its file (`arialbd.ttf`).
+fn is_bold(style: &Item, file: &str) -> bool {
+    const BOLD: i64 = 1 << 25;
+    let file = file.to_lowercase();
+    style.flags(1071) & BOLD != 0 || file.ends_with("bd.ttf") || file.ends_with("bold.ttf")
+}
+
+/// How wide letters are, as a part of their usual width: in hundredths, so that styles made from it
+/// have names of their own.
+pub(super) fn letter_width(k: Option<f64>) -> f64 {
+    k.filter(|k| (0.1..=10.0).contains(k)).map_or(1.0, |k| (100.0 * k).round() / 100.0)
+}
+
 impl<'a> Tables<'a> {
     pub fn of(sections: &Sections<'a>, letters: &Letters) -> Self {
         let mut t = Self { header: header(&sections.header), ..Self::default() };
@@ -116,7 +132,8 @@ impl<'a> Tables<'a> {
                     let fonts = [3, 4].map(|c| i.text(c).map(|f| letters.name(f)).unwrap_or_default());
                     let odd_font = fonts.iter().find_map(|f| odd_font(f));
                     let thai_keys = odd_font.as_ref().is_some_and(|f| f.to_lowercase().starts_with("thai"));
-                    t.styles.insert(letters.name(i.text(2).unwrap_or(b"")).to_uppercase(), Style { odd_font, thai_keys });
+                    let lettering = Lettering { bold: is_bold(i, &fonts[0]), width: letter_width(i.real(41)) };
+                    t.styles.insert(letters.name(i.text(2).unwrap_or(b"")).to_uppercase(), Style { odd_font, thai_keys, lettering });
                 }
                 "DIMSTYLE" => {
                     let name = letters.name(i.text(2).unwrap_or(b"")).to_uppercase();

@@ -1,12 +1,15 @@
 //! Texts: single lines, paragraphs and attributes.
 
+use std::collections::BTreeMap;
+
 use glam::{DVec2, DVec3};
 
 use super::build::{Build, plane_axes};
 use super::letters::{thai_from_keys, thai_in_western};
 use super::pairs::Item;
+use super::tables::letter_width;
 use crate::drawing::text::{LINE_PITCH, wrap};
-use crate::drawing::{Align, Shape, VAlign};
+use crate::drawing::{Align, Letters as Lettering, Shape, VAlign};
 
 /// A text in its own plane, in the file's unit.
 #[derive(Debug, Clone)]
@@ -58,6 +61,34 @@ fn wrap_as_shown(text: &str, width: f64, height: Option<f64>) -> String {
 }
 
 impl<'a, 'f> Build<'a, 'f> {
+    /// How bold and wide a text's letters are, by its style and, for single lines, its own width.
+    fn lettering(&self, i: &Item<'a, 'f>) -> Lettering {
+        let style = self.letters.name(i.text(7).unwrap_or(b"Standard")).to_uppercase();
+        let style = self.tables.styles.get(&style).map(|s| s.lettering).unwrap_or_default();
+        match i.kind {
+            "MTEXT" => style,
+            "TEXT" | "ATTRIB" | "ATTDEF" => Lettering { width: letter_width(i.real(41)), ..style },
+            _ => Lettering::default(),
+        }
+    }
+
+    /// Give every layer whose texts all have the same letters those letters: here it is the layer
+    /// that says how they are written.
+    pub fn letter_layers(&mut self, texts: impl Iterator<Item = &'f Item<'a, 'f>>) {
+        let mut layers: BTreeMap<usize, Option<Lettering>> = BTreeMap::new();
+        for i in texts.filter(|i| ["TEXT", "MTEXT", "ATTRIB", "ATTDEF"].contains(&i.kind)) {
+            let layer = self.tables.layer_named(self.letters.name(i.text(8).unwrap_or(b"0")));
+            let own = self.lettering(i);
+            let all = layers.entry(layer).or_insert(Some(own));
+            if *all != Some(own) {
+                *all = None;
+            }
+        }
+        for (layer, letters) in layers {
+            self.tables.layers[layer].letters = letters.unwrap_or_default();
+        }
+    }
+
     /// The letters of a text of `i` as they are seen, how they were stored, and the odd font they are
     /// in, if that matters.
     fn seen_letters(&self, i: &Item<'a, 'f>, text: String) -> (String, Stored, Option<String>) {
@@ -199,7 +230,7 @@ impl<'a, 'f> Build<'a, 'f> {
             return None;
         }
         let text = match width.filter(|w| *w > 0.0) {
-            Some(w) => wrap_as_shown(&text, w / height, i.real(43).filter(|_| i.kind == "MTEXT").map(|h| h / height)),
+            Some(w) => wrap_as_shown(&text, w / height / self.lettering(i).stretch(), i.real(43).filter(|_| i.kind == "MTEXT").map(|h| h / height)),
             None => text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n"),
         };
         let place = place.clamp(1, 9) - 1;

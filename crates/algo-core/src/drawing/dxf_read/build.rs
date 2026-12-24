@@ -197,6 +197,8 @@ impl<'a, 'f> Build<'a, 'f> {
             open: Vec::new(),
             work: MAX_WORK,
         };
+        let model = file.model.iter().filter(|i| i.flags(67) != 1);
+        b.letter_layers(model.chain(file.order.iter().flat_map(|key| &file.blocks[key].items)));
         b.plot = b.plot_scale();
         b.tol = 0.002 * b.plot;
         b

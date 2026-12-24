@@ -428,6 +428,8 @@ fn locusts_own_files_come_back_the_same() {
     on("NOTE", Shape::Note(Box::new(note.clone())));
     on("DOT", Shape::Note(Box::new(Note { end: LeaderEnd::Dot, ink: Ink::ByLayer, ..note })));
     on("SYMBOLS", Shape::Insert(Insert { on_paper: true, ..Insert::new(lamp, v(100.0, 400.0)) }));
+    let bold = d.layers.iter().position(|l| l.name == "TEXT").unwrap();
+    d.layers[bold].letters = crate::drawing::Letters { bold: true, width: 0.85 };
     let own = d.entities[0].layer;
     d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70) }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
 
@@ -439,7 +441,7 @@ fn locusts_own_files_come_back_the_same() {
         assert!((a.0 - b.0).abs() < 1e-3 * a.0.max(1.0), "{}: {} long, {} back", layer.name, a.0, b.0);
         assert!(a.0 == 0.0 || a.1.distance(b.1).max(a.2.distance(b.2)) < 0.01, "{}: {a:?} and {b:?}", layer.name);
         let same = back.drawing.layers.iter().find(|l| l.name == layer.name).unwrap();
-        assert_eq!((same.color, same.linetype, same.lineweight), (3, Linetype::Hidden, 35));
+        assert_eq!((same.color, same.linetype, same.lineweight, same.letters), (3, Linetype::Hidden, 35, layer.letters));
     }
     let sizes = |d: &Drawing| {
         let mut all: Vec<(String, i64)> = Vec::new();
@@ -462,6 +464,28 @@ fn locusts_own_files_come_back_the_same() {
     assert_eq!(values(&d), values(&back.drawing));
     let last = back.drawing.entities.iter().find(|e| e.ink == Ink::Index(6)).unwrap();
     assert_eq!(last.pen, Pen { linetype: Some(Linetype::Center), lineweight: Some(70) });
+}
+
+#[test]
+fn a_layer_takes_the_letters_its_texts_agree_on() {
+    let styles = "0 TABLE\n2 STYLE\n0 STYLE\n2 HEADS\n70 0\n41 0.8\n3 arialbd.ttf\n0 STYLE\n2 SLIM\n70 0\n41 0.8\n3 arial.ttf\n0 ENDTAB";
+    let text = |layer: &str, style: &str, width: f64| format!("0 TEXT\n8 {layer}\n10 0\n20 0\n40 1\n1 ROOM\n7 {style}\n41 {width}\n");
+    let note = "0 MTEXT\n8 NOTES\n10 0\n20 0\n40 1\n1 ROOM\n7 SLIM\n";
+    let all = [
+        text("HEADS", "HEADS", 0.8),
+        text("SAME", "SLIM", 0.8001),
+        text("SAME", "SLIM", 0.8),
+        text("MIXED", "SLIM", 0.8),
+        text("MIXED", "SLIM", 1.0),
+        text("NONSENSE", "SLIM", 0.0),
+        note.to_string(),
+    ];
+    let got = read(&file("", styles, "", &all.concat())).drawing;
+    let letters = |name: &str| {
+        let l = got.layers.iter().find(|l| l.name == name).unwrap().letters;
+        (l.bold, l.width)
+    };
+    assert_eq!(["HEADS", "SAME", "MIXED", "NONSENSE", "NOTES"].map(letters), [(true, 0.8), (false, 0.8), (false, 1.0), (false, 1.0), (false, 0.8)]);
 }
 
 #[test]
