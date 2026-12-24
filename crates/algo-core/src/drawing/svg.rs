@@ -128,7 +128,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         let name = escape(&layer.name);
         let pen = |color: &str, scale: f64, own: Pen| {
             let linetype = own.linetype.unwrap_or(layer.linetype);
-            let dash: Vec<String> = own.dashed(linetype).iter().map(|x| tidy(x * scale).to_string()).collect();
+            let dash: Vec<String> = own.dashed(linetype).iter().map(|x| tidy(x.abs() * scale).to_string()).collect();
             let dash = match own.linetype {
                 _ if !dash.is_empty() => format!(r#" stroke-dasharray="{}""#, dash.join(" ")),
                 None if linetype.pattern().is_empty() => String::new(),

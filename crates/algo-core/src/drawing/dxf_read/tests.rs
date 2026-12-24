@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use super::*;
 use crate::drawing::{
     Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Form, Ink, Insert, Layer, Layout, LeaderEnd, LeaderMeets, Linetype, Link, Note, Paper,
-    Path, Pen, Placing, Plotting, Shape, VAlign, Viewport, write_dxf,
+    Path, Pen, Placing, Plotting, Shape, VAlign, Viewport, render_drawing_png, write_dxf,
 };
 use crate::random::Rng;
 
@@ -920,6 +920,17 @@ fn dashes_of_a_plan_go_by_the_sheet_that_shows_it() {
     assert!(near(&grid, &[5.0, 1.0, 1.0, 1.0]) && near(&fine, &[0.1, 0.05]), "{grid:?} {fine:?}");
     let fine = Pen { dashes: Some(1e-4), ..Pen::default() };
     assert!(fine.dashed(Linetype::Center).is_empty(), "drawn as a line, not as thousands of dashes");
+    // In a picture of 8 pixels a millimetre the axis is 20 dashes, long and short by turns.
+    let mut png = Vec::new();
+    render_drawing_png(&on(Some(sheet(300.0, false))), 3360, 2376, &mut png).unwrap();
+    let mut reader = ::png::Decoder::new(&png[..]).read_info().unwrap();
+    let mut rgb = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut rgb).unwrap();
+    // The view is 200 x 100 mm at 100, 100, and the axis 5 mm below its middle.
+    let row = 2376 - 8 * 145;
+    let dark = |x: usize| (row - 3..row + 3).any(|y| rgb[3 * (y * 3360 + x) + 1] < 200);
+    let starts = (1201..1999).filter(|x| dark(*x) && !dark(x - 1)).count();
+    assert!((19..=21).contains(&starts), "{starts} dashes in 100 mm");
     // Without a word on it they repeat as often as Locust's own kinds.
     let [grid, fine] = dashes(&on(None));
     let long = |l: Linetype| l.pattern().iter().map(|p| p.abs()).sum::<f64>();

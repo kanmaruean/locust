@@ -40,12 +40,13 @@ impl Pen {
         }
     }
 
-    /// Its dashes and gaps in mm on paper, and none where they are too fine to be told from a line.
+    /// Its dashes and, below zero, gaps in mm on paper; none where they are too fine to be told from
+    /// a line.
     pub(super) fn dashed(&self, linetype: super::Linetype) -> Vec<f64> {
         const FINEST: f64 = 0.01;
         let longer = self.longer(linetype);
-        let all: Vec<f64> = linetype.pattern().iter().map(|x| x.abs() * longer).collect();
-        if all.iter().sum::<f64>() < FINEST { Vec::new() } else { all }
+        let all: Vec<f64> = linetype.pattern().iter().map(|x| x * longer).collect();
+        if all.iter().map(|x| x.abs()).sum::<f64>() < FINEST { Vec::new() } else { all }
     }
 
     /// Whether the sheet it is seen on says how long its dashes are.
