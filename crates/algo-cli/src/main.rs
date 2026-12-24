@@ -14,7 +14,7 @@ use algo_graph::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, after_export, export_eval_output};
 
 #[derive(Parser)]
 #[command(
@@ -43,7 +43,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, IFC, Revit family) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, IFC, Revit family, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -59,7 +59,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, IFC, Revit family) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, IFC, Revit family, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -75,6 +75,10 @@ enum Commands {
         /// for meshes; `exact` fails instead of writing a faceted file.
         #[arg(long, value_enum, default_value_t = CliStep::Auto)]
         step: CliStep,
+        /// Show only this sheet of a drawing with sheets (from `drawing_layout`), as an SVG of the paper's
+        /// size. All sheets go side by side without it; a DXF file always holds them all.
+        #[arg(long, value_name = "NAME", requires = "out")]
+        sheet: Option<String>,
         /// Output structured JSON inspection report.
         #[arg(long)]
         json: bool,
@@ -87,7 +91,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, IFC, Revit family) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, IFC, Revit family, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -106,6 +110,10 @@ enum Commands {
         /// Disable triangle wireframe edge overlay.
         #[arg(long)]
         no_wireframe: bool,
+        /// Show only this sheet of a drawing with sheets (from `drawing_layout`), not all of them side
+        /// by side.
+        #[arg(long, value_name = "NAME")]
+        sheet: Option<String>,
         /// Output structured JSON report.
         #[arg(long)]
         json: bool,
@@ -123,7 +131,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, IFC, Revit family) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, IFC, Revit family, DXF, PNG, JPEG) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -176,7 +184,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw. Saving keeps the file out of the graph.
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP, IFC, Revit family) into a node input for every run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, IFC, Revit family, DXF, PNG, JPEG) into a node input for every run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Saving keeps the file out of the graph.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -556,6 +564,7 @@ fn main() -> ExitCode {
             out,
             format,
             step,
+            sheet,
             json,
         } => {
             let (doc, _injected) = match load_graph(&graph, &text, &file) {
@@ -585,10 +594,10 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                match export_eval_output(&eval_output, &out_path, kind, step.into()) {
+                match export_eval_output(&eval_output, &out_path, kind, step.into(), sheet.as_deref()) {
                     Ok(written) => {
                         step_written = written;
-                        note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
+                        note = after_export(&eval_output, kind, &out_path, sheet.as_deref());
                         exported_path = Some(out_path.display().to_string());
                     }
                     Err(e) => {
@@ -643,6 +652,11 @@ fn main() -> ExitCode {
                             algo_core::drawing::scale_label(d.plot_scale),
                             layers.join(", ")
                         );
+                        for s in &d.sheets {
+                            let scales: Vec<String> =
+                                s.viewport_scales.iter().map(|k| algo_core::drawing::scale_label(*k)).collect();
+                            println!("    sheet: '{}' on {}, viewports: {}", s.name, s.paper, scales.join(", "));
+                        }
                     }
                     if let Some(b) = &out_sum.building_stats {
                         let list = |items: Vec<String>| items.join(", ");
@@ -725,6 +739,7 @@ fn main() -> ExitCode {
             height,
             view,
             no_wireframe,
+            sheet,
             json,
         } => {
             let (doc, _injected) = match load_graph(&graph, &text, &file) {
@@ -743,7 +758,7 @@ fn main() -> ExitCode {
                 }
             };
 
-            let picture = match Picture::of(&eval_output) {
+            let picture = match Picture::of(&eval_output, sheet.as_deref()) {
                 Ok(p) => p,
                 Err(e) => {
                     emit_error_msg(&e, json);

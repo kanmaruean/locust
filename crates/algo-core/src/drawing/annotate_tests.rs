@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use glam::{DVec2, DVec3};
 
 use super::annotate::Measure;
-use super::text::{line_width, strokes, wrap};
+use super::text::{line_width, wrap};
 use super::*;
 use crate::Value;
 use crate::brep::Brep;
@@ -35,7 +35,7 @@ fn seen(b: Brep, view: &str) -> Drawing {
     view_drawing(&[Source::new(&Value::Brep(b), 0.0).unwrap()], &spec).unwrap()
 }
 
-const STYLE: DimStyle = DimStyle { ends: Ends::Arrow, decimals: 2, text_height: 2.5 };
+const STYLE: DimStyle = DimStyle { ends: Ends::Arrow, decimals: 2, text_height: 2.5, cad: None };
 
 fn linear(points: &[[f64; 3]], along: Along) -> LinearSpec {
     LinearSpec {
@@ -63,7 +63,7 @@ fn round(points: &[[f64; 3]]) -> RoundSpec {
 
 fn drawn(d: &Drawing) -> Vec<annotate::Drawn> {
     let scale = d.resolved_scale();
-    d.entities.iter().filter_map(|e| if let Shape::Dimension(x) = &e.shape { Some(x.drawn(scale)) } else { None }).flatten().collect()
+    d.entities.iter().filter_map(|e| if let Shape::Dimension(x) = &e.shape { Some(x.drawn(scale, Letters::default())) } else { None }).flatten().collect()
 }
 
 fn texts(parts: &[Shape]) -> Vec<String> {
@@ -281,7 +281,7 @@ fn aligned_sizes_are_true_on_slanted_views() {
     assert!(iso().add_linear(&linear(&[[0.0; 3], [50.0, -50.0, 50.0]], Along::Aligned)).unwrap_err().to_string().contains("one spot"));
     // Put on a sheet and drawn bigger, it says the same.
     let Shape::Dimension(dim) = &d.entities.iter().find(|e| matches!(e.shape, Shape::Dimension(_))).unwrap().shape else { panic!() };
-    assert_eq!(texts(&dim.scaled(3.0).drawn(1.0)[0].parts), ["100"]);
+    assert_eq!(texts(&dim.scaled(3.0).drawn(1.0, Letters::default())[0].parts), ["100"]);
 }
 
 #[test]
@@ -539,9 +539,13 @@ fn text_wraps_and_is_drawn_inside_its_room() {
     assert_eq!(lines.concat(), thai);
     let marks = |c: char| matches!(c, '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}');
     assert!(lines.iter().all(|l| !l.starts_with(marks)));
-    for (a, b) in strokes("Ø12.5 (4x)", Align::Center, VAlign::Middle) {
-        for p in [a, b] {
-            assert!(p.x.abs() <= 0.5 * line_width("Ø12.5 (4x)") && p.y.abs() <= 0.5 + 1e-9);
-        }
-    }
+    let leading = "ห้องประชุมใหญ่ชั้นที่";
+    let lines = wrap(leading, 3.0);
+    assert!(lines.len() > 3 && lines.concat() == leading, "{lines:?}");
+    assert!(lines.iter().all(|l| !l.starts_with(marks) && !l.ends_with('ใ')), "{lines:?}");
+    let set = |letters| super::glyphs::outlines("Ø12.5 (4x)", Align::Center, VAlign::Middle, letters, 0.01).concat().concat();
+    let half = 0.5 * line_width("Ø12.5 (4x)");
+    // Brackets reach under the line.
+    assert!(set(Letters::default()).iter().all(|p| p.x.abs() <= half && p.y.abs() <= 0.85));
+    assert!(set(Letters { width: 0.5, ..Letters::default() }).iter().all(|p| p.x.abs() <= 0.5 * half));
 }

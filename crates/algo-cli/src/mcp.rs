@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, export_eval_output, ifc_left_out};
+use crate::export_io::{Picture, ExportKind, StepRequirement, StepWritten, after_export, export_eval_output};
 use crate::preview::link::PreviewLink;
 use crate::saved_groups::{self, Kept};
 
@@ -174,7 +174,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `import_ifc.file` (IFC), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP), `import_ifc.file` (IFC), `import_revit.file` (Revit families), `import_dxf.file` (DXF) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
@@ -185,14 +185,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_graph",
-            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf or .svg (drawings from `drawing_view`, `drawing_section` and `drawing_sheet`, or curves), or .ifc (frames, walls and slabs from the `building_` nodes, for BIM programs), or .csv (tables from `parts_list` and `cutting_sheets`).",
+            "description": "Evaluate a parametric graph, return geometric diagnostics (B-Rep topology, bounding box, vertex/triangle counts, watertightness, surface area), and optionally export to .obj, .stl, .glb, or .step/.stp (geometry), .dxf or .svg (drawings from `drawing_view`, `drawing_section`, `drawing_sheet` and `drawing_layout`, or curves), or .ifc (frames, walls and slabs from the `building_` nodes, for BIM programs), or .csv (tables from `parts_list` and `cutting_sheets`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `import_ifc.file` (IFC), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP), `import_ifc.file` (IFC), `import_revit.file` (Revit families), `import_dxf.file` (DXF) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
@@ -215,6 +215,10 @@ fn tool_definitions() -> Value {
                         "enum": ["obj", "stl", "glb", "step", "dxf", "svg", "ifc", "csv"],
                         "description": "Optional explicit export format (otherwise inferred from out_path extension)."
                     },
+                    "sheet": {
+                        "type": "string",
+                        "description": "Optional name of one sheet of a drawing with sheets (from `drawing_layout`), to write only that one as .svg, at the paper's size. All go side by side without it; a .dxf always holds every sheet."
+                    },
                     "step": {
                         "type": "string",
                         "enum": ["auto", "exact"],
@@ -227,14 +231,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "render_graph",
-            "description": "Evaluate a parametric graph and render a headless shaded+wireframe PNG preview (default 2x2 quad view: ISO, FRONT, RIGHT, TOP). A graph that outputs only drawings renders its drawing. Returns both JSON geometry stats and an inline PNG image for visual inspection.",
+            "description": "Evaluate a parametric graph and render a headless shaded+wireframe PNG preview (default 2x2 quad view: ISO, FRONT, RIGHT, TOP). A graph that outputs only drawings renders its drawing, or its sheets when it has any. Returns both JSON geometry stats and an inline PNG image for visual inspection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `import_ifc.file` (IFC), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP), `import_ifc.file` (IFC), `import_revit.file` (Revit families), `import_dxf.file` (DXF) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string."
@@ -263,6 +267,10 @@ fn tool_definitions() -> Value {
                     "wireframe": {
                         "type": "boolean",
                         "default": true
+                    },
+                    "sheet": {
+                        "type": "string",
+                        "description": "Optional name of one sheet of a drawing with sheets (from `drawing_layout`) to show; without it all sheets are shown side by side, which leaves little detail for each."
                     },
                     "show_in_preview": {
                         "type": "boolean",
@@ -347,7 +355,7 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP) and `import_ifc.file` (IFC), or EPW weather for `weather_data.weather`."
+                        "description": "Optional files to load into node inputs for this run, as {\"NODE.PORT\": \"/path/to/file\"}, like `--file` on the command line: the file's text (or a base64 data URL for a binary file) becomes that input's value. Use it for `import_mesh.file` (OBJ, STL), `import_step.file` (STEP), `import_ifc.file` (IFC), `import_revit.file` (Revit families), `import_dxf.file` (DXF) and `drawing_image.file` (PNG, JPEG), or EPW weather for `weather_data.weather`."
                     },
                     "graph": {
                         "description": "Declarative GraphDoc as a JSON object or JSON string; may carry the setup in an `optimize` block."
@@ -578,10 +586,11 @@ fn call_eval(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> Va
             Ok(s) => s,
             Err(e) => return tool_error(json!({ "error": e })),
         };
-        match export_eval_output(&eval_output, out_path, kind, step) {
+        let sheet = args.get("sheet").and_then(Value::as_str);
+        match export_eval_output(&eval_output, out_path, kind, step, sheet) {
             Ok(written) => {
                 step_written = written;
-                export_note = (kind == ExportKind::Ifc).then(|| ifc_left_out(&eval_output)).flatten();
+                export_note = after_export(&eval_output, kind, out_path, sheet);
                 exported_to = Some(out_str.to_string());
             }
             Err(e) => return tool_error(json!({ "error": e })),
@@ -617,7 +626,7 @@ fn call_render(args: &Value, registry: &NodeRegistry, preview: &PreviewMode) -> 
         Err(other) => return tool_error(json!({ "error": other.to_string() })),
     };
 
-    let picture = match Picture::of(&eval_output) {
+    let picture = match Picture::of(&eval_output, args.get("sheet").and_then(Value::as_str)) {
         Ok(p) => p,
         Err(e) => return tool_error(json!({ "error": e })),
     };
@@ -989,6 +998,36 @@ mod tests {
             .decode(content[1]["data"].as_str().unwrap())
             .unwrap();
         assert_eq!(&decoded[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn the_tools_take_the_name_of_a_sheet() {
+        let reg = default_registry();
+        let call = |tool: &str, more: Value| {
+            let mut arguments = json!({
+                "graph": {
+                    "nodes": [
+                        { "id": "outline", "op": "rectangle", "inputs": { "width": 800.0, "depth": 500.0 } },
+                        { "id": "plan", "op": "drawing_curves" },
+                        { "id": "sheet", "op": "drawing_layout", "inputs": { "name": "P-1", "corners": [10.0, 10.0, 0.0] } }
+                    ],
+                    "wires": [{ "from": "outline.curve", "to": "plan.curves" }, { "from": "plan.drawing", "to": "sheet.drawing" }],
+                    "outputs": ["sheet.drawing"]
+                }
+            });
+            arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
+            handle_jsonrpc_line(&request.to_string(), &reg).unwrap()["result"].clone()
+        };
+        let small = |sheet: &str| json!({ "width": 160, "height": 120, "sheet": sheet });
+        assert_eq!(call("render_graph", small("p-1"))["isError"], false);
+        let refused = call("render_graph", small("P-2"));
+        assert!(refused["isError"] == true && refused.to_string().contains("the sheets are P-1"), "{refused}");
+        let path = std::env::temp_dir().join(format!("locust_mcp_sheet_{}.svg", std::process::id()));
+        assert_eq!(call("eval_graph", json!({ "out_path": path, "sheet": "P-1" }))["isError"], false);
+        let svg = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(svg.contains(r#"width="420mm" height="297mm""#));
     }
 
     #[test]

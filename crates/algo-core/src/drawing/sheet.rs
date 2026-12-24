@@ -3,6 +3,7 @@
 
 use glam::DVec2;
 
+use super::layouts::fill_in;
 use super::text::{line_width, text_size, wrap};
 use super::{Align, Drawing, Layer, Linetype, Path, Shape, VAlign, bad, scale_label, standard_scale, tidy};
 use crate::error::Result;
@@ -77,6 +78,8 @@ pub struct Page {
     pub notes: Vec<String>,
 }
 
+/// The layer the edge of the paper is drawn on.
+pub(super) const PAPER_EDGE: &str = "PAPER";
 const TITLE_HEIGHT: f64 = 5.0;
 const SCALE_HEIGHT: f64 = 3.0;
 
@@ -102,6 +105,9 @@ pub fn sheet(
     }
     let lay_out = |scale: f64| lay_out(drawings, arrange, if gap > 0.0 { gap } else { 20.0 * scale }, titles, scale);
     if let Some(page) = page {
+        if page.title_block.as_ref().is_some_and(|b| b.page.is_some()) {
+            return Err(bad("this title block is a whole sheet with a border of its own, as `title_block_side` makes; put drawings on it with `drawing_layout`: the template goes to its `title_block` or `sheet`, and viewports in the free area the template reports"));
+        }
         return framed(lay_out, plot_scale, drawings, page);
     }
     if plot_scale > 0.0 {
@@ -300,7 +306,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
     let corner = middle - 0.5 * (plan.drawings.0 + plan.drawings.1) * scale;
     let on = |p: DVec2| corner + p * scale;
     let paper = page.paper.size;
-    let edge = out.layer(Layer::new("PAPER", 8, Linetype::Continuous, 0));
+    let edge = out.layer(Layer::new(PAPER_EDGE, 8, Linetype::Continuous, 0));
     out.push(edge, rectangle(on(DVec2::ZERO), on(paper)));
     let border = out.layer(Layer::new("BORDER", 7, Linetype::Continuous, 70));
     let inner = (DVec2::new(MARGIN[0], MARGIN[1]), paper - DVec2::splat(MARGIN[1]));
@@ -313,9 +319,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
             ..block.clone()
         };
         for e in &mut block.entities {
-            if let Shape::Text { text, .. } = &mut e.shape {
-                *text = text.replace("<SCALE>", &scale_label(scale)).replace("<PAPER>", &page.paper.name);
-            }
+            fill_in(&mut e.shape, &[("<SCALE>", &scale_label(scale)), ("<PAPER>", &page.paper.name)]);
         }
         out.add_moved(&block, by);
     }
@@ -337,7 +341,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
     Ok(out)
 }
 
-fn rectangle(lo: DVec2, hi: DVec2) -> Shape {
+pub(super) fn rectangle(lo: DVec2, hi: DVec2) -> Shape {
     let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
     Shape::Path(Path { vertices: corners.map(|p| (p, 0.0)).to_vec(), closed: true })
 }

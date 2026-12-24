@@ -105,6 +105,10 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | Form-finding / funicular shells / cable nets / flat-panel vaults / cushions / draped cloth | `mesh_plane`, `mesh_boundary_points`, `form_find`, then `truss_analysis` | `.glb`, `.stl`, `.obj` |
 | Working on an existing part (from another CAD program, a scan, a download) | `import_step` (exact solids), `import_mesh` (OBJ/STL), `import_ifc` (makers' products and buildings) or `import_revit` (Revit families), then `brep_*` booleans, lattices, `truss_analysis`, `form_find` | `.step` from `import_step` solids; `.stl`, `.glb`, `.obj` |
 | 2D drawings for CAD (plans, sections, elevations, contours) | `drawing_section`, `drawing_view`, `drawing_curves` on `brep_*` solids or meshes; `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_notes`; `drawing_sheet` with a `title_block` | `.dxf`, `.svg`, `.png` via `render` |
+| A set of sheets that show one model at several scales, with a key plan | `drawing_model`, then one `drawing_layout` per sheet | `.dxf` with layout tabs, `.svg`, `.png` |
+| Equipment as CAD blocks with IDs on plans and elevations, shop drawing notes and symbols | `equipment_blocks` or `dxf_block`, `insert_blocks`; `drawing_notes` with `column`; `title_symbol`, `elevation_symbol` | `.dxf`, `.svg` |
+| A drawing sheet with a title block down its right side, logos, legend, revisions, watermark | `title_block_side` with `drawing_image`, `drawing_legend`, `drawing_table`, then `drawing_layout` for the viewports | `.dxf`, `.svg` |
+| Shop drawings on an office's own template, over an architect's plan | `dxf_sheet` for the template, `import_dxf` with `drawing_xref` for the plan, `drawing_layers`, then `drawing_layout` | `.dxf`, `.svg` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
 | Panelled facades, roofs and canopies; a part repeated over a surface | `surface_grid`, then `surface_panels` or `place_in_cells` | `.glb`, `.stl`, `.obj`; `.step` with exact solids placed `rigid` or `fit` |
@@ -121,7 +125,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (174 Operators)
+## 5. Operator Quick Reference (192 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -144,7 +148,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Fabrication**: `parts_list` (members with lengths and weights as CSV), `cutting_sheets` (panels laid flat, labelled and packed on sheets)
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
-- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `section_curves`, `contour_curves` (cuts as curves in space)
+- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF and SVG), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `drawing_model`, `drawing_layout` (sheets with viewports), `title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image` (sheet templates, tables, logos and watermarks), `equipment_blocks`, `drawing_block`, `dxf_block`, `insert_blocks` (CAD blocks with attributes), `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_layers` (an office's layers), `drawing_font` (one font for all texts that have none of their own), `import_dxf`, `drawing_xref` (plans from DXF files, references to DWG files), `dxf_sheet` (a sheet of an office's own template), `section_curves`, `contour_curves` (cuts as curves in space)
 - **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes), `import_ifc` (IFC → coloured meshes with names, types, materials and properties), `import_revit` (Revit families → coloured meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
@@ -311,7 +315,7 @@ Plans, elevations, sections and isometrics as flat line work at real size (1 uni
 
 - **`drawing_view`**: `geometry` (solids, meshes and curves in one list) seen from a named `view` or along `direction`. Visible lines go on layer `VISIBLE`, hidden ones dashed on `HIDDEN` (off with `hidden_lines: false`). Overlapping lines are drawn once, so there is nothing to clean up in CAD.
 - **`drawing_section`**: cut by the plane through `origin`, square to `direction`, which is the way you look: `[0, 0, -1]` for a floor plan (origin 1200 above the floor), `[0, 1, 0]` for a section seen from the front, `[1, 0, 0]` from the left. Cut outlines go on `CUT` (closed polylines and circles), hatching on `HATCH`, and what lies behind on `VISIBLE`; `depth` limits how far behind, `beyond: false` leaves only the cut. Each item is cut and hatched on its own. A plane exactly on a flat face takes the material behind it; if a section comes out empty, move the plane a little or turn `direction` round.
-- **`drawing_curves`**: grid lines, centre lines or contours on a layer of their own, with `color`, `linetype` and `lineweight_mm`.
+- **`drawing_curves`**: grid lines, centre lines or contours on a layer of their own, with `color`, `linetype` and `lineweight_mm`. `fill` fills closed curves in the layer's colour: `solid` (a room on a key plan, with a pale `color` such as 11), `lines` or `cross` (trunking, walls) with `fill_spacing` between the lines in mm at real size.
 - **`drawing_sheet`**: drawings in a `row` or `column` with `titles` and the scale under each, or on top of each other (`overlay`, for a grid over a plan). It takes one list: join wires with `merge_lists`. `plot_scale` (50 for 1:50; 0 picks one that fits the paper) sizes text, hatching, dashes and line widths, never the geometry. See below for `paper`, `title_block` and `notes`.
 - **Layers per part**: `layer_prefix` takes one name per item (the last repeats): `["WALL", "SLAB"]` gives `WALL-CUT`, `SLAB-CUT`, ...
 - **What is exact**: on B-Reps, straight edges, circles and the outlines of cylinders, cones and spheres are true lines, arcs, circles and ellipses, and cut outlines have true arcs. Freeform faces, and slanted cuts through round ones, give polylines whose points lie on the surface. Meshes are drawn as they are: a 32-sided mesh cylinder gives 32 sides, so build round parts from `brep_*` nodes when they go to CAD. On organic meshes (`multipipe`, `lattice_mesh`, `tpms_lattice`) set `crease_angle_deg: 180` and `hidden_lines: false`, or every small facet is drawn.
@@ -331,6 +335,195 @@ Each of the first four takes a `drawing` and gives it back with something added,
 - **In CAD**: DXF gets true `DIMENSION` entities (linear, radius, diameter, angular) with dimension styles named `LOCUST-...`, and `LEADER`s. Moving or stretching them measures again. The frame is in model space at real size: plot the border's window at the sheet's scale. A framed SVG is the size of the paper and prints at scale.
 - **Slanted views** (isometrics, and any `direction` not along an axis) show most lengths shorter than they are. `along: "aligned"` writes the true length from the first point to the last all the same: a 100 mm edge on an isometric reads 100. In DXF its dimension style carries the factor (`DIMLFAC`), so CAD programs measure the true length too. `horizontal` and `vertical` sizes, overall sizes and angles are written where the view shows them as they are, such as heights on an elevation or the front of a building turned in plan that you look at square on, and refused elsewhere.
 - **Limits**: text is not moved off lines of the drawing it lands on: look at a render and adjust.
+
+#### Sheets with viewports (`drawing_model`, `drawing_layout`)
+
+For a set of sheets that show one model at several scales, as CAD programs do with layouts. For one framed sheet at one scale, `drawing_sheet` is enough.
+
+1. Draw each view at real size and give it the scale it will be shown at: `drawing_sheet` with `arrange: "overlay"` and `plot_scale`, no `paper`. Then dimension and note it. Do this before step 2: in the model the views no longer lie at the solids' coordinates.
+2. `drawing_model` puts the views side by side in one model. Each keeps its own scale (or give `plot_scales`, one per drawing), so its text, dimensions and hatching have their size on paper in a viewport of that scale. Its `centers` are the points for the viewports to look at.
+3. `drawing_layout` adds one sheet. Chain it for more: `drawing` of one goes into `drawing` of the next. Output the last one.
+
+```json
+{ "id": "sheet_1", "op": "drawing_layout", "inputs": {
+    "name": "AV-01", "paper": "A3",
+    "corners": [[22, 120, 0], [22, 21, 0], [118, 21, 0], [323, 220, 0]],
+    "widths_mm": [296, 92, 124, 84], "heights_mm": [165, 86, 86, 64],
+    "scales": [200, 60, 50, 1000],
+    "frozen_layers": ["", "", "", "GRID, DIMENSIONS, NOTES, *-HATCH"],
+    "borders": [false, false, false, true] } }
+```
+
+- Lists have one value per viewport; a shorter list repeats its last value. `corners` decides how many viewports there are. Without it the sheet has none (a cover).
+- `scales` 0 picks the first usual scale at which everything shown fits. `widths_mm` and `heights_mm` 0 reach to 10 mm from the paper's edge. `look_at` unwired is the middle of everything the viewport shows. So one corner alone gives a sheet with the whole model on it.
+- `look_at` takes `centers` from `drawing_model`. For a key plan, give the plan's center a second time (`list_item`, then `merge_lists`).
+- `frozen_layers` hides layers in one viewport only: names with commas between them, `*` for any letters, `PLAN|*` for everything of the external reference PLAN. Hiding the layer a block is put on hides the whole block. A name that matches no layer is an error that lists the layers there are.
+- `turns_deg` turns what a viewport shows, counterclockwise, its text and dimensions with it.
+- What is on the paper itself goes in `sheet`, in millimetres from the paper's lower left corner at `plot_scale` 1: `drawing_curves` for borders and rules, `drawing_notes` with `arrow: false` for titles. Several drawings are laid over each other (`merge_lists`). `title_block` takes a `title_block` node and draws the border too. `<SCALE>`, `<PAPER>` and `<SHEET>` in the texts are filled in; viewports of different scales give `AS SHOWN`.
+- `examples/drawing_layouts.json` has two sheets with a plan at 1:200, details at 1:60, 1:50 and 1:40, and a key plan at 1:1000.
+
+**Output.** `--out set.dxf` holds the model and every sheet as a layout tab, opens on the first one, and plots 1:1 in mm. `--out set.svg`, `locust render` and the preview show the sheets, not the model, side by side. `--sheet AV-01` (MCP: `sheet`) picks one; its SVG is exactly as big as the paper. Render one sheet at a time to check it: side by side they are too small to read. Several drawing outputs with sheets go into one file with all sheets; a model they share is there once.
+
+**Limits.**
+- Viewports are rectangles that look straight down on the drawing.
+- In SVG and PNG a text that crosses a viewport's edge keeps only the letters that are whole inside; CAD programs cut through the letter.
+- On the Model tab dashed lines can look solid: dashes are sized for the sheets (PSLTSCALE 1, LTSCALE 1), where they look the same at every scale.
+- Sheets are set up for `DWG To PDF.pc3`. It has A0 to A4 without margins; for another size, choose the paper when plotting.
+- LibreDWG up to 0.15 loses the frozen layers of viewports in `dxf2dwg`. Save as DWG from a CAD program instead.
+
+#### Sheet templates, tables, legends and pictures (`title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image`)
+
+A shop drawing sheet is a template on paper with viewports in the room it leaves. Everything here is in millimetres **on paper**.
+
+- **`title_block_side`** draws the whole template for a `paper` size: a frame (`margin_mm`, `left_margin_mm`, `frame`: `single` or `double`) and a column `width_mm` wide down the right side.
+  - `sections` says what the column holds, from top to bottom: `logo`, `company`, `client`, `project`, `fields`, `notes`, `legend`, `key_plan`, `revisions`, `status`, `title`, `people`, `scale`, `number`. Logos, company, fields, notes, legend, key plan and status take no room when they have no content; the other boxes stay, empty, to fill in later: leave them out of `sections` if they aren't wanted. `space` is empty paper. A row of your own goes between them as text: `PHASE=2 | ZONE=B` puts labels over the values, `CHECKED: J. DOE` beside them. `free_room` names the section that takes the height left over. `status` is a stamp such as `FOR APPROVAL` in `status_color` (1 red, 7 black).
+  - Text too long for its box is wrapped, then written smaller, then refused with the box's name. A column that is too full is refused with a list of what height each section needs: leave one out, make `width_mm` bigger or `notes_text_height_mm` smaller.
+  - Wire `drawing` to `title_block` **or** `sheet` of `drawing_layout`, not both: it brings the border. It does not go into `drawing_sheet`. Place the main viewport by `area_corner`, `area_width_mm`, `area_height_mm`, and the key plan's by `key_plan_corner`, `key_plan_width_mm`, `key_plan_height_mm` (`key_plan_at`: in the `column` or a corner of the drawing area such as `top_right`; the area outputs do not leave that corner out, so keep the main view clear of it). `merge_lists` joins the two corners and the two widths.
+  - `<SCALE>` (the default of `scale`) becomes the sheet's scale, or `AS SHOWN` when viewports differ; `<SHEET>` becomes the sheet's name and `<PAPER>` the paper's.
+  - In a CAD program the frame and boxes are one block, `TITLE-BLOCK-A3`: double-click it to edit the texts. An attribute is one line, so a long title has several (`TITLE`, `TITLE_2`). Notes, legend and revision table are plain text and lines.
+- **`drawing_table`**: `rows` as text, cells apart by `separator` (`|`), with `headings` or `heading_row`. Columns share `width_mm` by what they hold unless `column_widths_mm` says otherwise; text wraps and rows grow. `<1>` in a cell puts the first of `drawings` there, scaled to fit. Stack tables by wiring `bottom_left` to the next one's `top_left`. A revision table is `heading_at: "bottom"` with `empty_rows` to fill in by hand; `title_block_side` makes its own from `revisions` (`A | 2026-03-02 | FOR APPROVAL | KM`, oldest first).
+- **`drawing_legend`**: `symbols` with `descriptions` and optional `quantities`; or `layers_of` a drawing, whose layers are shown by their colour and line type. `layer_descriptions` (`AV-CABLE: Speaker cable`) picks and names them, `layer_bars_mm` draws a filled bar of true width instead of a line, as for trunking. Wire one or more to `legend` of `title_block_side`, with `width_mm` as wide as the column.
+- **`drawing_image`**: a PNG or JPEG by `--file NODE.file=logo.png` (or the MCP `files` argument). Give `width_mm` or `height_mm`; it is never stretched. For a watermark set `fade` to 80 or so and `angle_deg`, and wire it to `watermark`. Pictures lie under all lines and text, and a watermark on a sheet lies under the viewports.
+  - SVG and PNG hold the pictures. **A DXF holds only their `path`**: `locust eval --out sheet.dxf` and the MCP export write the files next to the DXF and say so. They never overwrite a different file, and write nothing outside the DXF's folder: for a `path` such as `..\..\logo.png` put the picture there yourself. Send the pictures along with the DXF.
+- **Thai**: DXF files with Thai text use Microsoft Sans Serif (Tahoma for bold), which Windows has and which hold both Latin and Thai letters; other files keep Arial. Thai has no spaces to wrap at, so mark places to break with U+200B (or `\n`).
+- `letter_width: 0.85` writes narrow lettering.
+
+#### Equipment and other blocks (`equipment_blocks`, `drawing_block`, `dxf_block`, `insert_blocks`)
+
+A block is something drawn once and put on drawings many times: a loudspeaker, a rack, a symbol. In DXF each is written once, however often it is used, and its attributes (named texts such as `ID`) can be edited and listed in CAD. Blocks travel on a wire as a drawing that holds one block.
+
+1. Make the block:
+   - `equipment_blocks` from one 3D model: a separate block for each side, named after the equipment. Model it facing -y with z up. `views` picks the sides: `top`, `front`, `side`, and `back`, `left`, `right`, `bottom`. **`side` is what is seen from its right, from +x**, with the front pointing left. `base` is a point of the model, and it is the insertion point of every block, so all sides line up on it. Names are `SPEAKER-TOP`, `SPEAKER-FRONT`, ...; `suffixes` gives others: `["_PV", "_FV"]`.
+   - `drawing_block` from any drawing, with everything in it on the layers it has.
+   - `dxf_block` from a library: wire the `blocks` of an `import_dxf` node, or any drawing with blocks on it, and name one in `block` (`*` stands for any letters). What it shows stays exactly as it was. `name`, `base` (`keep`, `center`, `bottom`, `lower_left`, or a point in `base_point`), `angle_deg`, `scale` (25.4 for a file in inches) and `layer` change how it is used.
+2. Put it in place with `insert_blocks`: `points`, and per point `angles_deg`, `scales`, `mirror` and `values`. `layer` with `color` gives a library block a layer and colour of your own drawing. Without a `drawing` the blocks make one of their own.
+
+```json
+{ "id": "speaker", "op": "equipment_blocks", "inputs": { "name": "SPEAKER", "layer": "AV-SPEAKERS", "plot_scale": 50, "tags": ["ID", "MODEL"], "values": ["SP-?", "LS-12"], "hidden_tags": ["MODEL"] } },
+{ "id": "speaker_at", "op": "point", "inputs": { "x": [1100, 7900], "y": 7000, "z": 2300 } },
+{ "id": "on_plan", "op": "insert_blocks", "inputs": { "values": ["SP-01", "ID=SP-02; MODEL=LS-15"] } }
+```
+
+- The same 3D points place blocks on the plan and on the elevations. On a drawing made by `drawing_view`, `drawing_section` or `drawing_curves` with a `view` they land where that view sees them. For an elevation made of blocks alone set `view` (`front`, `right`, ...).
+- `values` is a line per point: `ID=SP-01; MODEL=LS-15`, or just `SP-01` for the first attribute. One line serves all points.
+- Attributes stand on the `tag_side` of the block, clear of its lines, and stay readable however a block is turned or mirrored. They lie on the layer with `-TAGS` after its name, so they can be frozen in a viewport.
+- Their size on paper is fixed when the block is made: set `plot_scale` to the scale of the view or viewport they are for. For two scales make the blocks twice, under two names.
+- Lines of `equipment_blocks` take the colour and weight of the layer they are put on (`layer` of either node).
+- One block shows one side. There is no block with a dropdown for its views, as AutoCAD's dynamic blocks have.
+- For a legend put blocks on the sheet itself, scaled: `insert_blocks` with `scales` 0.03, wired to `sheet` of `drawing_layout`.
+
+#### Plans and blocks from DXF files (`import_dxf`, `drawing_xref`)
+
+**`import_dxf`** reads a DXF file (text or binary, release 12 to 2018) in mm: `drawing` (the model), `blocks` and `block_names` (wire `blocks` to `dxf_block`), `layers`, `base` (INSBASE), `report`. Give the file with `--file plan.file=plan.dxf` (up to 256 MB), the MCP `files` argument, or the Open file button.
+
+- **DWG can't be read.** Save a DXF copy in the CAD program (`SAVEAS` or `DXFOUT`), or run LibreDWG's free `dwg2dxf plan.dwg` (it loses some hatches and dimensions).
+- **Read `report` first.** It gives the unit, the size, frozen layers and what was left out. A file without a unit is taken as mm; if the size is wrong, set `unit` (`m`, `cm`, `inch`, `foot`).
+- **More text than the plot from CAD shows?** Try `annotative: false`. AutoCAD shows annotative texts, dimensions and blocks only in views of the scales they were made for; Locust shows them all. `report` counts them.
+- `layers` and `skip_layers` pick layers (`*FURNITURE*`), which also makes big files quicker.
+- Thai stored in Thai SHX fonts (`thai*.shx`, as keys of a Thai keyboard) or as Western letters is read as Thai.
+- Dimensions and tables come in as the lines and text they show, multileaders as notes with leaders. 3D solids, regions and pictures are left out and counted; paper sheets come with `dxf_sheet`. True colours take the nearest of the 255 indices, white stays white on paper, and a colour gradient is one colour between its two.
+- Texts and attributes of the model and of blocks keep the file's style, font, bold words, width and column, also through `dxf_block`; attributes stand as the file has them, mirrored ones too.
+- Dashes have the file's own pattern. On a sheet from `dxf_sheet` they are as long as in the CAD program (pattern x the line's own scale x the sheet's `LTSCALE`); on Locust's own sheets they are sized for the paper.
+- Clipped blocks and references (`XCLIP`) come in clipped. An outline that bends inwards is only kept in the DXF: pictures show the whole block.
+
+**`drawing_xref`** references a DWG that stays in its own file, as an architect's plan under a layout. The DXF holds only the path; CAD programs load the plan themselves.
+
+```json
+{ "id": "plan", "op": "import_dxf" },
+{ "id": "ref", "op": "drawing_xref", "inputs": { "path": "../plans/level-1.dwg", "name": "PLAN", "color": 8, "points": [[0,0,0],[30000,0,0]] } }
+```
+Wires: `plan.drawing` to `ref.drawing` (only to show it and to know its layers), `plan.base` to `ref.base`. Lay it under your own work with `merge_lists` and `drawing_model` with `apart: false`. See `examples/drawing_referenced_plan.json`.
+
+- `path` names the **DWG**, seen from the folder the DXF is saved in.
+- Several `points` place one reference several times.
+- Its layers are called `PLAN|WALLS` here. Freeze them in single viewports with `frozen_layers` of `drawing_layout`: `PLAN|A-SEATS`, `PLAN|*`; freezing the layer it lies on (`XREF-PLAN`) hides all of it.
+- `clip` shows only a part of the file, as XCLIP does: two opposite corners of a rectangle, or the corners of an outline, in the file's own coordinates (`report` gives its extents). For another part at another point use a second `drawing_xref` with the same `path` and `name`.
+- `color` and `lineweight_mm` set the reference back in one grey. In AutoCAD this goes by layer, so objects with a colour of their own in the plan keep it; `XREFOVERRIDE` set to 1 makes them follow.
+- In mm or without a unit the plan lands at its own size. For a DWG in another unit, check its size in CAD after loading.
+
+Attributes that share a tag (two lines of a room's name) are filled in turn: `values: "ROOM=Green; ROOM=room"`.
+
+#### Symbols (`title_symbol`, `elevation_symbol`, `section_symbol`)
+
+Blocks in paper millimetres, whose texts are attributes. They keep their size at every plot scale, on a view (points of the model) and on the paper of a sheet (millimetres from its corner).
+
+- **`title_symbol`**: the title under a view: a circle with the view's number over the sheet's, a line as long as the title needs, the title over it and the scale under it. `scales` `1:50` reads `SCALE 1:50`; write `SCALE: 1:50` or `NTS` for other words. One title without `points` goes under the middle of `drawing`.
+- **`elevation_symbol`**: a circle on a filled triangle that points the way an elevation looks (`angles_deg`: 0 right, 90 up), its number over the sheet's, always upright. `elevations_per_mark` `[2, 1]` makes one mark for the first two elevations and one for the third.
+- **`section_symbol`**: the cutting line `from` one point `to` another with a mark at both ends. Give it the `direction` of the `drawing_section` it stands for.
+- Long numbers get smaller letters so that they stay in the circle.
+
+#### Notes of a shop drawing (`drawing_notes`)
+
+With only `points`, `texts`, `offset_mm` and `text_height_mm` notes are as before. For lists of equipment round a plan:
+
+```json
+{ "id": "notes", "op": "drawing_notes", "inputs": {
+    "points": [[920, 6800, 0], [8080, 6800, 0]],
+    "texts": ["LEFT SPEAKER:\n\n(1X) LOUDSPEAKER SP-01\n(1X) WALL BRACKET", "RIGHT SPEAKER:\n\n(1X) LOUDSPEAKER SP-02"],
+    "column": true, "side": "both", "elbow_angle_deg": 90,
+    "text_height_mm": 2, "arrow_mm": 4, "leader_color": 1 } }
+```
+
+- `column` lines the texts up beside the drawing, each as level with its point as room allows, in the order in which no two leaders cross. `side`: `left`, `right`, or `both`. Add dimensions first; the column stands clear of them. `column_x` puts it at an x of your own. `text_at` places every text yourself instead.
+- `elbow_angle_deg` 90: the leader runs level from the first line of the text, then straight down or up to the point. 45 or 60 for slanted ones, 0 for straight ones. `elbow_at` gives the bends yourself. An arrow gets a piece at least twice its length, so a leader that is almost level ends a little slanted. In a column with points right above each other, too close for the angle, all leaders run straight.
+- `leader_meets`: `first_line`; `underline`, a line under the text; `between`, a line between the first line and the rest, both centred on it.
+- `tips_per_note` `[3, 1]`: the first note is about the first three points. `bare_leaders` draws leaders for empty texts.
+- Texts left of their points end below each other; `align` `left` makes them begin so. `width_mm` wraps long lines.
+- `ends`: `arrow`, `dot` for a point on a surface, or `none`. `leader_color` 1 gives red leaders with the text in the colour of layer `NOTES`.
+- Make notes for the scale they will be shown at, before the view goes into `drawing_model`.
+- In DXF each note is an `MTEXT` with its leaders tied to it.
+
+#### An office's own template (`dxf_sheet`, `drawing_layers`)
+
+The whole way from a 3D model to a sheet on an office's template is in `examples/drawing_shop_drawing.json`.
+
+**`dxf_sheet`** takes one paper sheet (a layout) out of a DXF file and puts it on a new sheet unchanged: border, title block, logos, notes and symbols keep their fonts, sizes, colours, line weights, places and blocks. Use it whenever the user has a template of their own; `title_block_side` only draws one in Locust's style.
+
+```json
+{ "id": "tpl", "op": "dxf_sheet", "inputs": { "sheet": "A-01" } },
+{ "id": "page", "op": "drawing_layout", "inputs": { "name": "A-07", "scales": 50.0, "corners": [[10,15,0]], "widths_mm": 320.0, "heights_mm": 260.0 } }
+```
+Wires: `tpl.drawing` to `page.sheet`, `tpl.paper` to `page.paper`, the model to `page.drawing`. Leave `title_block` empty: the sheet brings its own. Give the file with `--file tpl.file=template.dxf`.
+
+- **Read `report` first.** It lists the sheets, the blocks with their places on the paper, pictures to give, and what was left out.
+- **The same viewports as in the file:** wire `corners`, `widths_mm`, `heights_mm`, `scales`, `look_at`, `turns_deg`, `frozen_layers` and `border_layers` to the ports of the same names. A `?` after a frozen layer's name lets a model without that layer pass.
+- **Keep the template, drop that one sheet's content:** `clear` takes pairs of opposite corners in mm on the paper, and what lies wholly inside goes (pictures stay, as watermarks do). Of a block that only reaches into the part, such as a title block, the texts inside go and the lines stay: that empties a row of its revision table. `skip_blocks` (`Elevation*`) and `skip_layers` leave out by name.
+- **Pictures** are named in the DXF by the path the file has for them. To see them in Locust too, wire `drawing_image` nodes with the picture files to `pictures`; they are found by file name.
+- The new DXF keeps the file's plot style table, plotter, `LTSCALE` and the place of the sheet on the paper, so it plots with the same pens.
+- **The template's layers win:** a layer of the same name in the model looks as the template has it.
+- Not carried: dimensions as such (they come in as lines and text; for new ones wire `drawing` to `style_from` of the dimension nodes), true colours (nearest index), backgrounds of texts, and the transparency of lines and fills. Transparent pictures are faded instead.
+
+**`drawing_layers`** puts a drawing on the office's layers. `like` is a drawing whose layers to follow, such as `drawing` of an `import_dxf` of any file from that office: layers of the same name take its colour, line type and line weight.
+
+```json
+{ "id": "ours", "op": "drawing_layers", "inputs": { "move": ["VISIBLE=AV-EQUIPMENT", "*-HATCH=AV-HATCH"], "keep_look": false } }
+```
+
+- `move` renames layers, `OLD=NEW` with `*` for any letters; two can go to one. With `like`, a new name it doesn't have is an error that lists its layers.
+- `keep_look` leaves things their own colour, line type and weight where the new layer would change them, as red devices on a blue layer.
+- `lineweight_mm` sets the weight of layers `like` doesn't have; `add_all` adds the layers of `like` that nothing lies on, so the file starts with the office's whole set.
+- It works on blocks and sheets too, and what a viewport hides stays hidden. The layers of a referenced file stay the file's.
+- `fill_from` of `drawing_curves` takes such a drawing as well: `fill` can then name one of its hatch patterns, with `fill_spacing` 0 to keep its size.
+
+#### An office's own look: fonts, exact sizes and dimension styles (`drawing_font`, `style_from`)
+
+- **Fonts.** `font` on `drawing_notes`, the dimension nodes, `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_table`, `drawing_legend` and `title_block_side` takes a font as Windows names it (`Arial`, `Arial Narrow Bold`) or an `.shx` file (`romans.shx`). `heading_font` is for headings and the words over boxes. `drawing_font` gives every text of a finished drawing that has no font of its own one, blocks and sheets included. DXF gets a text style per font, SVG its name; whoever opens the file needs the font. Text height is always the height of capitals, as in CAD.
+- **Exact sizes.** A text height given is the one written, to any number of decimals. Where text would be made smaller to fit, `shrink_to_fit: false` (`drawing_table`, `drawing_legend`, `title_block_side`) stops that and names the text that doesn't fit.
+  - `title_symbol`: `text_height_mm` for the title, `scale_height_mm`, `number_height_mm`, `sheet_height_mm`, `circle_mm`; 0 keeps a size in proportion. `elevation_symbol` and `section_symbol` have the last three. All three take `circle_lineweight_mm` for a circle thicker than the other lines.
+  - `drawing_notes`: `letter_width` for narrow letters (0.85 is common) and `color` for the text, both apart from the leaders' `leader_color`.
+  - `title_block_side`: `text_heights`, a list such as `["labels: 1.835", "project: 2.5", "number: 3.5"]`; a wrong name lists all of them.
+  - `drawing_notes`: `arrow_mm`, `gap_mm` (between leader and text, 0 allowed), `dogleg_mm` (the level piece before the text; with `elbow_angle_deg` the least), `leader_color`, `leader_lineweight_mm` (0.05 is the thinnest usual one).
+- **Dimension styles.** Read any DXF saved from the office's program with `import_dxf`; `dimension_styles` lists its styles. Wire its `drawing`, **straight from that node**, to `style_from` of `drawing_dimensions`, `drawing_radius_dimensions` or `drawing_angle_dimensions` and give the name in `style`. Text height and font, arrows or ticks, offsets, gaps, where the text stands, rounding, what stands before and after the size (`7200MM`), colours and line weights then come from the style, and the DXF has that style, its text style and its arrow block under their own names.
+  - The style decides, so leave `ends`, `decimals`, `text_height_mm` and `font` alone.
+  - `style_scale: "own"` keeps the style's overall scale as CAD does: at DIMSCALE 30, text of 2.5 is 75 mm high in the model, which is 2.5 mm on a 1:30 sheet and 1.25 mm on a 1:60 one. `"plot"` sizes it for the drawing's plot scale instead.
+  - Styles with feet and inches, tolerances or alternate units are refused with what to change.
+  - `drawing_notes` has no `style`: set its sizes with the ports above.
+
+#### How pictures of drawings look
+
+- **Text in pictures**: `locust render` and the preview draw text in letters like those of the font it is set in: Arial and most others as Liberation Sans (the same widths), Arial Narrow as the same letters at 0.82 of the width, Thai as Noto Sans Thai Looped. Bold, width, height and place are right; the letter shapes of other fonts, such as Times New Roman or SHX fonts, are not. DXF and SVG files name the real font, and the program that opens them needs to have it. A sign that Locust's fonts lack shows as a box in pictures only.
+- **Line widths in pictures**: in a PNG of a sheet, lines are as wide as they are on paper. A 0.05 mm line on A3 is under half a pixel wide at 3640 pixels, so it looks light grey. To judge thin lines, render at 3640 x 2574 or more (about 220 dpi) and look at it at full size.
+- **Colours**: a sheet with viewports is shown as a plotter with a colour plot style prints it: the pure colours of the index, 7 black, 255 white and covering what lies under it, and the picture is exactly the paper. Other drawings have slightly darker colours that read well on a screen. DXF files hold only the index.
 
 ### Climate & Energy Analysis
 
@@ -505,6 +698,12 @@ See `examples/` for complete working graphs:
 - `examples/drawing_bearing_block.json` — A bearing block on one sheet: plan, hatched section through the bore, side view with hidden lines and isometric (`drawing_view` + `drawing_section` + `drawing_sheet` → `.dxf` / `.svg`)
 - `examples/drawing_house.json` — A small house on A3: floor plan cut 1200 above the floor with grid lines, dimensions and room names, section with heights, front elevation, general notes and a title block; walls and slabs on layers of their own
 - `examples/drawing_gusset_plate.json` — A bolted plate for the workshop: hole pitches, `4x Ø22`, `5x R10`, an aligned size and an angle as real CAD dimensions, notes on arrows and a title block (→ `.dxf` / `.svg`)
+- `examples/drawing_layouts.json` — Two A3 sheets of a made-up hall from one model: a plan at 1:200, details at 1:60, 1:50 and 1:40, and a 1:1000 key plan with layers frozen (`drawing_model` + `drawing_layout` → `.dxf` with layout tabs)
+- `examples/drawing_equipment_blocks.json` — A made-up loudspeaker and projector, modelled in 3D, as blocks for their sides, put on the plan and the front elevation of a small hall by the same points, with IDs, elevation and section marks, view titles, and equipment lists on right-angled leaders in columns left and right of the plan.
+- `examples/drawing_sheet_template.json` — An A3 shop drawing of a made-up audio-visual contractor: a plan at 1:50 and as a 1:200 key plan, in a template with logo, notes, legends, revisions and a watermark (`title_block_side` + `drawing_legend` + `drawing_image` + `drawing_layout` → `.dxf` / `.svg`); run with `--file logo.file=examples/files/heron_reed_logo.png --file mark.file=examples/files/heron_reed_logo.png`
+- `examples/drawing_referenced_plan.json` — Loudspeakers over a made-up architect's plan that stays in its own DWG (`import_dxf` + `drawing_xref` + `equipment_blocks` + `drawing_layout` → `.dxf`); run with `--file plan.file=examples/files/hall_plan.dxf`
+- `examples/drawing_shop_drawing.json` — From a 3D model to a shop drawing: a made-up hall with speakers as solids, cut and looked at, on the paper, layers and dimension style of an office's own DXF template (`drawing_section` + `equipment_blocks` + `dxf_sheet` + `drawing_layers` + `drawing_layout` → `.dxf` / `.svg`); run with `--file template.file=examples/files/heron_template.dxf --file office.file=examples/files/heron_template.dxf`
+- `examples/drawing_office_style.json` — The front wall of a made-up lecture hall in an office's dimension style, with exact text heights and fonts (`import_dxf` → `drawing_dimensions` + `title_symbol` + `drawing_notes` + `title_block_side` → `.dxf` / `.svg`); run with `--file office.file=examples/files/heron_office.dxf`
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
 - `examples/import_ifc_speaker.json` — A wall speaker read from `examples/files/wall_speaker.ifc` (`import_ifc`), brought to the origin (`orient`) and drawn from the top, front and side; run with `--file part.file=examples/files/wall_speaker.ifc`

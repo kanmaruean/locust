@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, layer_name, sheet};
+use algo_core::drawing::{Arrange, Drawing, Layer, Linetype, Shape, join_sheets, layer_name, sheet};
 use algo_core::{Brep, BrepStats, Building, DataTree, MemberKind, Mesh, MeshStats, Value};
 use serde::Serialize;
 
@@ -75,18 +75,43 @@ pub struct DrawingStats {
     pub plot_scale: f64,
     /// Entities by layer name.
     pub layers: BTreeMap<String, usize>,
+    /// How often each block is put on the drawing itself.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, usize>,
+    /// Its sheets, with the scale of each viewport.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<SheetStats>,
+}
+
+/// One sheet of a drawing.
+#[derive(Debug, Clone, Serialize)]
+pub struct SheetStats {
+    pub name: String,
+    pub paper: String,
+    pub viewport_scales: Vec<f64>,
 }
 
 impl DrawingStats {
     fn of(d: &Drawing) -> Self {
         let mut layers = BTreeMap::new();
+        let mut blocks = BTreeMap::new();
         for e in &d.entities {
             *layers.entry(d.layers[e.layer].name.clone()).or_insert(0) += 1;
+            if let Shape::Insert(i) = &e.shape {
+                *blocks.entry(i.block.name.clone()).or_insert(0) += 1;
+            }
         }
+        let sheets = d.layouts.iter().map(|l| SheetStats {
+            name: l.name.clone(),
+            paper: l.paper.name.clone(),
+            viewport_scales: l.viewports.iter().map(|v| v.scale).collect(),
+        });
         Self {
             corners: d.bounds().map(|(lo, hi)| [lo.to_array(), hi.to_array()]),
             plot_scale: d.resolved_scale(),
             layers,
+            blocks,
+            sheets: sheets.collect(),
         }
     }
 }
@@ -296,7 +321,8 @@ impl EvalOutput {
     }
 
     /// One drawing of everything flat the outputs hold: their drawings (several are set side by
-    /// side), or, when there are none, their curves as they lie in space, a layer per node.
+    /// side, and those with sheets keep them all), or, when there are none, their curves as they
+    /// lie in space, a layer per node.
     pub fn collect_drawing(&self) -> std::result::Result<Drawing, String> {
         let items = || self.outputs.iter().flat_map(|(end, tree)| tree.iter_items().map(move |v| (end, v)));
         let drawings: Vec<&Drawing> = items().filter_map(|(_, v)| v.as_drawing().ok()).collect();
@@ -311,6 +337,7 @@ impl EvalOutput {
         match drawings[..] {
             [] => {}
             [one] => return Ok(one.clone()),
+            _ if drawings.iter().any(|d| !d.layouts.is_empty()) => return join_sheets(&drawings).map_err(|e| e.to_string()),
             _ => return sheet(&drawings, Arrange::Row, 0.0, &[], 0.0, None).map_err(|e| e.to_string()),
         }
         if curves == 0 {
@@ -1460,7 +1487,7 @@ fn closest_match<'a>(needle: &str, candidates: &[&'a str]) -> Option<&'a str> {
         .map(|(cand, _)| cand)
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();

@@ -10,7 +10,9 @@ use glam::{DVec2, DVec3};
 
 use super::text::{line_width, text_size};
 use super::view::along_axis;
-use super::{Align, Drawing, Layer, Linetype, Shape, VAlign, ViewFrame, bad, bulge_arc};
+use super::cad_dims;
+use super::cad_style::InUse;
+use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Pen, Shape, VAlign, ViewFrame, bad, bulge_arc};
 use crate::error::{CoreError, Result};
 
 /// How the ends of a linear dimension line are marked.
@@ -29,15 +31,32 @@ pub struct DimStyle {
     pub decimals: u8,
     /// Capital height in paper millimetres. Arrows and gaps keep in proportion.
     pub text_height: f64,
+    /// A style of an office, which decides all of this and more instead.
+    pub cad: Option<InUse>,
 }
 
 impl DimStyle {
     pub fn check(&self) -> Result<()> {
+        if self.cad.is_some() {
+            return Ok(());
+        }
         if self.decimals > 8 {
             return Err(bad(format!("decimals must be from 0 to 8, got {}", self.decimals)));
         }
         check_text_height(self.text_height)
     }
+    /// A length as it is written.
+    fn length(&self, x: f64) -> String {
+        self.cad.map_or_else(|| size_text(x, self.decimals), |c| c.style.of_kind(0).length(x, ""))
+    }
+
+    /// The same style on a drawing made `k` times bigger.
+    fn scaled(&mut self, k: f64) {
+        if let Some(scale) = self.cad.as_mut().and_then(|c| c.scale.as_mut()) {
+            *scale *= k;
+        }
+    }
+
     pub(crate) fn arrow(&self) -> f64 {
         self.text_height
     }
@@ -55,8 +74,12 @@ impl DimStyle {
     }
 }
 
+/// The smallest text and arrows on paper, in mm. Offices do plot text too small to read on paper: the
+/// ports of a schematic at 0.39 mm on A3, to be zoomed into on screen. A height given in metres is still caught.
+pub(crate) const SMALLEST: f64 = 0.1;
+
 pub fn check_text_height(h: f64) -> Result<()> {
-    if (0.5..=100.0).contains(&h) { Ok(()) } else { Err(bad(format!("text_height_mm must be from 0.5 to 100, got {h}"))) }
+    if (SMALLEST..=100.0).contains(&h) { Ok(()) } else { Err(bad(format!("text_height_mm must be from {SMALLEST} to 100, got {h}"))) }
 }
 
 /// A size as it is written: at most `decimals` places, no zeros at the end.
@@ -126,16 +149,25 @@ pub(crate) struct Drawn {
     /// The text is not where a CAD program would put it by itself.
     pub moved: bool,
     pub parts: Vec<Shape>,
+    /// Colour and pen of each part, where a style of an office gives them; none has the dimension's.
+    pub looks: Vec<(Ink, Pen)>,
+}
+
+impl Drawn {
+    /// The colour and pen of a part, `ByBlock` standing for the dimension's own.
+    pub fn look(&self, part: usize) -> Option<(Ink, Pen)> {
+        self.looks.get(part).copied()
+    }
 }
 
 /// A filled arrowhead with its tip at `tip`, pointing along `dir`.
-fn arrow(tip: DVec2, dir: DVec2, size: f64) -> Shape {
+pub(super) fn arrow(tip: DVec2, dir: DVec2, size: f64) -> Shape {
     let back = tip - dir * size;
     let side = dir.perp() * (size / 6.0);
     Shape::Solid([tip, back + side, back - side])
 }
 
-fn label(custom: &str, size: &str) -> String {
+pub(super) fn label(custom: &str, size: &str) -> String {
     if custom.trim().is_empty() { size.to_string() } else { custom.replace("<>", size) }
 }
 
@@ -149,9 +181,27 @@ pub(crate) fn readable(dir: DVec2) -> DVec2 {
 }
 
 impl Dimension {
+    /// How its texts are written where its style decides that.
+    pub(crate) fn own_letters(&self) -> Option<Letters> {
+        let kind = match self {
+            Self::Linear { .. } => 0,
+            Self::Angle { .. } => 2,
+            Self::Round { diameter, .. } => if *diameter { 3 } else { 4 },
+        };
+        self.style().cad.map(|c| c.style.of_kind(kind).letters)
+    }
+
     pub(crate) fn style(&self) -> DimStyle {
         match self {
             Self::Linear { style, .. } | Self::Round { style, .. } | Self::Angle { style, .. } => *style,
+        }
+    }
+
+    /// What its texts say in place of the sizes, one per line.
+    pub(crate) fn own_texts(&self) -> String {
+        match self {
+            Self::Linear { texts, .. } => texts.join("\n"),
+            Self::Round { text, .. } | Self::Angle { text, .. } => text.clone(),
         }
     }
 
@@ -181,39 +231,51 @@ impl Dimension {
                 *texts = stations
                     .windows(2)
                     .enumerate()
-                    .map(|(i, w)| label(texts.get(i).map_or("", |t| t), &size_text((w[1] - w[0]).dot(*dir).abs() * *times, style.decimals)))
+                    .map(|(i, w)| label(texts.get(i).map_or("", |t| t), &style.length((w[1] - w[0]).dot(*dir).abs() * *times)))
                     .collect();
                 stations.iter_mut().for_each(|p| *p *= k);
                 *line *= k;
+                style.scaled(k);
             }
             Self::Round { center, radius, diameter, clear, text, style, .. } => {
                 *text = label(text, &round_text(*radius, *diameter, *style));
                 *center *= k;
                 *radius *= k;
+                style.scaled(k);
                 clear.iter_mut().for_each(|c| *c *= k);
             }
-            Self::Angle { vertex, from, to, .. } => [vertex, from, to].into_iter().for_each(|p| *p *= k),
+            Self::Angle { vertex, from, to, style, .. } => {
+                [vertex, from, to].into_iter().for_each(|p| *p *= k);
+                style.scaled(k);
+            }
         }
         d
     }
 
-    /// The dimensions at a plot scale (real millimetres per paper millimetre).
-    pub(crate) fn drawn(&self, scale: f64) -> Vec<Drawn> {
+    /// The dimensions at a plot scale (real millimetres per paper millimetre), written in `letters`.
+    pub(crate) fn drawn(&self, scale: f64, letters: Letters) -> Vec<Drawn> {
         match self {
+            Self::Linear { stations, dir, line, out, times, texts, style: DimStyle { cad: Some(cad), .. } } => {
+                cad_dims::linear(stations, *dir, *line + *out * scale, *times, texts, *cad, scale)
+            }
             Self::Linear { stations, dir, line, out, times, texts, style } => {
-                linear(stations, *dir, *line + *out * scale, *times, texts, *style, scale)
+                linear(stations, *dir, *line + *out * scale, *times, texts, *style, scale, letters)
             }
             Self::Round { center, radius, diameter, toward, clear, out, text, style } => {
                 let u = DVec2::from_angle(*toward);
                 let clear = if clear[0] <= REACH * scale { clear[0] } else { clear[1] };
                 let tip = *center + u * *radius;
+                if let Some(cad) = style.cad {
+                    let reach = clear.max(*radius) + out * scale;
+                    return vec![cad_dims::round(*center, *radius, *diameter, u, reach, text, cad, scale)];
+                }
                 let elbow = *center + u * (clear.max(*radius) + out * scale);
                 let size = round_text(*radius, *diameter, *style);
                 let written = label(text, &size);
                 let side = if u.x < -1e-9 { -1.0 } else { 1.0 };
                 let h = style.text_height;
                 let end = elbow + DVec2::X * (side * h * scale);
-                let half = 0.5 * h * text_size(&written).x;
+                let half = 0.5 * h * text_size(&written).x * letters.stretch_of(&written);
                 let text_at = end + DVec2::X * (side * (style.gap() + half) * scale);
                 let parts = vec![
                     Shape::Line(tip, elbow),
@@ -227,16 +289,23 @@ impl Dimension {
                     Measure::Radius { center: *center, on: tip }
                 };
                 let size = if *diameter { 2.0 * radius } else { *radius };
-                vec![Drawn { measure, size, text: text.clone(), text_at, moved: true, parts }]
+                vec![Drawn { measure, size, text: text.clone(), text_at, moved: true, parts, looks: Vec::new() }]
+            }
+            Self::Angle { vertex, from, to, radius_mm, text, style: DimStyle { cad: Some(cad), .. } } => {
+                vec![cad_dims::angular(*vertex, *from, *to, *radius_mm * scale, text, *cad, scale)]
             }
             Self::Angle { vertex, from, to, radius_mm, text, style } => {
-                vec![angular(*vertex, *from, *to, *radius_mm, text, *style, scale)]
+                vec![angular(*vertex, *from, *to, *radius_mm, text, *style, scale, letters)]
             }
         }
     }
 }
 
 fn round_text(radius: f64, diameter: bool, style: DimStyle) -> String {
+    if let Some(cad) = style.cad {
+        let s = cad.style.of_kind(if diameter { 3 } else { 4 });
+        return if diameter { s.length(2.0 * radius, "Ø") } else { s.length(radius, "R") };
+    }
     if diameter {
         format!("Ø{}", size_text(2.0 * radius, style.decimals))
     } else {
@@ -245,6 +314,7 @@ fn round_text(radius: f64, diameter: bool, style: DimStyle) -> String {
 }
 
 /// A chain of dimensions with their line through `through`.
+#[allow(clippy::too_many_arguments)]
 fn linear(
     stations: &[DVec2],
     dir: DVec2,
@@ -253,6 +323,7 @@ fn linear(
     texts: &[String],
     style: DimStyle,
     scale: f64,
+    letters: Letters,
 ) -> Vec<Drawn> {
     let up = dir.perp();
     let foot = |p: DVec2| p + up * (through - p).dot(up);
@@ -264,7 +335,7 @@ fn linear(
     let written: Vec<String> = (0..n)
         .map(|i| label(texts.get(i).map_or("", |t| t), &size_text(sizes[i] * times, style.decimals)))
         .collect();
-    let widths: Vec<f64> = written.iter().map(|t| line_width(t) * h).collect();
+    let widths: Vec<f64> = written.iter().map(|t| line_width(t) * h * letters.stretch_of(t)).collect();
     let spans: Vec<(f64, f64)> =
         stations.windows(2).map(|w| (along(w[0]).min(along(w[1])), along(w[0]).max(along(w[1])))).collect();
 
@@ -349,12 +420,23 @@ fn linear(
                 text_at,
                 moved: !fits[i],
                 parts,
+                looks: Vec::new(),
             }
         })
         .collect()
 }
 
-fn angular(vertex: DVec2, from: DVec2, to: DVec2, radius_mm: f64, text: &str, style: DimStyle, scale: f64) -> Drawn {
+#[allow(clippy::too_many_arguments)]
+fn angular(
+    vertex: DVec2,
+    from: DVec2,
+    to: DVec2,
+    radius_mm: f64,
+    text: &str,
+    style: DimStyle,
+    scale: f64,
+    letters: Letters,
+) -> Drawn {
     let r = radius_mm * scale;
     let h = style.text_height * scale;
     let gap = style.gap() * scale;
@@ -382,7 +464,7 @@ fn angular(vertex: DVec2, from: DVec2, to: DVec2, radius_mm: f64, text: &str, st
     parts.push(Shape::Arc { center: vertex, radius: r, start: start - extra, end: start + sweep + extra });
     let written = label(text, &format!("{}°", size_text(sweep.to_degrees(), style.decimals)));
     let mid = start + 0.5 * sweep;
-    let width = line_width(&written) * h;
+    let width = line_width(&written) * h * letters.stretch_of(&written);
     // Far enough out to stand between the two sides, where that is not too far.
     let usual = r + gap + 0.5 * h;
     let out = if sweep >= PI { usual } else { usual.max((0.5 * width + gap) / (0.5 * sweep).tan()).min(3.0 * r + usual) };
@@ -398,6 +480,7 @@ fn angular(vertex: DVec2, from: DVec2, to: DVec2, radius_mm: f64, text: &str, st
         text_at,
         moved: out > usual + 1e-9 * r,
         parts,
+        looks: Vec::new(),
     }
 }
 
@@ -491,7 +574,7 @@ impl Drawing {
         self.frame.map_or(p, |f| f.project(p))
     }
 
-    fn place(&self, p: DVec3) -> DVec2 {
+    pub(super) fn place(&self, p: DVec3) -> DVec2 {
         self.seen(p).truncate()
     }
 
@@ -619,7 +702,7 @@ impl Drawing {
             return Err(bad(format!("{} texts for {count} dimension(s); give one per dimension at most", spec.texts.len())));
         }
 
-        let step = 3.2 * spec.style.text_height;
+        let step = 3.2 * spec.style.height_at(self.resolved_scale());
         let (line, mut stand) = match spec.at {
             Some(p) => (self.place(p), 0.0),
             None => {
@@ -869,6 +952,15 @@ impl Drawing {
             Some(out) => Shape::Leader { tip: at, out, height, text },
             None => Shape::Text { at, height, text, angle: 0.0, align: Align::Center, valign: VAlign::Middle },
         });
+        Ok(())
+    }
+
+    /// Write `text` level with a point of the model: beginning there, ending there or centred on it.
+    pub fn add_label(&mut self, at: DVec3, text: &str, height: f64, align: Align) -> Result<()> {
+        self.add_note(at, text, None, height)?;
+        if let Some(Entity { shape: Shape::Text { align: how, .. }, .. }) = self.entities.last_mut().filter(|_| !text.trim().is_empty()) {
+            *how = align;
+        }
         Ok(())
     }
 }

@@ -33,8 +33,8 @@ pub(crate) struct Cache<T> {
     entries: Mutex<Vec<CacheEntry<T>>>,
 }
 
-/// A key's hash, the settings and file text it stands for, and what came of them.
-type CacheEntry<T> = (u64, Arc<str>, Arc<T>);
+/// A key's hash, the settings and the file text it stands for, and what came of them.
+type CacheEntry<T> = (u64, String, String, Arc<T>);
 
 impl<T> Cache<T> {
     pub(crate) const fn new() -> Self {
@@ -54,16 +54,15 @@ impl<T> Cache<T> {
         text.hash(&mut hasher);
         settings.hash(&mut hasher);
         let key = hasher.finish();
-        let full = format!("{settings}\u{0}{text}");
         if let Ok(entries) = self.entries.lock()
-            && let Some((_, _, v)) = entries.iter().find(|(k, t, _)| *k == key && **t == *full)
+            && let Some((.., v)) = entries.iter().find(|(k, s, t, _)| *k == key && s == settings && t == text)
         {
             return Ok(Arc::clone(v));
         }
         let value = Arc::new(read()?);
         if let Ok(mut entries) = self.entries.lock() {
-            entries.retain(|(k, _, _)| *k != key);
-            entries.push((key, Arc::from(full), Arc::clone(&value)));
+            entries.retain(|e| e.0 != key);
+            entries.push((key, settings.to_string(), text.to_string(), Arc::clone(&value)));
             if entries.len() > KEEP {
                 entries.remove(0);
             }
@@ -95,6 +94,13 @@ fn per_branch(
         }
     }
     Ok(outs.iter().map(|n| n.to_string()).zip(out_trees).collect())
+}
+
+/// Whether a file is a DXF drawing, by how they start.
+fn is_drawing(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+    let mut words = head.split_whitespace();
+    head.starts_with("AutoCAD Binary DXF") || matches!((words.next(), words.next()), (Some("0"), Some("SECTION")) | (Some("999"), _))
 }
 
 pub(crate) fn scale_of(v: &Value) -> Result<f64, CoreError> {
@@ -152,6 +158,9 @@ impl NodeOp for ImportMeshNode {
                 let read = MESH_CACHE.get_or(text, &settings, || {
                 let bytes = file_bytes(text)?;
                 let format = match format_name.as_str() {
+                    "" | "auto" if is_drawing(&bytes) => {
+                        return Err(CoreError::InvalidParameter("this is a DXF drawing: use `import_dxf`".into()));
+                    }
                     "" | "auto" => FileFormat::detect(&bytes).ok_or_else(|| {
                         CoreError::InvalidParameter("could not tell the file's format: it is neither OBJ nor STL (set `format`)".into())
                     })?,
@@ -488,6 +497,10 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("import_mesh"), "{err}");
+        let err = run(&ImportMeshNode, vec![("file", Value::Text("  0\nSECTION\n  2\nHEADER\n".into()))])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("import_dxf"), "{err}");
         let err = run(&ImportMeshNode, vec![("file", Value::Text("hello".into()))])
             .unwrap_err()
             .to_string();

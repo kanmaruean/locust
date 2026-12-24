@@ -29,6 +29,7 @@ pub mod physics;
 pub mod random;
 pub mod render;
 pub mod revit_import;
+mod ring_fill;
 mod ruled_face;
 pub mod section;
 pub mod step_import;

@@ -1,0 +1,36 @@
+{
+  "version": "0.1",
+  "name": "drawing_office_style",
+  "description": "The front wall of a made-up lecture hall, drawn in the style of an office. `import_dxf` reads one of the office's DXF files, and `drawing_dimensions` takes its dimension style from there (`style_from`, `style`): text, ticks, offsets, the MM after each size and the red lines are the office's own, and the DXF written has that style and its tick under their own names. Fonts, text heights, arrows and gaps of the notes, the title and the title block are given to the hundredth of a millimetre and written exactly so. Run with the office's file: locust eval examples/drawing_office_style.json --file office.file=examples/files/heron_office.dxf --out front_wall.dxf",
+  "nodes": [
+    {"id": "office", "op": "import_dxf"},
+    {"id": "wall", "op": "rectangle", "inputs": {"center": [0.0, 1500.0, 0.0], "width": 7400.0, "depth": 3000.0}},
+    {"id": "outline", "op": "drawing_curves", "inputs": {"layer": "WALLS", "color": 7, "lineweight_mm": 0.35}},
+    {"id": "boxes", "op": "rectangle", "inputs": {"center": [[0.0, 1700.0, 0.0], [-2600.0, 1700.0, 0.0], [2600.0, 1700.0, 0.0]], "width": [3600.0, 400.0, 400.0], "depth": [2025.0, 900.0, 900.0]}},
+    {"id": "equipment", "op": "drawing_curves", "inputs": {"layer": "EQUIPMENT", "color": 7, "lineweight_mm": 0.18}},
+    {"id": "parts", "op": "merge_lists"},
+    {"id": "elevation", "op": "drawing_sheet", "inputs": {"arrange": "overlay", "plot_scale": 30.0}},
+    {"id": "widths", "op": "drawing_dimensions", "inputs": {"points": [[-3700.0, 3000.0, 0.0], [-2800.0, 2150.0, 0.0], [-2400.0, 2150.0, 0.0], [-1800.0, 2712.5, 0.0], [1800.0, 2712.5, 0.0], [2400.0, 2150.0, 0.0], [2800.0, 2150.0, 0.0], [3700.0, 3000.0, 0.0]], "sizes": "both", "side": "above", "style": "HERON 1-30"}},
+    {"id": "heights", "op": "drawing_dimensions", "inputs": {"points": [[-3700.0, 0.0, 0.0], [-1800.0, 687.5, 0.0], [-1800.0, 2712.5, 0.0], [-3700.0, 3000.0, 0.0]], "along": "vertical", "style": "HERON 1-30"}},
+    {"id": "notes", "op": "drawing_notes", "inputs": {"points": [[-2600.0, 1500.0, 0.0], [2600.0, 1500.0, 0.0], [600.0, 900.0, 0.0]], "texts": ["COLUMN SPEAKER\nON WALL BRACKET", "COLUMN SPEAKER\nON WALL BRACKET", "165\" SCREEN"], "text_at": [[-2300.0, 300.0, 0.0], [1500.0, 300.0, 0.0], [0.0, 300.0, 0.0]], "elbow_angle_deg": 60.0, "font": "Arial", "text_height_mm": 2.0, "arrow_mm": 4.0, "gap_mm": 1.0, "dogleg_mm": 5.0, "leader_color": 1, "leader_lineweight_mm": 0.05}},
+    {"id": "title", "op": "title_symbol", "inputs": {"titles": ["FRONT WALL"], "scales": ["SCALE 1:30"], "numbers": ["1"], "sheets": ["AV-07"], "points": [[-3400.0, -700.0, 0.0]], "text_height_mm": 3.0, "scale_height_mm": 2.0, "number_height_mm": 3.0, "sheet_height_mm": 2.0, "circle_mm": 12.0, "font": "Arial"}},
+    {"id": "template", "op": "title_block_side", "inputs": {"font": "Arial", "heading_font": "Arial Narrow Bold", "company": "HERON & REED\n12 Mill Lane", "project": "LECTURE HALL 2", "title": "FRONT WALL", "number": "AV-07", "revision": "A", "revisions": ["A | 2026-03-02 | FOR APPROVAL | KM"], "notes": ["Sizes in mm.", "Check all sizes on site."], "text_heights": ["labels: 1.835", "project: 2.5", "title: 3", "number: 3.5", "notes: 2.002"]}},
+    {"id": "sheet", "op": "drawing_layout", "inputs": {"name": "AV-07", "paper": "A3", "corners": [[15.0, 60.0, 0.0]], "widths_mm": [310.0], "heights_mm": [180.0], "look_at": [[-300.0, 1400.0, 0.0]], "scales": [30.0]}}
+  ],
+  "wires": [
+    {"from": "wall.curve", "to": "outline.curves"},
+    {"from": "boxes.curve", "to": "equipment.curves"},
+    {"from": "outline.drawing", "to": "parts.a"},
+    {"from": "equipment.drawing", "to": "parts.b"},
+    {"from": "parts.list", "to": "elevation.drawings"},
+    {"from": "elevation.drawing", "to": "widths.drawing"},
+    {"from": "widths.drawing", "to": "heights.drawing"},
+    {"from": "heights.drawing", "to": "notes.drawing"},
+    {"from": "notes.drawing", "to": "title.drawing"},
+    {"from": "title.drawing", "to": "sheet.drawing"},
+    {"from": "template.drawing", "to": "sheet.title_block"},
+    {"from": "office.drawing", "to": "widths.style_from"},
+    {"from": "office.drawing", "to": "heights.style_from"}
+  ],
+  "outputs": ["sheet.drawing"]
+}
