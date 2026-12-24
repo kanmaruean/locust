@@ -63,6 +63,9 @@ pub struct PictureLook {
     pub contrast: u8,
     /// The paper shows where the picture is clear.
     pub clear: bool,
+    /// What is behind it shows through, which only counts for what is drawn first: a fade stands for
+    /// it in DXF 2000.
+    pub see_through: bool,
 }
 
 impl Picture {
@@ -338,9 +341,10 @@ impl Drawing {
         pictures.into_iter().chain(rest)
     }
 
-    /// The pictures on the drawing, and everything else.
+    /// The pictures that go below everything else, and that. A picture that came with a file stays
+    /// where it is, unless what is behind it shows through, which only this keeps so.
     pub(crate) fn pictures_apart(&self) -> (Vec<&Entity>, Vec<&Entity>) {
-        self.entities.iter().partition(|e| matches!(e.shape, Shape::Image(_)))
+        self.entities.iter().partition(|e| matches!(&e.shape, Shape::Image(p) if p.look.is_none_or(|l| l.see_through)))
     }
 
     /// The pictures on the drawing, its blocks and its sheets, each file once: a DXF of it holds

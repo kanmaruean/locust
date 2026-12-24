@@ -145,7 +145,7 @@ pub fn read_dxf_with(bytes: &[u8], options: &DxfOptions) -> Result<DxfImport> {
     let &(_, unit, mm_per_unit) = asked.or(given).unwrap_or(&UNITS[0]);
     let base = tables.point("$INSBASE").map_or(DVec2::ZERO, DVec2::from_array) * mm_per_unit * options.scale;
 
-    let file = File::of(&sections, &letters);
+    let file = File::of(&sections, &letters, &tables);
     let mut build = Build::new(&file, letters, tables, mm_per_unit * options.scale, options);
     let (drawing, blocks) = build.all();
     let base = if base.is_finite() { base } else { DVec2::ZERO };

@@ -235,7 +235,7 @@ pub(super) fn fill_in(shape: &mut Shape, words: &[(&str, &str)]) {
         Shape::Insert(i) => {
             // An attribute that says so by itself needs a value of its own here, and then the others
             // with its tag do too.
-            let mut own: Vec<(String, String)> = i.block.attributes.iter().map(|a| (a.tag.clone(), i.value(a).to_string())).collect();
+            let mut own = i.all_values();
             if own.iter().any(|(_, value)| words.iter().any(|(sign, _)| value.contains(sign))) {
                 own.iter_mut().for_each(|(_, value)| fill(value));
                 i.values = own;
