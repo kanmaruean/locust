@@ -5,6 +5,7 @@ use std::io::Write;
 use glam::DVec2;
 
 use super::glyphs::outlines;
+use super::sheet::PAPER_EDGE;
 use super::{Drawing, HATCH_SPACING, Ink, Shape, THINNEST, color::plotted_rgb, hatch_lines, index_rgb};
 use crate::error::{CoreError, Result};
 
@@ -182,11 +183,17 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     let plotted = !drawing.layouts.is_empty();
     let sheets = drawing.page.is_some() || plotted;
     let drawing = &*drawing.shown();
-    let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
+    // What sticks out over the edge of a sheet is cut off, as on paper.
+    let paper = drawing.page.filter(|_| plotted).map(|(at, size)| (at, at + size));
+    let (lo, hi) = paper.or_else(|| drawing.bounds()).ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let (w, h) = (f64::from(width), f64::from(height));
     let size = (hi - lo).max(DVec2::splat(1e-9 * (hi - lo).length()));
-    // A framed sheet brings its own margin.
-    let fill = if drawing.page.is_some() { 0.99 } else { 0.92 };
+    // A sheet is all of the picture; a framed one brings its own margin.
+    let fill = match drawing.page {
+        Some(_) if plotted => 1.0,
+        Some(_) => 0.99,
+        None => 0.92,
+    };
     let zoom = (fill * w / size.x).min(fill * h / size.y);
     let mid = 0.5 * (lo + hi);
     let at = |p: DVec2| DVec2::new(0.5 * w + (p.x - mid.x) * zoom, 0.5 * h - (p.y - mid.y) * zoom);
@@ -201,7 +208,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     let flat = drawing.flat();
     for e in flat.back_to_front() {
         let layer = &flat.layers[e.layer];
-        if !layer.plotted {
+        if !layer.plotted || plotted && layer.name == PAPER_EDGE {
             continue;
         }
         let scale = e.scale.unwrap_or(usual);

@@ -463,11 +463,18 @@ fn sheets_are_in_the_colours_of_a_plotter() {
         let layer = sheet.layer(Layer::new(format!("C{color}"), color, Linetype::Continuous, 5));
         sheet.push(layer, Shape::Fill(Fill::solid(vec![square(k)])));
     }
+    // Red again on the first layer, over the white; and a line over the edge of the paper.
+    let first = sheet.layer(Layer::new("C1", 1, Linetype::Continuous, 5));
+    sheet.push(first, Shape::Fill(Fill::solid(vec![square(48.0)])));
+    sheet.push(first, Shape::Line(at(50.0, 90.0), at(50.0, 300.0)));
     let paper = Paper::from_name("100x100").unwrap();
     let on_sheet = Drawing { layouts: vec![Layout { sheet: sheet.clone(), paper, ..sheet_of("A", Vec::new()) }], ..Drawing::default() };
     let (plotted, screen) = (svg(&on_sheet), svg(&sheet));
     assert!(plotted.contains("#ff0000") && !plotted.contains("#606060"), "{plotted}");
     assert!(screen.contains("#606060"), "{screen}");
+    let layers = |svg: &str| svg.split("data-layer=\"").skip(1).map(|s| s[..s.find('"').unwrap()].to_string()).collect::<Vec<_>>();
+    assert!(layers(&plotted).ends_with(&["C1".into(), "C255".into(), "C1".into()]), "drawn in order: {:?}", layers(&plotted));
+    assert_eq!(layers(&screen), ["C1", "C255"]);
 
     let mut file = Vec::new();
     render_drawing_png(&on_sheet, 200, 200, &mut file).unwrap();
@@ -475,7 +482,9 @@ fn sheets_are_in_the_colours_of_a_plotter() {
     let mut rgb = vec![0; reader.output_buffer_size()];
     reader.next_frame(&mut rgb).unwrap();
     let pixel = |x: usize, y: usize| [0, 1, 2].map(|c| rgb[(y * 200 + x) * 3 + c]);
-    assert_eq!((pixel(50, 100), pixel(100, 100)), ([255, 0, 0], [255; 3]));
+    // Two pixels for a millimetre, whatever sticks out.
+    assert_eq!([pixel(50, 100), pixel(90, 100), pixel(100, 100)], [[255, 0, 0], [255; 3], [255, 0, 0]]);
+    assert_eq!([pixel(19, 100), pixel(20, 100), pixel(179, 100), pixel(180, 100)], [[255; 3], [255, 0, 0], [255, 0, 0], [255; 3]]);
 }
 
 #[test]

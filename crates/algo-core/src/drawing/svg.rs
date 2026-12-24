@@ -1,4 +1,5 @@
-//! Writing a drawing as SVG: real size in millimetres, one group per layer.
+//! Writing a drawing as SVG: real size in millimetres, one group per layer, or on sheets one per run
+//! of a layer in the order things are drawn.
 
 use std::io::Write;
 
@@ -109,9 +110,21 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         let image = p.svg(|p| DVec2::new(p.x - lo.x, hi.y - p.y));
         writeln!(w, r#"<g data-layer="{}">{image}</g>"#, escape(&flat.layers[e.layer].name))?;
     }
-    let mut on_layer: Vec<Vec<&Entity>> = vec![Vec::new(); flat.layers.len()];
-    flat.entities.iter().for_each(|e| on_layer[e.layer].push(e));
-    for (i, layer) in flat.layers.iter().enumerate().filter(|(_, l)| l.plotted) {
+    // One group per layer; on sheets one per run of a layer, so that what covers something still does.
+    let mut groups: Vec<(usize, Vec<&Entity>)> = Vec::new();
+    if plotted {
+        for e in &flat.entities {
+            match groups.last_mut() {
+                Some((layer, run)) if *layer == e.layer => run.push(e),
+                _ => groups.push((e.layer, vec![e])),
+            }
+        }
+    } else {
+        groups = (0..flat.layers.len()).map(|i| (i, Vec::new())).collect();
+        flat.entities.iter().for_each(|e| groups[e.layer].1.push(e));
+    }
+    for (k, (i, on_layer)) in groups.iter().enumerate().filter(|(_, g)| flat.layers[g.0].plotted) {
+        let layer = &flat.layers[*i];
         let name = escape(&layer.name);
         let pen = |color: &str, scale: f64, own: Pen| {
             let linetype = own.linetype.unwrap_or(layer.linetype);
@@ -130,7 +143,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         let (stroke, dash) = pen(&css_color(layer.color, plotted), scale, Pen::default());
         writeln!(
             w,
-            r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
+            r#"<g id="layer{k}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
         )?;
         let usual = (layer.color, scale, Pen::default());
         // Entities in a colour or with a pen of their own, or drawn for another plot scale, get
@@ -140,7 +153,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
             _ => (layer.color, e.scale.unwrap_or(scale), e.pen),
         };
         let mut open = usual;
-        for &e in &on_layer[i] {
+        for &e in on_layer {
             if look(e) != open {
                 if open != usual {
                     writeln!(w, "</g>")?;
