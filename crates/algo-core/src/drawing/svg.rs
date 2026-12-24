@@ -128,12 +128,11 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
         let name = escape(&layer.name);
         let pen = |color: &str, scale: f64, own: Pen| {
             let linetype = own.linetype.unwrap_or(layer.linetype);
-            let longer = scale * own.dashes.unwrap_or(1.0);
-            let dash: Vec<String> = linetype.pattern().iter().map(|x| tidy(x.abs() * longer).to_string()).collect();
+            let dash: Vec<String> = own.dashed(linetype).iter().map(|x| tidy(x * scale).to_string()).collect();
             let dash = match own.linetype {
                 _ if !dash.is_empty() => format!(r#" stroke-dasharray="{}""#, dash.join(" ")),
-                Some(_) => r#" stroke-dasharray="none""#.to_string(),
-                None => String::new(),
+                None if linetype.pattern().is_empty() => String::new(),
+                _ => r#" stroke-dasharray="none""#.to_string(),
             };
             // No line of the paper's own edge: the picture ends there.
             let least = if layer.name == PAPER_EDGE { 0 } else { THINNEST };

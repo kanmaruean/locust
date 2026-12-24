@@ -8,7 +8,7 @@ use glam::DVec2;
 use super::clip::Window;
 use super::fill::hatch_pattern;
 use super::sheet::{PAPER_EDGE, rectangle};
-use super::{Drawing, Entity, Fill, HATCH_SPACING, Layer, Layout, Linetype, Shape, Viewport, bad};
+use super::{Drawing, Entity, Fill, HATCH_SPACING, Layer, Layout, Linetype, Pen, Plotting, Shape, Viewport, bad};
 use crate::error::Result;
 
 /// Room left between sheets shown side by side, in millimetres.
@@ -87,8 +87,7 @@ impl Drawing {
                 seen.push(Seen { frozen: &v.frozen, model, corners });
                 seen.len() - 1
             });
-            let in_model = layout.plotting.as_ref().is_some_and(|p| !p.dashes_on_paper);
-            out.look_through(v, &seen[known], in_model);
+            out.look_through(v, &seen[known], layout.plotting.as_deref());
         }
         for v in layout.viewports.iter().filter(|v| v.border) {
             let edge = v.edge_layer(|n| sheet.layers.iter().chain(&self.layers).find(|l| l.name.eq_ignore_ascii_case(n)));
@@ -108,8 +107,8 @@ impl Drawing {
         out
     }
 
-    /// Add what is seen through a viewport, dashes as long as they are `in_model` or on paper.
-    fn look_through(&mut self, v: &Viewport, seen: &Seen, in_model: bool) {
+    /// Add what is seen through a viewport, dashes as long as the sheet's `plotting` makes them.
+    fn look_through(&mut self, v: &Viewport, seen: &Seen, plotting: Option<&Plotting>) {
         let model = &*seen.model;
         let usual = model.resolved_scale();
         let to_paper = v.transform();
@@ -144,8 +143,15 @@ impl Drawing {
                 let sized = matches!(placed, Shape::Text { .. });
                 let scale = Some(paper / v.scale).filter(|s| sized && *s != 1.0);
                 let mut pen = e.pen;
-                if in_model && paper != v.scale {
-                    pen.dashes = Some(pen.dashes.unwrap_or(1.0) * paper / v.scale);
+                if let Some(p) = plotting {
+                    let linetype = pen.linetype.unwrap_or(model.layers[e.layer].linetype);
+                    let long = pen.dashes.unwrap_or(1.0);
+                    if pen.goes_by_sheet(linetype) {
+                        let long = long * p.dashes / if p.dashes_on_paper { 1.0 } else { v.scale };
+                        pen = Pen { dashes: Some(long), counted: false, ..pen };
+                    } else if !p.dashes_on_paper && paper != v.scale {
+                        pen.dashes = Some(long * paper / v.scale);
+                    }
                 }
                 let own = Some(letters).filter(|l| sized && *l != self.layers[layer].letters);
                 let mut add = |shape| self.entities.push(Entity { layer, shape, ink: e.ink, pen, scale, letters: own });

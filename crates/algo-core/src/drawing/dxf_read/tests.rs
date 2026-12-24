@@ -2,8 +2,8 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::*;
 use crate::drawing::{
-    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Form, Ink, Insert, Layer, LeaderEnd, LeaderMeets, Linetype, Link, Note, Path, Pen, Placing, Shape,
-    VAlign, write_dxf,
+    Align, AttributeDef, DimStyle, Dimension, Ends, Entity, Fill, Form, Ink, Insert, Layer, Layout, LeaderEnd, LeaderMeets, Linetype, Link, Note, Paper,
+    Path, Pen, Placing, Plotting, Shape, VAlign, Viewport, write_dxf,
 };
 use crate::random::Rng;
 
@@ -859,4 +859,80 @@ fn references_inside_a_file_stay_references() {
     let link = got.blocks[0].link.as_ref().unwrap();
     assert_eq!((link.path.as_str(), link.overlay), ("..\\plans\\site.dwg", true));
     assert_eq!(link, &Link { path: link.path.clone(), overlay: true, ..Link::default() });
+}
+
+/// Dashes of a plan are as long as the sheet says that shows it, and like Locust's own where none does.
+#[test]
+fn dashes_of_a_plan_go_by_the_sheet_that_shows_it() {
+    let line = |name: &str, dashes: &[f64]| {
+        let all: String = dashes.iter().map(|d| format!("49 {d}\n74 0\n")).collect();
+        format!("0 LTYPE\n2 {name}\n70 0\n3 made up\n72 65\n73 {}\n40 {}\n{all}", dashes.len(), dashes.iter().map(|d| d.abs()).sum::<f64>())
+    };
+    let axis = [1.25, -0.25, 0.25, -0.25];
+    let tables = format!(
+        "0 TABLE\n2 LTYPE\n{}{}0 ENDTAB\n0 TABLE\n2 LAYER\n0 LAYER\n2 GRID\n70 0\n62 1\n6 AXIS\n0 ENDTAB",
+        line("AXIS", &axis),
+        line("FINE", &[0.125, -0.0625])
+    );
+    let model = "0 LINE\n8 GRID\n10 0\n20 0\n11 6000\n21 0\n0 LINE\n8 GRID\n6 FINE\n48 0.2\n10 0\n20 600\n11 6000\n21 600";
+    let plan = read(&file("9 $ACADVER\n1 AC1032", &tables, "", model)).drawing;
+    let on = |plotting: Option<Plotting>| {
+        let mut d = plan.clone();
+        let paper = Paper::from_name("A3").unwrap();
+        let view = Viewport {
+            at: DVec2::new(100.0, 100.0),
+            size: DVec2::new(200.0, 100.0),
+            look_at: DVec2::new(3000.0, 300.0),
+            scale: 60.0,
+            turn: 0.0,
+            frozen: Vec::new(),
+            border: true,
+            edge: None,
+        };
+        d.add_layout(Layout { name: "S-1".into(), paper, sheet: Drawing::default(), viewports: vec![view], plotting: plotting.map(Arc::new) }).unwrap();
+        d
+    };
+    // The dashes of the axis and of the fine line, in mm on paper.
+    let dashes = |d: &Drawing| -> [Vec<f64>; 2] {
+        let seen = d.sheet_view(0).unwrap();
+        let of = |nth: usize| {
+            let e = seen.entities.iter().filter(|e| matches!(&e.shape, Shape::Line(..))).nth(nth).unwrap();
+            let linetype = e.pen.linetype.unwrap_or(seen.layers[e.layer].linetype);
+            linetype.pattern().iter().map(|p| p.abs() * e.pen.longer(linetype)).collect()
+        };
+        [of(0), of(1)]
+    };
+    let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    let sheet = |dashes: f64, dashes_on_paper: bool| Plotting {
+        device: Default::default(),
+        styles: String::new(),
+        with_styles: true,
+        with_weights: true,
+        scaled_weights: false,
+        weights_on_screen: false,
+        dashes,
+        dashes_on_paper,
+        page: None,
+    };
+    let [grid, fine] = dashes(&on(Some(sheet(300.0, false))));
+    assert!(near(&grid, &[6.25, 1.25, 1.25, 1.25]) && near(&fine, &[0.125, 0.0625]), "{grid:?} {fine:?}");
+    let [grid, fine] = dashes(&on(Some(sheet(4.0, true))));
+    assert!(near(&grid, &[5.0, 1.0, 1.0, 1.0]) && near(&fine, &[0.1, 0.05]), "{grid:?} {fine:?}");
+    let fine = Pen { dashes: Some(1e-4), ..Pen::default() };
+    assert!(fine.dashed(Linetype::Center).is_empty(), "drawn as a line, not as thousands of dashes");
+    // Without a word on it they repeat as often as Locust's own kinds.
+    let [grid, fine] = dashes(&on(None));
+    let long = |l: Linetype| l.pattern().iter().map(|p| p.abs()).sum::<f64>();
+    let same = |a: &[f64], l: Linetype| (a.iter().sum::<f64>() - long(l)).abs() < 1e-9;
+    assert!(same(&grid, Linetype::Center) && same(&fine, Linetype::Hidden), "{grid:?} {fine:?}");
+
+    // And a file made of it says the same of each line as the one it came from.
+    let mut out = Vec::new();
+    write_dxf(&on(Some(sheet(300.0, false))), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let scale = out.split("$LTSCALE").nth(1).and_then(|r| r.lines().nth(2)).map(|n| n.trim().parse::<f64>());
+    assert_eq!(scale, Some(Ok(300.0)));
+    let back = read_dxf(out.as_bytes()).unwrap().drawing;
+    let pens = |d: &Drawing| d.flat().entities.iter().map(|e| (e.pen.linetype.map(|l| l.name().to_string()), e.pen.dashes)).collect::<Vec<_>>();
+    assert_eq!(pens(&back), pens(&plan));
 }

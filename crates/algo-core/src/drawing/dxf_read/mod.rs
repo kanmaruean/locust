@@ -115,12 +115,12 @@ fn cannot(why: impl std::fmt::Display) -> CoreError {
 }
 
 /// What the letters of a file are, all its tables, and which release it is for.
-fn opened<'a>(sections: &pairs::Sections<'a>, exact: bool) -> (Letters, Tables<'a>, String) {
+fn opened<'a>(sections: &pairs::Sections<'a>) -> (Letters, Tables<'a>, String) {
     let version = String::from_utf8_lossy(tables::header_text(sections, b"$ACADVER")).to_uppercase();
     let page = String::from_utf8_lossy(tables::header_text(sections, b"$DWGCODEPAGE")).into_owned();
     let all = [&sections.tables, &sections.blocks, &sections.entities, &sections.objects];
     let letters = Letters::of(&version, &page, all.into_iter().flatten().map(Pair::text));
-    let tables = Tables::of(sections, &letters, exact);
+    let tables = Tables::of(sections, &letters);
     let named = VERSIONS.iter().find(|v| v.0 == version).map_or("2018", |v| v.1);
     let version = match version.as_str() {
         "" => "an unknown version".to_string(),
@@ -141,7 +141,7 @@ pub fn read_dxf_with(bytes: &[u8], options: &DxfOptions) -> Result<DxfImport> {
         return Err(CoreError::InvalidParameter(format!("scale must be a number above 0, got {}", options.scale)));
     }
     let sections = pairs::read(bytes)?;
-    let (letters, tables, version) = opened(&sections, false);
+    let (letters, tables, version) = opened(&sections);
 
     let given = tables.number("$INSUNITS").and_then(|n| UNITS.iter().find(|u| u.0 == n as i64));
     let asked = options.unit.and_then(|name| UNITS.iter().find(|u| u.1 == name));

@@ -369,12 +369,14 @@ impl<'a, 'f> Build<'a, 'f> {
         let layer = self.tables.layer_named(self.letters.name(i.text(8).unwrap_or(b"0")));
         let (ink, pen) = self.tables.look(i, &self.letters);
         let zero = self.tables.layers[layer].name == "0";
-        let pen = if self.exact {
-            // Dashes are as long as the file makes them all, times what it says of this one.
-            let own = |k: Option<f64>| k.filter(|k| *k > 0.0).unwrap_or(1.0);
-            Pen { dashes: Some(own(self.tables.number("$LTSCALE")) * own(i.real(48))), ..pen }
-        } else {
-            pen
+        // Dashes are as long as the drawing makes them all, times what the file says of this one. On a
+        // sheet that is what its file says; the rest goes on other drawings.
+        let own = |k: Option<f64>| k.filter(|k| *k > 0.0).unwrap_or(1.0);
+        let times = own(i.real(48));
+        let pen = match self.exact {
+            true => Pen { dashes: Some(own(self.tables.number("$LTSCALE")) * times), ..pen },
+            false if times != 1.0 => Pen { dashes: Some(times), counted: true, ..pen },
+            false => pen,
         };
         let look = match place.host {
             None => Look { layer, ink, pen, letters: None },
@@ -385,7 +387,7 @@ impl<'a, 'f> Build<'a, 'f> {
                     (Ink::ByBlock, ink) => ink,
                     (ink, _) => ink,
                 };
-                let pen = if zero && (Pen { dashes: None, ..pen }) == Pen::default() {
+                let pen = if zero && (Pen { dashes: None, counted: false, ..pen }) == Pen::default() {
                     host_pen
                 } else {
                     pen.in_block(host_pen, (layer != host).then(|| Pen::of(&self.tables.layers[host])))

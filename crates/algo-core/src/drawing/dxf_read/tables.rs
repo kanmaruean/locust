@@ -68,38 +68,6 @@ pub(super) struct Tables<'a> {
     colors: BTreeMap<i64, u8>,
 }
 
-/// The nearest line type Locust has, by the lengths of its dashes and, between two of the same
-/// kind, its name.
-fn nearest_linetype(name: &str, dashes: &[f64]) -> Linetype {
-    if let Some(l) = Linetype::from_name(name) {
-        return l;
-    }
-    let name = name.to_uppercase();
-    let says = |words: &[&str]| words.iter().any(|w| name.contains(w));
-    let marks: Vec<f64> = dashes.iter().copied().filter(|d| *d >= 0.0).collect();
-    let longest = marks.iter().copied().fold(0.0, f64::max);
-    if dashes.len() < 2 {
-        // Without its pattern only the name tells.
-        return if says(&["CENTER", "CENTRE", "DASHDOT", "PHANTOM", "DIVIDE", "AXIS"]) {
-            Linetype::Center
-        } else if says(&["HIDDEN", "DOT"]) {
-            Linetype::Hidden
-        } else if says(&["DASH"]) {
-            Linetype::Dashed
-        } else {
-            Linetype::Continuous
-        };
-    }
-    if marks.iter().any(|m| *m < 0.6 * longest) {
-        Linetype::Center
-    } else if says(&["DASH"]) {
-        Linetype::Dashed
-    } else {
-        // Rows of dots, and dashes of one length.
-        Linetype::Hidden
-    }
-}
-
 /// The font's name without folders and ending, when it is an SHX font AutoCAD doesn't come with.
 fn odd_font(file: &str) -> Option<String> {
     let name = file.rsplit(['\\', '/']).next().unwrap_or(file).trim();
@@ -152,8 +120,7 @@ pub(super) fn letter_width(k: Option<f64>) -> f64 {
 }
 
 impl<'a> Tables<'a> {
-    /// With `exact`, line types and weights stay the file's own.
-    pub fn of(sections: &Sections<'a>, letters: &Letters, exact: bool) -> Self {
+    pub fn of(sections: &Sections<'a>, letters: &Letters) -> Self {
         let mut t = Self { header: header(&sections.header), ..Self::default() };
         let all = items(&sections.tables);
         // Layers name line types, which can come after them.
@@ -161,8 +128,8 @@ impl<'a> Tables<'a> {
             let name = letters.name(i.text(2).unwrap_or(b""));
             let dashes: Vec<f64> = i.pairs.iter().filter(|p| p.code == 49).filter_map(Pair::real).collect();
             let about = letters.name(i.text(3).unwrap_or(b""));
-            let own = Linetype::own(&name, &about, &dashes).filter(|_| exact);
-            t.linetypes.insert(name.to_uppercase(), own.unwrap_or_else(|| nearest_linetype(&name, &dashes)));
+            let own = Linetype::own(&name, &about, &dashes);
+            t.linetypes.insert(name.to_uppercase(), own.unwrap_or_else(|| Linetype::nearest(&name, &dashes)));
         }
         for i in &all {
             match i.kind {
@@ -283,7 +250,7 @@ impl<'a> Tables<'a> {
         let name = name.to_uppercase();
         match name.as_str() {
             "" | "BYLAYER" | "BYBLOCK" => None,
-            _ => Some(self.linetypes.get(&name).copied().unwrap_or_else(|| nearest_linetype(&name, &[]))),
+            _ => Some(self.linetypes.get(&name).copied().unwrap_or_else(|| Linetype::nearest(&name, &[]))),
         }
     }
 
@@ -331,7 +298,7 @@ impl<'a> Tables<'a> {
             usual_weight: i.whole(370) == Some(-3),
             linetype_by_block: i.text(6).is_some_and(|l| l.trim_ascii().eq_ignore_ascii_case(b"BYBLOCK")),
             weight_by_block: i.whole(370) == Some(-2),
-            dashes: None,
+            ..Pen::default()
         };
         (ink, pen)
     }

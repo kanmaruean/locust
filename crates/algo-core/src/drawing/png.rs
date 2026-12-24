@@ -309,8 +309,8 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
             i => index_rgb(i),
         };
         let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight).max(THINNEST)) / 100.0 * pens;
-        let longer = scale * zoom * e.pen.dashes.unwrap_or(1.0);
-        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * longer).collect();
+        let linetype = e.pen.linetype.unwrap_or(layer.linetype);
+        let pattern: Vec<f64> = e.pen.dashed(linetype).iter().map(|x| x * scale * zoom).collect();
         let letters = flat.letters_of(e);
         for shape in e.shape.drawn_in(scale, letters).iter() {
             match shape {
