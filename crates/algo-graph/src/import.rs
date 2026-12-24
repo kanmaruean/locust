@@ -1,4 +1,5 @@
-//! File import operators: meshes from OBJ and STL files, exact B-Rep solids from STEP files.
+//! File import operators: meshes from OBJ and STL files, exact B-Rep solids from STEP files, the
+//! shapes of Revit families.
 //!
 //! A file reaches a node as the text of its `file` input: `locust eval --file NODE.file=part.step`
 //! (and `validate`, `render`, `optimize`, `preview`) puts it there for the run, the MCP tools take
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use algo_core::ifc_import::is_ifc;
 use algo_core::import::{FileFormat, MeshImport, file_bytes, read_obj, read_stl};
+use algo_core::revit_import::{RevitFamily, read_rfa};
 use algo_core::step_import::{StepImport, read_step};
 use algo_core::{CoreError, DataTree, Mesh, Value, ValueType};
 use serde_json::json;
@@ -72,6 +74,7 @@ impl<T> Cache<T> {
 
 static MESH_CACHE: Cache<(FileFormat, MeshImport)> = Cache::new();
 static STEP_CACHE: Cache<StepImport> = Cache::new();
+static REVIT_CACHE: Cache<RevitFamily> = Cache::new();
 
 /// Evaluate `f` once per matched branch of `ports`; it returns one list per output.
 fn per_branch(
@@ -165,6 +168,11 @@ impl NodeOp for ImportMeshNode {
                     FileFormat::Step => {
                         return Err(CoreError::InvalidParameter(
                             "this is a STEP file: use `import_step` for exact solids".into(),
+                        ));
+                    }
+                    FileFormat::Revit => {
+                        return Err(CoreError::InvalidParameter(
+                            "this is a Revit file: use `import_revit` for families (.rfa)".into(),
                         ));
                     }
                 };
@@ -277,6 +285,125 @@ impl NodeOp for ImportStepNode {
             },
         )
     }
+}
+
+pub(crate) struct ImportRevitNode;
+impl NodeOp for ImportRevitNode {
+    fn meta(&self) -> NodeMeta {
+        NodeMeta {
+            op: "import_revit".into(),
+            category: "import".into(),
+            description: "Read a Revit family (.rfa, saved by Revit 2015 to 2027) without Revit: the bodies of the product as coloured meshes in millimetres, in the family's own position, with its type and parameters. The shapes are the ones Revit saved for the type the file was last saved with; other types are listed by name only, as Revit builds their shapes when it needs them. The ceiling, wall or face block a hosted family is modelled on, hidden forms, and simplified forms for coarse views are left out. Curves come as straight pieces within 0.3 mm; there are no exact solids. Read `report`: a line that starts with INCOMPLETE or MISSING names a shape that could not be read (some free-form spline surfaces), and nothing is put in its place. Projects (.rvt) are not read. Give the file with `--file NODE.file=part.rfa` on `locust eval`, `validate`, `render`, `optimize` or `preview`, the MCP `files` argument, or the Open file button in the preview.".into(),
+            inputs: vec![
+                port("file", ValueType::Text, ParamAccess::Item, Some(json!("")), "The .rfa file as a `data:...;base64,` URL (as `--file` gives it)"),
+                port("leave_out", ValueType::Text, ParamAccess::Item, Some(json!("coverage, clearance")), "Bodies to leave out: words, with commas between, looked for in the name of a body's subcategory or material (the sound cone of a speaker, the free space around a unit). Empty keeps everything Revit shows"),
+                port("scale", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Multiplies every coordinate after they are converted to millimetres"),
+            ],
+            outputs: vec![
+                out_port("meshes", ValueType::Mesh, "One mesh per body, in its material's colour"),
+                out_port("names", ValueType::Text, "Each body's name: its subcategory, else its material, else the nested family or kind of form"),
+                out_port("mesh", ValueType::Mesh, "All bodies merged into one mesh"),
+                out_port("type", ValueType::Text, "The type the shapes are of"),
+                out_port("parameters", ValueType::Text, "The type's parameters, one `name: value` each (lengths in mm)"),
+                out_port("report", ValueType::Text, "What was read, what was left out, and anything that could not be read"),
+            ],
+        }
+    }
+
+    fn eval(&self, inputs: &BTreeMap<String, DataTree<Value>>) -> Result<Outputs, CoreError> {
+        per_branch(
+            inputs,
+            &["file", "leave_out", "scale"],
+            &["meshes", "names", "mesh", "type", "parameters", "report"],
+            |b| {
+                let text = file_text(single_item(b[0], "file")?)?;
+                let words = single_item(b[1], "leave_out")?.as_text()?;
+                let scale = scale_of(single_item(b[2], "scale")?)?;
+                let leave_out: Vec<String> = words
+                    .split(',')
+                    .map(|w| w.trim().to_lowercase())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let settings = format!("{scale:e}|{}", leave_out.join(","));
+                let family = REVIT_CACHE.get_or(text, &settings, || {
+                    let bytes = file_bytes(text)?;
+                    if FileFormat::detect(&bytes) != Some(FileFormat::Revit) {
+                        return Err(CoreError::InvalidParameter(
+                            "this is not a Revit file: use `import_step` for STEP, `import_mesh` for OBJ and STL".into(),
+                        ));
+                    }
+                    read_rfa(&bytes, scale, &leave_out)
+                })?;
+                if family.parts.is_empty() {
+                    return Err(CoreError::InvalidParameter(format!(
+                        "no shape could be read from the Revit {} family: {}",
+                        family.release,
+                        family.notes.join("; ")
+                    )));
+                }
+                let meshes: Vec<&Mesh> = family.parts.iter().map(|p| &p.mesh).collect();
+                Ok(vec![
+                    meshes.iter().map(|&m| Value::Mesh(m.clone())).collect(),
+                    family
+                        .parts
+                        .iter()
+                        .map(|p| Value::Text(p.name.clone()))
+                        .collect(),
+                    vec![Value::Mesh(Mesh::merge(&meshes)?)],
+                    vec![Value::Text(family.current_type.clone().unwrap_or_default())],
+                    family
+                        .parameters
+                        .iter()
+                        .map(|(name, value)| Value::Text(format!("{name}: {value}")))
+                        .collect(),
+                    vec![Value::Text(revit_report(&family))],
+                ])
+            },
+        )
+    }
+}
+
+/// What came of a family: the shapes that could not be read first.
+fn revit_report(family: &RevitFamily) -> String {
+    let count = family.parts.len();
+    let mut lines = vec![format!(
+        "Revit {} family{}: {count} bod{}",
+        family.release,
+        family
+            .current_type
+            .as_ref()
+            .map_or(String::new(), |t| format!(", type '{t}'")),
+        if count == 1 { "y" } else { "ies" },
+    )];
+    let failed = |n: &&String| n.starts_with("MISSING") || n.starts_with("INCOMPLETE");
+    lines.extend(family.notes.iter().filter(failed).cloned());
+    for part in &family.parts {
+        let [x, y, z] = part.mesh.bbox().map_or([0.0; 3], |b| b.size());
+        lines.push(format!(
+            "{}: {x:.1} x {y:.1} x {z:.1} mm, {} triangles, {}",
+            part.name,
+            part.mesh.faces().len(),
+            if part.complete {
+                "closed"
+            } else {
+                "not closed"
+            }
+        ));
+    }
+    lines.extend(family.notes.iter().filter(|n| !failed(n)).cloned());
+    let others: Vec<&str> = family
+        .types
+        .iter()
+        .filter(|t| Some(*t) != family.current_type.as_ref())
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        lines.push(format!(
+            "other types, whose shapes are not in the file: {}",
+            others.join(", ")
+        ));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -419,5 +546,42 @@ mod tests {
                 .to_string();
             assert!(err.contains("import_ifc"), "{err}");
         }
+    }
+
+    const TORUS: &[u8] = include_bytes!("../../algo-core/tests/revit/arc_a_2020.rfa");
+
+    fn data_url(bytes: &[u8]) -> Value {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Value::Text(format!("data:application/octet-stream;base64,{data}"))
+    }
+
+    #[test]
+    fn import_revit_reads_a_family_and_says_what_it_is() {
+        let out = run(&ImportRevitNode, vec![("file", data_url(TORUS))]).unwrap();
+        assert_eq!(items(&out, "meshes").len(), 1);
+        assert_eq!(items(&out, "names").len(), 1);
+        let mesh = items(&out, "mesh")[0].as_mesh().unwrap().clone();
+        assert!(mesh.stats().is_watertight);
+        let report = items(&out, "report")[0].as_text().unwrap().to_string();
+        assert!(report.starts_with("Revit 2020 family"), "{report}");
+        assert!(report.contains("closed"), "{report}");
+        assert!(!report.contains("MISSING"), "{report}");
+    }
+
+    #[test]
+    fn import_nodes_point_to_the_one_for_the_file() {
+        let err = run(&ImportMeshNode, vec![("file", data_url(TORUS))])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("import_revit"), "{err}");
+        let err = run(
+            &ImportRevitNode,
+            vec![("file", Value::Text("ISO-10303-21;\n".into()))],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("import_step"), "{err}");
+        let err = run(&ImportRevitNode, vec![]).unwrap_err().to_string();
+        assert!(err.contains("--file"), "{err}");
     }
 }

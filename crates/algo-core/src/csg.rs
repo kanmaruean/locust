@@ -441,7 +441,7 @@ fn polygons_to_mesh(polygons: &[BspPolygon], shift: DVec3) -> Result<Mesh> {
     }
 
     // Stitch T-junctions left by BSP splits so adjacent boundary edges align cleanly.
-    let faces = stitch_t_junctions(&vertices, faces);
+    let faces = stitch_t_junctions(&vertices, faces, 1e-5);
     if shift == DVec3::ZERO {
         return Mesh::new(vertices, faces);
     }
@@ -473,9 +473,13 @@ fn polygons_to_mesh(polygons: &[BspPolygon], shift: DVec3) -> Result<Mesh> {
 
 /// Split triangles whose edges pass strictly through another vertex in the mesh (BSP T-junctions).
 /// Uses `BTreeMap`/`BTreeSet` and midpoint-first tie breaking for 100% deterministic output.
-fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
-    const TOL: f64 = 1e-5;
-    const TOL_SQ: f64 = TOL * TOL;
+/// `tol` is how far off an edge a vertex may lie and still split it.
+pub(crate) fn stitch_t_junctions(
+    vertices: &[DVec3],
+    mut faces: Vec<[u32; 3]>,
+    tol: f64,
+) -> Vec<[u32; 3]> {
+    let tol_sq = tol * tol;
 
     for _pass in 0..16 {
         let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
@@ -516,7 +520,7 @@ fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32;
                 let pv = vertices[v as usize];
                 let dir = pv - pu;
                 let len_sq = dir.length_squared();
-                if len_sq <= TOL_SQ {
+                if len_sq <= tol_sq {
                     continue;
                 }
 
@@ -534,7 +538,7 @@ fn stitch_t_junctions(vertices: &[DVec3], mut faces: Vec<[u32; 3]>) -> Vec<[u32;
                     }
                     let proj = pu + dir * t;
                     let dist_sq = pc.distance_squared(proj);
-                    if dist_sq < TOL_SQ {
+                    if dist_sq < tol_sq {
                         let mid_dist = (t - 0.5).abs();
                         if mid_dist < best_mid_dist {
                             best_mid_dist = mid_dist;

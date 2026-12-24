@@ -21,6 +21,8 @@ pub enum FileFormat {
     Obj,
     Stl,
     Step,
+    /// A Revit file, or another Microsoft compound file.
+    Revit,
 }
 
 impl FileFormat {
@@ -35,12 +37,16 @@ impl FileFormat {
             "obj" => Some(Self::Obj),
             "stl" => Some(Self::Stl),
             "step" | "stp" | "p21" => Some(Self::Step),
+            "rfa" => Some(Self::Revit),
             _ => None,
         }
     }
 
     /// Tell the format from a file's first bytes and size.
     pub fn detect(bytes: &[u8]) -> Option<Self> {
+        if crate::revit_import::looks_like_revit(bytes) {
+            return Some(Self::Revit);
+        }
         let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
         let head = head.trim_start_matches('\u{feff}').trim_start();
         if head.starts_with("ISO-10303-21") {
@@ -79,6 +85,7 @@ impl FileFormat {
             Self::Obj => "OBJ",
             Self::Stl => "STL",
             Self::Step => "STEP",
+            Self::Revit => "Revit",
         }
     }
 }
