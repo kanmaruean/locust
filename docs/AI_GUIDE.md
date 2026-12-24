@@ -472,6 +472,8 @@ With only `points`, `texts`, `offset_mm` and `text_height_mm` notes are as befor
 
 #### An office's own template (`dxf_sheet`, `drawing_layers`)
 
+The whole way from a 3D model to a sheet on an office's template is in `examples/drawing_shop_drawing.json`.
+
 **`dxf_sheet`** takes one paper sheet (a layout) out of a DXF file and puts it on a new sheet unchanged: border, title block, logos, notes and symbols keep their fonts, sizes, colours, line weights, places and blocks. Use it whenever the user has a template of their own; `title_block_side` only draws one in Locust's style.
 
 ```json
@@ -696,6 +698,7 @@ See `examples/` for complete working graphs:
 - `examples/drawing_equipment_blocks.json` — A made-up loudspeaker and projector, modelled in 3D, as blocks for their sides, put on the plan and the front elevation of a small hall by the same points, with IDs, elevation and section marks, view titles, and equipment lists on right-angled leaders in columns left and right of the plan.
 - `examples/drawing_sheet_template.json` — An A3 shop drawing of a made-up audio-visual contractor: a plan at 1:50 and as a 1:200 key plan, in a template with logo, notes, legends, revisions and a watermark (`title_block_side` + `drawing_legend` + `drawing_image` + `drawing_layout` → `.dxf` / `.svg`); run with `--file logo.file=examples/files/heron_reed_logo.png --file mark.file=examples/files/heron_reed_logo.png`
 - `examples/drawing_referenced_plan.json` — Loudspeakers over a made-up architect's plan that stays in its own DWG (`import_dxf` + `drawing_xref` + `equipment_blocks` + `drawing_layout` → `.dxf`); run with `--file plan.file=examples/files/hall_plan.dxf`
+- `examples/drawing_shop_drawing.json` — From a 3D model to a shop drawing: a made-up hall with speakers as solids, cut and looked at, on the paper, layers and dimension style of an office's own DXF template (`drawing_section` + `equipment_blocks` + `dxf_sheet` + `drawing_layers` + `drawing_layout` → `.dxf` / `.svg`); run with `--file template.file=examples/files/heron_template.dxf --file office.file=examples/files/heron_template.dxf`
 - `examples/drawing_office_style.json` — The front wall of a made-up lecture hall in an office's dimension style, with exact text heights and fonts (`import_dxf` → `drawing_dimensions` + `title_symbol` + `drawing_notes` + `title_block_side` → `.dxf` / `.svg`); run with `--file office.file=examples/files/heron_office.dxf`
 - `examples/import_step_bracket.json` — An angle bracket read from `examples/files/angle_bracket.step` as an exact solid (`import_step`) with a cable hole cut through it; run with `--file part.file=examples/files/angle_bracket.step`
 - `examples/import_stl_lattice.json` — The same bracket read from `examples/files/angle_bracket.stl` (`import_mesh`) and filled with an octet lattice inside a skin; run with `--file part.file=examples/files/angle_bracket.stl`
