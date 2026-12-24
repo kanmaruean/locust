@@ -31,11 +31,16 @@ pub(crate) const CAPITAL: f64 = 0.716;
 /// From one line of text to the next, in capital heights: what CAD programs use for `MTEXT`.
 pub(crate) const LINE_PITCH: f64 = 5.0 / 3.0;
 
+/// A zero-width space: put between Thai words, it is where a line may end.
+pub(crate) const BREAK: char = '\u{200B}';
+
 /// The width of a character in Arial, as a part of its capital height.
 fn advance(c: char) -> f64 {
     let em = match c {
         // Thai vowels and tone marks above and below a letter.
         '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}' => 0.0,
+        // Marks a place to break a line at, and shows nothing.
+        BREAK => 0.0,
         'i' | 'j' | 'l' | '\'' | '|' => 0.24,
         ' ' | '.' | ',' | ':' | ';' | '!' | 'I' | '/' | '\\' | 'f' | 't' => 0.28,
         '(' | ')' | '-' | 'r' | '`' | '"' => 0.34,
@@ -64,32 +69,112 @@ pub(crate) fn text_size(text: &str) -> DVec2 {
     DVec2::new(width, 1.0 + LINE_PITCH * (lines - 1) as f64)
 }
 
-/// Break `text` into lines no wider than `width` capital heights: between words, or inside a
-/// word longer than a line (Thai and Chinese have no spaces to break at).
+/// Whether a line may end between two letters of a word, as in scripts written without spaces.
+/// Thai words can't be told apart without a dictionary, so this only keeps syllables' signs with
+/// their letters; a zero-width space between words says where to break instead.
+fn may_part(a: char, b: char) -> bool {
+    let thai = |c: char| ('\u{0E01}'..='\u{0E5B}').contains(&c);
+    let wide = |c: char| ('\u{2E80}'..='\u{D7FF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c);
+    if thai(a) && thai(b) {
+        let leads = ('\u{0E40}'..='\u{0E44}').contains(&a);
+        let follows = matches!(b, '\u{0E2F}' | '\u{0E30}' | '\u{0E32}' | '\u{0E33}' | '\u{0E45}' | '\u{0E46}');
+        return !leads && !follows && advance(b) > 0.0;
+    }
+    (wide(a) || wide(b)) && !"、。，．）」』！？：；".contains(b) && !"（「『".contains(a)
+}
+
+/// A word in the pieces a line may end between.
+fn pieces(word: &str) -> Vec<String> {
+    let marked = word.contains(BREAK);
+    let mut out: Vec<String> = vec![String::new()];
+    let mut last = None;
+    for c in word.chars() {
+        if c == BREAK || (!marked && last.is_some_and(|l| may_part(l, c))) {
+            out.push(String::new());
+        }
+        if c != BREAK {
+            out.last_mut().expect("never empty").push(c);
+        }
+        last = Some(c);
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+/// The longest piece of text a line can't be broken in, in capital heights.
+pub(crate) fn longest_piece(text: &str) -> f64 {
+    text.split_whitespace().flat_map(pieces).map(|p| line_width(&p)).fold(0.0, f64::max)
+}
+
+/// Break `text` into lines no wider than `width` capital heights: between words (Thai and Chinese
+/// ones too, see [`may_part`]), or inside a word longer than a line.
 pub(crate) fn wrap(text: &str, width: f64) -> Vec<String> {
     let mut out = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
         for word in paragraph.split_whitespace() {
-            let joined = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if line_width(&joined) <= width {
-                line = joined;
-                continue;
-            }
-            if !line.is_empty() {
-                out.push(std::mem::take(&mut line));
-            }
-            for c in word.chars() {
-                // A mark on a letter stays with it.
-                if !line.is_empty() && advance(c) > 0.0 && line_width(&line) + advance(c) > width {
+            for (i, piece) in pieces(word).into_iter().enumerate() {
+                let space = if i == 0 && !line.is_empty() { " " } else { "" };
+                let joined = format!("{line}{space}{piece}");
+                if line_width(&joined) <= width {
+                    line = joined;
+                    continue;
+                }
+                if !line.is_empty() {
                     out.push(std::mem::take(&mut line));
                 }
-                line.push(c);
+                for c in piece.chars() {
+                    // A mark on a letter stays with it.
+                    if !line.is_empty() && advance(c) > 0.0 && line_width(&line) + advance(c) > width {
+                        out.push(std::mem::take(&mut line));
+                    }
+                    line.push(c);
+                }
             }
         }
         out.push(line);
     }
     out
+}
+
+/// Text set to go in a box: its lines, and the capital height they are written with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Set {
+    pub lines: Vec<String>,
+    pub height: f64,
+}
+
+impl Set {
+    /// Width and height in millimetres; an empty text takes the room of one line.
+    pub fn size(&self) -> DVec2 {
+        text_size(&self.lines.join("\n")) * self.height
+    }
+}
+
+/// How text goes in a box, in paper millimetres.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fit {
+    pub width: f64,
+    /// The capital height wanted, and the smallest one that will do.
+    pub height: f64,
+    pub least: f64,
+    pub lines: usize,
+    /// How much wider than plain letters these run.
+    pub stretch: f64,
+}
+
+/// Set `text` in a box: broken into as many lines as it may have, then written smaller. A word is
+/// never cut. None when it is too long even so.
+pub(crate) fn fit(text: &str, room: Fit) -> Option<Set> {
+    let tidy: Vec<String> =
+        text.trim().split('\n').map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    let text = tidy.join("\n");
+    let steps = ((room.height - room.least) / 0.1 + 1e-9).max(0.0) as usize;
+    (0..=steps).map(|k| room.height - 0.1 * k as f64).find_map(|height| {
+        let width = room.width / room.stretch / height;
+        let lines = wrap(&text, width);
+        (lines.len() <= room.lines && longest_piece(&text) <= width).then_some(Set { lines, height })
+    })
 }
 
 /// One line of a text: its left end on the baseline, in capital heights from the text's position,

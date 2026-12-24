@@ -85,10 +85,23 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     )?;
     writeln!(w, r##"<rect width="100%" height="100%" fill="#ffffff"/>"##)?;
     let flat = drawing.flat();
+    // Pictures lie behind everything, whichever layer they are on. The file of each is there once,
+    // however often it is placed.
+    let mut files: Vec<String> = Vec::new();
+    for e in flat.back_to_front().filter(|e| flat.layers[e.layer].plotted) {
+        let Shape::Image(p) = &e.shape else { break };
+        let name = p.image.svg_name();
+        if !files.contains(&name) {
+            writeln!(w, "<defs>{}</defs>", p.image.svg())?;
+            files.push(name);
+        }
+        let image = p.svg(|p| DVec2::new(p.x - lo.x, hi.y - p.y));
+        writeln!(w, r#"<g data-layer="{}">{image}</g>"#, escape(&flat.layers[e.layer].name))?;
+    }
     for (i, layer) in flat.layers.iter().enumerate().filter(|(_, l)| l.plotted) {
         let name = escape(&layer.name);
-        let pen = |color: &str, scale: f64| {
-            let dash: Vec<String> = layer.linetype.pattern().iter().map(|x| tidy(x.abs() * scale).to_string()).collect();
+        let pen = |color: &str, dashes: f64| {
+            let dash: Vec<String> = layer.linetype.pattern().iter().map(|x| tidy(x.abs() * dashes).to_string()).collect();
             let dash = if dash.is_empty() { String::new() } else { format!(r#" stroke-dasharray="{}""#, dash.join(" ")) };
             let width = tidy(f64::from(layer.lineweight) / 100.0 * scale);
             (format!(r#"stroke="{color}" stroke-width="{width}""#), dash)
@@ -99,6 +112,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
             r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
         )?;
         let usual = (layer.color, scale);
+        let letters = layer.letters;
         // Entities in a colour of their own, or drawn for another plot scale, get groups of theirs.
         let look = |e: &Entity| match e.ink {
             Ink::Index(c) => (c, e.scale.unwrap_or(scale)),
@@ -176,10 +190,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             writeln!(w, r#"<path d="{d}"/>"#)?;
                         }
                     }
-                    Shape::Image(p) => {
-                        let [a, b, c, d] = p.corners();
-                        writeln!(w, r#"<path d="M{}L{}L{}L{}Z"/>"#, at(a), at(b), at(c), at(d))?;
-                    }
+                    Shape::Image(_) => {}
                     Shape::Insert(_) => unreachable!("taken apart above"),
                     Shape::Text { at: p, height, text, angle, align, valign } => {
                         let h = height * scale;
@@ -192,10 +203,21 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                         for (start, line) in lay_lines(text, *align, *valign).into_iter().filter(|l| !l.1.trim().is_empty()) {
                             let p = *p + turn.rotate(DVec2::new(0.0, start.y * h));
                             let (x, y) = (tidy(p.x - lo.x), tidy(hi.y - p.y));
-                            let turned = match tidy(-angle.to_degrees()) {
-                                0.0 => String::new(),
-                                deg => format!(r#" transform="rotate({deg} {x} {y})""#),
-                            };
+                            let mut changes = Vec::new();
+                            if tidy(angle.to_degrees()) != 0.0 {
+                                changes.push(format!("rotate({} {x} {y})", tidy(-angle.to_degrees())));
+                            }
+                            if letters.width != 1.0 {
+                                let k = tidy(letters.width);
+                                changes.push(format!("matrix({k} 0 0 1 {} 0)", tidy(x * (1.0 - k))));
+                            }
+                            let mut turned = String::new();
+                            if !changes.is_empty() {
+                                turned = format!(r#" transform="{}""#, changes.join(" "));
+                            }
+                            if letters.bold {
+                                turned += r#" font-weight="bold""#;
+                            }
                             writeln!(
                                 w,
                                 r##"<text x="{x}" y="{y}" font-size="{}" font-family="Arial, Helvetica, sans-serif" text-anchor="{anchor}" fill="{}" stroke="none"{turned}>{}</text>"##,

@@ -4,6 +4,8 @@
 
 mod annotations;
 mod blocks;
+mod fonts;
+mod images;
 mod tables;
 
 use std::fmt::Display;
@@ -13,6 +15,7 @@ use glam::{DVec2, DVec3};
 
 use annotations::DimBlock;
 use blocks::Definition;
+use images::Pictures;
 use tables::Tables;
 
 use super::{Drawing, Fill, HATCH_SPACING, Ink, Linetype, Path, Shape, bad, tidy};
@@ -247,7 +250,7 @@ impl<'a, W: Write> Dxf<'a, W> {
     /// Everything on a drawing, whose plot scale is `scale`, into the block being written.
     fn entities(&mut self, drawing: &Drawing, scale: f64, dims: &mut Vec<DimBlock>) -> Result<()> {
         let names = self.tables.layer_names(drawing);
-        for e in &drawing.entities {
+        for e in drawing.back_to_front() {
             self.ink = e.ink;
             self.shape(&names[e.layer], &e.shape, e.scale.unwrap_or(scale), dims)?;
         }
@@ -292,7 +295,7 @@ impl<'a, W: Write> Dxf<'a, W> {
             Shape::Fill(f) => self.fill(layer, f),
             Shape::Solid(p) => self.solid(layer, *p),
             Shape::Insert(i) => self.insert(layer, i, scale),
-            Shape::Image(_) => Err(bad("pictures can't be written to DXF yet")),
+            Shape::Image(p) => self.picture(layer, p),
             Shape::Text { at, height, text, angle, align, valign } => {
                 self.text(layer, *at, height * scale, text, *angle, (*align, *valign))
             }
@@ -395,7 +398,9 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let scale = drawing.resolved_scale();
 
     // Entities first, into memory, so the header can say which handles are taken.
-    let tables = Tables::of(drawing);
+    let mut tables = Tables::of(drawing);
+    tables.pictures = Pictures::of(drawing)?;
+    let tables = tables;
     let styles = &tables.styles;
     if !drawing.layouts.is_empty() {
         return Err(bad("sheets can't be written to DXF yet"));
@@ -405,7 +410,8 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let zero = drawing.layers.iter().any(|l| l.name == "0");
     let named = tables.layers.len() - !zero as usize;
     let fixed = FIRST_FREE + (2 * named + styles.len()) as u32 + 16;
-    let mut d = Dxf { w: &mut body, next: fixed, owner: MODEL, paper: false, ink: Ink::ByLayer, tables: &tables };
+    let first = tables.fonts.number(tables.pictures.number(fixed));
+    let mut d = Dxf { w: &mut body, next: first, owner: MODEL, paper: false, ink: Ink::ByLayer, tables: &tables };
     d.entities(drawing, scale, &mut dims)?;
     let mut blocks: Vec<Definition> = Vec::new();
     for b in &tables.blocks {
@@ -457,6 +463,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(280, 0)?;
         d.put(281, 0)?;
     }
+    d.picture_classes()?;
     d.put(0, "ENDSEC")?;
 
     d.section("TABLES")?;
@@ -532,17 +539,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     }
     d.put(0, "ENDTAB")?;
 
-    d.table("STYLE", T_STYLE, 1)?;
-    d.record("STYLE", STYLE_STANDARD, T_STYLE, "AcDbTextStyleTableRecord", "Standard")?;
-    d.put(70, 0)?;
-    for (code, v) in [(40, 0.0), (41, 1.0), (50, 0.0)] {
-        d.num(code, v)?;
-    }
-    d.put(71, 0)?;
-    d.num(42, 2.5)?;
-    d.put(3, "arial.ttf")?;
-    d.put(4, "")?;
-    d.put(0, "ENDTAB")?;
+    d.text_styles(blocks.iter().map(|b| &b.body[..]).chain([&body[..]]))?;
     for (name, h) in [("VIEW", T_VIEW), ("UCS", T_UCS)] {
         d.table(name, h, 0)?;
         d.put(0, "ENDTAB")?;
@@ -620,16 +617,14 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     d.put(0, "ENDSEC")?;
 
     d.section("OBJECTS")?;
-    d.dictionary(
-        ROOT,
-        0,
-        &[
-            ("ACAD_GROUP", GROUPS),
-            ("ACAD_LAYOUT", LAYOUTS),
-            ("ACAD_MLINESTYLE", MLINE_STYLES),
-            ("ACAD_PLOTSTYLENAME", PLOT_STYLES),
-        ],
-    )?;
+    let mut root = vec![
+        ("ACAD_GROUP", GROUPS),
+        ("ACAD_LAYOUT", LAYOUTS),
+        ("ACAD_MLINESTYLE", MLINE_STYLES),
+        ("ACAD_PLOTSTYLENAME", PLOT_STYLES),
+    ];
+    root.splice(1..1, tables.pictures.dictionaries());
+    d.dictionary(ROOT, 0, &root)?;
     d.dictionary(GROUPS, ROOT, &[])?;
     d.dictionary(LAYOUTS, ROOT, &[("Model", MODEL_LAYOUT), ("Layout1", PAPER_LAYOUT)])?;
     d.dictionary(MLINE_STYLES, ROOT, &[("Standard", MLINE_STANDARD)])?;
@@ -661,6 +656,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(62, 256)?;
         d.put(6, "BYLAYER")?;
     }
+    d.picture_objects()?;
     d.layout("Model", MODEL_LAYOUT, MODEL, 0, (lo, hi))?;
     d.layout("Layout1", PAPER_LAYOUT, PAPER, 1, (DVec2::ZERO, DVec2::new(420.0, 297.0)))?;
     d.put(0, "ENDSEC")?;

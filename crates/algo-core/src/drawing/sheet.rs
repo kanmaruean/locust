@@ -313,8 +313,22 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
             ..block.clone()
         };
         for e in &mut block.entities {
-            if let Shape::Text { text, .. } = &mut e.shape {
-                *text = text.replace("<SCALE>", &scale_label(scale)).replace("<PAPER>", &page.paper.name);
+            let fill = |t: &mut String| {
+                if t.contains('<') {
+                    *t = t.replace("<SCALE>", &scale_label(scale)).replace("<PAPER>", &page.paper.name);
+                }
+            };
+            match &mut e.shape {
+                Shape::Text { text, .. } => fill(text),
+                Shape::Insert(i) => {
+                    // What a block says by default can hold them as well as what it was given.
+                    let given = |tag: &str| i.values.iter().any(|v| v.0.eq_ignore_ascii_case(tag));
+                    let attributes = i.block.attributes.iter().filter(|a| a.default.contains('<') && !given(&a.tag));
+                    let defaults: Vec<_> = attributes.map(|a| (a.tag.clone(), a.default.clone())).collect();
+                    i.values.extend(defaults);
+                    i.values.iter_mut().for_each(|v| fill(&mut v.1));
+                }
+                _ => {}
             }
         }
         out.add_moved(&block, by);
@@ -337,7 +351,7 @@ fn framed(lay_out: impl Fn(f64) -> Drawing, plot_scale: f64, drawings: &[&Drawin
     Ok(out)
 }
 
-fn rectangle(lo: DVec2, hi: DVec2) -> Shape {
+pub(super) fn rectangle(lo: DVec2, hi: DVec2) -> Shape {
     let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
     Shape::Path(Path { vertices: corners.map(|p| (p, 0.0)).to_vec(), closed: true })
 }

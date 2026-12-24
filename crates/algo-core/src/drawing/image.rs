@@ -1,9 +1,22 @@
-//! Pictures on drawings: logos and watermarks. A DXF file can't hold a picture, only its path, so
-//! the picture's own file goes with it.
+//! Pictures on drawings: logos and watermarks, read from PNG and JPEG files. A DXF file can't hold
+//! a picture, only its path, so the picture's own file goes with it.
 
+mod paint;
+
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use glam::DVec2;
+
+use super::{Block, Drawing, Entity, Shape, bad};
+use crate::error::Result;
+
+/// Largest picture file, in bytes.
+const MAX_FILE: usize = 32 * 1024 * 1024;
+/// Most pixels of one picture: A3 at 450 dots to the inch.
+const MAX_PIXELS: u64 = 40_000_000;
+/// Longest side in pixels.
+const MAX_SIDE: u32 = 32_768;
 
 /// A picture file.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,4 +50,257 @@ impl Picture {
     pub fn corners(&self) -> [DVec2; 4] {
         [self.at, self.at + self.across, self.at + self.across + self.up, self.at + self.up]
     }
+}
+
+/// The kinds of picture file both read here and shown by CAD programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Png,
+    Jpeg,
+}
+
+impl Kind {
+    fn of(file: &[u8]) -> Result<Self> {
+        if file.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Ok(Self::Png);
+        }
+        if file.starts_with(b"\xFF\xD8\xFF") {
+            return Ok(Self::Jpeg);
+        }
+        let head = String::from_utf8_lossy(&file[..file.len().min(400)]).to_ascii_lowercase();
+        let found = match file {
+            _ if head.contains("<svg") => "an SVG file",
+            [b'G', b'I', b'F', ..] => "a GIF file",
+            [b'B', b'M', ..] => "a BMP file",
+            [b'%', b'P', b'D', b'F', ..] => "a PDF file",
+            [b'I', b'I', b'*', 0, ..] | [b'M', b'M', 0, b'*', ..] => "a TIFF file",
+            [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "a WebP file",
+            _ => "something else",
+        };
+        Err(bad(format!("a picture has to be a PNG or JPEG file, and this is {found}; save it as PNG and give that")))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+        }
+    }
+
+    fn endings(self) -> &'static [&'static str] {
+        match self {
+            Self::Png => &["png"],
+            Self::Jpeg => &["jpg", "jpeg"],
+        }
+    }
+
+    fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// Whether a path starts at a disk's root, on Windows or elsewhere.
+fn is_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(['/', '\\']) || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+impl Image {
+    /// Read a PNG or JPEG file. `path` is what a DXF file will call it; when empty, a name made
+    /// from the file's contents, so that two pictures never get the same one.
+    pub fn read(path: &str, file: Vec<u8>) -> Result<Self> {
+        if file.len() > MAX_FILE {
+            return Err(bad(format!("the picture file is larger than {} MB; make the picture smaller", MAX_FILE >> 20)));
+        }
+        let kind = Kind::of(&file)?;
+        let path = match path.trim() {
+            "" => format!("picture-{:08x}.{}", fingerprint(&file), kind.endings()[0]),
+            p => checked_path(p, kind)?,
+        };
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+        let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string();
+        let (pixels, rgba) = match kind {
+            Kind::Png => read_png(&file)?,
+            Kind::Jpeg => read_jpeg(&file)?,
+        };
+        Ok(Self { name, path, file, pixels, rgba })
+    }
+
+    /// Whether any of it lets the paper show through.
+    pub fn is_transparent(&self) -> bool {
+        self.rgba.iter().skip(3).step_by(4).any(|&a| a < 255)
+    }
+
+    /// The folders and file name to write the picture to, from where a drawing is saved; none when
+    /// its path is absolute or leads out of that folder.
+    pub fn beside_drawing(&self) -> Option<Vec<&str>> {
+        let parts: Vec<&str> = self.path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
+        (!is_absolute(&self.path) && !parts.is_empty() && !parts.contains(&"..")).then_some(parts)
+    }
+}
+
+/// A path as given, checked for what no system takes. It may lead out of the drawing's folder
+/// (`..\\..\\logo.jpg`): sets of drawings often share their logos.
+fn checked_path(path: &str, kind: Kind) -> Result<String> {
+    let drive = if is_absolute(path) { 2 } else { 0 };
+    if path.chars().any(char::is_control) || path.chars().skip(drive).any(|c| "<>:\"|?*".contains(c)) {
+        return Err(bad(format!("`{path}` can't be a file's path: leave out < > : \" | ? *")));
+    }
+    let ending = path.rsplit(['/', '\\']).next().unwrap_or("").rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    if !ending.is_some_and(|e| kind.endings().contains(&e.as_str())) {
+        return Err(bad(format!("the picture is a {} file, so its path has to end in .{}; got `{path}`", kind.name(), kind.endings()[0])));
+    }
+    Ok(path.to_string())
+}
+
+/// A short number that tells files apart (FNV-1a).
+fn fingerprint(file: &[u8]) -> u32 {
+    file.iter().fold(0x811c_9dc5, |h: u32, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
+}
+
+fn check_size(w: u32, h: u32) -> Result<()> {
+    if w == 0 || h == 0 {
+        return Err(bad("the picture has no pixels"));
+    }
+    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(bad(format!(
+            "the picture is {w} x {h} pixels; at most {} million pixels and {MAX_SIDE} on a side can be used. Make it smaller: 300 pixels to the inch is plenty on paper",
+            MAX_PIXELS / 1_000_000
+        )));
+    }
+    Ok(())
+}
+
+type Pixels = ([u32; 2], Vec<u8>);
+
+fn read_png(file: &[u8]) -> Result<Pixels> {
+    let fail = |e: png::DecodingError| bad(format!("the PNG file can't be read: {e}"));
+    let limits = png::Limits { bytes: 8 * MAX_PIXELS as usize };
+    let mut decoder = png::Decoder::new_with_limits(file, limits);
+    // Palettes, few bits and 16 bits all become 8 bits a channel, transparent colours opacity.
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(fail)?;
+    let [w, h] = [reader.info().width, reader.info().height];
+    check_size(w, h)?;
+    let mut data = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut data).map_err(fail)?;
+    data.truncate(frame.buffer_size());
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => data,
+        png::ColorType::Rgb => data.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => data.as_chunks().0.iter().flat_map(|&[g, a]| [g, g, g, a]).collect(),
+        _ => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+    };
+    whole([w, h], rgba)
+}
+
+fn read_jpeg(file: &[u8]) -> Result<Pixels> {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+
+    let fail = |e: zune_jpeg::errors::DecodeErrors| bad(format!("the JPEG file can't be read: {e}"));
+    let options = DecoderOptions::default()
+        .set_max_width(MAX_SIDE as usize)
+        .set_max_height(MAX_SIDE as usize)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(file), options);
+    decoder.decode_headers().map_err(fail)?;
+    let (w, h) = decoder.dimensions().ok_or_else(|| bad("the JPEG file doesn't say how big it is"))?;
+    let (w, h) = (w as u32, h as u32);
+    check_size(w, h)?;
+    let data = decoder.decode().map_err(fail)?;
+    whole([w, h], data.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect())
+}
+
+fn whole(size: [u32; 2], rgba: Vec<u8>) -> Result<Pixels> {
+    if rgba.len() as u64 != 4 * u64::from(size[0]) * u64::from(size[1]) {
+        return Err(bad("the picture file ends before the picture does"));
+    }
+    Ok((size, rgba))
+}
+
+impl Drawing {
+    /// What is on the drawing in the order it is drawn: pictures first, so that a watermark or a
+    /// logo never covers lines and text, then the rest as it comes.
+    pub(crate) fn back_to_front(&self) -> impl Iterator<Item = &Entity> {
+        let picture = |e: &&Entity| matches!(e.shape, Shape::Image(_));
+        self.entities.iter().filter(picture).chain(self.entities.iter().filter(move |e| !picture(e)))
+    }
+
+    /// The pictures on the drawing, its blocks and its sheets, each file once: a DXF of it holds
+    /// only their paths. Fails when two different pictures go by one path.
+    pub fn pictures(&self) -> Result<Vec<Arc<Image>>> {
+        fn add(d: &Drawing, seen: &mut Vec<*const Block>, out: &mut Vec<Arc<Image>>) -> Result<()> {
+            for e in &d.entities {
+                match &e.shape {
+                    Shape::Image(p) => add_picture(out, &p.image)?,
+                    // What an external reference shows is in its own file.
+                    Shape::Insert(i) if i.block.link.is_none() && !seen.contains(&Arc::as_ptr(&i.block)) => {
+                        seen.push(Arc::as_ptr(&i.block));
+                        add(&i.block.drawing, seen, out)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        let (mut seen, mut out) = (Vec::new(), Vec::new());
+        add(self, &mut seen, &mut out)?;
+        self.layouts.iter().try_for_each(|l| add(&l.sheet, &mut seen, &mut out))?;
+        Ok(out)
+    }
+}
+
+/// The place in `list` of the file a picture shows.
+pub(crate) fn picture_file(list: &[Arc<Image>], image: &Arc<Image>) -> Option<usize> {
+    // Windows and macOS take paths that differ only in case for one file.
+    let plain = |i: &Image| i.path.to_lowercase().replace('\\', "/").trim_start_matches("./").to_string();
+    let wanted = plain(image);
+    list.iter().position(|i| Arc::ptr_eq(i, image) || plain(i) == wanted)
+}
+
+/// Add a picture's file unless it is there already.
+fn add_picture(list: &mut Vec<Arc<Image>>, image: &Arc<Image>) -> Result<()> {
+    match picture_file(list, image) {
+        Some(i) if Arc::ptr_eq(&list[i], image) || list[i].file == image.file => {}
+        Some(_) => {
+            return Err(bad(format!("two different pictures both have the path `{}`; give each a `path` of its own", image.path)));
+        }
+        None => list.push(Arc::clone(image)),
+    }
+    Ok(())
+}
+
+/// Averages of blocks of pixels: a picture made smaller by whole factors.
+fn shrunk(image: &Image, by: [usize; 2]) -> (Cow<'_, [u8]>, [usize; 2]) {
+    let [w, h] = image.pixels.map(|n| n as usize);
+    if by == [1, 1] {
+        return (Cow::Borrowed(&image.rgba), [w, h]);
+    }
+    let size = [w.div_ceil(by[0]), h.div_ceil(by[1])];
+    let mut out = Vec::with_capacity(4 * size[0] * size[1]);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let (mut sum, mut count) = ([0u64; 4], 0);
+            for row in y * by[1]..((y + 1) * by[1]).min(h) {
+                let start = 4 * (row * w + x * by[0]);
+                let end = 4 * (row * w + ((x + 1) * by[0]).min(w));
+                for &[r, g, b, a] in image.rgba[start..end].as_chunks().0 {
+                    let a = u64::from(a);
+                    // Clear pixels have no colour to add.
+                    for (s, c) in sum.iter_mut().zip([r, g, b]) {
+                        *s += u64::from(c) * a;
+                    }
+                    sum[3] += a;
+                    count += 1;
+                }
+            }
+            let part = |s: u64| if sum[3] == 0 { 255 } else { ((s + sum[3] / 2) / sum[3]) as u8 };
+            out.extend([part(sum[0]), part(sum[1]), part(sum[2]), ((sum[3] + count / 2) / count.max(1)) as u8]);
+        }
+    }
+    (Cow::Owned(out), size)
 }

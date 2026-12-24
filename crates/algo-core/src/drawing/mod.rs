@@ -24,6 +24,8 @@ mod section;
 mod sheet;
 mod source;
 mod svg;
+mod table;
+mod template;
 mod text;
 mod view;
 
@@ -54,6 +56,8 @@ pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
 pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
 pub use source::Source;
 pub use svg::write_svg;
+pub use table::{Cell, Column, Laid, LegendItem, LegendStyle, Table, layer_sample, legend};
+pub use template::{KeyPlanAt, Labelled, Section, SideBlock, Template};
 pub use text::{Align, VAlign};
 pub use view::{SquareEnd, ViewFrame, ViewSpec, curves_drawing, view_drawing};
 
@@ -107,11 +111,35 @@ pub struct Layer {
     pub frozen: bool,
     /// Shown on screen only when false, such as the edges of viewports.
     pub plotted: bool,
+    /// How texts on it are written.
+    pub letters: Letters,
+}
+
+/// How the texts of a layer are written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Letters {
+    pub bold: bool,
+    /// Their width: 1 as the font has them, 0.85 for the narrow ones usual in tables.
+    pub width: f64,
+}
+
+impl Default for Letters {
+    fn default() -> Self {
+        Self { bold: false, width: 1.0 }
+    }
+}
+
+impl Letters {
+    /// How much wider than plain letters these run.
+    pub(crate) fn stretch(self) -> f64 {
+        // Arial's bold capitals are 8 % wider than its others.
+        if self.bold { 1.08 * self.width } else { self.width }
+    }
 }
 
 impl Layer {
     pub fn new(name: impl Into<String>, color: u8, linetype: Linetype, lineweight: u16) -> Self {
-        Self { name: name.into(), color, linetype, lineweight, frozen: false, plotted: true }
+        Self { name: name.into(), color, linetype, lineweight, frozen: false, plotted: true, letters: Letters::default() }
     }
 }
 
@@ -366,6 +394,11 @@ impl Shape {
 
     /// Lower and upper corners, exact for arcs. Text is sized by `scale`, its width estimated.
     fn bounds(&self, scale: f64) -> Option<(DVec2, DVec2)> {
+        self.bounds_in(scale, 1.0)
+    }
+
+    /// The same for letters `stretch` times as wide as plain ones.
+    fn bounds_in(&self, scale: f64, stretch: f64) -> Option<(DVec2, DVec2)> {
         let mut lo = DVec2::splat(f64::INFINITY);
         let mut hi = DVec2::splat(f64::NEG_INFINITY);
         let mut add = |p: DVec2| {
@@ -421,7 +454,7 @@ impl Shape {
             }
             Self::Text { at, height, text, angle, align, valign } => {
                 let h = height * scale;
-                let size = text_size(text) * h;
+                let size = text_size(text) * h * DVec2::new(stretch, 1.0);
                 let x = match align {
                     Align::Left => 0.0,
                     Align::Center => -0.5 * size.x,
@@ -525,6 +558,13 @@ impl Drawing {
         self.entities.push(Entity::new(layer, shape));
     }
 
+    /// The drawing moved by `by`.
+    pub fn at(&self, by: DVec2) -> Self {
+        let mut out = Self { plot_scale: self.plot_scale, ..Self::default() };
+        out.add_moved(self, by);
+        out
+    }
+
     /// Lower and upper corners of everything drawn.
     pub fn bounds(&self) -> Option<(DVec2, DVec2)> {
         let scale = if self.plot_scale > 0.0 { self.plot_scale } else { self.auto_scale() };
@@ -535,8 +575,13 @@ impl Drawing {
         self.entities
             .iter()
             .filter(|e| keep(&e.shape))
-            .filter_map(|e| e.shape.bounds(e.scale.unwrap_or(scale)))
+            .filter_map(|e| e.shape.bounds_in(e.scale.unwrap_or(scale), self.stretch(e.layer)))
             .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+    }
+
+    /// How much wider than plain letters those of a layer run.
+    pub(crate) fn stretch(&self, layer: usize) -> f64 {
+        self.layers.get(layer).map_or(1.0, |l| l.letters.stretch())
     }
 
     /// Corners of the geometry alone, without text, dimensions and notes.
@@ -604,22 +649,25 @@ impl Drawing {
         let tol = 2e-4 * (hi - lo).length();
         let usual = self.resolved_scale();
         let pieces = |lines: Vec<(DVec2, DVec2)>| lines.into_iter().map(|(a, b)| (vec![a, b], false)).collect();
-        let lines = |s: &Shape, scale: f64| match s {
+        let lines = |s: &Shape, scale: f64, stretch: f64| match s {
             Shape::Hatch(loops) => pieces(hatch_lines(loops, HATCH_SPACING * scale, tol)),
             Shape::Fill(f) if !f.is_solid() => pieces(f.pattern(tol)),
             Shape::Text { at, height, text, angle, align, valign } => {
                 let turn = DVec2::from_angle(*angle) * height * scale;
                 strokes(text, *align, *valign)
                     .into_iter()
-                    .map(|(a, b)| (vec![*at + turn.rotate(a), *at + turn.rotate(b)], false))
+                    .map(|(a, b)| [a, b].map(|p| *at + turn.rotate(p * DVec2::new(stretch, 1.0))))
+                    .map(|line| (line.to_vec(), false))
                     .collect()
             }
             s => s.outlines(tol),
         };
         let mut out = Vec::new();
-        for e in &self.flat().entities {
+        let flat = self.flat();
+        for e in &flat.entities {
             let scale = e.scale.unwrap_or(usual);
-            out.extend(e.shape.drawn(scale).iter().flat_map(|s| lines(s, scale)));
+            let stretch = flat.stretch(e.layer);
+            out.extend(e.shape.drawn(scale).iter().flat_map(|s| lines(s, scale, stretch)));
         }
         out
     }
