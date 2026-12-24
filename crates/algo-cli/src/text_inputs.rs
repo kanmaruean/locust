@@ -1,6 +1,6 @@
 //! Files passed into a graph's inputs from the command line: `--text NODE.PORT=FILE` for text such
 //! as an EPW weather file for `weather_data`, `--file NODE.PORT=FILE` for any file, such as a mesh
-//! or STEP part for `import_mesh` / `import_step` (a binary file goes in as a base64 `data:` URL),
+//! or STEP part for `import_mesh` / `import_step` / `import_ifc` (a binary file goes in as a base64 `data:` URL),
 //! and the MCP tools' `files` argument, which works like `--file`. The text is set as that input's
 //! literal value for this run only, replacing a wire into the input if there is one; graphs written
 //! back out (by `optimize`) get the input's original value and wire again, so they do not carry the

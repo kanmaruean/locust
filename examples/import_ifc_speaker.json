@@ -1,0 +1,28 @@
+{
+  "version": "0.1",
+  "name": "import_ifc_speaker",
+  "description": "Draw a maker's product from its IFC file: `import_ifc` reads a wall speaker where it hangs in its room, `orient` brings it from its own axes to the origin, and three `drawing_view`s show it from the top, the front and the side, laid out on one sheet in millimetres. The speaker (180 x 150 x 280 mm) is made up for this example. Run with the file: locust eval examples/import_ifc_speaker.json --file part.file=examples/files/wall_speaker.ifc -o speaker.dxf",
+  "nodes": [
+    { "id": "part", "op": "import_ifc" },
+    { "id": "level", "op": "orient", "inputs": { "to": "XY" } },
+    { "id": "top", "op": "drawing_view", "inputs": { "view": "top", "hidden_lines": false } },
+    { "id": "front", "op": "drawing_view", "inputs": { "view": "back", "hidden_lines": false } },
+    { "id": "side", "op": "drawing_view", "inputs": { "view": "right", "hidden_lines": false } },
+    { "id": "two_views", "op": "merge_lists" },
+    { "id": "all_views", "op": "merge_lists" },
+    { "id": "sheet", "op": "drawing_sheet", "inputs": { "arrange": "row", "titles": ["TOP", "FRONT", "SIDE"] } }
+  ],
+  "wires": [
+    { "from": "part.meshes", "to": "level.geometry" },
+    { "from": "part.planes", "to": "level.from" },
+    { "from": "level.geometry", "to": "top.geometry" },
+    { "from": "level.geometry", "to": "front.geometry" },
+    { "from": "level.geometry", "to": "side.geometry" },
+    { "from": "top.drawing", "to": "two_views.a" },
+    { "from": "front.drawing", "to": "two_views.b" },
+    { "from": "two_views.list", "to": "all_views.a" },
+    { "from": "side.drawing", "to": "all_views.b" },
+    { "from": "all_views.list", "to": "sheet.drawings" }
+  ],
+  "outputs": ["sheet.drawing", "part.report"]
+}
