@@ -77,6 +77,7 @@ impl NodeOp for ImportDxfNode {
                 port("scale", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), "Multiplies every coordinate after the unit is converted to mm"),
                 optional_port("layers", ValueType::Text, ParamAccess::List, "Read only what lies on these layers; `*` stands for any letters (`A-*`). Unwired: all"),
                 optional_port("skip_layers", ValueType::Text, ParamAccess::List, "Leave out what lies on these layers, such as `*FURNITURE*`"),
+                port("annotative", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Show annotative texts, dimensions and blocks. AutoCAD shows each only in views of the scales it was made for, and Locust in all of them: try false when a plan shows more text than its plot from CAD does (`report` counts them)"),
             ],
             outputs: vec![
                 out_port("drawing", ValueType::Drawing, "The file's model, with its blocks in place"),
@@ -91,7 +92,7 @@ impl NodeOp for ImportDxfNode {
 
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let outs = ["drawing", "blocks", "block_names", "layers", "base", "report"];
-        per_branch_with(inputs, &["file", "unit", "scale"], &["layers", "skip_layers"], &outs, |b, optional| {
+        per_branch_with(inputs, &["file", "unit", "scale", "annotative"], &["layers", "skip_layers"], &outs, |b, optional| {
             let text = file_text(single_item(b[0], "file")?)?;
             let name = single_item(b[1], "unit")?.as_text()?.trim().to_ascii_lowercase();
             let unit = match name.as_str() {
@@ -108,6 +109,7 @@ impl NodeOp for ImportDxfNode {
                 scale: scale_of(single_item(b[2], "scale")?)?,
                 layers: patterns(optional[0])?,
                 skip_layers: patterns(optional[1])?,
+                annotative: flag(b[3], "annotative")?,
             };
             let read = CACHE.get_or(text, &format!("{options:?}"), || read_dxf_with(&file_bytes(text)?, &options))?;
             let names = read.drawing.layers.iter().map(|l| Value::Text(l.name.clone())).collect();

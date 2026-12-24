@@ -304,7 +304,28 @@ impl<'a, 'f> Build<'a, 'f> {
         }
         // Layer 0 of a block shows on the layer the block is put on.
         let inherited = zero && target.is_block && place.host.is_none();
-        (inherited || self.wanted(look.layer)).then_some(look)
+        if !inherited && !self.wanted(look.layer) {
+            return None;
+        }
+        // The definition of an attribute shows nothing by itself.
+        let seen = i.kind != "ATTDEF" || !(target.is_block || place.host.is_some());
+        (!seen || !self.is_annotative(i) || self.shows_annotative()).then_some(look)
+    }
+
+    /// Whether CAD programs show an entity only in views of the scales it was made for.
+    fn is_annotative(&self, i: &Item<'a, 'f>) -> bool {
+        i.is_annotative()
+            || i.kind == "INSERT" && self.tables.annotative.contains(&self.letters.name(i.text(2).unwrap_or(b"")).to_uppercase())
+    }
+
+    /// Count something annotative, and say whether it is to be shown.
+    fn shows_annotative(&mut self) -> bool {
+        self.notes.count(if self.options.annotative {
+            "# annotative objects (texts, dimensions, blocks) are shown; AutoCAD shows each only at the scales it was made for: `annotative` false leaves them out"
+        } else {
+            "# annotative objects (texts, dimensions, blocks) are left out, as `annotative` is false"
+        });
+        self.options.annotative
     }
 
     /// Put a shape on the drawing, unless it is nothing or nonsense.
@@ -666,6 +687,9 @@ impl<'a, 'f> Build<'a, 'f> {
             let hidden = a.flags(70) & 1 == 1;
             let same = block.attributes[n].invisible == hidden
                 && places[n].iter().any(|there| same_place(&here, size, there, self.plot * mean_scale(&m.matrix2)));
+            if same && !hidden && !text.trim().is_empty() && a.is_annotative() && !self.shows_annotative() {
+                continue;
+            }
             if same || hidden {
                 insert.values[n].1 = text;
             } else {
