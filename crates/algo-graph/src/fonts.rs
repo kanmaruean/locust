@@ -25,6 +25,16 @@ pub(crate) fn heading_port() -> PortSpec {
     port("heading_font", ValueType::Text, ParamAccess::Item, Some(json!("")), HEADING_FONT)
 }
 
+/// A height or another size that goes by the others when it is left at 0.
+pub(crate) fn size_port(name: &str, what: &str) -> PortSpec {
+    port(name, ValueType::Number, ParamAccess::Item, Some(json!(0.0)), what)
+}
+
+/// Its value.
+pub(crate) fn size_of(slice: &[Value], name: &str) -> Result<Option<f64>, CoreError> {
+    Ok(Some(number(slice, name)?).filter(|v| *v != 0.0))
+}
+
 /// The letters a `font` port names.
 pub(crate) fn letters(slice: &[Value], name: &str) -> Result<Letters, CoreError> {
     Letters::named(single_item(slice, name)?.as_text()?)

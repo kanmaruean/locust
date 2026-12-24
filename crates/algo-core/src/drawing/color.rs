@@ -51,6 +51,12 @@ pub fn index_rgb(index: u8) -> [u8; 3] {
     }
 }
 
+/// The colour an index is plotted in on white paper: its own, but black for 7. 255 is white, which
+/// covers what lies under it.
+pub(super) fn plotted_rgb(index: u8) -> [u8; 3] {
+    if index == 7 { [0; 3] } else { index_rgb(index) }
+}
+
 /// The index nearest a colour, for files that can't hold true colours. Black gives 7, which is
 /// black on paper.
 pub fn nearest_index(rgb: [u8; 3]) -> u8 {

@@ -455,6 +455,30 @@ fn drawings_with_sheets_join_into_one_set() {
 }
 
 #[test]
+fn sheets_are_in_the_colours_of_a_plotter() {
+    let square = |k: f64| rectangle(at(k, k), at(100.0 - k, 100.0 - k));
+    let mut sheet = Drawing { plot_scale: 1.0, ..Drawing::default() };
+    // Red, with white in the middle that covers it.
+    for (color, k) in [(1, 10.0), (255, 40.0)] {
+        let layer = sheet.layer(Layer::new(format!("C{color}"), color, Linetype::Continuous, 5));
+        sheet.push(layer, Shape::Fill(Fill::solid(vec![square(k)])));
+    }
+    let paper = Paper::from_name("100x100").unwrap();
+    let on_sheet = Drawing { layouts: vec![Layout { sheet: sheet.clone(), paper, ..sheet_of("A", Vec::new()) }], ..Drawing::default() };
+    let (plotted, screen) = (svg(&on_sheet), svg(&sheet));
+    assert!(plotted.contains("#ff0000") && !plotted.contains("#606060"), "{plotted}");
+    assert!(screen.contains("#606060"), "{screen}");
+
+    let mut file = Vec::new();
+    render_drawing_png(&on_sheet, 200, 200, &mut file).unwrap();
+    let mut reader = ::png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
+    let mut rgb = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut rgb).unwrap();
+    let pixel = |x: usize, y: usize| [0, 1, 2].map(|c| rgb[(y * 200 + x) * 3 + c]);
+    assert_eq!((pixel(50, 100), pixel(100, 100)), ([255, 0, 0], [255; 3]));
+}
+
+#[test]
 fn pictures_of_a_set_show_its_sheets() {
     let (d, _) = set();
     let whole = svg(&d);

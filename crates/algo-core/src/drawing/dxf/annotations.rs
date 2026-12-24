@@ -43,8 +43,9 @@ struct NoteLook {
     /// Length of the arrow, or how far the dot is across.
     size: f64,
     dot: bool,
-    /// Between the leader and the text.
+    /// Between the leader and the text, and whether that is its own.
     gap: f64,
+    set: bool,
     /// Text stands on the end of its leader, not beside it.
     above: bool,
 }
@@ -52,7 +53,7 @@ struct NoteLook {
 impl NoteLook {
     fn of(n: &Note) -> Self {
         let dot = n.end == LeaderEnd::Dot;
-        Self { size: if dot { n.dot() } else { n.arrow }, dot, gap: n.gap(), above: n.meets == LeaderMeets::Underline }
+        Self { size: if dot { n.dot() } else { n.arrow }, dot, gap: n.gap(), set: n.gap.is_some(), above: n.meets == LeaderMeets::Underline }
     }
 }
 
@@ -150,7 +151,8 @@ impl Style {
         let scale = if self.other { format!("-AT{}", self.scale) } else { String::new() };
         if let Some(n) = self.note {
             let (end, above) = (if n.dot { "DOT" } else { "ARROW" }, if n.above { "-ABOVE" } else { "" });
-            return format!("LOCUST-NOTE-{}MM-{end}-{}MM{above}{scale}", self.look.text_height, n.size).replace('.', "_");
+            let gap = if n.set { format!("-GAP{}", n.gap) } else { String::new() };
+            return format!("LOCUST-NOTE-{}MM-{end}-{}MM{gap}{above}{scale}", self.look.text_height, n.size).replace('.', "_");
         }
         let letters = if self.letters == Letters::default() { String::new() } else { format!("-{}", style_name(self.letters)) };
         format!("LOCUST-{kind}-{}-{}MM{times}{scale}{letters}", self.look.decimals, self.look.text_height).replace('.', "_")

@@ -268,7 +268,8 @@ impl Flattening<'_> {
             }
             let letters = block.drawing.letters_of(e);
             for shape in e.shape.drawn_in(paper, letters).iter() {
-                let (_, ink, _) = look(e.shape.ink_of(shape, e.ink), e.pen, spot);
+                let (ink, pen) = e.shape.look_of(shape, e.ink, e.pen);
+                let (_, ink, pen) = look(ink, pen, spot);
                 let sized = matches!(*shape, Shape::Text { .. } | Shape::Hatch(_));
                 let scale = Some(if sized { paper * times } else { put.pens });
                 let letters = self.own_letters(shape, letters, layer);
@@ -293,7 +294,7 @@ impl Flattening<'_> {
 impl Drawing {
     /// The drawing with every block replaced by what it shows, and what lies on layers that are
     /// frozen or off left out. Shapes of blocks carry the plot scale they are drawn at. Notes with
-    /// leaders in a colour of their own are taken apart too.
+    /// leaders in a colour or line weight of their own are taken apart too.
     pub fn flat(&self) -> Cow<'_, Drawing> {
         self.flat_without(&|_| false, None)
     }
@@ -305,7 +306,7 @@ impl Drawing {
         let plain = self.layers.iter().all(|l| !l.frozen && !l.off && !hidden(&l.name))
             && self.entities.iter().all(|e| match &e.shape {
                 Shape::Insert(_) => false,
-                Shape::Note(n) => n.ink == Ink::ByLayer,
+                Shape::Note(n) => n.ink == Ink::ByLayer && n.lineweight.is_none(),
                 _ => true,
             });
         if plain {
@@ -341,9 +342,10 @@ impl Drawing {
                     flat.explode(i, &put);
                 }
                 _ if self.layers[e.layer].off => {}
-                Shape::Note(n) if n.ink != Ink::ByLayer => {
+                Shape::Note(n) if n.ink != Ink::ByLayer || n.lineweight.is_some() => {
                     for part in e.shape.drawn_in(e.scale.unwrap_or(scale), self.letters_of(e)).iter() {
-                        flat.out.entities.push(Entity { ink: e.shape.ink_of(part, e.ink), shape: part.clone(), ..*e });
+                        let (ink, pen) = e.shape.look_of(part, e.ink, e.pen);
+                        flat.out.entities.push(Entity { ink, pen, shape: part.clone(), ..*e });
                     }
                 }
                 _ => flat.out.entities.push(e.clone()),

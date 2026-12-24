@@ -31,7 +31,8 @@ impl<W: Write> Dxf<'_, W> {
             self.mtext(laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?;
         }
 
-        let usual = self.ink;
+        let usual = (self.ink, self.pen);
+        self.pen.lineweight = note.lineweight.or(self.pen.lineweight);
         if note.ink != Ink::ByLayer {
             self.ink = note.ink;
         }
@@ -59,7 +60,7 @@ impl<W: Write> Dxf<'_, W> {
             self.at3(212, DVec3::ZERO)?;
             self.at3(213, DVec3::ZERO)?;
         }
-        self.ink = usual;
+        (self.ink, self.pen) = usual;
         Ok(())
     }
 

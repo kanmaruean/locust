@@ -5,7 +5,7 @@ use std::io::Write;
 use glam::DVec2;
 
 use super::glyphs::outlines;
-use super::{Drawing, HATCH_SPACING, Ink, Shape, THINNEST, hatch_lines, index_rgb};
+use super::{Drawing, HATCH_SPACING, Ink, Shape, THINNEST, color::plotted_rgb, hatch_lines, index_rgb};
 use crate::error::{CoreError, Result};
 
 /// Coverage of each pixel, darkest line first.
@@ -13,6 +13,9 @@ struct Canvas {
     w: usize,
     h: usize,
     rgb: Vec<u8>,
+    /// What comes later covers what is there, as in a plot, and white does too. Otherwise the darkest
+    /// stays.
+    covers: bool,
 }
 
 impl Canvas {
@@ -67,9 +70,10 @@ impl Canvas {
     fn blend(&mut self, x: usize, y: usize, color: [u8; 3], cover: f64) {
         let i = 3 * (y * self.w + x);
         for (dst, &src) in self.rgb[i..i + 3].iter_mut().zip(&color) {
-            let mixed = 255.0 + (f64::from(src) - 255.0) * cover;
-            // Lines darken; crossing lines don't add up.
-            *dst = (*dst).min(mixed.round() as u8);
+            let under = if self.covers { f64::from(*dst) } else { 255.0 };
+            let mixed = (under + (f64::from(src) - under) * cover).round() as u8;
+            // Lines that only darken don't add up where they cross.
+            *dst = if self.covers { mixed } else { mixed.min(*dst) };
         }
     }
 
@@ -174,7 +178,9 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         )));
     }
     drawing.check()?;
-    let sheets = drawing.page.is_some() || !drawing.layouts.is_empty();
+    // Sheets as they come out of a plotter; other drawings in colours that read well on a screen.
+    let plotted = !drawing.layouts.is_empty();
+    let sheets = drawing.page.is_some() || plotted;
     let drawing = &*drawing.shown();
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let (w, h) = (f64::from(width), f64::from(height));
@@ -191,7 +197,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
     // thin lines would look the same in a small picture.
     let by_picture = w.min(h) / 200.0;
     let pens = if sheets { by_picture.min(4.0).max(usual * zoom) } else { by_picture };
-    let mut canvas = Canvas { w: width as usize, h: height as usize, rgb: vec![255; width as usize * height as usize * 3] };
+    let mut canvas = Canvas { w: width as usize, h: height as usize, rgb: vec![255; width as usize * height as usize * 3], covers: plotted };
     let flat = drawing.flat();
     for e in flat.back_to_front() {
         let layer = &flat.layers[e.layer];
@@ -201,6 +207,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         let scale = e.scale.unwrap_or(usual);
         let index = if let Ink::Index(c) = e.ink { c } else { layer.color };
         let color = match index {
+            i if plotted => plotted_rgb(i),
             1 => [220, 0, 0],
             2 => [190, 150, 0],
             3 => [0, 140, 0],
@@ -273,7 +280,7 @@ mod tests {
 
     /// How dark each pixel of a `w` x `h` picture is, from 0 to 1, with `loops` filled in black.
     fn shares(w: usize, h: usize, loops: &[Vec<DVec2>]) -> Vec<f64> {
-        let mut canvas = Canvas { w, h, rgb: vec![255; 3 * w * h] };
+        let mut canvas = Canvas { w, h, rgb: vec![255; 3 * w * h], covers: false };
         canvas.solid(loops, [0, 0, 0]);
         canvas.rgb.chunks(3).map(|p| 1.0 - f64::from(p[0]) / 255.0).collect()
     }
