@@ -39,7 +39,7 @@ static FONTS: LazyLock<Fonts> = LazyLock::new(|| Fonts {
 });
 
 /// The sign to draw in place of one the fonts lack.
-fn alike(c: char) -> Option<char> {
+pub(crate) fn alike(c: char) -> Option<char> {
     Some(match c {
         '⌀' | '∅' => 'Ø',
         '\u{2011}' => '-',

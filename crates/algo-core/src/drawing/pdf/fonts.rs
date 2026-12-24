@@ -5,7 +5,7 @@ use std::io::Write;
 
 use rustybuzz::ttf_parser::{GlyphId, Tag};
 
-use super::super::glyphs::{FontFile, Stretch};
+use super::super::glyphs::{FontFile, Stretch, alike};
 use super::super::text::is_thai;
 use super::file::{File, utf16};
 use crate::error::Result;
@@ -49,7 +49,10 @@ impl Fonts {
                 let group: Vec<char> = letters.take(s.text[*from..to].chars().count()).collect();
                 let there = |c: &&char| own(**c).is_some_and(|g| s.glyphs.iter().any(|h| h.0 == g));
                 let plain = group.iter().find(|c| own(**c) == Some(*glyph)).or_else(|| group.iter().find(|c| !there(c)));
-                plain.or(group.first()).map_or(String::new(), |c| if c.is_control() { " ".into() } else { c.to_string() })
+                // A sign drawn as another, ⌀ as Ø, leaves the glyph to that one, which other texts can
+                // have: what those with the sign say stands beside them.
+                let drawn = |c: char| if own(c).is_some() { c } else { alike(c).unwrap_or(c) };
+                plain.or(group.first()).map_or(String::new(), |c| if c.is_control() { " ".into() } else { drawn(*c).to_string() })
             });
         }
         k

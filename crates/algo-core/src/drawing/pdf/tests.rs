@@ -228,6 +228,20 @@ fn letters_are_text_in_fonts_that_come_with_the_file() {
     }
 }
 
+/// ⌀ is drawn as Ø and a hyphen that keeps words together as a plain one. Texts with the plain ones
+/// are found by them, whichever comes first.
+#[test]
+fn signs_drawn_as_others_leave_those_searchable() {
+    for words in [["⌀22 AV\u{2011}01", "Ø16 AV-02"], ["Ø16 AV-02", "⌀22 AV\u{2011}01"]] {
+        let parts = read(&pdf(&sheets(vec![sheet("A", words.map(text).to_vec())])));
+        let lists: String = parts.0.iter().filter(|o| o.1.starts_with(b"/CIDInit")).map(|o| String::from_utf8_lossy(&o.1).into_owned()).collect();
+        let has = |c: &str| lists.contains(&format!("><{c}>\n"));
+        assert!(has("00D8") && has("002D") && !has("2300") && !has("2011"), "{lists}");
+        let said = format!("/Span<</ActualText<FEFF{}>>>BDC", file::utf16("⌀22 AV\u{2011}01"));
+        assert_eq!(parts.pages()[0].matches(&said).count(), 1, "the signs themselves are said in full");
+    }
+}
+
 /// Where the glyphs of a text start on the page, by what the file says and the widths of its fonts.
 fn starts(parts: &Parts) -> Vec<DVec2> {
     let page = parts.pages().remove(0);
