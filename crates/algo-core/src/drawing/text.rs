@@ -72,7 +72,7 @@ pub(crate) fn text_size(text: &str) -> DVec2 {
 /// Whether a line may end between two letters of a word, as in scripts written without spaces.
 /// Thai words can't be told apart without a dictionary, so this only keeps syllables' signs with
 /// their letters; a zero-width space between words says where to break instead.
-fn may_part(a: char, b: char) -> bool {
+pub(super) fn may_part(a: char, b: char) -> bool {
     let is_thai = |c: char| ('\u{0E01}'..='\u{0E5B}').contains(&c);
     let wide = |c: char| ('\u{2E80}'..='\u{D7FF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c);
     if is_thai(a) && is_thai(b) {

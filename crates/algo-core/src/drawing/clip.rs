@@ -280,7 +280,9 @@ impl Window {
             }
             Shape::Text { .. } => self.text(shape, scale, stretch),
             Shape::Image(p) => self.picture(p).map(Shape::Image).into_iter().collect(),
-            Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Insert(_) => vec![shape.clone()],
+            // Wide lines are drawn as what they fill.
+            Shape::Wide(w) => self.path(&w.middle()).into_iter().map(Shape::Path).collect(),
+            Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Styled(_) | Shape::Insert(_) => vec![shape.clone()],
         }
     }
 }

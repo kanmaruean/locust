@@ -239,6 +239,7 @@ impl<'a> Tables<'a> {
         let pen = Pen {
             linetype: i.text(6).and_then(|l| self.linetype(&letters.name(l))),
             lineweight: i.whole(370).and_then(|w| u16::try_from(w).ok()).filter(|w| *w <= 211),
+            ..Pen::default()
         };
         (ink, pen)
     }

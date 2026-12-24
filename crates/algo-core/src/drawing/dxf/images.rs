@@ -69,17 +69,20 @@ impl<W: Write> Dxf<'_, W> {
         self.at(13, DVec2::new(w, h))?;
         self.handle(340, pictures.first.get() + file as u32)?;
         // Shown, also when turned; 8 lets the paper through where the picture is clear.
-        self.put(70, 3 + if p.image.is_transparent() { 8 } else { 0 })?;
-        self.put(280, 0)?;
-        self.put(281, 50)?;
-        self.put(282, 50)?;
+        let clear = p.look.map_or_else(|| p.image.is_transparent(), |l| l.clear);
+        let part = p.window.and_then(|w| p.pixels_of(w));
+        self.put(70, 3 + if part.is_some() { 4 } else { 0 } + if clear { 8 } else { 0 })?;
+        self.put(280, part.is_some() as u8)?;
+        self.put(281, p.look.map_or(50, |l| l.brightness.min(100)))?;
+        self.put(282, p.look.map_or(50, |l| l.contrast.min(100)))?;
         self.put(283, p.fade.min(100))?;
         self.handle(360, reactor)?;
-        // Its outline, from the middle of the first pixel's corner.
+        // Its outline, from the middle of the first pixel's corner, or what a file has left of it.
+        let [lo, hi] = part.unwrap_or([DVec2::splat(-0.5), DVec2::new(w - 0.5, h - 0.5)]);
         self.put(71, 1)?;
         self.put(91, 2)?;
-        self.at(14, DVec2::splat(-0.5))?;
-        self.at(14, DVec2::new(w - 0.5, h - 0.5))?;
+        self.at(14, lo)?;
+        self.at(14, hi)?;
         pictures.placed.borrow_mut().push(Placed { file, entity, reactor });
         Ok(())
     }

@@ -125,6 +125,9 @@ pub(super) struct Build<'a, 'f> {
     /// The plot scale of the drawing and its blocks.
     pub plot: f64,
     options: &'f DxfOptions,
+    /// Things stay as the file has them, to be written again: texts with their formatting, line types,
+    /// widths of polylines, leaders.
+    pub exact: bool,
     pub notes: Notes,
     /// Blocks made, with the shapes they show; none for those that can't be.
     done: HashMap<String, Option<(Arc<Block>, usize)>>,
@@ -190,6 +193,7 @@ impl<'a, 'f> Build<'a, 'f> {
             unit,
             plot: 1.0,
             options,
+            exact: false,
             notes,
             done: HashMap::new(),
             open: Vec::new(),

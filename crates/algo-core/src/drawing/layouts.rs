@@ -22,6 +22,27 @@ pub struct Layout {
     /// lower left corner, at a plot scale of 1.
     pub sheet: Drawing,
     pub viewports: Vec<Viewport>,
+    /// How it is plotted, when it was made from the sheet of a file.
+    pub plotting: Option<Arc<Plotting>>,
+}
+
+/// What the file a sheet comes from says about plotting it and about dashes, for a file that has to
+/// plot alike.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plotting {
+    /// The table of pens it is plotted with, such as `office.ctb`.
+    pub styles: String,
+    /// Whether that table and the thickness of lines count, and whether thickness grows with the
+    /// scale of the plot.
+    pub with_styles: bool,
+    pub with_weights: bool,
+    pub scaled_weights: bool,
+    /// Whether the thickness of lines is seen on screen.
+    pub weights_on_screen: bool,
+    /// How much longer all dashes are than line types have them (`LTSCALE`).
+    pub dashes: f64,
+    /// Whether they are that long on paper (`PSLTSCALE`), and not in the model.
+    pub dashes_on_paper: bool,
 }
 
 /// A window in a sheet through which the model is seen.
@@ -113,7 +134,8 @@ impl Layout {
             sheet.add_moved(&filled(&on_paper(d, &paper)?), DVec2::ZERO);
         }
         sheet.square_ends = Default::default();
-        Ok(Self { name: name.trim().to_string(), paper, sheet, viewports })
+        let plotting = title_block.into_iter().chain(drawings.iter().copied()).find_map(|d| d.plotting.clone());
+        Ok(Self { name: name.trim().to_string(), paper, sheet, viewports, plotting })
     }
 }
 
@@ -161,6 +183,7 @@ pub(super) fn fill_in(shape: &mut Shape, words: &[(&str, &str)]) {
     match shape {
         Shape::Text { text, .. } | Shape::Leader { text, .. } => fill(text),
         Shape::Note(n) => fill(&mut n.text),
+        Shape::Styled(t) => fill(&mut t.raw),
         Shape::Insert(i) => {
             // An attribute that says so by itself needs a value of its own here, and then the others
             // with its tag do too.
@@ -251,7 +274,7 @@ impl Drawing {
     /// Add a sheet, whose name must be new and whose viewports must lie on its paper. A drawing
     /// with no plot scale yet takes that of the sheet's first viewport, so its text and dimensions
     /// have their size on paper there.
-    pub fn add_layout(&mut self, layout: Layout) -> Result<()> {
+    pub fn add_layout(&mut self, mut layout: Layout) -> Result<()> {
         let name = &layout.name;
         if name.is_empty() || name.eq_ignore_ascii_case("model") {
             return Err(bad(format!("a sheet can't be called '{name}'; give it a name such as its drawing number")));
@@ -282,7 +305,8 @@ impl Drawing {
         if layout.viewports.iter().any(|v| !v.frozen.is_empty()) {
             let layers = self.all_layers();
             for (i, v) in layout.viewports.iter().enumerate() {
-                if let Some(f) = v.frozen.iter().find(|f| !layers.iter().any(|l| matches_name(f, &l.name))) {
+                let must = v.frozen.iter().filter(|f| !f.ends_with('?'));
+                if let Some(f) = must.into_iter().find(|f| !layers.iter().any(|l| matches_name(f, &l.name))) {
                     let mut names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
                     names.sort_unstable();
                     let more = names.len().saturating_sub(60);
@@ -297,6 +321,10 @@ impl Drawing {
         }
         if let (true, Some(first)) = (self.plot_scale <= 0.0, layout.viewports.first()) {
             self.plot_scale = first.scale;
+        }
+        // `NAME?` freezes the layer when there is one.
+        for f in layout.viewports.iter_mut().flat_map(|v| &mut v.frozen) {
+            f.truncate(f.trim_end_matches('?').len());
         }
         self.layouts.push(layout);
         Ok(())

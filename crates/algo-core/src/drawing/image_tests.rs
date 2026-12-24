@@ -35,7 +35,7 @@ fn placed(image: &Arc<Image>, fade: u8) -> Drawing {
     let layer = d.layer(Layer::new("LOGO", 7, Linetype::Continuous, 25));
     // Lines drawn before the picture and after it both show over it.
     d.push(layer, Shape::Line(at(-10.0, 15.0), at(50.0, 15.0)));
-    let picture = Picture { image: Arc::clone(image), at: at(30.0, 5.0), across: at(0.0, 20.0), up: at(-20.0, 0.0), fade, window: None };
+    let picture = Picture { image: Arc::clone(image), at: at(30.0, 5.0), across: at(0.0, 20.0), up: at(-20.0, 0.0), fade, window: None, look: None };
     d.push(layer, Shape::Image(picture));
     d
 }

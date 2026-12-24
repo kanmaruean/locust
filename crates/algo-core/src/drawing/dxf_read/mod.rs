@@ -27,6 +27,7 @@ use super::{Block, Drawing};
 use crate::error::{CoreError, Result};
 use build::{Build, File};
 use letters::Letters;
+pub(super) use letters::{key_for_thai, thai_from_keys, thai_in_western};
 use pairs::Pair;
 use tables::Tables;
 

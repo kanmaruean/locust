@@ -202,7 +202,8 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
         // Widths as on a sheet about 1000 pixels across, whatever the plot scale.
         let letters = layer.letters;
         let thick = f64::from(e.pen.lineweight.unwrap_or(layer.lineweight)) / 25.0 * w.min(h) / 800.0;
-        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * scale * zoom).collect();
+        let longer = scale * zoom * e.pen.dashes.unwrap_or(1.0);
+        let pattern: Vec<f64> = e.pen.linetype.unwrap_or(layer.linetype).pattern().iter().map(|x| x * longer).collect();
         for shape in e.shape.drawn(scale).iter() {
             match shape {
                 Shape::Solid(p) => canvas.solid(p.map(at), color),
@@ -231,7 +232,9 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                         }
                     }
                 }
-                Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
+                Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) | Shape::Styled(_) | Shape::Wide(_) => {
+                    unreachable!("drawn as lines and text above")
+                }
                 Shape::Image(p) => p.paint(&mut canvas.rgb, [canvas.w, canvas.h], at),
                 Shape::Hatch(loops) => {
                     let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);

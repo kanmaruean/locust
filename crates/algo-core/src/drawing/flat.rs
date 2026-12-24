@@ -121,6 +121,7 @@ impl Shape {
                 name: f.name.clone(),
                 loops: f.loops.iter().map(|p| path(p, m, tol)).collect(),
                 lines: f.lines.iter().map(|l| l.transformed(m)).collect(),
+                size: f.size.map(|s| s.transformed(m)),
             }),
             Self::Solid(p) => Self::Solid(p.map(on)),
             Self::Text { at, height, text, angle, align, valign } => {
@@ -131,8 +132,30 @@ impl Shape {
                 Self::Curve(Polyline::new(c.points().iter().map(at).collect(), c.is_closed()).unwrap_or_else(|_| c.clone()))
             }
             Self::Image(p) => Self::Image(p.placed(on)),
+            Self::Styled(t) => Self::Styled(Box::new(t.transformed(m))),
+            Self::Wide(w) => Self::Wide(Box::new(w.transformed(m))),
             Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => self.clone(),
         }
+    }
+}
+
+impl Entity {
+    /// What it is drawn with at a plot scale, each shape with its colour.
+    fn pieces(&self, scale: f64) -> Vec<(Cow<'_, Shape>, Ink)> {
+        if let Shape::Styled(t) = &self.shape {
+            return t.runs().into_iter().map(|r| (r.ink.unwrap_or(self.ink), r)).map(|(ink, r)| (Cow::Owned(r.shape(scale)), ink)).collect();
+        }
+        let ink = |s: &Shape| self.shape.ink_of(s, self.ink);
+        match self.shape.drawn(scale) {
+            Cow::Borrowed(all) => all.iter().map(|s| (Cow::Borrowed(s), ink(s))).collect(),
+            Cow::Owned(all) => all.into_iter().map(|s| (ink(&s), s)).map(|(ink, s)| (Cow::Owned(s), ink)).collect(),
+        }
+    }
+
+    /// A formatted text as plain ones, sized with the drawing.
+    fn taken_apart(&self, out: &mut Vec<Entity>) {
+        let part = |(shape, ink): (Cow<Shape>, Ink)| Entity { ink, scale: Some(1.0), shape: shape.into_owned(), ..*self };
+        out.extend(self.pieces(1.0).into_iter().map(part));
     }
 }
 
@@ -261,14 +284,14 @@ impl Flattening<'_> {
             if self.out.layers[layer].off {
                 continue;
             }
-            for shape in e.shape.drawn(paper).iter() {
-                let (_, ink, _) = look(e.shape.ink_of(shape, e.ink), e.pen, spot);
+            for (shape, ink) in e.pieces(paper) {
+                let (_, ink, _) = look(ink, e.pen, spot);
                 let sized = matches!(*shape, Shape::Text { .. } | Shape::Hatch(_));
                 let scale = Some(if sized { paper * times } else { put.pens });
                 self.out.entities.push(Entity { layer, ink, pen, scale, shape: shape.transformed(&m, self.tol) });
             }
         }
-        for def in insert.shown() {
+        for (def, value) in insert.shown() {
             // A block of nothing but attributes may have no layers at all.
             let Some(spot) = spots.get(def.layer).copied().unwrap_or(Some(Spot::Host)) else { continue };
             let ink = if def.ink == Ink::ByBlock { host.ink } else { def.ink };
@@ -276,7 +299,8 @@ impl Flattening<'_> {
             if self.out.layers[layer].off {
                 continue;
             }
-            self.out.entities.push(Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, insert.written(def, &m)) });
+            let text = Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, def.text(value, &m, true)) };
+            if def.styled.is_some() { text.taken_apart(&mut self.out.entities) } else { self.out.entities.push(text) }
         }
     }
 }
@@ -297,6 +321,7 @@ impl Drawing {
             && self.entities.iter().all(|e| match &e.shape {
                 Shape::Insert(_) => false,
                 Shape::Note(n) => n.ink == Ink::ByLayer,
+                Shape::Styled(_) => false,
                 _ => true,
             });
         if plain {
@@ -333,10 +358,11 @@ impl Drawing {
                 }
                 _ if self.layers[e.layer].off => {}
                 Shape::Note(n) if n.ink != Ink::ByLayer => {
-                    for part in e.shape.drawn(e.scale.unwrap_or(scale)).iter() {
-                        flat.out.entities.push(Entity { ink: e.shape.ink_of(part, e.ink), shape: part.clone(), ..*e });
+                    for (part, ink) in e.pieces(e.scale.unwrap_or(scale)) {
+                        flat.out.entities.push(Entity { ink, shape: part.into_owned(), ..*e });
                     }
                 }
+                Shape::Styled(_) => e.taken_apart(&mut flat.out.entities),
                 _ => flat.out.entities.push(e.clone()),
             }
         }

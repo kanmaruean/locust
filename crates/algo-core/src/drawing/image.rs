@@ -25,7 +25,7 @@ pub struct Image {
     pub name: String,
     /// Where CAD programs look for it: absolute, or relative to where the drawing is saved.
     pub path: String,
-    /// The file as it is.
+    /// The file as it is; empty when only its path is known, as for the pictures of a DXF.
     pub file: Vec<u8>,
     /// Width and height in pixels.
     pub pixels: [u32; 2],
@@ -45,8 +45,19 @@ pub struct Picture {
     /// How far it is faded to the paper's colour, from 0 to 100, as CAD programs count it.
     pub fade: u8,
     /// The lower and upper corners of the part shown, when not all of it is: what a viewport on a
-    /// sheet lets see. Files with viewports of their own never have it.
+    /// sheet lets see, or what a file has cut off.
     pub window: Option<[DVec2; 2]>,
+    /// How a file says it looks, where that is not the usual way.
+    pub look: Option<PictureLook>,
+}
+
+/// How CAD programs change a picture's look, 50 being the usual for the first two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureLook {
+    pub brightness: u8,
+    pub contrast: u8,
+    /// The paper shows where the picture is clear.
+    pub clear: bool,
 }
 
 impl Picture {
@@ -60,6 +71,16 @@ impl Picture {
         let Some([lo, hi]) = self.window else { return self.corners().to_vec() };
         let whole = Path { vertices: self.corners().map(|p| (p, 0.0)).to_vec(), closed: true };
         Window::new(lo, hi).loops(&[whole]).into_iter().flat_map(|l| l.vertices).map(|v| v.0).collect()
+    }
+
+    /// A part of an upright picture, as DXF counts its pixels: from the middle of the upper left one,
+    /// y down. None for a picture that is turned.
+    pub(crate) fn pixels_of(&self, window: [DVec2; 2]) -> Option<[DVec2; 2]> {
+        let upright = self.across.y == 0.0 && self.up.x == 0.0 && self.across.x > 0.0 && self.up.y > 0.0;
+        let size = DVec2::new(self.image.pixels[0].into(), self.image.pixels[1].into());
+        let one = DVec2::new(self.across.x, self.up.y) / size;
+        let [lo, hi] = window.map(|p| (p - self.at) / one);
+        upright.then(|| [DVec2::new(lo.x, size.y - hi.y) - 0.5, DVec2::new(hi.x, size.y - lo.y) - 0.5])
     }
 
     /// The picture with its corners and window moved by `place`, which keeps upright windows upright.
@@ -148,6 +169,17 @@ impl Image {
             Kind::Jpeg => read_jpeg(&file)?,
         };
         Ok(Self { name, path, file, pixels, rgba })
+    }
+
+    /// A picture file that is not at hand: a drawing can name it, but nothing of it is seen here.
+    pub fn missing(path: &str, pixels: [u32; 2]) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string();
+        Self { name, path: path.to_string(), file: Vec::new(), pixels: pixels.map(|p| p.max(1)), rgba: Vec::new() }
+    }
+
+    pub fn is_missing(&self) -> bool {
+        self.file.is_empty()
     }
 
     /// Whether any of it lets the paper show through.
@@ -291,7 +323,8 @@ pub(crate) fn picture_file(list: &[Arc<Image>], image: &Arc<Image>) -> Option<us
 /// Add a picture's file unless it is there already.
 fn add_picture(list: &mut Vec<Arc<Image>>, image: &Arc<Image>) -> Result<()> {
     match picture_file(list, image) {
-        Some(i) if Arc::ptr_eq(&list[i], image) || list[i].file == image.file => {}
+        Some(i) if Arc::ptr_eq(&list[i], image) || list[i].file == image.file || image.is_missing() => {}
+        Some(i) if list[i].is_missing() => list[i] = Arc::clone(image),
         Some(_) => {
             return Err(bad(format!("two different pictures both have the path `{}`; give each a `path` of its own", image.path)));
         }

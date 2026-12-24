@@ -8,7 +8,7 @@ use glam::{DAffine2, DVec2};
 
 use super::flat::text_under;
 use super::text::text_size;
-use super::{Align, Drawing, Entity, Ink, Layer, Linetype, Shape, VAlign};
+use super::{Align, Drawing, Entity, Ink, Layer, Linetype, Shape, StyledText, VAlign};
 
 /// A block: what it shows, and the point of it that lands where it is inserted.
 ///
@@ -70,6 +70,9 @@ pub struct AttributeDef {
     /// Its colour: that of the insert (`ByBlock`) unless it has its own.
     pub ink: Ink,
     pub invisible: bool,
+    /// The text as a file has it, sized with the block, in place of the plain one that the fields
+    /// above describe. Its values are then in the file's own letters, codes and all.
+    pub styled: Option<Box<StyledText>>,
 }
 
 /// A block put on a drawing.
@@ -86,6 +89,10 @@ pub struct Insert {
     /// Values by tag; an attribute without one shows its default. Of attributes that share a tag,
     /// each takes the next value with it.
     pub values: Vec<(String, String)>,
+    /// Attributes that stand or look other here than the block has them: which of the block's they
+    /// are, and what they are like, in the block's coordinates. Numbers past the block's are of
+    /// attributes it doesn't have.
+    pub own: Vec<(usize, AttributeDef)>,
 }
 
 impl PartialEq for Block {
@@ -127,7 +134,7 @@ pub(crate) fn host_layer(link: Option<&str>, layer: &str) -> String {
 impl Insert {
     /// The block as it is, with its base point at `at`.
     pub fn new(block: Arc<Block>, at: DVec2) -> Self {
-        Self { block, at, scale: DVec2::ONE, angle: 0.0, on_paper: false, values: Vec::new() }
+        Self { block, at, scale: DVec2::ONE, angle: 0.0, on_paper: false, values: Vec::new(), own: Vec::new() }
     }
 
     /// From the block's coordinates to the drawing's, at the drawing's plot scale.
@@ -148,15 +155,17 @@ impl Insert {
         own().nth(turn).or_else(|| own().next()).unwrap_or(&def.default)
     }
 
-    /// The attributes that show.
-    pub(crate) fn shown(&self) -> impl Iterator<Item = &AttributeDef> + '_ {
-        self.block.attributes.iter().filter(|a| !a.invisible && !self.value(a).trim().is_empty())
+    /// Its attributes as they are here, with what they say.
+    pub(crate) fn attributes(&self) -> impl Iterator<Item = (&AttributeDef, &str)> + '_ {
+        let all = &self.block.attributes;
+        let here = |n: usize| self.own.iter().find(|o| o.0 == n).map(|o| &o.1);
+        let more = self.own.iter().filter(|o| o.0 >= all.len()).map(|o| (&o.1, self.value(&o.1)));
+        all.iter().enumerate().map(move |(n, def)| (here(n).unwrap_or(def), self.value(def))).chain(more)
     }
 
-    /// What `def` says here, as a text moved by `m`: beside the block's own lines where the block
-    /// has it, but turned to be read from below or from the right however the block lies.
-    pub(crate) fn written(&self, def: &AttributeDef, m: &DAffine2) -> Shape {
-        def.text(self.value(def), m, true)
+    /// Those that show.
+    pub(crate) fn shown(&self) -> impl Iterator<Item = (&AttributeDef, &str)> + '_ {
+        self.attributes().filter(|(a, value)| !a.invisible && !value.trim().is_empty())
     }
 
     /// Lower and upper corners. Exact at quarter turns; at other angles the corners of the block's
@@ -165,8 +174,8 @@ impl Insert {
     pub(crate) fn bounds(&self, plot_scale: f64) -> Option<(DVec2, DVec2)> {
         let m = self.transform(plot_scale);
         let inside = &self.block.drawing;
-        let texts = self.shown().filter_map(|a| {
-            let text = a.text(self.value(a), &DAffine2::IDENTITY, false);
+        let texts = self.shown().filter_map(|(a, value)| {
+            let text = a.text(value, &DAffine2::IDENTITY, false);
             text.bounds_in(inside.plot_scale, inside.stretch(a.layer))
         });
         self.block
@@ -196,11 +205,17 @@ impl AttributeDef {
             layer: 0,
             ink: Ink::ByBlock,
             invisible: false,
+            styled: None,
         }
     }
 
-    /// `value` as a text, moved by `m`. An attribute is one line.
+    /// `value` as a text, moved by `m`: beside the block's own lines where the block has it, but with
+    /// `keep_readable` turned to be read from below or from the right however the block lies, unless
+    /// a file says how it stands. An attribute is one line.
     pub(crate) fn text(&self, value: &str, m: &DAffine2, keep_readable: bool) -> Shape {
+        if let Some(t) = &self.styled {
+            return Shape::Styled(Box::new(StyledText { raw: value.into(), ..t.transformed(m) }));
+        }
         let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
         text_under(m, self.at, self.height, value, self.angle, self.align, self.valign, keep_readable)
     }

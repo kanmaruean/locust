@@ -24,11 +24,13 @@ mod layouts;
 mod merge;
 mod model_space;
 mod notes;
+mod own_lines;
 mod png;
 mod section;
 mod sheet;
 mod sheet_view;
 mod source;
+mod styled;
 mod svg;
 mod symbols;
 mod table;
@@ -36,11 +38,13 @@ mod template;
 mod text;
 mod thai;
 mod view;
+mod wide;
 
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
-use glam::{DVec2, DVec3};
+use glam::{DAffine2, DVec2, DVec3};
 
 use crate::error::{CoreError, Result};
 use crate::geometry::Polyline;
@@ -57,22 +61,25 @@ pub use color::{Ink, Pen, index_rgb, nearest_index};
 pub use dxf::write_dxf;
 pub use dxf_read::{DxfImport, DxfOptions, UNITS, read_dxf, read_dxf_with};
 pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSide, Tags};
-pub use fill::{Fill, PatternLine};
+pub use fill::{Fill, PatternLine, PatternSize};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
-pub use image::{Image, Picture};
-pub use layouts::{Layout, Viewport, matches_name};
+pub use image::{Image, Picture, PictureLook};
+pub use layouts::{Layout, Plotting, Viewport, matches_name};
 pub use model_space::{join_sheets, model_space};
 pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};
 pub use png::render_drawing_png;
 pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
 pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
+pub use own_lines::OwnLines;
 pub use source::Source;
+pub use styled::{Form, Stored, StyledText, TextStyle};
 pub use svg::write_svg;
 pub use symbols::{Pointer, SectionMark, elevation_symbol, scale_text, symbol_layer, title_symbol};
 pub use table::{Cell, Column, Laid, LegendItem, LegendStyle, Table, layer_sample, legend};
 pub use template::{KeyPlanAt, Labelled, Section, SideBlock, Template};
 pub use text::{Align, VAlign};
 pub use view::{SquareEnd, ViewFrame, ViewSpec, curves_drawing, view_drawing};
+pub use wide::{Corner, WidePath};
 
 /// How a layer's lines are dashed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +88,12 @@ pub enum Linetype {
     Hidden,
     Dashed,
     Center,
+    /// One that came with a file.
+    Own(&'static OwnLines),
 }
 
 impl Linetype {
+    /// Those every drawing has.
     pub const ALL: [Self; 4] = [Self::Continuous, Self::Hidden, Self::Dashed, Self::Center];
 
     pub fn name(self) -> &'static str {
@@ -92,6 +102,7 @@ impl Linetype {
             Self::Hidden => "HIDDEN",
             Self::Dashed => "DASHED",
             Self::Center => "CENTER",
+            Self::Own(l) => &l.name,
         }
     }
 
@@ -107,6 +118,7 @@ impl Linetype {
             Self::Hidden => &[3.0, -1.5],
             Self::Dashed => &[6.0, -3.0],
             Self::Center => &[16.0, -3.0, 3.0, -3.0],
+            Self::Own(l) => &l.pattern,
         }
     }
 }
@@ -120,6 +132,9 @@ pub struct Layer {
     pub linetype: Linetype,
     /// Line thickness on paper in hundredths of a millimetre.
     pub lineweight: u16,
+    /// The file it came with leaves its thickness to the CAD program, which usually takes the 0.25 mm
+    /// `lineweight` then says.
+    pub usual_weight: bool,
     /// Shown nowhere, and neither is any block put on it.
     pub frozen: bool,
     /// Turned off: what lies on it is not shown, but a block put on it still shows what the block
@@ -156,7 +171,7 @@ impl Letters {
 impl Layer {
     pub fn new(name: impl Into<String>, color: u8, linetype: Linetype, lineweight: u16) -> Self {
         let letters = Letters::default();
-        Self { name: name.into(), color, linetype, lineweight, frozen: false, off: false, plotted: true, letters }
+        Self { name: name.into(), color, linetype, lineweight, usual_weight: false, frozen: false, off: false, plotted: true, letters }
     }
 }
 
@@ -274,6 +289,10 @@ pub enum Shape {
     Leader { tip: DVec2, out: DVec2, height: f64, text: String },
     /// Text with bent leaders to one point or more.
     Note(Box<Note>),
+    /// Text as a file has it, with formatting of its own.
+    Styled(Box<StyledText>),
+    /// A polyline with a width.
+    Wide(Box<WidePath>),
     /// A curve in space, for writing a graph's own curves to DXF without flattening them.
     Curve(Polyline),
     /// A block put in place.
@@ -296,13 +315,15 @@ impl Shape {
         matches!(self, Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Note(_))
     }
 
-    /// Dimensions and notes as the lines, arrows and text they are drawn with at a plot scale;
-    /// any other shape as it is.
+    /// Dimensions, notes and what a file formatted as the lines, arrows and text they are drawn
+    /// with at a plot scale; any other shape as it is.
     fn drawn(&self, scale: f64) -> Cow<'_, [Shape]> {
         match self {
             Self::Dimension(d) => d.drawn(scale).into_iter().flat_map(|d| d.parts).collect(),
             Self::Leader { tip, out, height, text } => leader_parts(*tip, *out, *height, text, scale).into(),
             Self::Note(n) => n.parts(scale).into(),
+            Self::Styled(t) => t.runs().into_iter().map(|r| r.shape(scale)).collect(),
+            Self::Wide(w) => w.parts().into(),
             s => Cow::Borrowed(std::slice::from_ref(s)),
         }
     }
@@ -341,7 +362,8 @@ impl Shape {
             Self::Fill(f) => f.loops.iter().map(|p| (p.flatten(tol), true)).collect(),
             Self::Solid(p) => vec![(p.to_vec(), true)],
             Self::Image(p) => vec![(p.outline(), true)],
-            Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => Vec::new(),
+            Self::Wide(w) => vec![(w.middle().flatten(tol), w.closed)],
+            Self::Text { .. } | Self::Styled(_) | Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => Vec::new(),
             Self::Curve(c) => vec![(c.points().iter().map(|p| p.truncate()).collect(), c.is_closed())],
         }
     }
@@ -370,6 +392,8 @@ impl Shape {
             Self::Dimension(d) => Self::Dimension(d.moved(by)),
             Self::Leader { tip, out, height, text } => Self::Leader { tip: tip + by, out, height, text },
             Self::Note(n) => Self::Note(Box::new(n.moved(by))),
+            Self::Styled(t) => Self::Styled(Box::new(t.transformed(&DAffine2::from_translation(by)))),
+            Self::Wide(w) => Self::Wide(Box::new(w.transformed(&DAffine2::from_translation(by)))),
             Self::Curve(c) => {
                 let moved = c.translate(by.extend(0.0));
                 Self::Curve(moved.unwrap_or(c))
@@ -401,6 +425,7 @@ impl Shape {
                         ..l
                     })
                     .collect(),
+                size: f.size.map(|s| PatternSize { scale: s.scale * k, ..s }),
                 ..f
             }),
             Self::Solid(p) => Self::Solid(p.map(|p| p * k)),
@@ -415,6 +440,8 @@ impl Shape {
             Self::Dimension(d) => Self::Dimension(d.scaled(k)),
             Self::Leader { tip, out, height, text } => Self::Leader { tip: tip * k, out, height, text },
             Self::Note(n) => Self::Note(Box::new(n.scaled(k))),
+            Self::Styled(t) => Self::Styled(Box::new(t.transformed(&DAffine2::from_scale(DVec2::splat(k))))),
+            Self::Wide(w) => Self::Wide(Box::new(w.transformed(&DAffine2::from_scale(DVec2::splat(k))))),
             Self::Curve(c) => {
                 let points = c.points().iter().map(|p| *p * k).collect();
                 Self::Curve(Polyline::new(points, c.is_closed()).unwrap_or(c))
@@ -500,7 +527,13 @@ impl Shape {
                     add(*at + turn.rotate(DVec2::new(x, y)));
                 }
             }
-            Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) => {
+            Self::Styled(t) => {
+                if let Some((lo, hi)) = t.bounds() {
+                    add(lo);
+                    add(hi);
+                }
+            }
+            Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Wide(_) => {
                 for (a, b) in self.drawn(scale).iter().filter_map(|s| s.bounds(scale)) {
                     add(a);
                     add(b);
@@ -551,6 +584,8 @@ pub struct Drawing {
     pub page: Option<(DVec2, DVec2)>,
     /// Sheets of paper that show the drawing through viewports.
     pub layouts: Vec<Layout>,
+    /// How the sheet of a file is plotted, for a drawing that is what lies on one.
+    pub plotting: Option<Arc<Plotting>>,
 }
 
 /// The usual drawing scales, as model millimetres per paper millimetre.

@@ -74,7 +74,7 @@ impl<W: Write> Dxf<'_, W> {
         let first = self.tables.fonts.first.get();
         let kinds = self.tables.fonts.kinds.iter().copied().zip(first..);
         let all: Vec<(Letters, u32)> = std::iter::once((Letters::default(), STYLE_STANDARD)).chain(kinds).collect();
-        self.table("STYLE", T_STYLE, all.len())?;
+        self.table("STYLE", T_STYLE, all.len() + self.tables.own.len())?;
         for (letters, handle) in all {
             self.record("STYLE", handle, T_STYLE, "AcDbTextStyleTableRecord", &style_name(letters))?;
             self.put(70, 0)?;
@@ -98,6 +98,7 @@ impl<W: Write> Dxf<'_, W> {
                 self.put(1071, 34 | (letters.bold as u32) << 25)?;
             }
         }
+        self.own_styles()?;
         self.put(0, "ENDTAB")
     }
 }

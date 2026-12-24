@@ -8,7 +8,7 @@ use super::build::{Build, Look, Place, Target};
 use super::curves::{Spline, chord_tolerance, chorded, size, through};
 use super::outlines::sweep;
 use super::pairs::{Item, Pair, points};
-use crate::drawing::{Fill, Path, PatternLine, Shape};
+use crate::drawing::{Fill, Path, PatternLine, PatternSize, Shape};
 
 /// Loops of one hatch looked at for lying inside each other.
 const MOST_NESTED: usize = 400;
@@ -84,7 +84,9 @@ impl<'a, 'f> Build<'a, 'f> {
                 let line = PatternLine { angle: FRAC_PI_4 + angle, base: DVec2::ZERO, step: turned.rotate(DVec2::new(-step, step)), dashes: Vec::new() };
                 lines.push(line);
             }
-            Fill { name: if name.is_empty() { "USER".into() } else { name }, loops, lines }
+            let size = PatternSize { angle: after.real(52).unwrap_or(0.0).to_radians(), scale: after.real(41).unwrap_or(1.0) };
+            let size = Some(size).filter(|_| self.exact);
+            Fill { name: if name.is_empty() { "USER".into() } else { name }, loops, lines, size }
         };
         let height = i.point(10).map_or(0.0, |p| p.z);
         self.add_flat(target, look, i, place, height, vec![Shape::Fill(fill)]);

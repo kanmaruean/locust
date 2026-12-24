@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3};
 use super::annotations::DimBlock;
 use super::blocks::Definition;
 use super::{Dxf, LAYOUTS, PAPER, PAPER_BEGIN, PAPER_END, PAPER_LAYOUT, dxf_text};
-use crate::drawing::{Layout, Paper, Viewport, layer_name};
+use crate::drawing::{Layout, Paper, Plotting, Viewport, layer_name};
 use crate::error::Result;
 
 /// A tab of the file, the model's or a sheet's.
@@ -22,6 +22,7 @@ pub(super) struct Tab<'a> {
     pub extents: (DVec2, DVec2),
     /// The sheet's main viewport.
     pub viewport: Option<u32>,
+    pub plotting: Option<&'a Plotting>,
 }
 
 /// A sheet, or the empty one of a file without any.
@@ -33,6 +34,7 @@ pub(super) struct Space<'a> {
     pub paper: Option<&'a Paper>,
     pub extents: (DVec2, DVec2),
     pub viewport: Option<u32>,
+    pub plotting: Option<&'a Plotting>,
 }
 
 /// The driver sheets are set up for, which every AutoCAD has.
@@ -54,6 +56,7 @@ impl Space<'_> {
             paper: None,
             extents: (DVec2::ZERO, DVec2::new(420.0, 297.0)),
             viewport: None,
+            plotting: None,
         }
     }
 
@@ -66,6 +69,7 @@ impl Space<'_> {
             paper: self.paper,
             extents: self.extents,
             viewport: self.viewport,
+            plotting: self.plotting,
         }
     }
 }
@@ -111,6 +115,7 @@ impl<'a, W: Write> Dxf<'a, W> {
             let mut body = Vec::new();
             let mut inside = Dxf::inside(&mut body, self, definition.record);
             inside.paper = true;
+            inside.dashes = 1.0;
             let viewport = inside.sheet(l, dims)?;
             self.next = inside.next;
             if i == 0 {
@@ -119,7 +124,8 @@ impl<'a, W: Write> Dxf<'a, W> {
                 definition.body = body;
             }
             let extents = l.sheet.bounds().unwrap_or((DVec2::ZERO, l.paper.size));
-            out.push(Space { definition, layout, name, paper: Some(&l.paper), extents, viewport: Some(viewport) });
+            let plotting = l.plotting.as_deref();
+            out.push(Space { definition, layout, name, paper: Some(&l.paper), extents, viewport: Some(viewport), plotting });
         }
         Ok(out)
     }
@@ -230,11 +236,14 @@ impl<'a, W: Write> Dxf<'a, W> {
         self.num(142, 1.0)?;
         self.num(143, 1.0)?;
         // The model's tab; or viewports first, with line weights and plot styles at a usual scale.
-        self.put(70, if tab.order == 0 { 1024 } else if tab.paper.is_some() { 512 + 128 + 32 + 16 } else { 0 })?;
+        let how = tab.plotting.map_or(128 + 32, |p| {
+            32 * i32::from(p.with_styles) + 64 * i32::from(p.scaled_weights) + 128 * i32::from(p.with_weights)
+        });
+        self.put(70, if tab.order == 0 { 1024 } else if tab.paper.is_some() { 512 + 16 + how } else { 0 })?;
         for (code, v) in [(72, 1), (73, 0), (74, 5)] {
             self.put(code, v)?;
         }
-        self.put(7, "")?;
+        self.put(7, tab.plotting.map_or(String::new(), |p| dxf_text(&p.styles)))?;
         self.put(75, 16)?;
         self.num(147, 1.0)?;
         self.num(148, 0.0)?;

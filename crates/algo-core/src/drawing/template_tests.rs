@@ -376,7 +376,7 @@ fn a_logo_can_be_a_picture_or_a_drawing() {
         let image = Arc::new(Image::read("logo.png", file).unwrap());
         let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
         let layer = d.layer(Layer::new("LOGO", 7, Linetype::Continuous, 0));
-        d.push(layer, Shape::Image(Picture { image, at: DVec2::ZERO, across: at(40.0, 0.0), up: at(0.0, 20.0), fade: 0, window: None }));
+        d.push(layer, Shape::Image(Picture { image, at: DVec2::ZERO, across: at(40.0, 0.0), up: at(0.0, 20.0), fade: 0, window: None, look: None }));
         d
     };
     let t = SideBlock { logos: vec![picture.clone(), symbol(20.0)], watermark: Some(picture), ..block() }.draw().unwrap().drawing;

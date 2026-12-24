@@ -20,6 +20,7 @@ fn note(tips: &[(f64, f64)], from: (f64, f64), out: (f64, f64)) -> Note {
         ink: Ink::ByLayer,
         height: 2.0,
         text: "SPEAKER\nON WALL".into(),
+        given: None,
     }
 }
 

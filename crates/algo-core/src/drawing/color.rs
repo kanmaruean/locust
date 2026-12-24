@@ -13,11 +13,15 @@ pub enum Ink {
 }
 
 /// What the lines of an entity look like where that is not as its layer says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Pen {
     pub linetype: Option<super::Linetype>,
     /// Thickness on paper in hundredths of a millimetre.
     pub lineweight: Option<u16>,
+    /// Its thickness is left to the CAD program, as [`super::Layer::usual_weight`] says.
+    pub usual_weight: bool,
+    /// How much longer its dashes are than its line type has them, where a file says so.
+    pub dashes: Option<f64>,
 }
 
 /// The screen colour of an index, as red, green and blue. 7 is white (black on paper).

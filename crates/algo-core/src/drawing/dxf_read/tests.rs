@@ -563,6 +563,7 @@ fn locusts_own_files_come_back_the_same() {
         ink: Ink::Index(5),
         height: 2.5,
         text: "two\nlines".into(),
+        given: None,
     };
     on("NOTE", Shape::Note(Box::new(note.clone())));
     on("DOT", Shape::Note(Box::new(Note { end: LeaderEnd::Dot, ink: Ink::ByLayer, ..note })));
@@ -570,7 +571,7 @@ fn locusts_own_files_come_back_the_same() {
     let bold = d.layers.iter().position(|l| l.name == "TEXT").unwrap();
     d.layers[bold].letters = crate::drawing::Letters { bold: true, width: 0.85 };
     let own = d.entities[0].layer;
-    d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70) }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
+    d.entities.push(Entity { ink: Ink::Index(6), pen: Pen { linetype: Some(Linetype::Center), lineweight: Some(70), ..Pen::default() }, ..Entity::new(own, Shape::Line(v(0.0, 0.0), v(0.0, 9.0))) });
 
     let mut out = Vec::new();
     write_dxf(&d, &mut out).unwrap();
@@ -602,7 +603,7 @@ fn locusts_own_files_come_back_the_same() {
     };
     assert_eq!(values(&d), values(&back.drawing));
     let last = back.drawing.entities.iter().find(|e| e.ink == Ink::Index(6)).unwrap();
-    assert_eq!(last.pen, Pen { linetype: Some(Linetype::Center), lineweight: Some(70) });
+    assert_eq!(last.pen, Pen { linetype: Some(Linetype::Center), lineweight: Some(70), ..Pen::default() });
 }
 
 #[test]

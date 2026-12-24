@@ -2,8 +2,9 @@
 
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
-use glam::DVec2;
+use glam::{DAffine2, DVec2};
 
+use super::flat::mean_scale;
 use super::{Drawing, Entity, Path, Shape};
 
 /// Paper distance between the lines of a [`super::Shape::Hatch`], in millimetres.
@@ -24,6 +25,22 @@ pub struct Fill {
     pub loops: Vec<Path>,
     /// The pattern's rows of lines; none for solid colour.
     pub lines: Vec<PatternLine>,
+    /// What a file says its pattern was made with.
+    pub size: Option<PatternSize>,
+}
+
+/// How a pattern came to be from its lines in a CAD program's list of patterns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatternSize {
+    /// Turned counterclockwise, in radians.
+    pub angle: f64,
+    pub scale: f64,
+}
+
+impl PatternSize {
+    pub(super) fn transformed(self, m: &DAffine2) -> Self {
+        Self { angle: self.angle + m.transform_vector2(DVec2::X).to_angle(), scale: self.scale * mean_scale(&m.matrix2) }
+    }
 }
 
 /// One family of parallel lines of a pattern, in the drawing's coordinates.
@@ -42,19 +59,19 @@ pub struct PatternLine {
 impl Fill {
     /// Solid colour inside `loops`.
     pub fn solid(loops: Vec<Path>) -> Self {
-        Self { name: "SOLID".into(), loops, lines: Vec::new() }
+        Self { name: "SOLID".into(), loops, lines: Vec::new(), size: None }
     }
 
     /// Lines at 45 degrees inside `loops`, `spacing` apart in the drawing's units.
     pub fn lines(loops: Vec<Path>, spacing: f64) -> Self {
-        Self { name: "ANSI31".into(), loops, lines: vec![hatch_pattern(spacing)] }
+        Self { name: "ANSI31".into(), loops, lines: vec![hatch_pattern(spacing)], size: None }
     }
 
     /// The same lines both ways.
     pub fn cross(loops: Vec<Path>, spacing: f64) -> Self {
         let one = hatch_pattern(spacing);
         let other = PatternLine { angle: one.angle + FRAC_PI_2, step: one.step.perp(), ..one.clone() };
-        Self { name: "ANSI37".into(), loops, lines: vec![one, other] }
+        Self { name: "ANSI37".into(), loops, lines: vec![one, other], size: None }
     }
 
     pub fn is_solid(&self) -> bool {
