@@ -185,6 +185,65 @@ fn views_end_where_the_paper_does() {
     assert!(gone.notes.iter().any(|n| n == "1 viewports that lie outside the paper are left out"), "{:?}", gone.notes);
 }
 
+/// The title block with a row of a revision table: its lines, a number, a name in a block of its own
+/// and a date, which also stands further down. The other sheet has the same title block.
+fn office_with_revision() -> String {
+    let text = |x: f64, y: f64, says: &str| format!("0 MTEXT\n8 FRAME\n10 {x}\n20 {y}\n40 2\n41 30\n71 7\n7 HERON\n1 {says}\n");
+    let line = |a: [f64; 2], b: [f64; 2]| format!("0 LINE\n8 FRAME\n10 {}\n20 {}\n11 {}\n21 {}\n", a[0], a[1], b[0], b[1]);
+    let row = [
+        line([205.0, 100.0], [285.0, 100.0]),
+        line([205.0, 106.0], [285.0, 106.0]),
+        line([218.0, 100.0], [218.0, 106.0]),
+        text(207.0, 102.0, "A"),
+        text(260.0, 102.0, "2026-03-02"),
+        text(240.0, 60.0, "2026-03-02"),
+        "0 INSERT\n8 0\n2 WHO\n10 220\n20 102\n".into(),
+    ];
+    let who = format!("0 BLOCK\n2 WHO\n70 0\n10 0\n20 0\n{}0 ENDBLK\n", text(0.0, 0.0, "J. REED"));
+    let title = "0 INSERT\n8 0\n2 TITLE\n10 0\n20 0\n";
+    let at = "0\nENDBLK\n0\nBLOCK\n2\n*Paper_Space0\n10\n0\n20\n0\n";
+    let whole = office();
+    assert_eq!(whole.matches(at).count(), 1);
+    whole.replace(at, &pairs(&format!("{}0 ENDBLK\n{who}0 BLOCK\n2 *Paper_Space0\n10 0\n20 0\n{title}", row.concat())))
+}
+
+#[test]
+fn a_row_of_a_title_block_can_be_emptied() {
+    let text = office_with_revision();
+    let read = |sheet: &str, clear: &[[DVec2; 2]]| {
+        read_dxf_sheet(text.as_bytes(), &SheetOptions { sheet: sheet.into(), clear: clear.to_vec(), ..Default::default() }).unwrap()
+    };
+    let lines = |s: &DxfSheet| title(&s.drawing).block.drawing.entities.iter().filter(|e| matches!(e.shape, Shape::Line(..))).count();
+    let count = |s: &DxfSheet, what: &str| said(&s.drawing).iter().filter(|t| *t == what).count();
+    let whole = read("HR-01", &[]);
+    assert_eq!((count(&whole, "A"), count(&whole, "J. REED"), count(&whole, "2026-03-02")), (1, 1, 2));
+    // The row, whose block lies 5 mm to the right and 7 up.
+    let row = [V(210.0, 107.0), V(290.0, 113.0)];
+    let cleared = read("HR-01", &[row]);
+    assert_eq!((count(&cleared, "A"), count(&cleared, "J. REED"), count(&cleared, "2026-03-02")), (0, 0, 1));
+    assert_eq!((lines(&cleared), lines(&whole)), (4, 4), "the table keeps its lines");
+    assert_eq!(said(&cleared.drawing).len() + 3, said(&whole.drawing).len());
+    let note = |s: &DxfSheet| s.notes.iter().find(|n| n.contains("`clear`")).cloned().unwrap_or_default();
+    assert_eq!(note(&cleared), "3 texts inside its blocks, whose lines stay, lie wholly in the parts of the paper to `clear` and are left out");
+    // Attributes too, with something on the sheet itself; what is only partly inside stays.
+    let more = read("HR-01", &[[V(213.0, 17.0), V(240.0, 24.0)], [V(10.0, 20.0), V(60.0, 40.0)], [V(210.0, 107.0), V(215.0, 109.5)]]);
+    assert!(!said(&more.drawing).iter().any(|t| t == "#NUMBER=HR-01" || t == "HR-01"), "{:?}", said(&more.drawing));
+    assert!(said(&more.drawing).contains(&"#TITLE=HALL PLAN".to_string()) && count(&more, "A") == 1);
+    assert!(note(&more).starts_with("1 of the things on the sheet and 1 texts inside its blocks"), "{}", note(&more));
+
+    // Both sheets in one file: only the first one's title block is another.
+    let mut d = Drawing::default();
+    for s in [&cleared, &read("HR-02", &[])] {
+        d.add_layout(Layout::new(&s.name, s.paper.clone(), None, &[&s.drawing], vec![]).unwrap()).unwrap();
+    }
+    let mut out = Vec::new();
+    write_dxf(&d, &mut out).unwrap();
+    let again = |sheet: &str| read_dxf_sheet(&out, &SheetOptions { sheet: sheet.into(), ..Default::default() }).unwrap();
+    let (first, second) = (again("HR-01"), again("HR-02"));
+    assert_eq!((count(&first, "2026-03-02"), count(&first, "J. REED"), lines(&first)), (1, 0, 4));
+    assert_eq!((count(&second, "2026-03-02"), count(&second, "J. REED"), lines(&second)), (2, 1, 4));
+}
+
 #[test]
 fn parts_of_a_sheet_can_stay_away() {
     let with = |options: SheetOptions| sheet(&options);

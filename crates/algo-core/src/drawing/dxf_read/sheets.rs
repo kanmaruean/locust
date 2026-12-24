@@ -6,6 +6,7 @@ use std::sync::Arc;
 use glam::{DAffine3, DVec2, DVec3};
 
 use super::build::{Build, File, Place};
+use super::clear::Clear;
 use super::exact::PictureFile;
 use super::pairs::{self, Item, Pair, items};
 use super::tables::Tables;
@@ -23,7 +24,7 @@ pub struct SheetOptions {
     pub skip_layers: Vec<String>,
     pub skip_blocks: Vec<String>,
     /// Opposite corners of parts of the paper to leave empty: what lies wholly inside one is left
-    /// out, unless it is a picture.
+    /// out, unless it is a picture, and so are the texts of a block that is only partly inside.
     pub clear: Vec<[DVec2; 2]>,
     /// The pictures the sheet shows, found by their file names.
     pub pictures: Vec<Arc<Image>>,
@@ -227,7 +228,7 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
         host: None,
     };
     let (mut outside, mut cleared, mut skipped) = (0, 0, 0);
-    let clear: Vec<[DVec2; 2]> = options.clear.iter().map(|[a, b]| [a.min(*b), a.max(*b)]).collect();
+    let mut clear = Clear::new(&options.clear);
     for i in here.iter().filter(|i| i.kind != "VIEWPORT") {
         if i.kind == "INSERT" {
             let name = build.letters.name(i.text(2).unwrap_or(b""));
@@ -246,21 +247,30 @@ pub fn read_dxf_sheet(bytes: &[u8], options: &SheetOptions) -> Result<DxfSheet> 
         let picture = matches!(new, [e] if matches!(e.shape, Shape::Image(_)));
         if off {
             outside += 1;
-        } else if !picture && clear.iter().any(|[a, b]| lo.cmpge(*a).all() && hi.cmple(*b).all()) {
+        } else if !picture && clear.holds(lo, hi) {
             cleared += 1;
         } else {
+            if i.kind == "INSERT" {
+                let of_block = target.drawing.entities.split_off(before);
+                target.drawing.entities.extend(clear.block_on_sheet(of_block));
+            }
             continue;
         }
         target.drawing.entities.truncate(before);
     }
     for (n, what) in [
         (outside, "lie wholly outside the paper and are left out"),
-        (cleared, "lie wholly in the parts of the paper to `clear` and are left out"),
         (skipped, "are blocks to skip and are left out"),
     ] {
         if n > 0 {
             notes.push(format!("{n} of the things on the sheet {what}"));
         }
+    }
+    let things = (cleared > 0).then(|| format!("{cleared} of the things on the sheet"));
+    let texts = (clear.texts > 0).then(|| format!("{} texts inside its blocks, whose lines stay,", clear.texts));
+    let gone: Vec<String> = things.into_iter().chain(texts).collect();
+    if !gone.is_empty() {
+        notes.push(format!("{} lie wholly in the parts of the paper to `clear` and are left out", gone.join(" and ")));
     }
 
     let viewports = views(&here, &mut build, &page, model_unit);
