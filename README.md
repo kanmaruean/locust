@@ -237,6 +237,7 @@ Run `locust preview graph.json`, or open the graph in the [desktop app](#desktop
   - `drawing_equipment_blocks.json` — A loudspeaker and a projector modelled in 3D as CAD blocks on a plan and an elevation, with symbols and notes in columns (→ `.dxf`)
   - `drawing_sheet_template.json` — An A3 shop drawing with a side title block, logo, watermark, legends and revisions (→ `.dxf` / `.svg`; needs `--file`, see its description)
   - `drawing_referenced_plan.json` — Loudspeakers over an architect's plan that stays in its own DWG (→ `.dxf`)
+  - `drawing_shop_drawing.json` — From a 3D model to a shop drawing on an office's own DXF template (→ `.dxf` / `.svg`; needs `--file`, see its description)
   - `drawing_office_style.json` — A front wall in an office's own dimension style, text heights and fonts (→ `.dxf` / `.svg`)
   - `script_wave_canopy.json` — Section curves written by a Rhai `script_list` node, lofted into a wave canopy
   - `arched_pavilion.json` — Arch ribs from an arc and its offset, turned around the centre by `polar_array`, with lamps placed by `orient`

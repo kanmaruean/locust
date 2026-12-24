@@ -1,0 +1,694 @@
+{
+ "version": "0.1",
+ "name": "drawing_shop_drawing",
+ "description": "A shop drawing from a 3D model, on the template of a made-up office. The hall, stage, screen and speakers are solids; `drawing_section` cuts the plan and looks at the front wall, and `equipment_blocks` makes the speaker's blocks for both. `dxf_sheet` takes the paper out of the office's DXF file, with new words in its title block, and `import_dxf` of the same file lends its layers (`drawing_layers`) and its dimension style (`style_from`). Run with: locust eval examples/drawing_shop_drawing.json --file template.file=examples/files/heron_template.dxf --file office.file=examples/files/heron_template.dxf --out hr-07.dxf",
+ "nodes": [
+  {
+   "id": "outside",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     4500,
+     3500,
+     1650
+    ],
+    "size_x": 9400.0,
+    "size_y": 7400.0,
+    "size_z": 3900.0
+   }
+  },
+  {
+   "id": "room",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     4500,
+     3500,
+     1800
+    ],
+    "size_x": 9000.0,
+    "size_y": 7000.0,
+    "size_z": 3600.0
+   }
+  },
+  {
+   "id": "shell",
+   "op": "brep_difference",
+   "inputs": {}
+  },
+  {
+   "id": "door",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     2000,
+     -100,
+     1050
+    ],
+    "size_x": 1000.0,
+    "size_y": 400.0,
+    "size_z": 2100.0
+   }
+  },
+  {
+   "id": "hall",
+   "op": "brep_difference",
+   "inputs": {}
+  },
+  {
+   "id": "stage",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     4500,
+     6000,
+     150
+    ],
+    "size_x": 6000.0,
+    "size_y": 2000.0,
+    "size_z": 300.0
+   }
+  },
+  {
+   "id": "screen",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     4500,
+     6940,
+     1950
+    ],
+    "size_x": 4000.0,
+    "size_y": 80.0,
+    "size_z": 2250.0
+   }
+  },
+  {
+   "id": "cabinet",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     0,
+     -230,
+     0
+    ],
+    "size_x": 360.0,
+    "size_y": 300.0,
+    "size_z": 620.0
+   }
+  },
+  {
+   "id": "arm",
+   "op": "brep_box",
+   "inputs": {
+    "center": [
+     0,
+     -40,
+     0
+    ],
+    "size_x": 80.0,
+    "size_y": 80.0,
+    "size_z": 200.0
+   }
+  },
+  {
+   "id": "speaker_at",
+   "op": "point",
+   "inputs": {
+    "x": [
+     1200.0,
+     7800.0
+    ],
+    "y": 7000.0,
+    "z": 2300.0
+   }
+  },
+  {
+   "id": "building",
+   "op": "merge_lists",
+   "inputs": {}
+  },
+  {
+   "id": "speaker_model",
+   "op": "merge_lists",
+   "inputs": {}
+  },
+  {
+   "id": "office",
+   "op": "import_dxf",
+   "inputs": {}
+  },
+  {
+   "id": "template",
+   "op": "dxf_sheet",
+   "inputs": {
+    "texts": [
+     "#CLIENT=Riverside Learning Centre",
+     "#PROJECT=Lecture Hall 1",
+     "#TITLE=AV EQUIPMENT",
+     "#NUMBER=HR-07",
+     "#DATE=2026-03-02",
+     "#DRAWN_BY=J. REED"
+    ]
+   }
+  },
+  {
+   "id": "speaker",
+   "op": "equipment_blocks",
+   "inputs": {
+    "name": "SPEAKER",
+    "layer": "AV-EQUIPMENT",
+    "color": 5,
+    "plot_scale": 60.0,
+    "tags": [
+     "ID"
+    ],
+    "values": [
+     "SP-?"
+    ],
+    "tag_side": "left",
+    "tag_height_mm": 2.0
+   }
+  },
+  {
+   "id": "plan_room",
+   "op": "drawing_section",
+   "inputs": {
+    "origin": [
+     0,
+     0,
+     1500
+    ],
+    "direction": [
+     0,
+     0,
+     -1
+    ],
+    "layer_prefix": [
+     "HALL",
+     "STAGE"
+    ]
+   }
+  },
+  {
+   "id": "plan_screen",
+   "op": "drawing_view",
+   "inputs": {
+    "view": "top",
+    "layer_prefix": "SCREEN",
+    "hidden_lines": false
+   }
+  },
+  {
+   "id": "plan_parts",
+   "op": "merge_lists",
+   "inputs": {}
+  },
+  {
+   "id": "plan_flat",
+   "op": "drawing_sheet",
+   "inputs": {
+    "arrange": "overlay",
+    "plot_scale": 60.0
+   }
+  },
+  {
+   "id": "plan_speakers",
+   "op": "insert_blocks",
+   "inputs": {
+    "values": [
+     "SP-01",
+     "SP-02"
+    ]
+   }
+  },
+  {
+   "id": "wall_room",
+   "op": "drawing_section",
+   "inputs": {
+    "origin": [
+     0,
+     3000,
+     0
+    ],
+    "direction": [
+     0,
+     1,
+     0
+    ],
+    "layer_prefix": [
+     "HALL",
+     "STAGE"
+    ]
+   }
+  },
+  {
+   "id": "wall_screen",
+   "op": "drawing_view",
+   "inputs": {
+    "view": "front",
+    "layer_prefix": "SCREEN",
+    "hidden_lines": false
+   }
+  },
+  {
+   "id": "wall_parts",
+   "op": "merge_lists",
+   "inputs": {}
+  },
+  {
+   "id": "wall_flat",
+   "op": "drawing_sheet",
+   "inputs": {
+    "arrange": "overlay",
+    "plot_scale": 60.0
+   }
+  },
+  {
+   "id": "wall_speakers",
+   "op": "insert_blocks",
+   "inputs": {
+    "values": [
+     "SP-01",
+     "SP-02"
+    ]
+   }
+  },
+  {
+   "id": "plan_across",
+   "op": "drawing_dimensions",
+   "inputs": {
+    "points": [
+     [
+      0,
+      7000,
+      0
+     ],
+     [
+      1200,
+      7000,
+      0
+     ],
+     [
+      7800,
+      7000,
+      0
+     ],
+     [
+      9000,
+      7000,
+      0
+     ]
+    ],
+    "side": "above",
+    "style": "HERON 1-30",
+    "style_scale": "plot"
+   }
+  },
+  {
+   "id": "plan_up",
+   "op": "drawing_dimensions",
+   "inputs": {
+    "points": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      5000,
+      0
+     ],
+     [
+      0,
+      7000,
+      0
+     ]
+    ],
+    "along": "vertical",
+    "side": "left",
+    "style": "HERON 1-30",
+    "style_scale": "plot"
+   }
+  },
+  {
+   "id": "plan_notes",
+   "op": "drawing_notes",
+   "inputs": {
+    "points": [
+     [
+      7980,
+      6700,
+      0
+     ],
+     [
+      6500,
+      6900,
+      0
+     ]
+    ],
+    "texts": [
+     "SPEAKERS:\n\n(2X) LOUDSPEAKER LS-12\n(2X) WALL BRACKET",
+     "SCREEN:\n\n(1X) FIXED SCREEN\n4000 x 2250 mm"
+    ],
+    "column": true,
+    "side": "right",
+    "elbow_angle_deg": 90.0,
+    "text_height_mm": 2.0,
+    "arrow_mm": 3.0,
+    "leader_color": 1
+   }
+  },
+  {
+   "id": "plan_title",
+   "op": "title_symbol",
+   "inputs": {
+    "titles": [
+     "FLOOR PLAN"
+    ],
+    "numbers": [
+     "01"
+    ],
+    "sheets": [
+     "HR-07"
+    ],
+    "scales": [
+     "1:60"
+    ]
+   }
+  },
+  {
+   "id": "wall_up",
+   "op": "drawing_dimensions",
+   "inputs": {
+    "points": [
+     [
+      0,
+      6940,
+      0
+     ],
+     [
+      0,
+      6940,
+      2300
+     ],
+     [
+      0,
+      6940,
+      3600
+     ]
+    ],
+    "along": "vertical",
+    "side": "left",
+    "style": "HERON 1-30",
+    "style_scale": "plot"
+   }
+  },
+  {
+   "id": "wall_title",
+   "op": "title_symbol",
+   "inputs": {
+    "titles": [
+     "FRONT WALL"
+    ],
+    "numbers": [
+     "02"
+    ],
+    "sheets": [
+     "HR-07"
+    ],
+    "scales": [
+     "1:60"
+    ]
+   }
+  },
+  {
+   "id": "views",
+   "op": "merge_lists",
+   "inputs": {}
+  },
+  {
+   "id": "model",
+   "op": "drawing_model",
+   "inputs": {}
+  },
+  {
+   "id": "layers",
+   "op": "drawing_layers",
+   "inputs": {
+    "move": [
+     "HALL-*=WALLS",
+     "STAGE-*=WALLS",
+     "SCREEN-*=AV-EQUIPMENT"
+    ],
+    "keep_look": true
+   }
+  },
+  {
+   "id": "key",
+   "op": "list_item",
+   "inputs": {
+    "index": 0
+   }
+  },
+  {
+   "id": "look",
+   "op": "merge_lists",
+   "inputs": {}
+  },
+  {
+   "id": "sheet",
+   "op": "drawing_layout",
+   "inputs": {
+    "name": "HR-07",
+    "corners": [
+     [
+      16,
+      114,
+      0
+     ],
+     [
+      16,
+      7,
+      0
+     ],
+     [
+      356,
+      86.8,
+      0
+     ]
+    ],
+    "widths_mm": [
+     337.0,
+     337.0,
+     56.0
+    ],
+    "heights_mm": [
+     176.0,
+     106.0,
+     36.0
+    ],
+    "scales": [
+     60.0,
+     60.0,
+     250.0
+    ],
+    "frozen_layers": [
+     "",
+     "",
+     "DIM*, NOTES, SYMBOLS, AV-*, *-HATCH?"
+    ]
+   }
+  }
+ ],
+ "wires": [
+  {
+   "from": "outside.brep",
+   "to": "shell.a"
+  },
+  {
+   "from": "room.brep",
+   "to": "shell.b"
+  },
+  {
+   "from": "shell.brep",
+   "to": "hall.a"
+  },
+  {
+   "from": "door.brep",
+   "to": "hall.b"
+  },
+  {
+   "from": "hall.brep",
+   "to": "building.a"
+  },
+  {
+   "from": "stage.brep",
+   "to": "building.b"
+  },
+  {
+   "from": "cabinet.brep",
+   "to": "speaker_model.a"
+  },
+  {
+   "from": "arm.brep",
+   "to": "speaker_model.b"
+  },
+  {
+   "from": "speaker_model.list",
+   "to": "speaker.geometry"
+  },
+  {
+   "from": "building.list",
+   "to": "plan_room.geometry"
+  },
+  {
+   "from": "screen.brep",
+   "to": "plan_screen.geometry"
+  },
+  {
+   "from": "plan_room.drawing",
+   "to": "plan_parts.a"
+  },
+  {
+   "from": "plan_screen.drawing",
+   "to": "plan_parts.b"
+  },
+  {
+   "from": "plan_parts.list",
+   "to": "plan_flat.drawings"
+  },
+  {
+   "from": "speaker.top",
+   "to": "plan_speakers.block"
+  },
+  {
+   "from": "speaker_at.point",
+   "to": "plan_speakers.points"
+  },
+  {
+   "from": "plan_flat.drawing",
+   "to": "plan_speakers.drawing"
+  },
+  {
+   "from": "building.list",
+   "to": "wall_room.geometry"
+  },
+  {
+   "from": "screen.brep",
+   "to": "wall_screen.geometry"
+  },
+  {
+   "from": "wall_room.drawing",
+   "to": "wall_parts.a"
+  },
+  {
+   "from": "wall_screen.drawing",
+   "to": "wall_parts.b"
+  },
+  {
+   "from": "wall_parts.list",
+   "to": "wall_flat.drawings"
+  },
+  {
+   "from": "speaker.front",
+   "to": "wall_speakers.block"
+  },
+  {
+   "from": "speaker_at.point",
+   "to": "wall_speakers.points"
+  },
+  {
+   "from": "wall_flat.drawing",
+   "to": "wall_speakers.drawing"
+  },
+  {
+   "from": "plan_speakers.drawing",
+   "to": "plan_across.drawing"
+  },
+  {
+   "from": "office.drawing",
+   "to": "plan_across.style_from"
+  },
+  {
+   "from": "plan_across.drawing",
+   "to": "plan_up.drawing"
+  },
+  {
+   "from": "office.drawing",
+   "to": "plan_up.style_from"
+  },
+  {
+   "from": "plan_up.drawing",
+   "to": "plan_notes.drawing"
+  },
+  {
+   "from": "plan_notes.drawing",
+   "to": "plan_title.drawing"
+  },
+  {
+   "from": "wall_speakers.drawing",
+   "to": "wall_up.drawing"
+  },
+  {
+   "from": "office.drawing",
+   "to": "wall_up.style_from"
+  },
+  {
+   "from": "wall_up.drawing",
+   "to": "wall_title.drawing"
+  },
+  {
+   "from": "plan_title.drawing",
+   "to": "views.a"
+  },
+  {
+   "from": "wall_title.drawing",
+   "to": "views.b"
+  },
+  {
+   "from": "views.list",
+   "to": "model.drawings"
+  },
+  {
+   "from": "model.drawing",
+   "to": "layers.drawing"
+  },
+  {
+   "from": "office.drawing",
+   "to": "layers.like"
+  },
+  {
+   "from": "model.centers",
+   "to": "key.list"
+  },
+  {
+   "from": "model.centers",
+   "to": "look.a"
+  },
+  {
+   "from": "key.item",
+   "to": "look.b"
+  },
+  {
+   "from": "layers.drawing",
+   "to": "sheet.drawing"
+  },
+  {
+   "from": "look.list",
+   "to": "sheet.look_at"
+  },
+  {
+   "from": "template.drawing",
+   "to": "sheet.sheet"
+  },
+  {
+   "from": "template.paper",
+   "to": "sheet.paper"
+  }
+ ],
+ "outputs": [
+  "sheet.drawing"
+ ]
+}

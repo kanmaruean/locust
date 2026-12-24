@@ -30,6 +30,8 @@ pub mod random;
 pub mod registry;
 pub mod schema;
 pub mod script;
+#[cfg(test)]
+mod shop_drawing_tests;
 pub mod symbols;
 pub mod template;
 pub mod vectors;
