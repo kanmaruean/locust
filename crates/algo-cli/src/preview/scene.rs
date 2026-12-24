@@ -117,6 +117,10 @@ pub struct Layer {
     /// Curve segments: xyz per vertex, two indices per segment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<LineData>,
+    /// Letters and arrowheads of drawings: xyz per corner, three indices per triangle, in the
+    /// colour of the lines and without the shading of a mesh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solids: Option<LineData>,
     /// Points: xyz per point.
     #[serde(skip_serializing_if = "Positions::is_empty")]
     pub points: Positions,
@@ -161,7 +165,7 @@ impl Budget {
 impl Layer {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.mesh.is_none() && self.lines.is_none() && self.points.is_empty()
+        self.mesh.is_none() && self.lines.is_none() && self.solids.is_none() && self.points.is_empty()
     }
 }
 
@@ -199,8 +203,10 @@ pub fn build_layer_at(
     let mut mesh = MeshData::default();
     let mut face_colors: Vec<Option<[u8; 3]>> = Vec::new();
     let mut lines = LineData::default();
+    let mut solids = LineData::default();
     let mut cut_mesh = false;
     let mut cut_lines = false;
+    let mut cut_letters = false;
 
     for value in tree.iter_items() {
         match value {
@@ -277,7 +283,22 @@ pub fn build_layer_at(
             }
             // A drawing lies on the ground plane, as its DXF would.
             Value::Drawing(d) => {
-                for (pts, closed) in d.display_lines() {
+                let shown = d.display();
+                for (corners, triangles) in &shown.solids {
+                    if budget.triangles + triangles.len() > MAX_PREVIEW_TRIANGLES || !budget.vertices_fit(corners.len()) {
+                        cut_letters = true;
+                        break;
+                    }
+                    budget.triangles += triangles.len();
+                    budget.vertices += corners.len();
+                    let base = solids.positions.count() as u32;
+                    for p in corners {
+                        solids.positions.push([p.x, p.y, 0.0]);
+                        grow(&mut layer.bbox, [p.x, p.y, 0.0]);
+                    }
+                    solids.indices.extend(triangles.iter().flatten().map(|i| base + i));
+                }
+                for (pts, closed) in shown.lines {
                     let seg_count = if closed { pts.len() } else { pts.len() - 1 };
                     if budget.segments + seg_count > MAX_PREVIEW_SEGMENTS || !budget.vertices_fit(pts.len()) {
                         cut_lines = true;
@@ -324,7 +345,10 @@ pub fn build_layer_at(
     if !lines.indices.is_empty() {
         layer.lines = Some(lines);
     }
-    layer.cut = cut_mesh || cut_lines;
+    if !solids.indices.is_empty() {
+        layer.solids = Some(solids);
+    }
+    layer.cut = cut_mesh || cut_lines || cut_letters;
     if cut_mesh {
         layer.notes.push(format!(
             "some meshes were left out: the preview shows at most {MAX_PREVIEW_TRIANGLES} triangles and {MAX_PREVIEW_VERTICES} vertices in all"
@@ -333,6 +357,11 @@ pub fn build_layer_at(
     if cut_lines {
         layer.notes.push(format!(
             "some curves or points were left out: the preview shows at most {MAX_PREVIEW_SEGMENTS} segments and points and {MAX_PREVIEW_VERTICES} vertices in all"
+        ));
+    }
+    if cut_letters {
+        layer.notes.push(format!(
+            "some texts were left out: the preview shows at most {MAX_PREVIEW_TRIANGLES} triangles and {MAX_PREVIEW_VERTICES} vertices in all"
         ));
     }
     layer
@@ -362,7 +391,7 @@ pub fn place_scene(layers: &mut [Layer]) -> [f64; 3] {
         if let Some(m) = &mut layer.mesh {
             m.positions.shift(origin);
         }
-        if let Some(l) = &mut layer.lines {
+        for l in [&mut layer.lines, &mut layer.solids].into_iter().flatten() {
             l.positions.shift(origin);
         }
         layer.points.shift(origin);
@@ -580,6 +609,14 @@ pub fn encode_binary(mut meta: JsonValue, layers: &[Layer], have: &BTreeSet<Stri
                 o["indices"] = put_u32(&mut bin, &lines.indices);
             }
             l["lines"] = o;
+        }
+        if let Some(solids) = &layer.solids {
+            let mut o = json!({ "triangles": solids.indices.len() / 3, "vertices": solids.positions.count() });
+            if !reuse {
+                o["positions"] = put_f32(&mut bin, &solids.positions);
+                o["indices"] = put_u32(&mut bin, &solids.indices);
+            }
+            l["solids"] = o;
         }
         if !layer.points.is_empty() {
             let mut o = json!({ "count": layer.points.count() });

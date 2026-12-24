@@ -1,5 +1,6 @@
 //! The fonts texts are written in: what CAD programs and Windows call them, and how high and wide
-//! their letters are. Locust has no font files: what is said here was measured from them.
+//! their letters are, measured from their files. Locust doesn't have those: its own pictures show
+//! letters like them (`glyphs.rs`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -114,7 +115,7 @@ pub(crate) fn is_bold_file(file: &str) -> bool {
 
 /// Whether a text has Thai letters.
 pub(crate) fn is_thai(text: &str) -> bool {
-    text.chars().any(|c| ('\u{0E01}'..='\u{0E5B}').contains(&c))
+    text.chars().any(super::text::is_thai)
 }
 
 impl Font {

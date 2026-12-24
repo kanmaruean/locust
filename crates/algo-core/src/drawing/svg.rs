@@ -4,8 +4,11 @@ use std::io::Write;
 
 use glam::DVec2;
 
+use super::sheet::PAPER_EDGE;
 use super::text::lay_lines;
-use super::{Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Shape, bulge_arc, hatch_lines, index_rgb, tidy};
+use super::{
+    Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
+};
 use crate::error::{CoreError, Result};
 
 /// An AutoCAD colour index on white paper: the named ones a little darker than on screen, black
@@ -111,7 +114,9 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                 Some(_) => r#" stroke-dasharray="none""#.to_string(),
                 None => String::new(),
             };
-            let width = tidy(f64::from(own.lineweight.unwrap_or(layer.lineweight)) / 100.0 * scale);
+            // No line of the paper's own edge: the picture ends there.
+            let least = if layer.name == PAPER_EDGE { 0 } else { THINNEST };
+            let width = tidy(f64::from(own.lineweight.unwrap_or(layer.lineweight).max(least)) / 100.0 * scale);
             (format!(r#"stroke="{color}" stroke-width="{width}""#), dash)
         };
         let (stroke, dash) = pen(&css_color(layer.color), scale, Pen::default());

@@ -282,3 +282,5 @@ cargo test
 [MIT](LICENSE)
 
 The preview's terminal uses [xterm.js](https://github.com/xtermjs/xterm.js) and its fit addon (MIT), vendored in `crates/algo-cli/src/preview/ui/vendor/` with their licenses.
+
+The letters of drawings in pictures and the preview are those of Liberation Sans, and Noto Sans Thai for Thai. The fonts are in `crates/algo-core/fonts/`, unchanged, with their licenses (SIL Open Font License 1.1).

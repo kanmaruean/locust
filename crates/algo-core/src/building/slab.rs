@@ -4,12 +4,12 @@
 use std::fmt;
 
 use glam::{DVec2, DVec3};
-use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation, mitigate_underflow};
 
 use super::wall::opening_label;
 use super::{Building, Material, invalid, part_error};
 use crate::brep::newell_normal;
 use crate::error::{CoreError, Result};
+use crate::ring_fill::fill;
 
 /// Points closer than this, in metres, are one point; an outline may be this far from flat.
 const SAME_M: f64 = 1e-3;
@@ -134,7 +134,8 @@ impl SlabBody {
 
     fn mesh(&self) -> Result<(Vec<DVec3>, Vec<[u32; 3]>)> {
         let rings: Vec<&[DVec2]> = std::iter::once(&self.outline).chain(&self.holes).map(Vec::as_slice).collect();
-        let caps = fill(&rings)?;
+        let within = |p: DVec2| rings.iter().filter(|r| inside(r, p)).count() == 1;
+        let caps = fill(&rings, within).ok_or_else(|| invalid("a slab could not be meshed"))?;
         let n = rings.iter().map(|r| r.len()).sum::<usize>() as u32;
         let [x, y, z] = self.axes;
         let mut vertices = Vec::with_capacity(2 * n as usize);
@@ -380,41 +381,6 @@ fn ring(points: Vec<DVec2>) -> std::result::Result<Vec<DVec2>, String> {
         ring.reverse();
     }
     Ok(ring)
-}
-
-/// Counter-clockwise triangles that fill the first outline and leave out the others, by place in
-/// all their points taken together. The outlines must not touch.
-fn fill(rings: &[&[DVec2]]) -> Result<Vec<[u32; 3]>> {
-    let failed = || invalid("a slab could not be meshed");
-    let mut mesh = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
-    let mut handles = Vec::new();
-    for p in rings.iter().copied().flatten() {
-        // Rounding can leave a corner a hair off an axis, closer than the triangulation takes.
-        handles.push(mesh.insert(mitigate_underflow(Point2::new(p.x, p.y))).map_err(|_| failed())?);
-    }
-    if mesh.num_vertices() != handles.len() {
-        return Err(failed());
-    }
-    let mut start = 0;
-    for ring in rings {
-        for i in 0..ring.len() {
-            let (a, b) = (handles[start + i], handles[start + (i + 1) % ring.len()]);
-            if !mesh.can_add_constraint(a, b) {
-                return Err(failed());
-            }
-            mesh.add_constraint(a, b);
-        }
-        start += ring.len();
-    }
-    let within = |p: DVec2| rings.iter().filter(|r| inside(r, p)).count() == 1;
-    Ok(mesh
-        .inner_faces()
-        .filter(|f| {
-            let c = f.center();
-            within(DVec2::new(c.x, c.y))
-        })
-        .map(|f| f.vertices().map(|v| v.fix().index() as u32))
-        .collect())
 }
 
 #[cfg(test)]
