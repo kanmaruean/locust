@@ -118,12 +118,34 @@ fn jpeg_is_read_and_other_files_say_what_they_are() {
     assert!(fails("a.png", b"<?xml version=\"1.0\"?><svg/>").contains("an SVG file; save it as PNG"));
     assert!(fails("a.png", &four("a.png").file[..60]).contains("can't be read"));
     assert!(fails("a?.png", &four("a.png").file).contains("can't be a file's path"));
+    // The same made for print, in inks: red, and a dark cyan.
+    let inks = "/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwANCQoLCggNCwoLDg4NDxMgFRMSEhMnHB4XIC4pMTAuKS0sMzpKPjM2RjcsLUBXQUZMTlJTUjI+WmFaUGBKUVJP/8AAFAgACAAQBEMRAE0RAFkRAEsRAP/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/aAA4EQwBNAFkASwAAPwD06vMK8wr06vmKvp2vp2uAr//Z";
+    let inks = Image::read("inks.jpg", base64::engine::general_purpose::STANDARD.decode(inks).unwrap()).unwrap();
+    let near = |x: usize, want: [i32; 3]| (0..3).all(|c| (i32::from(inks.rgba[4 * x + c]) - want[c]).abs() < 12);
+    assert!(near(2, [255, 0, 0]) && near(13, [0, 153, 153]), "{:?}", &inks.rgba[..64]);
+
     // A small file that claims 900 million pixels is refused before room is made for them.
     let mut huge = four("a.png").file.clone();
     huge[16..24].copy_from_slice(&[0, 0, 0x75, 0x30, 0, 0, 0x75, 0x30]);
     let crc = huge[12..29].iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())));
     huge[29..33].copy_from_slice(&(!crc).to_be_bytes());
     assert!(fails("a.png", &huge).contains("30000 x 30000 pixels"));
+}
+
+/// A logo made for posters is shown from fewer pixels; its file and its size stay what they are.
+#[test]
+fn a_very_big_picture_is_shown_smaller() {
+    let size = [9001u32, 5000];
+    // Left half red, right half clear; compressed it is small.
+    let row: Vec<u8> = (0..size[0]).flat_map(|x| if x < size[0] / 2 { RED } else { [0; 4] }).collect();
+    let file = encoded(::png::ColorType::Rgba, ::png::BitDepth::Eight, size, &row.repeat(size[1] as usize), |_| {});
+    let image = Image::read("poster.png", file.clone()).unwrap();
+    assert_eq!((image.pixels, image.shown, image.file.len()), (size, [2251, 1250], file.len()));
+    let at = |x: usize, y: usize| &image.rgba[4 * (y * 2251 + x)..][..4];
+    assert_eq!((at(0, 0), at(1100, 1249), at(1200, 600)[3], at(2250, 1249)[3]), (&RED[..], &RED[..], 0, 0));
+    let shown = image.svg();
+    assert!(shown.contains(r#"width="9001" height="5000""#) && shown.contains("data:image/png;base64,"));
+    assert!(shown.len() < 200_000, "the smaller picture, not the file: {}", shown.len());
 }
 
 #[test]

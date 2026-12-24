@@ -22,6 +22,7 @@ mod flat;
 mod font;
 mod glyphs;
 mod image;
+mod layers;
 mod layouts;
 mod merge;
 mod model_space;
@@ -63,6 +64,7 @@ pub(crate) use fill::{HATCH_SPACING, hatch_lines};
 pub use font::Font;
 pub use glyphs::Solid;
 pub use image::{Image, Picture};
+pub use layers::Relayer;
 pub use layouts::{Layout, Viewport, matches_name};
 pub use model_space::{join_sheets, model_space};
 pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};
@@ -296,13 +298,8 @@ impl Shape {
         matches!(self, Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Note(_))
     }
 
-    /// Dimensions and notes as the lines, arrows and text they are drawn with at a plot scale;
-    /// any other shape as it is.
-    fn drawn(&self, scale: f64) -> Cow<'_, [Shape]> {
-        self.drawn_in(scale, Letters::default())
-    }
-
-    /// The same with texts in `letters`, whose width decides where some of them stand.
+    /// Dimensions and notes as the lines, arrows and text they are drawn with at a plot scale, any
+    /// other shape as it is. The width of `letters` decides where some texts stand.
     fn drawn_in(&self, scale: f64, letters: Letters) -> Cow<'_, [Shape]> {
         match self {
             Self::Dimension(d) => d.drawn(scale, letters).into_iter().flat_map(|d| d.parts).collect(),
@@ -312,7 +309,7 @@ impl Shape {
         }
     }
 
-    /// The colour of one of the shapes it is [drawn](Self::drawn) with, when its own is `ink`.
+    /// The colour of one of the shapes it is [drawn](Self::drawn_in) with, when its own is `ink`.
     fn ink_of(&self, part: &Shape, ink: Ink) -> Ink {
         match self {
             Self::Note(n) if n.ink != Ink::ByLayer && !matches!(part, Self::Text { .. }) => n.ink,
@@ -631,11 +628,6 @@ impl Drawing {
     /// The letters an entity must have of its own to look the same on the layer `onto`.
     fn letters_on(&self, e: &Entity, onto: &Layer) -> Option<Letters> {
         Some(self.letters_of(e)).filter(|own| e.shape.on_paper() && *own != onto.letters)
-    }
-
-    /// How much wider than plain letters those of a layer run.
-    pub(crate) fn stretch(&self, layer: usize) -> f64 {
-        self.layers.get(layer).map_or(1.0, |l| l.letters.stretch())
     }
 
     /// Corners of the geometry alone, without text, dimensions and notes.

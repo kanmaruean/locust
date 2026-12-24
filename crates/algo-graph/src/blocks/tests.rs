@@ -1,5 +1,5 @@
 use algo_core::Drawing;
-use algo_core::drawing::Shape;
+use algo_core::drawing::{Ink, Shape};
 use glam::DVec2;
 use serde_json::{Value as Json, json};
 
@@ -167,5 +167,18 @@ fn blocks_put_on_a_new_layer_can_have_its_colour() {
         let d = put(given).unwrap();
         assert_eq!(d.layers.iter().map(|l| (l.name.as_str(), l.color)).collect::<Vec<_>>(), [("AV-RACK", shown)]);
     }
+    // On a layer that has another colour already, it is the block's own.
+    let nodes = json!([
+        cabinet(),
+        { "id": "line", "op": "line", "inputs": { "start": [0.0, 0.0, 0.0], "end": [9.0, 0.0, 0.0] } },
+        { "id": "there", "op": "drawing_curves", "inputs": { "layer": "AV-RACK", "color": 5 } },
+        { "id": "block", "op": "equipment_blocks", "inputs": { "name": "CAB", "views": ["top"] } },
+        { "id": "put", "op": "insert_blocks", "inputs": { "points": [[0.0, 0.0, 0.0]], "layer": "AV-RACK", "color": 1 } }
+    ]);
+    let wires = [("box.brep", "block.geometry"), ("block.top", "put.block"), ("line.curve", "there.curves"), ("there.drawing", "put.drawing")];
+    let d = drawing(nodes, &wires, "put.drawing");
+    assert_eq!((d.layers[0].color, d.entities[1].ink), (5, Ink::Index(1)));
+    let red = d.flat().entities.iter().filter(|e| e.ink == Ink::Index(1)).count();
+    assert!(red >= 4, "the lines of the cabinet are drawn in red: {red}");
     assert!(put(256).unwrap_err().contains("color must be from 1 to 255"));
 }
