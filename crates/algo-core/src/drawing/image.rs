@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use glam::DVec2;
 
-use super::{Block, Drawing, Entity, Shape, bad};
+use super::clip::Window;
+use super::{Block, Drawing, Entity, Path, Shape, bad};
 use crate::error::Result;
 
 /// Largest picture file, in bytes.
@@ -43,12 +44,32 @@ pub struct Picture {
     pub up: DVec2,
     /// How far it is faded to the paper's colour, from 0 to 100, as CAD programs count it.
     pub fade: u8,
+    /// The lower and upper corners of the part shown, when not all of it is: what a viewport on a
+    /// sheet lets see. Files with viewports of their own never have it.
+    pub window: Option<[DVec2; 2]>,
 }
 
 impl Picture {
     /// Its four corners, counterclockwise from the lower left.
     pub fn corners(&self) -> [DVec2; 4] {
         [self.at, self.at + self.across, self.at + self.across + self.up, self.at + self.up]
+    }
+
+    /// The corners of what is shown of it; none when that is nothing.
+    pub(crate) fn outline(&self) -> Vec<DVec2> {
+        let Some([lo, hi]) = self.window else { return self.corners().to_vec() };
+        let whole = Path { vertices: self.corners().map(|p| (p, 0.0)).to_vec(), closed: true };
+        Window::new(lo, hi).loops(&[whole]).into_iter().flat_map(|l| l.vertices).map(|v| v.0).collect()
+    }
+
+    /// The picture with its corners and window moved by `place`, which keeps upright windows upright.
+    pub(crate) fn placed(&self, place: impl Fn(DVec2) -> DVec2) -> Self {
+        let at = place(self.at);
+        let window = self.window.map(|w| {
+            let [a, b] = w.map(&place);
+            [a.min(b), a.max(b)]
+        });
+        Self { at, across: place(self.at + self.across) - at, up: place(self.at + self.up) - at, window, ..self.clone() }
     }
 }
 
@@ -226,8 +247,13 @@ impl Drawing {
     /// What is on the drawing in the order it is drawn: pictures first, so that a watermark or a
     /// logo never covers lines and text, then the rest as it comes.
     pub(crate) fn back_to_front(&self) -> impl Iterator<Item = &Entity> {
-        let picture = |e: &&Entity| matches!(e.shape, Shape::Image(_));
-        self.entities.iter().filter(picture).chain(self.entities.iter().filter(move |e| !picture(e)))
+        let (pictures, rest) = self.pictures_apart();
+        pictures.into_iter().chain(rest)
+    }
+
+    /// The pictures on the drawing, and everything else.
+    pub(crate) fn pictures_apart(&self) -> (Vec<&Entity>, Vec<&Entity>) {
+        self.entities.iter().partition(|e| matches!(e.shape, Shape::Image(_)))
     }
 
     /// The pictures on the drawing, its blocks and its sheets, each file once: a DXF of it holds

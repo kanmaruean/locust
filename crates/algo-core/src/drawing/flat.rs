@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 
-use super::{Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Picture, Shape};
+use super::{Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Shape};
 use crate::geometry::Polyline;
 
 /// Blocks this deep inside each other are as many as a drawing can use.
@@ -106,9 +106,7 @@ impl Shape {
                 let at = |p: &DVec3| on(p.truncate()).extend(p.z);
                 Self::Curve(Polyline::new(c.points().iter().map(at).collect(), c.is_closed()).unwrap_or_else(|_| c.clone()))
             }
-            Self::Image(p) => {
-                Self::Image(Picture { at: on(p.at), across: way(p.across), up: way(p.up), ..p.clone() })
-            }
+            Self::Image(p) => Self::Image(p.placed(on)),
             Self::Dimension(_) | Self::Leader { .. } | Self::Insert(_) => self.clone(),
         }
     }
@@ -131,13 +129,20 @@ impl Drawing {
     /// The drawing with every block replaced by what it shows, and what lies on frozen layers left
     /// out. Shapes of blocks carry the plot scale they are drawn at.
     pub fn flat(&self) -> Cow<'_, Drawing> {
-        let plain = self.layers.iter().all(|l| !l.frozen)
+        self.flat_without(&|_| false, None)
+    }
+
+    /// [`Drawing::flat`] with the layers `hidden` names left out too, those of blocks and external
+    /// references by the names they have here. As in CAD programs, hiding the layer a block is put
+    /// on hides all of it. `tol` is how far chords may lie off an arc that a block stretches.
+    pub(super) fn flat_without(&self, hidden: &dyn Fn(&str) -> bool, tol: Option<f64>) -> Cow<'_, Drawing> {
+        let plain = self.layers.iter().all(|l| !l.frozen && !hidden(&l.name))
             && self.entities.iter().all(|e| !matches!(e.shape, Shape::Insert(_)));
         if plain {
             return Cow::Borrowed(self);
         }
         let scale = self.resolved_scale();
-        let tol = 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length());
+        let tol = tol.unwrap_or_else(|| 1e-4 * self.bounds_at(scale, |_| true).map_or(1.0, |(lo, hi)| (hi - lo).length()));
         let mut out = Drawing {
             layers: self.layers.clone(),
             plot_scale: scale,
@@ -145,12 +150,24 @@ impl Drawing {
             page: self.page,
             ..Drawing::default()
         };
-        for e in self.entities.iter().filter(|e| !self.layers[e.layer].frozen) {
+        // Hidden layers count as frozen while the blocks are taken apart, and no longer.
+        let mut thaw = Vec::new();
+        for l in self.all_layers().into_iter().filter(|l| hidden(&l.name)) {
+            let i = out.layer(l);
+            if !std::mem::replace(&mut out.layers[i].frozen, true) {
+                thaw.push(i);
+            }
+        }
+        for e in &self.entities {
+            if out.layers[e.layer].frozen {
+                continue;
+            }
             match &e.shape {
                 Shape::Insert(i) => out.explode(i, e, None, &DAffine2::IDENTITY, e.scale.unwrap_or(scale), tol, 0),
                 _ => out.entities.push(e.clone()),
             }
         }
+        thaw.into_iter().for_each(|i| out.layers[i].frozen = false);
         Cow::Owned(out)
     }
 

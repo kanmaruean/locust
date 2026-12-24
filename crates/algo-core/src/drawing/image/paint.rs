@@ -41,7 +41,13 @@ impl Picture {
         let down = (place(self.at) - top) / f64::from(h);
         let matrix = [across.x, across.y, down.x, down.y, top.x, top.y].map(|x| format!("{x}")).join(" ");
         let faded = if self.fade == 0 { String::new() } else { format!(r#" opacity="{}""#, tidy(self.strength())) };
-        format!(r##"<use href="#{}" transform="matrix({matrix})"{faded}/>"##, self.image.svg_name())
+        let shown = format!(r##"<use href="#{}" transform="matrix({matrix})"{faded}/>"##, self.image.svg_name());
+        let Some(window) = self.window else { return shown };
+        // A page inside the page, which cuts off what is outside it.
+        let [a, b] = window.map(place);
+        let (at, size) = (a.min(b), (b - a).abs());
+        let [x, y, w, h] = [at.x, at.y, size.x, size.y].map(tidy);
+        format!(r#"<svg x="{x}" y="{y}" width="{w}" height="{h}" viewBox="{x} {y} {w} {h}">{shown}</svg>"#)
     }
 
     /// Paint the picture over an image of `size` pixels, three bytes each. `place` takes a point of
@@ -67,6 +73,10 @@ impl Picture {
         let lo = corners.into_iter().fold(DVec2::INFINITY, DVec2::min).floor().max(DVec2::ZERO);
         let hi = corners.into_iter().fold(DVec2::NEG_INFINITY, DVec2::max).ceil();
         let hi = hi.min(DVec2::new(size[0] as f64, size[1] as f64)).max(DVec2::ZERO);
+        let (lo, hi) = self.window.map_or((lo, hi), |w| {
+            let [a, b] = w.map(&place);
+            (lo.max(a.min(b).round()), hi.min(a.max(b).round()))
+        });
         for y in lo.y as usize..hi.y as usize {
             for x in lo.x as usize..hi.x as usize {
                 let mut sum = [0.0; 4];

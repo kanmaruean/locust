@@ -63,6 +63,12 @@ pub(crate) fn hatch_lines(loops: &[Path], spacing: f64, tol: f64) -> Vec<(DVec2,
     rows.into_iter().map(|r| (along * r.from + along.perp() * r.y, along * r.to + along.perp() * r.y)).collect()
 }
 
+/// The lines of a [`super::Shape::Hatch`] as a pattern, which can be turned.
+pub(crate) fn hatch_pattern(spacing: f64) -> PatternLine {
+    let across = DVec2::from_angle(FRAC_PI_4).perp();
+    PatternLine { angle: FRAC_PI_4, base: DVec2::ZERO, step: across * spacing, dashes: Vec::new() }
+}
+
 /// A piece of a line inside a region, in coordinates along and across the lines.
 struct Row {
     number: i64,

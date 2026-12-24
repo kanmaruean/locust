@@ -45,6 +45,12 @@ pub(crate) fn flag(slice: &[Value], label: &str) -> Result<bool, CoreError> {
     single_item(slice, label)?.as_bool()
 }
 
+pub(crate) fn paper_named(name: &str) -> Result<Paper, CoreError> {
+    Paper::from_name(name).ok_or_else(|| {
+        bad(format!("unknown paper '{name}'; use A0, A1, A2, A3 or A4, with ` portrait` to stand it up, or WIDTHxHEIGHT in mm from 100 to 5000"))
+    })
+}
+
 /// The view named by `view`, unless a direction is given.
 fn frame(view: &[Value], direction: &[Value]) -> Result<ViewFrame, CoreError> {
     match direction {
@@ -314,12 +320,7 @@ impl NodeOp for DrawingSheetNode {
                 name => Some(name),
             };
             let page = paper
-                .map(|name| {
-                    let paper = Paper::from_name(name).ok_or_else(|| {
-                        bad(format!("unknown paper '{name}'; use A0, A1, A2, A3 or A4, with ` portrait` to stand it up, or WIDTHxHEIGHT in mm from 100 to 5000"))
-                    })?;
-                    Ok::<_, CoreError>(Page { paper, title_block, notes })
-                })
+                .map(|name| Ok::<_, CoreError>(Page { paper: paper_named(name)?, title_block, notes }))
                 .transpose()?;
             let (gap, scale) = (number(b[2], "gap")?, number(b[3], "plot_scale")?);
             let sheet = sheet(&drawings, arrange, gap, &titles, scale, page.as_ref())?;

@@ -136,7 +136,8 @@ const LABELS: [(&str, &str); 15] = [
 ];
 
 /// A sheet's template: sizes in paper millimetres, and what it says. `<PAPER>` in any text becomes
-/// the paper's name, and `<SCALE>` the words for a sheet of several scales.
+/// the paper's name; `<SCALE>` and `<SHEET>` stay for [`super::Layout::new`] to fill in, with room
+/// for `AS SHOWN`, what a sheet of several scales says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideBlock {
     pub paper: Paper,
@@ -238,7 +239,7 @@ impl Default for SideBlock {
             drawn_by: none(),
             checked_by: none(),
             approved_by: none(),
-            scale: MANY_SCALES.into(),
+            scale: "<SCALE>".into(),
             date: none(),
             number: none(),
             sheet: none(),
@@ -253,8 +254,9 @@ impl Default for SideBlock {
     }
 }
 
-/// What a sheet with viewports of several scales says for its scale.
-const MANY_SCALES: &str = "AS SHOWN";
+/// What stands for `<SCALE>` while the room for it is worked out: as wide as `AS SHOWN`, in one
+/// piece.
+const SCALE_ROOM: &str = "AS_SHOWN";
 
 /// Clear space beside what is in the column.
 const INSET: f64 = 2.0;
@@ -632,7 +634,7 @@ impl SideBlock {
     }
 
     fn filled_in(&self, text: &str) -> String {
-        text.replace("<PAPER>", &self.paper.name).replace("<SCALE>", MANY_SCALES)
+        text.replace("<PAPER>", &self.paper.name)
     }
 
     fn label_text(&self, name: &str) -> &str {
@@ -828,7 +830,7 @@ impl SideBlock {
                 let x = (BESIDE * width).max(INSET + wide + LABEL_CLEAR);
                 let (height, lines) = (f.height, f.lines);
                 let room = Fit { width: width - x - INSET, height, least: LEAST_TEXT, lines, stretch: letters.stretch() };
-                let set = fit(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
+                let set = fit_scale(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
                 out.push(Filled { label, tag: f.tag, set, height, left, width, bold: f.bold, beside: Some(x) });
                 left += width;
                 continue;
@@ -841,7 +843,7 @@ impl SideBlock {
                 stretch: letters.stretch(),
             };
             // Names and dates read best on one line, longer texts in big letters.
-            let set = if all > f.share { one_line_first(&f.text, room) } else { fit(&f.text, room) };
+            let set = if all > f.share { one_line_first(&f.text, room) } else { fit_scale(&f.text, room) };
             let set = set.ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
             let label = set_label(&f.label, LABEL, width, self.letters(false))?;
             out.push(Filled { label, tag: f.tag, set, height: f.height, left, width, bold: f.bold, beside: None });
@@ -939,11 +941,20 @@ fn set_label(label: &str, height: f64, width: f64, letters: Letters) -> Result<S
     fit(label, room).ok_or_else(|| too_long("a label", label, room.width))
 }
 
+/// [`fit`] for a text that may hold `<SCALE>`, with room for the longest it can become.
+fn fit_scale(text: &str, room: Fit) -> Option<Set> {
+    let mut set = fit(&text.replace("<SCALE>", SCALE_ROOM), room)?;
+    if text.contains("<SCALE>") {
+        set.lines.iter_mut().for_each(|l| *l = l.replace(SCALE_ROOM, "<SCALE>"));
+    }
+    Some(set)
+}
+
 /// Set a text on one line if it fits in somewhat smaller letters, else on more.
 fn one_line_first(text: &str, room: Fit) -> Option<Set> {
     let one = Fit { lines: 1, least: room.least.max(0.75 * room.height), ..room };
-    let one = if text.contains('\n') { None } else { fit(text, one) };
-    one.or_else(|| fit(text, room))
+    let one = if text.contains('\n') { None } else { fit_scale(text, one) };
+    one.or_else(|| fit_scale(text, room))
 }
 
 /// The block of the frame and the boxes while it is made.

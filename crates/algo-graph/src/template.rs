@@ -149,6 +149,7 @@ impl NodeOp for DrawingImageNode {
                 at: single_item(b[2], "position")?.as_point()?.truncate(),
                 across: across * size.x,
                 up: across.perp() * size.y,
+                window: None,
                 fade: fade.round() as u8,
             }));
             Ok(vec![vec![Value::Drawing(d)], vec![Value::Number(size.x)], vec![Value::Number(size.y)]])
@@ -425,7 +426,7 @@ impl NodeOp for TitleBlockSideNode {
         NodeMeta {
             op: "title_block_side".into(),
             category: "drawing".into(),
-            description: "The whole template of a sheet: a frame with a column down the right side, filled from top to bottom with logos, client, project, general notes, legend, key plan, revision table, status stamp, drawing title, names, scale, date and drawing number, and a pale `watermark` behind the drawing. Sections without contents are left out; the main boxes stay to be filled in later. Text too long for its box wraps, then gets smaller, and is refused if it still doesn't fit. Frame and boxes are one block whose texts are attributes, so CAD programs list them for editing (longer texts take one attribute per line: `TITLE`, `TITLE_2`); notes, legend and revisions stay plain text. Put it on a sheet with `drawing_layout`, with viewports in the free area (`area_corner`, `area_width_mm`, `area_height_mm`) and the key plan's in its box. It also exports alone. For a small block in the lower right corner use `title_block`.".into(),
+            description: "The whole template of a sheet: a frame with a column down the right side, filled from top to bottom with logos, client, project, general notes, legend, key plan, revision table, status stamp, drawing title, names, scale, date and drawing number, and a pale `watermark` behind the drawing. Sections without contents are left out; the main boxes stay to be filled in later. Text too long for its box wraps, then gets smaller, and is refused if it still doesn't fit. Frame and boxes are one block whose texts are attributes, so CAD programs list them for editing (longer texts take one attribute per line: `TITLE`, `TITLE_2`); notes, legend and revisions stay plain text. Put it on a sheet by wiring it to `title_block` or `sheet` of `drawing_layout` (one of the two; it brings the border), with viewports in the free area (`area_corner`, `area_width_mm`, `area_height_mm`) and the key plan's in its box. `<SCALE>`, `<PAPER>` and `<SHEET>` in any text become the sheet's. It also exports alone. For a small block in the lower right corner use `title_block`.".into(),
             inputs: vec![
                 text("paper", "A3", "`A0` to `A4` (add ` portrait` to stand it up) or `WIDTHxHEIGHT` in mm"),
                 size("margin_mm", 10.0, "From the paper's edge to the frame"),
@@ -454,7 +455,7 @@ impl NodeOp for TitleBlockSideNode {
                 text("drawn_by", "", "Who drew it"),
                 text("checked_by", "", "Who checked it"),
                 text("approved_by", "", "Who approved it"),
-                text("scale", "AS SHOWN", "The scale as it should read; `AS SHOWN` for viewports of several scales, with a scale under each view"),
+                text("scale", "<SCALE>", "The scale as it should read. `<SCALE>` is filled in by `drawing_layout`: the scale of its viewports, or `AS SHOWN` when they differ"),
                 text("date", "", "Date, as it should read"),
                 text("number", "", "Drawing number"),
                 text("sheet", "", "The sheet's place in the set, such as `3 / 12`; no box when empty"),
@@ -467,7 +468,7 @@ impl NodeOp for TitleBlockSideNode {
                 size("letter_width", 1.0, LETTERS),
             ],
             outputs: vec![
-                out_port("drawing", ValueType::Drawing, "The template in paper millimetres from the paper's lower left corner; wire it to `sheet` of `drawing_layout`"),
+                out_port("drawing", ValueType::Drawing, "The template in paper millimetres from the paper's lower left corner; wire it to `title_block` or `sheet` of `drawing_layout`"),
                 out_port("area_corner", ValueType::Point, "Lower left corner of the free area for viewports"),
                 out_port("area_width_mm", ValueType::Number, "Its width"),
                 out_port("area_height_mm", ValueType::Number, "Its height"),

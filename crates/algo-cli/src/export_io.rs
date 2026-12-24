@@ -84,19 +84,21 @@ impl StepWritten {
 }
 
 /// Export an evaluated graph's geometry to `out_path` and explicitly flush the file buffer.
+/// `sheet` picks one sheet of a drawing for SVG, which shows them all otherwise.
 /// Returns what kind of STEP file was written, or `None` for the mesh formats.
 pub fn export_eval_output(
     eval_output: &EvalOutput,
     out_path: &Path,
     kind: ExportKind,
     step: StepRequirement,
+    sheet: Option<&str>,
 ) -> Result<Option<StepWritten>, String> {
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create output directory: {e}"))?;
     }
     // Collect the geometry before creating the file, so a graph without any leaves no empty file.
-    let geometry = ExportGeometry::collect(eval_output, kind, step)?;
+    let geometry = ExportGeometry::collect(eval_output, kind, step, sheet)?;
     let file = File::create(out_path)
         .map_err(|e| format!("failed to create '{}': {e}", out_path.display()))?;
     let mut writer = BufWriter::new(file);
@@ -114,21 +116,36 @@ pub fn export_eval_output(
     written
 }
 
+/// The outputs' drawing, or one sheet of it.
+fn drawing_of(eval_output: &EvalOutput, sheet: Option<&str>) -> Result<Drawing, String> {
+    let drawing = eval_output.collect_drawing()?;
+    match sheet {
+        Some(name) => drawing.with_sheet(name).map_err(|e| e.to_string()),
+        None => Ok(drawing),
+    }
+}
+
+/// Said when one sheet was asked for but the file holds them all.
+fn sheet_note(kind: ExportKind, sheet: Option<&str>) -> Option<String> {
+    sheet.filter(|_| kind == ExportKind::Dxf).map(|_| "a DXF file holds every sheet of the drawing; one alone can be written as SVG or PNG".to_string())
+}
+
 /// What a PNG render of a graph shows: its solids and meshes, or its drawing when it outputs
-/// nothing solid.
+/// nothing solid or a sheet is asked for.
 pub enum Picture {
     Model(algo_core::Mesh),
     Drawing(Drawing),
 }
 
 impl Picture {
-    pub fn of(eval_output: &EvalOutput) -> Result<Self, String> {
+    pub fn of(eval_output: &EvalOutput, sheet: Option<&str>) -> Result<Self, String> {
         let any = |f: fn(&algo_core::Value) -> bool| {
             eval_output.outputs.iter().flat_map(|(_, tree)| tree.iter_items()).any(f)
         };
         use algo_core::Value;
-        if any(|v| matches!(v, Value::Drawing(_))) && !any(|v| matches!(v, Value::Mesh(_) | Value::Brep(_))) {
-            return eval_output.collect_drawing().map(Self::Drawing);
+        let flat = any(|v| matches!(v, Value::Drawing(_))) && !any(|v| matches!(v, Value::Mesh(_) | Value::Brep(_)));
+        if flat || sheet.is_some() {
+            return drawing_of(eval_output, sheet).map(Self::Drawing);
         }
         eval_output.collect_merged_mesh().map(Self::Model)
     }
@@ -149,7 +166,7 @@ pub fn export_eval_output_bytes(
     kind: ExportKind,
     step: StepRequirement,
 ) -> Result<(Vec<u8>, Option<StepWritten>), String> {
-    let geometry = ExportGeometry::collect(eval_output, kind, step)?;
+    let geometry = ExportGeometry::collect(eval_output, kind, step, None)?;
     let mut bytes = Vec::new();
     let mode = geometry.write(kind, &mut bytes)?;
     Ok((bytes, mode))
@@ -173,14 +190,16 @@ pub fn ifc_left_out(eval_output: &EvalOutput) -> Option<String> {
     })
 }
 
-/// What else to know about a file just written to `path`: what an IFC file leaves out, and the
-/// pictures a DXF only names, which are written next to it here.
-pub fn after_export(eval_output: &EvalOutput, kind: ExportKind, path: &Path) -> Option<String> {
-    match kind {
-        ExportKind::Ifc => ifc_left_out(eval_output),
-        ExportKind::Dxf => write_pictures(&pictures(eval_output), path),
-        _ => None,
-    }
+/// What else to know about a file just written to `path`: what an IFC file leaves out, that a DXF
+/// has more than the `sheet` asked for, and the pictures it only names, which are written next to
+/// it here.
+pub fn after_export(eval_output: &EvalOutput, kind: ExportKind, path: &Path, sheet: Option<&str>) -> Option<String> {
+    let notes = match kind {
+        ExportKind::Ifc => [ifc_left_out(eval_output), None],
+        ExportKind::Dxf => [sheet_note(kind, sheet), write_pictures(&pictures(eval_output), path)],
+        _ => [None, None],
+    };
+    notes.into_iter().flatten().reduce(|a, b| format!("{a}. {b}"))
 }
 
 /// The same for a file handed out as bytes, which can't bring its pictures along.
@@ -272,9 +291,19 @@ enum ExportGeometry<'a> {
 }
 
 impl<'a> ExportGeometry<'a> {
-    fn collect(eval_output: &'a EvalOutput, kind: ExportKind, step: StepRequirement) -> Result<Self, String> {
-        if matches!(kind, ExportKind::Dxf | ExportKind::Svg) {
-            return eval_output.collect_drawing().map(Self::Drawing);
+    fn collect(
+        eval_output: &'a EvalOutput,
+        kind: ExportKind,
+        step: StepRequirement,
+        sheet: Option<&str>,
+    ) -> Result<Self, String> {
+        match (kind, sheet) {
+            (ExportKind::Svg, _) => return drawing_of(eval_output, sheet).map(Self::Drawing),
+            (ExportKind::Dxf, _) => return eval_output.collect_drawing().map(Self::Drawing),
+            (_, Some(name)) => {
+                return Err(format!("sheet '{name}' can be picked for SVG and PNG only; the other formats hold no sheets"));
+            }
+            _ => {}
         }
         if kind == ExportKind::Ifc {
             let project = eval_output.graph_name.clone().unwrap_or_default();
@@ -372,7 +401,7 @@ mod tests {
         // No file is left behind either.
         let path = std::env::temp_dir().join(format!("locust_mixed_step_{}.step", std::process::id()));
         let _ = fs::remove_file(&path);
-        assert!(export_eval_output(&out, &path, ExportKind::Step, StepRequirement::Auto).is_err());
+        assert!(export_eval_output(&out, &path, ExportKind::Step, StepRequirement::Auto, None).is_err());
         assert!(!path.exists());
 
         // Mesh formats still take both: the solid is tessellated next to the mesh.
@@ -394,7 +423,7 @@ mod tests {
         }"#;
         let path = std::env::temp_dir().join(format!("locust_far_stl_{}.stl", std::process::id()));
         let _ = fs::remove_file(&path);
-        let err = export_eval_output(&eval(far), &path, ExportKind::Stl, StepRequirement::Auto).unwrap_err();
+        let err = export_eval_output(&eval(far), &path, ExportKind::Stl, StepRequirement::Auto, None).unwrap_err();
         assert!(err.contains("STL stores 32-bit coordinates"), "{err}");
         assert!(!path.exists());
     }
@@ -449,7 +478,7 @@ mod tests {
         // No file is left behind.
         let path = std::env::temp_dir().join(format!("locust_exact_step_{}.step", std::process::id()));
         let _ = fs::remove_file(&path);
-        assert!(export_eval_output(&meshes, &path, ExportKind::Step, StepRequirement::Exact).is_err());
+        assert!(export_eval_output(&meshes, &path, ExportKind::Step, StepRequirement::Exact, None).is_err());
         assert!(!path.exists());
 
         // The requirement is about STEP only: mesh formats ignore it.
@@ -475,7 +504,7 @@ mod tests {
             assert_eq!(step, None);
             assert!(text.contains("VISIBLE") && text.contains(if ext == "dxf" { "CIRCLE" } else { "<circle" }), "{text}");
         }
-        let picture = Picture::of(&out).unwrap();
+        let picture = Picture::of(&out, None).unwrap();
         assert!(matches!(picture, Picture::Drawing(_)));
         let mut png = Vec::new();
         picture.write_png(RenderOptions { width: 200, height: 200, ..RenderOptions::default() }, &mut png).unwrap();
@@ -484,6 +513,44 @@ mod tests {
         let solid = eval(&MIXED.replace(r#", "mesh.mesh""#, ""));
         let err = export_eval_output_bytes(&solid, ExportKind::Dxf, StepRequirement::Auto).unwrap_err();
         assert!(err.contains("drawing_view"), "{err}");
+    }
+
+    #[test]
+    fn one_sheet_can_be_picked_for_svg_and_png() {
+        let out = eval(r#"{
+          "version": "0.1",
+          "nodes": [
+            { "id": "outline", "op": "rectangle", "inputs": { "width": 800.0, "depth": 500.0 } },
+            { "id": "plan", "op": "drawing_curves" },
+            { "id": "a", "op": "drawing_layout", "inputs": { "name": "A", "corners": [10.0, 10.0, 0.0] } },
+            { "id": "b", "op": "drawing_layout", "inputs": { "name": "B", "paper": "A4 portrait", "corners": [10.0, 10.0, 0.0] } }
+          ],
+          "wires": [
+            { "from": "outline.curve", "to": "plan.curves" }, { "from": "plan.drawing", "to": "a.drawing" },
+            { "from": "a.drawing", "to": "b.drawing" }
+          ],
+          "outputs": ["b.drawing"]
+        }"#);
+        let path = |ext: &str| std::env::temp_dir().join(format!("locust_sheets_{}.{ext}", std::process::id()));
+        let write = |ext: &str, sheet| {
+            let kind = ExportKind::from_str_or_ext(&path(ext), None).unwrap();
+            export_eval_output(&out, &path(ext), kind, StepRequirement::Auto, sheet)?;
+            let text = fs::read_to_string(path(ext)).unwrap();
+            fs::remove_file(path(ext)).unwrap();
+            Ok::<_, String>(text)
+        };
+        assert!(write("svg", Some("b")).unwrap().contains(r#"width="210mm" height="297mm""#));
+        assert!(write("svg", None).unwrap().contains(r#"width="670mm""#), "both side by side");
+        // DXF keeps both, and says so.
+        assert_eq!(write("dxf", Some("B")).unwrap().matches("AcDbPlotSettings").count(), 3, "with the model's tab");
+        assert!(sheet_note(ExportKind::Dxf, Some("B")).unwrap().contains("every sheet"));
+        assert_eq!((sheet_note(ExportKind::Dxf, None), sheet_note(ExportKind::Svg, Some("B"))), (None, None));
+        assert!(write("svg", Some("C")).unwrap_err().contains("the sheets are A, B"));
+        assert!(write("glb", Some("A")).unwrap_err().contains("SVG and PNG only"));
+        assert!(!path("svg").exists() && !path("glb").exists());
+        let Picture::Drawing(d) = Picture::of(&out, Some("A")).unwrap() else { panic!() };
+        assert_eq!(d.layouts.len(), 1);
+        assert!(Picture::of(&out, Some("C")).is_err());
     }
 
     #[test]
