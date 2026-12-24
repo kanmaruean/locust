@@ -4,6 +4,7 @@ pub mod building;
 pub mod climate;
 pub mod curves;
 pub mod drawing;
+pub mod dxf;
 pub mod error;
 pub mod eval;
 pub mod fabrication;
