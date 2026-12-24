@@ -43,7 +43,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, Revit family) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -59,7 +59,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, Revit family) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -87,7 +87,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, Revit family) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -123,7 +123,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP) into a node input for this run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, Revit family) into a node input for this run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Binary files go in as a base64 data URL.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
@@ -176,7 +176,7 @@ enum Commands {
         /// an EPW weather file: --text weather.weather=site.epw. Saving keeps the file out of the graph.
         #[arg(long = "text", value_name = "NODE.PORT=FILE")]
         text: Vec<String>,
-        /// Load any file (OBJ, STL, STEP) into a node input for every run, as NODE.PORT=FILE
+        /// Load any file (OBJ, STL, STEP, Revit family) into a node input for every run, as NODE.PORT=FILE
         /// (repeatable): --file part.file=bracket.step. Saving keeps the file out of the graph.
         #[arg(long = "file", value_name = "NODE.PORT=FILE")]
         file: Vec<String>,
