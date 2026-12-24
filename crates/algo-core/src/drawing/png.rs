@@ -218,7 +218,7 @@ pub fn render_drawing_png<W: Write>(drawing: &Drawing, width: u32, height: u32, 
                         }
                     }
                 }
-                Shape::Dimension(_) | Shape::Leader { .. } => unreachable!("drawn as lines and text above"),
+                Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
                 Shape::Hatch(loops) => {
                     let spacing = (HATCH_SPACING * scale).max(4.0 / zoom);
                     for (a, b) in hatch_lines(loops, spacing, tol) {

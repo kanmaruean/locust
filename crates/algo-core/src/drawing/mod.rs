@@ -19,6 +19,7 @@ mod flat;
 mod image;
 mod layouts;
 mod merge;
+mod notes;
 mod png;
 mod section;
 mod sheet;
@@ -49,6 +50,7 @@ pub use fill::{Fill, PatternLine};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
 pub use image::{Image, Picture};
 pub use layouts::{Layout, Viewport, matches_name};
+pub use notes::{LeaderEnd, LeaderMeets, Note, NotePlace, NotesSpec, note_text};
 pub use png::render_drawing_png;
 pub use section::{SectionSpec, contour_curves, section_curves, section_drawing};
 pub use sheet::{Arrange, Page, Paper, TitleBlock, sheet};
@@ -227,6 +229,8 @@ pub enum Shape {
     Dimension(Dimension),
     /// Text at the end of a line with an arrow at `tip`, `out` paper millimetres away.
     Leader { tip: DVec2, out: DVec2, height: f64, text: String },
+    /// Text with bent leaders to one point or more.
+    Note(Box<Note>),
     /// A curve in space, for writing a graph's own curves to DXF without flattening them.
     Curve(Polyline),
     /// A block put in place.
@@ -246,7 +250,7 @@ impl Shape {
 
     /// Whether the shape is sized on paper: text, dimensions and notes, not the model's geometry.
     fn on_paper(&self) -> bool {
-        matches!(self, Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. })
+        matches!(self, Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Note(_))
     }
 
     /// Dimensions and notes as the lines, arrows and text they are drawn with at a plot scale;
@@ -255,7 +259,16 @@ impl Shape {
         match self {
             Self::Dimension(d) => d.drawn(scale).into_iter().flat_map(|d| d.parts).collect(),
             Self::Leader { tip, out, height, text } => leader_parts(*tip, *out, *height, text, scale).into(),
+            Self::Note(n) => n.parts(scale).into(),
             s => Cow::Borrowed(std::slice::from_ref(s)),
+        }
+    }
+
+    /// The colour of one of the shapes it is [drawn](Self::drawn) with, when its own is `ink`.
+    fn ink_of(&self, part: &Shape, ink: Ink) -> Ink {
+        match self {
+            Self::Note(n) if n.ink != Ink::ByLayer && !matches!(part, Self::Text { .. }) => n.ink,
+            _ => ink,
         }
     }
 
@@ -285,7 +298,7 @@ impl Shape {
             Self::Fill(f) => f.loops.iter().map(|p| (p.flatten(tol), true)).collect(),
             Self::Solid(p) => vec![(p.to_vec(), true)],
             Self::Image(p) => vec![(p.corners().to_vec(), true)],
-            Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Insert(_) => Vec::new(),
+            Self::Text { .. } | Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => Vec::new(),
             Self::Curve(c) => vec![(c.points().iter().map(|p| p.truncate()).collect(), c.is_closed())],
         }
     }
@@ -313,6 +326,7 @@ impl Shape {
             }
             Self::Dimension(d) => Self::Dimension(d.moved(by)),
             Self::Leader { tip, out, height, text } => Self::Leader { tip: tip + by, out, height, text },
+            Self::Note(n) => Self::Note(Box::new(n.moved(by))),
             Self::Curve(c) => {
                 let moved = c.translate(by.extend(0.0));
                 Self::Curve(moved.unwrap_or(c))
@@ -357,6 +371,7 @@ impl Shape {
             }
             Self::Dimension(d) => Self::Dimension(d.scaled(k)),
             Self::Leader { tip, out, height, text } => Self::Leader { tip: tip * k, out, height, text },
+            Self::Note(n) => Self::Note(Box::new(n.scaled(k))),
             Self::Curve(c) => {
                 let points = c.points().iter().map(|p| *p * k).collect();
                 Self::Curve(Polyline::new(points, c.is_closed()).unwrap_or(c))
@@ -437,7 +452,7 @@ impl Shape {
                     add(*at + turn.rotate(DVec2::new(x, y)));
                 }
             }
-            Self::Dimension(_) | Self::Leader { .. } => {
+            Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) => {
                 for (a, b) in self.drawn(scale).iter().filter_map(|s| s.bounds(scale)) {
                     add(a);
                     add(b);

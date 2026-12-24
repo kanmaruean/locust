@@ -129,7 +129,7 @@ pub(crate) struct Drawn {
 }
 
 /// A filled arrowhead with its tip at `tip`, pointing along `dir`.
-fn arrow(tip: DVec2, dir: DVec2, size: f64) -> Shape {
+pub(super) fn arrow(tip: DVec2, dir: DVec2, size: f64) -> Shape {
     let back = tip - dir * size;
     let side = dir.perp() * (size / 6.0);
     Shape::Solid([tip, back + side, back - side])
@@ -491,7 +491,7 @@ impl Drawing {
         self.frame.map_or(p, |f| f.project(p))
     }
 
-    fn place(&self, p: DVec3) -> DVec2 {
+    pub(super) fn place(&self, p: DVec3) -> DVec2 {
         self.seen(p).truncate()
     }
 

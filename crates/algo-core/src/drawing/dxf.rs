@@ -4,6 +4,7 @@
 
 mod annotations;
 mod blocks;
+mod notes;
 mod tables;
 
 use std::fmt::Display;
@@ -151,8 +152,18 @@ impl<'a, W: Write> Dxf<'a, W> {
     }
 
     fn part(&mut self, kind: &str, handle: u32, owner: u32, layer: &str, classes: &[&str]) -> Result<()> {
+        self.tied(kind, handle, &[], owner, layer, classes)
+    }
+
+    /// The start of an entity that the entities `to` are told about when it changes.
+    fn tied(&mut self, kind: &str, handle: u32, to: &[u32], owner: u32, layer: &str, classes: &[&str]) -> Result<()> {
         self.put(0, kind)?;
         self.handle(5, handle)?;
+        if !to.is_empty() {
+            self.put(102, "{ACAD_REACTORS")?;
+            to.iter().try_for_each(|h| self.handle(330, *h))?;
+            self.put(102, "}")?;
+        }
         self.handle(330, owner)?;
         self.put(100, "AcDbEntity")?;
         if self.paper {
@@ -298,6 +309,7 @@ impl<'a, W: Write> Dxf<'a, W> {
             }
             Shape::Dimension(d) => self.dimensions(layer, d, scale, blocks),
             Shape::Leader { .. } => self.leader(layer, shape, scale),
+            Shape::Note(n) => self.note(layer, n, scale),
             Shape::Curve(c) => {
                 let pts = c.points();
                 let z = pts[0].z;
@@ -412,6 +424,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         blocks.push(d.definition(&b.name, &b.block, &mut dims)?);
     }
     blocks.extend(dims.into_iter().map(Definition::from));
+    blocks.extend(d.dot_block()?);
     let seed = d.next;
 
     let mut d = Dxf { w: writer, next: FIRST_FREE, owner: MODEL, paper: false, ink: Ink::ByLayer, tables: &tables };
@@ -431,7 +444,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(9, name)?;
         d.num(code, value)?;
     }
-    if let Some(style) = styles.first() {
+    if let Some(style) = styles.iter().find(|s| s.for_dimensions()) {
         style.header(&mut d)?;
     }
     // Millimetres, metric patterns, line weights shown, dashes sized in model units everywhere.

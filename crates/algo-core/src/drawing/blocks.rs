@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use glam::{DAffine2, DVec2};
 
+use super::flat::text_under;
 use super::text::text_size;
 use super::{Align, Drawing, Entity, Layer, Linetype, Shape, VAlign};
 
@@ -109,20 +110,24 @@ impl Insert {
         self.values.iter().find(|(t, _)| t.eq_ignore_ascii_case(&def.tag)).map_or(&def.default, |(_, v)| v)
     }
 
-    /// The attributes that show, as texts in the block's coordinates, with their layers.
-    pub(crate) fn texts(&self) -> impl Iterator<Item = (usize, Shape)> + '_ {
-        self.block.attributes.iter().filter(|a| !a.invisible).filter_map(|a| {
-            let text = self.value(a).to_string();
-            let shape = Shape::Text { at: a.at, height: a.height, text, angle: a.angle, align: a.align, valign: a.valign };
-            (!self.value(a).trim().is_empty()).then_some((a.layer, shape))
-        })
+    /// The attributes that show.
+    pub(crate) fn shown(&self) -> impl Iterator<Item = &AttributeDef> + '_ {
+        self.block.attributes.iter().filter(|a| !a.invisible && !self.value(a).trim().is_empty())
+    }
+
+    /// What `def` says here, as a text moved by `m`: beside the block's own lines where the block
+    /// has it, but turned to be read from below or from the right however the block lies.
+    pub(crate) fn written(&self, def: &AttributeDef, m: &DAffine2) -> Shape {
+        def.text(self.value(def), m, true)
     }
 
     /// Lower and upper corners. Exact at quarter turns; at other angles the corners of the block's
     /// box are turned, which can come out a little bigger.
     pub(crate) fn bounds(&self, plot_scale: f64) -> Option<(DVec2, DVec2)> {
         let m = self.transform(plot_scale);
-        let texts = self.texts().filter_map(|(_, t)| t.bounds(self.block.drawing.plot_scale));
+        let texts = self
+            .shown()
+            .filter_map(|a| a.text(self.value(a), &DAffine2::IDENTITY, false).bounds(self.block.drawing.plot_scale));
         self.block
             .corners
             .into_iter()
@@ -149,6 +154,12 @@ impl AttributeDef {
             layer: 0,
             invisible: false,
         }
+    }
+
+    /// `value` as a text, moved by `m`. An attribute is one line.
+    pub(crate) fn text(&self, value: &str, m: &DAffine2, keep_readable: bool) -> Shape {
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        text_under(m, self.at, self.height, value, self.angle, self.align, self.valign, keep_readable)
     }
 
     /// Width and height of `value` in paper millimetres.

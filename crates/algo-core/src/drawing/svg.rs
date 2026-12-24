@@ -205,7 +205,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             )?;
                         }
                     }
-                    Shape::Dimension(_) | Shape::Leader { .. } => unreachable!("drawn as lines and text above"),
+                    Shape::Dimension(_) | Shape::Leader { .. } | Shape::Note(_) => unreachable!("drawn as lines and text above"),
                     Shape::Curve(_) => {
                         for (pts, closed) in shape.outlines(0.0) {
                             let p = Path { vertices: pts.into_iter().map(|p| (p, 0.0)).collect(), closed };

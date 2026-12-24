@@ -6,7 +6,8 @@ use std::f64::consts::TAU;
 
 use glam::{DAffine2, DMat2, DVec2, DVec3};
 
-use super::{Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Picture, Shape};
+use super::annotate::readable;
+use super::{Align, Drawing, Entity, host_layer, Fill, Ink, Insert, Layer, Path, PatternLine, Picture, Shape, VAlign};
 use crate::geometry::Polyline;
 
 /// Blocks this deep inside each other are as many as a drawing can use.
@@ -46,6 +47,35 @@ fn path(p: &Path, m: &DAffine2, tol: f64) -> Path {
     let grown = m.matrix2.x_axis.length().max(m.matrix2.y_axis.length()).max(f64::MIN_POSITIVE);
     let vertices = p.flatten(tol / grown).into_iter().map(|at| (m.transform_point2(at), 0.0)).collect();
     Path { vertices, closed: p.closed }
+}
+
+/// A text at `at` under `m`, covering the place it had: where it is turned round to be read
+/// from below or from the right, its position lies at its other end. Letters are never mirrored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_under(
+    m: &DAffine2,
+    at: DVec2,
+    height: f64,
+    text: String,
+    angle: f64,
+    align: Align,
+    valign: VAlign,
+    keep_readable: bool,
+) -> Shape {
+    let along = m.transform_vector2(DVec2::from_angle(angle)).normalize_or_zero();
+    let way = if keep_readable { readable(along) } else { along };
+    let (back, mirrored) = (way != along, m.matrix2.determinant() < 0.0);
+    let align = match align {
+        Align::Left if back => Align::Right,
+        Align::Right if back => Align::Left,
+        a => a,
+    };
+    let valign = match valign {
+        VAlign::Top if back != mirrored => VAlign::Base,
+        VAlign::Base if back != mirrored => VAlign::Top,
+        v => v,
+    };
+    Shape::Text { at: m.transform_point2(at), height, text, angle: way.to_angle(), align, valign }
 }
 
 impl Shape {
@@ -90,17 +120,7 @@ impl Shape {
             }),
             Self::Solid(p) => Self::Solid(p.map(on)),
             Self::Text { at, height, text, angle, align, valign } => {
-                // Letters are kept readable: a mirror moves a text and turns it, no more.
-                let along = way(DVec2::from_angle(*angle));
-                let along = if mirrored && along.x < -1e-9 * along.length() { -along } else { along };
-                Self::Text {
-                    at: on(*at),
-                    height: *height,
-                    text: text.clone(),
-                    angle: along.to_angle(),
-                    align: *align,
-                    valign: *valign,
-                }
+                text_under(m, *at, *height, text.clone(), *angle, *align, *valign, mirrored)
             }
             Self::Curve(c) => {
                 let at = |p: &DVec3| on(p.truncate()).extend(p.z);
@@ -109,7 +129,7 @@ impl Shape {
             Self::Image(p) => {
                 Self::Image(Picture { at: on(p.at), across: way(p.across), up: way(p.up), ..p.clone() })
             }
-            Self::Dimension(_) | Self::Leader { .. } | Self::Insert(_) => self.clone(),
+            Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) | Self::Insert(_) => self.clone(),
         }
     }
 }
@@ -129,10 +149,15 @@ impl PatternLine {
 
 impl Drawing {
     /// The drawing with every block replaced by what it shows, and what lies on frozen layers left
-    /// out. Shapes of blocks carry the plot scale they are drawn at.
+    /// out. Shapes of blocks carry the plot scale they are drawn at. Notes with leaders in a colour
+    /// of their own are taken apart too.
     pub fn flat(&self) -> Cow<'_, Drawing> {
         let plain = self.layers.iter().all(|l| !l.frozen)
-            && self.entities.iter().all(|e| !matches!(e.shape, Shape::Insert(_)));
+            && self.entities.iter().all(|e| match &e.shape {
+                Shape::Insert(_) => false,
+                Shape::Note(n) => n.ink == Ink::ByLayer,
+                _ => true,
+            });
         if plain {
             return Cow::Borrowed(self);
         }
@@ -147,7 +172,15 @@ impl Drawing {
         };
         for e in self.entities.iter().filter(|e| !self.layers[e.layer].frozen) {
             match &e.shape {
-                Shape::Insert(i) => out.explode(i, e, None, &DAffine2::IDENTITY, e.scale.unwrap_or(scale), tol, 0),
+                Shape::Insert(i) => {
+                    let scale = e.scale.unwrap_or(scale);
+                    out.explode(i, e, None, &DAffine2::IDENTITY, scale, scale, tol, 0);
+                }
+                Shape::Note(n) if n.ink != Ink::ByLayer => {
+                    for part in e.shape.drawn(e.scale.unwrap_or(scale)).iter() {
+                        out.entities.push(Entity { ink: e.shape.ink_of(part, e.ink), shape: part.clone(), ..*e });
+                    }
+                }
                 _ => out.entities.push(e.clone()),
             }
         }
@@ -156,7 +189,8 @@ impl Drawing {
 
     /// Add what an insert shows. `host` is the entity it was drawn as, on a layer of this drawing;
     /// `link` the external reference it lies in; `outer` where the block it lies in was put, whose
-    /// plot scale is `scale`.
+    /// plot scale is `scale`. Lines are as thick as on the drawing itself, whose plot scale is
+    /// `pen`, however big the block is put.
     #[allow(clippy::too_many_arguments)]
     fn explode(
         &mut self,
@@ -165,6 +199,7 @@ impl Drawing {
         link: Option<&str>,
         outer: &DAffine2,
         scale: f64,
+        pen: f64,
         tol: f64,
         depth: usize,
     ) {
@@ -198,21 +233,23 @@ impl Drawing {
             let paper = e.scale.unwrap_or(own);
             if let Shape::Insert(i) = &e.shape {
                 let host = Entity { layer, ink, ..e.clone() };
-                self.explode(i, &host, link, &m, paper, tol, depth + 1);
+                self.explode(i, &host, link, &m, paper, pen, tol, depth + 1);
                 continue;
             }
             for shape in e.shape.drawn(paper).iter() {
-                self.entities.push(Entity { layer, ink, scale: Some(paper * times), shape: shape.transformed(&m, tol) });
+                let scale = if matches!(shape, Shape::Text { .. } | Shape::Hatch(_)) { paper * times } else { pen };
+                let ink = e.shape.ink_of(shape, ink);
+                self.entities.push(Entity { layer, ink, scale: Some(scale), shape: shape.transformed(&m, tol) });
             }
         }
-        for (layer, text) in insert.texts() {
+        for def in insert.shown() {
             // A block of nothing but attributes may have no layers at all.
-            let layer = match layers.get(layer) {
+            let layer = match layers.get(def.layer) {
                 Some(Some(l)) => *l,
                 Some(None) => continue,
                 None => host.layer,
             };
-            self.entities.push(Entity { layer, ink: host.ink, scale: Some(own * times), shape: text.transformed(&m, tol) });
+            self.entities.push(Entity { layer, ink: host.ink, scale: Some(own * times), shape: insert.written(def, &m) });
         }
     }
 }
