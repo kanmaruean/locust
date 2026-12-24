@@ -218,6 +218,21 @@ impl StyledText {
         matches!(self.form, Form::Paragraph { .. })
     }
 
+    /// The same with how its letters are stored worked out; `keys` where its font draws the letters of
+    /// a Thai keyboard's keys.
+    pub(super) fn found_stored(self, keys: bool) -> Self {
+        let letter = |t: Token| if let What::Letter(c) = t.what { Some(c) } else { None };
+        let all: String = tokens(&self.raw, self.is_paragraph()).into_iter().filter_map(letter).collect();
+        let stored = if keys && thai_from_keys(&all).is_some() {
+            Stored::AsKeys
+        } else if thai_in_western(&all).is_some() {
+            Stored::AsWestern
+        } else {
+            Stored::Plainly
+        };
+        Self { stored, ..self }
+    }
+
     fn tokens(&self) -> Vec<Token> {
         let mut all = tokens(&self.raw, self.is_paragraph());
         if self.stored != Stored::Plainly {

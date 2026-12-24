@@ -8,7 +8,7 @@ use glam::{DAffine2, DVec2};
 
 use super::flat::text_under;
 use super::text::text_size;
-use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Shape, StyledText, VAlign};
+use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Pen, Shape, StyledText, VAlign};
 
 /// A block: what it shows, and the point of it that lands where it is inserted.
 ///
@@ -71,6 +71,8 @@ pub struct AttributeDef {
     pub ink: Ink,
     /// How it is written, where that is not the way of its layer.
     pub letters: Option<Letters>,
+    /// Its line type and weight, where they aren't those of the insert.
+    pub pen: Option<Pen>,
     pub invisible: bool,
     /// The text as a file has it, sized with the block, in place of the plain one that the fields
     /// above describe. Its values are then in the file's own letters, codes and all.
@@ -93,8 +95,8 @@ pub struct Insert {
     pub values: Vec<(String, String)>,
     /// Attributes that stand or look other here than the block has them: which of the block's they
     /// are, and what they are like, in the block's coordinates. Numbers past the block's are of
-    /// attributes it doesn't have.
-    pub own: Vec<(usize, AttributeDef)>,
+    /// attributes it doesn't have, and none stands for one that is not there.
+    pub own: Vec<(usize, Option<AttributeDef>)>,
 }
 
 impl PartialEq for Block {
@@ -165,9 +167,9 @@ impl Insert {
     /// Its attributes as they are here, with what they say.
     pub(crate) fn attributes(&self) -> impl Iterator<Item = (&AttributeDef, &str)> + '_ {
         let all = &self.block.attributes;
-        let here = |n: usize| self.own.iter().find(|o| o.0 == n).map(|o| &o.1);
-        let more = self.own.iter().filter(|o| o.0 >= all.len()).map(|o| (&o.1, self.value(&o.1)));
-        all.iter().enumerate().map(move |(n, def)| (here(n).unwrap_or(def), self.value(def))).chain(more)
+        let here = |n: usize, def| self.own.iter().find(|o| o.0 == n).map_or(Some(def), |o| o.1.as_ref());
+        let more = self.own.iter().filter(|o| o.0 >= all.len()).filter_map(|o| o.1.as_ref()).map(|a| (a, self.value(a)));
+        all.iter().enumerate().filter_map(move |(n, def)| here(n, def).map(|a| (a, self.value(def)))).chain(more)
     }
 
     /// Those that show.
@@ -212,6 +214,7 @@ impl AttributeDef {
             layer: 0,
             ink: Ink::ByBlock,
             letters: None,
+            pen: None,
             invisible: false,
             styled: None,
         }

@@ -189,7 +189,9 @@ impl<'a, W: Write> Dxf<'a, W> {
             self.put(67, 1)?;
         }
         self.put(8, layer)?;
-        if let Some(l) = self.pen.linetype {
+        if self.pen.linetype_by_block {
+            self.put(6, "BYBLOCK")?;
+        } else if let Some(l) = self.pen.linetype {
             self.put(6, self.tables.lines.name(l))?;
         }
         match self.ink {
@@ -197,7 +199,9 @@ impl<'a, W: Write> Dxf<'a, W> {
             Ink::ByBlock => self.put(62, 0)?,
             Ink::Index(c) => self.put(62, c)?,
         }
-        if self.pen.usual_weight {
+        if self.pen.weight_by_block {
+            self.put(370, -2)?;
+        } else if self.pen.usual_weight {
             self.put(370, -3)?;
         } else if let Some(w) = self.pen.lineweight {
             self.put(370, nearest_lineweight(w))?;

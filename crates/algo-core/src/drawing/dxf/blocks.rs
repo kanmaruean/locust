@@ -86,7 +86,8 @@ impl<W: Write> Dxf<'_, W> {
         for (a, value) in attributes {
             self.letters = insert.block.letters_of(a);
             // What lies on layer 0 of the block goes where the insert lies.
-            let own = names.get(a.layer).filter(|n| *n != "0").map_or(layer, |n| n);
+            // One that came with a file says itself where it lies.
+            let own = names.get(a.layer).filter(|n| *n != "0" || a.styled.is_some()).map_or(layer, |n| n);
             self.attribute("ATTRIB", own, a, owner, &a.text(value, &m, true), height)?;
         }
         let h = self.free();
@@ -98,12 +99,10 @@ impl<W: Write> Dxf<'_, W> {
     fn attribute(&mut self, kind: &str, layer: &str, def: &AttributeDef, owner: u32, shown: &Shape, scale: f64) -> Result<()> {
         if let Shape::Styled(t) = shown {
             let h = self.free();
-            let insert = self.ink;
-            if def.ink != Ink::ByBlock {
-                self.ink = def.ink;
-            }
+            let insert = (self.ink, self.pen);
+            (self.ink, self.pen) = (def.ink, def.pen.unwrap_or(self.pen));
             self.part(kind, h, owner, layer, &["AcDbText"])?;
-            self.ink = insert;
+            (self.ink, self.pen) = insert;
             return self.styled_attribute(kind == "ATTDEF", def, t, &tag(&def.tag));
         }
         let Shape::Text { at, height, text, angle, align, valign } = shown else { return Ok(()) };

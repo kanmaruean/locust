@@ -9,7 +9,8 @@ use super::letters::{thai_from_keys, thai_in_western};
 use super::pairs::Item;
 use super::tables::letter_width;
 use crate::drawing::text::{LINE_PITCH, wrap};
-use crate::drawing::{Align, Font, Letters as Lettering, Shape, VAlign};
+use crate::drawing::styled::stand;
+use crate::drawing::{Align, Font, Letters as Lettering, Shape, Stored, VAlign};
 
 /// A text in its own plane, in the file's unit.
 #[derive(Debug, Clone)]
@@ -25,16 +26,6 @@ pub(super) struct Written {
     pub font: Option<String>,
 }
 
-/// How a file holds the letters of a text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stored {
-    Plainly,
-    /// Thai as the Western letters with the same codes.
-    AsWestern,
-    /// Thai as the keys it was typed with.
-    AsKeys,
-}
-
 impl Written {
     pub fn shape(&self) -> Shape {
         let Self { at, height, angle, align, valign, .. } = *self;
@@ -42,11 +33,8 @@ impl Written {
     }
 }
 
-/// How far letters such as `g` reach under the line, in capital heights.
-const BELOW_LINE: f64 = 1.0 / 3.0;
-
 /// Whether a paragraph's codes set a font.
-fn holds_font(raw: &[u8]) -> bool {
+pub(super) fn holds_font(raw: &[u8]) -> bool {
     raw.windows(2).any(|w| w == b"\\f" || w == b"\\F")
 }
 
@@ -128,7 +116,17 @@ impl<'a, 'f> Build<'a, 'f> {
 
     /// Say what is worth knowing about a text's letters.
     pub fn note_letters(&mut self, t: &Written) {
-        match t.stored {
+        self.note_stored(t.stored);
+        if let Some(font) = t.font.as_ref().filter(|_| t.text.chars().any(|c| c.is_ascii_alphabetic())) {
+            self.notes.name(
+                "texts are shown in Locust's own letters. If one of these SHX fonts shows Latin letters as Thai or as symbols, the Latin letters are seen here: #",
+                font,
+            );
+        }
+    }
+
+    pub fn note_stored(&mut self, stored: Stored) {
+        match stored {
             Stored::Plainly => {}
             Stored::AsWestern => {
                 self.notes.count("# Thai texts were stored as Western letters (they need a Thai SHX font in CAD) and were read as Thai");
@@ -136,12 +134,6 @@ impl<'a, 'f> Build<'a, 'f> {
             Stored::AsKeys => self.notes.count(
                 "# texts in Thai SHX fonts were stored as the keys of a Thai keyboard (Kedmanee) and were read as Thai",
             ),
-        }
-        if let Some(font) = t.font.as_ref().filter(|_| t.text.chars().any(|c| c.is_ascii_alphabetic())) {
-            self.notes.name(
-                "texts are shown in Locust's own letters. If one of these SHX fonts shows Latin letters as Thai or as symbols, the Latin letters are seen here: #",
-                font,
-            );
         }
     }
 
@@ -159,54 +151,10 @@ impl<'a, 'f> Build<'a, 'f> {
         let (text, stored, font) = self.seen_letters(i, self.letters.line(i.text(1).unwrap_or(b"")));
         let across = i.flags(72);
         let up = i.flags(if attribute { 74 } else { 73 });
-        let mut angle = i.real(50).unwrap_or(0.0).to_radians();
-        let mut at = first;
-        let second = i.point(11);
-        let (mut align, mut valign) = match across {
-            1 | 4 => (Align::Center, VAlign::Base),
-            2 => (Align::Right, VAlign::Base),
-            _ => (Align::Left, VAlign::Base),
-        };
-        match (across, second) {
-            // Stretched between two points: here in the middle between them.
-            (3 | 5, Some(end)) => {
-                let along = (end - first).truncate();
-                angle = if along.length() > 0.0 { along.to_angle() } else { angle };
-                at = 0.5 * (first + end);
-                align = Align::Center;
-            }
-            (4, Some(p)) => {
-                at = p;
-                valign = VAlign::Middle;
-            }
-            (1 | 2, Some(p)) => at = p,
-            (0, Some(p)) if up > 0 => at = p,
-            _ => {}
-        }
-        if matches!(across, 0..=2) {
-            match up {
-                3 => valign = VAlign::Top,
-                2 => valign = VAlign::Middle,
-                1 => at += (DVec2::from_angle(angle).perp() * BELOW_LINE * height).extend(0.0),
-                _ => {}
-            }
-        }
-        // Drawn backwards or upside down: here it stays readable, in the same place.
-        let drawn = i.flags(71);
-        if drawn & 2 != 0 {
-            align = match align {
-                Align::Left => Align::Right,
-                Align::Center => Align::Center,
-                Align::Right => Align::Left,
-            };
-        }
-        if drawn & 4 != 0 {
-            valign = match valign {
-                VAlign::Top => VAlign::Base,
-                VAlign::Middle => VAlign::Middle,
-                VAlign::Base => VAlign::Top,
-            };
-        }
+        let angle = i.real(50).unwrap_or(0.0).to_radians();
+        let to = i.point(11).map(DVec3::truncate);
+        let (at, angle, align, valign) = stand(first.truncate(), to, [across, up, i.flags(71)], height, angle);
+        let at = at.extend(i.point(11).filter(|_| across != 0 || up > 0).unwrap_or(first).z);
         Some(Written { at, height, text, angle, align, valign, stored, font })
     }
 

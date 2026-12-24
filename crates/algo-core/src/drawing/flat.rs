@@ -276,6 +276,7 @@ impl Flattening<'_> {
             Ink::ByLayer => Ink::Index(self.out.layers[host.layer].color),
             ink => ink,
         };
+        let under = Pen::of(&self.out.layers[host.layer]);
         let look = |ink: Ink, pen: Pen, spot: Spot| {
             let layer = match spot {
                 Spot::Host => host.layer,
@@ -288,6 +289,7 @@ impl Flattening<'_> {
                 (None, Ink::ByBlock) => outside,
                 (None, ink) => ink,
             };
+            let pen = pen.in_block(host.pen, (layer != host.layer).then_some(under));
             (layer, ink, Pen { lineweight: one_weight.or(pen.lineweight), ..pen })
         };
         for e in &block.drawing.entities {
@@ -313,8 +315,9 @@ impl Flattening<'_> {
         for (def, value) in insert.shown() {
             // A block of nothing but attributes may have no layers at all.
             let Some(spot) = spots.get(def.layer).copied().unwrap_or(Some(Spot::Host)) else { continue };
-            let ink = if def.ink == Ink::ByBlock { host.ink } else { def.ink };
-            let (layer, ink, pen) = look(ink, host.pen, spot);
+            // One that came with a file has the insert's colour, any other what the insert says.
+            let ink = if def.ink == Ink::ByBlock && def.styled.is_none() { host.ink } else { def.ink };
+            let (layer, ink, pen) = look(ink, def.pen.unwrap_or(host.pen), spot);
             if self.out.layers[layer].off {
                 continue;
             }

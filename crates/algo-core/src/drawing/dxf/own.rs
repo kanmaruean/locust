@@ -65,7 +65,7 @@ impl OwnStyles {
             Shape::Styled(t) => self.style(&t.style),
             Shape::Note(n) => n.given.iter().filter_map(|g| g.text.as_ref()).for_each(|t| self.style(&t.style)),
             Shape::Insert(i) => {
-                let all = i.block.attributes.iter().chain(i.own.iter().map(|o| &o.1));
+                let all = i.block.attributes.iter().chain(i.own.iter().filter_map(|o| o.1.as_ref()));
                 all.filter_map(|a| a.styled.as_ref()).for_each(|t| self.style(&t.style));
             }
             _ => {}

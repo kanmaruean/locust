@@ -43,6 +43,21 @@ pub struct Plotting {
     pub dashes: f64,
     /// Whether they are that long on paper (`PSLTSCALE`), and not in the model.
     pub dashes_on_paper: bool,
+    /// How the file has the sheet lie on its paper, for things to keep their numbers there.
+    pub page: Option<PageSetup>,
+}
+
+/// Where a sheet of a file lies on its paper: CAD programs count from wherever they like.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSetup {
+    /// The paper's lower left corner, in the coordinates of the file's sheet.
+    pub corner: DVec2,
+    /// What the plotter can't reach on the left, below, on the right and above, in millimetres.
+    pub margins: [f64; 4],
+    /// Where the plot starts from there.
+    pub origin: DVec2,
+    /// The part of the sheet that is plotted, when not all of it is.
+    pub window: Option<[DVec2; 2]>,
 }
 
 /// A window in a sheet through which the model is seen.
@@ -62,6 +77,17 @@ pub struct Viewport {
     pub frozen: Vec<String>,
     /// Whether its edge is drawn when the sheet is plotted.
     pub border: bool,
+}
+
+impl Layout {
+    /// The paper's lower left corner in the coordinates the sheet has in a file.
+    pub(crate) fn corner(&self) -> DVec2 {
+        self.page_setup().map_or(DVec2::ZERO, |p| p.corner)
+    }
+
+    pub(crate) fn page_setup(&self) -> Option<&PageSetup> {
+        self.plotting.as_ref()?.page.as_ref()
+    }
 }
 
 impl Viewport {

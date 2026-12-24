@@ -168,6 +168,26 @@ impl Letters {
         out + rest
     }
 
+    /// A text as the file has it, codes and all, with letters written as `\U+0E01` in place.
+    pub fn raw(&self, raw: &[u8]) -> String {
+        let text = self.bytes(raw);
+        if !text.contains("\\U+") && !text.contains("\\M+") {
+            return text;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(c) = rest.chars().next() {
+            let (n, coded) = coded(rest).map_or((c.len_utf8(), None), |(c, n)| (n, Some(c)));
+            // What would start a code of its own stays written as it is.
+            match coded.filter(|c| !"\\{}^%".contains(*c)) {
+                Some(c) => out.push(c),
+                None => out.push_str(&rest[..n]),
+            }
+            rest = &rest[n..];
+        }
+        out
+    }
+
     /// One line of text, its signs in place of their codes.
     pub fn line(&self, raw: &[u8]) -> String {
         let text = self.bytes(raw);
@@ -299,7 +319,7 @@ impl Letters {
 
 /// A letter written as `\U+0E01` or `\M+18140`, and how many bytes that takes. The second kind, two
 /// bytes of a Chinese, Japanese or Korean page, gives a box.
-fn coded(text: &str) -> Option<(char, usize)> {
+pub(in crate::drawing) fn coded(text: &str) -> Option<(char, usize)> {
     let hex = |digits: Option<&str>| digits.filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|d| u32::from_str_radix(d, 16).ok());
     if text.starts_with("\\U+") {
         let first = hex(text.get(3..7))?;

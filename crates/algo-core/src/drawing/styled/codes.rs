@@ -1,5 +1,6 @@
 //! The codes in the texts of CAD files: `\fArial|b1;`, `\H1.5x;`, `%%c`.
 
+use crate::drawing::dxf_read::coded;
 use crate::drawing::{Ink, nearest_index};
 
 /// A piece of a text: a letter, or a code of any length.
@@ -181,7 +182,9 @@ pub(super) fn tokens(text: &str, many: bool) -> Vec<Token> {
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let after = &rest[c.len_utf8()..];
-        let (what, n) = sign(rest).unwrap_or_else(|| match c {
+        // Only letters that would start a code are still written this way.
+        let coded = coded(rest).map(|(c, n)| (What::Letter(c), n));
+        let (what, n) = coded.or_else(|| sign(rest)).unwrap_or_else(|| match c {
             '{' if many => (What::Open, 1),
             '}' if many => (What::Close, 1),
             '\\' if many => code(after),
