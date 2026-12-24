@@ -203,3 +203,71 @@ fn mirrored_texts_stay_readable_where_they_were() {
     assert!(covers(V(1.0, -1.0), 0.0) > 0.99);
     assert!(covers(V(1.0, 1.0), 0.0) > 0.99);
 }
+
+/// A reference to lines every 10 mm from (0, 0) to (100, 100), of which only a part shows.
+fn clipped(clip: &[DVec2], insert: impl Fn(Insert) -> Insert) -> Drawing {
+    let mut grid = Drawing { plot_scale: 1.0, ..Drawing::default() };
+    let l = grid.layer(Layer::new("GRID", 8, Linetype::Continuous, 5));
+    for k in 0..=10 {
+        let x = 10.0 * f64::from(k);
+        grid.push(l, Shape::Line(V(x, 0.0), V(x, 100.0)));
+    }
+    let block = Arc::new(Block::new("GRID", DVec2::ZERO, grid, vec![]).linked(Link { path: "grid.dwg".into(), ..Link::default() }));
+    let mut d = Drawing::default();
+    let l = d.layer(Layer::new("0", 7, Linetype::Continuous, 25));
+    d.push(l, Shape::Insert(insert(Insert { clip: Some(clip_outline(clip).unwrap()), ..Insert::new(block, V(1000.0, 0.0)) })));
+    d
+}
+
+fn lines_of(d: &Drawing) -> Vec<(DVec2, DVec2)> {
+    d.flat().entities.iter().map(|e| if let Shape::Line(a, b) = e.shape { (a, b) } else { panic!("{:?}", e.shape) }).collect()
+}
+
+#[test]
+fn only_the_clipped_part_of_a_reference_shows() {
+    let d = clipped(&[V(55.0, 20.0), V(15.0, 70.0)], |i| i);
+    let lines = lines_of(&d);
+    assert_eq!(lines.len(), 4, "20, 30, 40 and 50");
+    assert!(lines[0].0.abs_diff_eq(V(1020.0, 20.0), 1e-9) && lines[0].1.abs_diff_eq(V(1020.0, 70.0), 1e-9), "{lines:?}");
+    assert_eq!(d.bounds().unwrap(), (V(1015.0, 20.0), V(1055.0, 70.0)));
+    // A triangle, twice as big and a quarter turned: (x, y) goes to (1000 - 2y, 2x).
+    let d = clipped(&[V(0.0, 0.0), V(100.0, 0.0), V(0.0, 100.0)], |i| Insert { scale: DVec2::splat(2.0), angle: FRAC_PI_2, ..i });
+    let lines = lines_of(&d);
+    assert_eq!(lines.len(), 10);
+    let (a, b) = lines[4];
+    assert!(a.abs_diff_eq(V(1000.0, 80.0), 1e-6) && b.abs_diff_eq(V(1000.0 - 2.0 * 60.0, 80.0), 1e-6), "{a} {b}");
+}
+
+#[test]
+fn a_clip_is_written_as_cad_programs_have_it() {
+    let d = clipped(&[V(15.0, 20.0), V(55.0, 70.0)], |i| i);
+    let records = written(&d);
+    let all = |r: &[(i32, String)], code: i32| -> Vec<String> { r.iter().filter(|p| p.0 == code).map(|p| p.1.trim().to_string()).collect() };
+    let insert = of(&records, "INSERT")[0];
+    let by_handle = |h: &str| records.iter().find(|r| r[0].1 != "INSERT" && get(r, 5).trim() == h).unwrap();
+    let own = by_handle(get(insert, 360).trim());
+    assert_eq!((all(own, 3), all(own, 330)), (vec!["ACAD_FILTER".to_string()], all(insert, 5)));
+    let filters = by_handle(get(own, 360).trim());
+    assert_eq!((all(filters, 3), all(filters, 330)), (vec!["SPATIAL".to_string()], all(own, 5)));
+    let filter = by_handle(get(filters, 360).trim());
+    assert_eq!(filter[0].1, "SPATIAL_FILTER");
+    // The corners on the drawing, and the way back to the block.
+    assert_eq!((get(filter, 70).trim(), all(filter, 10), all(filter, 20)), ("2", vec!["1015.0".into(), "1055.0".into()], vec!["20.0".into(), "70.0".into()]));
+    let numbers: Vec<f64> = all(filter, 40).iter().map(|v| v.parse().unwrap()).collect();
+    let straight = |x: f64| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    assert_eq!(numbers, [straight(-1000.0), straight(0.0)].concat());
+    assert!(of(&records, "CLASS").iter().any(|c| get(c, 1).trim() == "SPATIAL_FILTER"));
+    // A turned rectangle has four corners, and a drawing without clips no such class.
+    let turned = written(&clipped(&[V(15.0, 20.0), V(55.0, 70.0)], |i| Insert { angle: 0.3, ..i }));
+    assert_eq!(get(of(&turned, "SPATIAL_FILTER")[0], 70).trim(), "4");
+    let plain = written(&placed(&[(&linked("plan", Link { path: "plan.dwg".into(), ..Link::default() }), DVec2::ZERO)]));
+    assert!(!plain.iter().any(|r| r.iter().any(|p| p.1.contains("SPATIAL") || p.1.contains("XDICTIONARY"))));
+}
+
+#[test]
+fn outlines_that_can_not_clip_are_told() {
+    for points in [&[V(0.0, 0.0)][..], &[V(0.0, 0.0), V(0.0, 9.0)], &[V(0.0, 0.0), V(9.0, 0.0), V(1.0, 1.0), V(0.0, 9.0)], &[]] {
+        let err = clip_outline(points).unwrap_err().to_string();
+        assert!(err.contains("opposite corners"), "{err}");
+    }
+}

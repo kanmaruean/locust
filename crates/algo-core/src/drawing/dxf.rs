@@ -4,6 +4,7 @@
 
 mod annotations;
 mod blocks;
+mod clips;
 mod fonts;
 mod images;
 mod layouts;
@@ -95,6 +96,8 @@ struct Dxf<'a, W: Write> {
     dashes: f64,
     /// How its texts are written.
     letters: Letters,
+    /// The dictionary of the next entity's own.
+    dictionary: Option<u32>,
     tables: &'a Tables,
 }
 
@@ -102,7 +105,7 @@ impl<'a, W: Write> Dxf<'a, W> {
     /// For writing entities of model space, with handles from `next` on.
     fn new(w: &'a mut W, next: u32, tables: &'a Tables) -> Self {
         let (ink, pen, letters) = (Ink::ByLayer, Pen::default(), Letters::default());
-        Self { w, next, owner: MODEL, paper: false, ink, pen, dashes: 1.0, letters, tables }
+        Self { w, next, owner: MODEL, paper: false, ink, pen, dashes: 1.0, letters, dictionary: None, tables }
     }
 
     /// For writing the entities of the block `owner` into memory, with handles after `from`'s and in
@@ -178,6 +181,11 @@ impl<'a, W: Write> Dxf<'a, W> {
     fn tied(&mut self, kind: &str, handle: u32, to: &[u32], owner: u32, layer: &str, classes: &[&str]) -> Result<()> {
         self.put(0, kind)?;
         self.handle(5, handle)?;
+        if let Some(own) = self.dictionary.take() {
+            self.put(102, "{ACAD_XDICTIONARY")?;
+            self.handle(360, own)?;
+            self.put(102, "}")?;
+        }
         if !to.is_empty() {
             self.put(102, "{ACAD_REACTORS")?;
             to.iter().try_for_each(|h| self.handle(330, *h))?;
@@ -521,6 +529,9 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(281, 0)?;
     }
     d.picture_classes()?;
+    if tables.has_clips() {
+        d.clip_class()?;
+    }
     d.put(0, "ENDSEC")?;
 
     d.section("TABLES")?;
@@ -717,6 +728,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
         d.put(6, "BYLAYER")?;
     }
     d.picture_objects()?;
+    d.clip_objects()?;
     d.layout(&Tab { name: "Model", handle: MODEL_LAYOUT, block: MODEL, order: 0, paper: None, extents: (lo, hi), viewport: None, plotting: None })?;
     for (i, s) in sheets.iter().enumerate() {
         d.layout(&s.tab(i + 1))?;

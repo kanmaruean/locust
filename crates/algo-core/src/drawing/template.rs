@@ -202,6 +202,22 @@ pub struct SideBlock {
     /// How it is written, and its labels and headings where that is another way.
     pub letters: Letters,
     pub heading: Option<Letters>,
+    /// Capital heights of some of its texts, by the names of [`HEIGHTS`] or the label of a box of the
+    /// user's own. Those are written exactly so, and refused where they don't fit.
+    pub heights: Vec<(String, f64)>,
+    /// The same for all the others, at their usual heights, instead of making them smaller to fit.
+    pub exact: bool,
+}
+
+/// The texts whose heights can be set.
+const HEIGHTS: [&str; 22] = [
+    "labels", "headings", "company", "address", "client", "project", "title", "drawn_by", "checked_by", "approved_by", "scale",
+    "paper", "date", "number", "sheet", "revision", "notes", "revisions", "revision_headings", "key_plan", "status", "fields",
+];
+
+/// A name as people write it: `Drawn by` is `drawn_by`.
+fn plain_name(name: &str) -> String {
+    name.trim().to_lowercase().replace([' ', '-'], "_")
 }
 
 /// A template drawn, and the rectangles left for viewports: lower left corner and size.
@@ -258,6 +274,8 @@ impl Default for SideBlock {
             lineweight: 25,
             letters: Letters::default(),
             heading: None,
+            heights: Vec::new(),
+            exact: false,
         }
     }
 }
@@ -283,10 +301,6 @@ const LABEL_CLEAR: f64 = 1.5;
 /// Headings of notes and the key plan, as big as a legend's title.
 const HEADING: f64 = 2.2;
 
-/// From the top of a box to its text, and from the top of a section to what is under its heading.
-const HEAD: f64 = OVER_LABEL + LABEL + UNDER_LABEL;
-const UNDER_HEADING: f64 = OVER_LABEL + HEADING + UNDER_LABEL;
-
 /// Clear space over and under the text of a row with labels beside it.
 const BESIDE_PAD: f64 = 1.4;
 /// Where texts beside labels start, in widths of the box, so those of several rows line up.
@@ -301,7 +315,9 @@ struct Field {
     text: String,
     /// Part of the row's width.
     share: f64,
+    /// The capital height wanted, and the smallest that will do.
     height: f64,
+    least: f64,
     lines: usize,
     bold: bool,
     beside: bool,
@@ -342,13 +358,13 @@ fn first_line(row: &[Filled]) -> f64 {
     row.iter().map(|f| f.height).fold(0.0, f64::max)
 }
 
-/// The height a row of boxes takes.
-fn row_height(row: &[Filled]) -> f64 {
+/// The height a row of boxes takes, `head` from its top to its text.
+fn row_height(row: &[Filled], head: f64) -> f64 {
     if row.iter().any(|f| f.beside.is_some()) {
         return row.iter().map(|f| f.set.size().y).fold(0.0, f64::max) + 2.0 * BESIDE_PAD;
     }
     let more = row.iter().map(|f| f.set.size().y - f.set.height).fold(0.0, f64::max);
-    HEAD + first_line(row) + more + UNDER_TEXT
+    head + first_line(row) + more + UNDER_TEXT
 }
 
 /// A name for the attribute of a box the user named: letters and digits of its label.
@@ -368,11 +384,14 @@ impl SideBlock {
         let lo = DVec2::new(self.left_margin, self.margin);
         let hi = self.paper.size - DVec2::splat(self.margin);
         let left = hi.x - self.width;
-        let mut parts = self.parts(self.notes_height)?;
+        let (head, under_heading) = (self.under(self.label_height()), self.under(self.heading_height()));
+        let usual = self.asked("notes").unwrap_or(self.notes_height);
+        let may_shrink = !self.exact && self.asked("notes").is_none();
+        let mut parts = self.parts(usual)?;
         let tall = |parts: &[(Section, f64, Part)]| parts.iter().map(|p| p.1).sum::<f64>();
         // Notes give way first when the column is too full.
-        let mut smaller = self.notes_height;
-        while tall(&parts) > hi.y - lo.y + 1e-6 && smaller - 0.1 >= LEAST_TEXT - 1e-9 {
+        let mut smaller = usual;
+        while may_shrink && tall(&parts) > hi.y - lo.y + 1e-6 && smaller - 0.1 >= LEAST_TEXT - 1e-9 {
             smaller -= 0.1;
             parts = self.parts(smaller)?;
         }
@@ -439,7 +458,7 @@ impl SideBlock {
                         if r > 0 {
                             block.rule(at, DVec2::new(hi_x, at.y));
                         }
-                        let bottom = if r + 1 == rows.len() { y - height } else { at.y - row_height(row) };
+                        let bottom = if r + 1 == rows.len() { y - height } else { at.y - row_height(row, head) };
                         for f in row {
                             let corner = DVec2::new(left + f.left, at.y);
                             if f.left > 0.0 {
@@ -455,7 +474,7 @@ impl SideBlock {
                             }
                             let x = self.anchor(f.width);
                             block.label(corner + DVec2::new(x, -OVER_LABEL), &f.label, (self.align(), false));
-                            let line = corner + DVec2::new(x, -HEAD - first_line(row));
+                            let line = corner + DVec2::new(x, -head - first_line(row));
                             block.lines(&f.tag, &prompt, &f.set, line, (self.align(), f.bold));
                         }
                         at.y = bottom;
@@ -463,7 +482,7 @@ impl SideBlock {
                 }
                 Part::Notes(notes, indent) => {
                     self.put_heading(&mut block, "notes", top)?;
-                    let mut at = top + DVec2::new(INSET, -UNDER_HEADING);
+                    let mut at = top + DVec2::new(INSET, -under_heading);
                     for (k, note) in notes.iter().enumerate() {
                         if *indent > 0.0 {
                             let number = Set { lines: vec![format!("{}.", k + 1)], height: note.height };
@@ -495,7 +514,7 @@ impl SideBlock {
                 }
                 Part::KeyPlan => {
                     self.put_heading(&mut block, "key_plan", top)?;
-                    let size = DVec2::new(self.width - 2.0 * INSET, height - UNDER_HEADING - INSET);
+                    let size = DVec2::new(self.width - 2.0 * INSET, height - under_heading - INSET);
                     key_plan = Some((DVec2::new(left + INSET, y - height + INSET), size));
                 }
                 Part::Revisions(table) => {
@@ -550,7 +569,7 @@ impl SideBlock {
         if let KeyPlanAt::Corner { .. } = self.key_plan_at
             && self.key_plan_height > 0.0
         {
-            let room = inner - DVec2::new(self.width, 0.0) - 2.0 * CORNER - DVec2::new(0.0, UNDER_PLAN + CAPTION);
+            let room = inner - DVec2::new(self.width, 0.0) - 2.0 * CORNER - DVec2::new(0.0, UNDER_PLAN + self.caption_height());
             if self.key_plan_width < 10.0 || self.key_plan_width > room.x || self.key_plan_height > room.y {
                 return Err(bad(format!(
                     "a key plan in the corner can be 10 to {} mm wide and up to {} high here, got {} x {}",
@@ -563,7 +582,7 @@ impl SideBlock {
         }
         for (what, v, range) in [
             ("logo_height_mm", self.logo_height, 3.0..=200.0),
-            ("notes_text_height_mm", self.notes_height, LEAST_TEXT..=10.0),
+            ("notes_text_height_mm", self.notes_height, 0.5..=10.0),
             ("key_plan_height_mm", self.key_plan_height, 0.0..=1000.0),
         ] {
             if !range.contains(&v) {
@@ -584,6 +603,18 @@ impl SideBlock {
                 return Err(bad(format!("there is no box named `{name}` to give another label; use {}", names.join(", "))));
             }
         }
+        for (name, height) in &self.heights {
+            let own = || self.rows.iter().chain(&self.fields).flatten().any(|b| plain_name(&b.label) == *name);
+            if !HEIGHTS.contains(&name.as_str()) && !own() {
+                return Err(bad(format!(
+                    "there is no text named `{name}` in the title block to give a height; use {}, or the label of a box of your own",
+                    HEIGHTS.join(", ")
+                )));
+            }
+            if !(0.5..=20.0).contains(height) {
+                return Err(bad(format!("the height of `{name}` must be from 0.5 to 20 mm, got {height}")));
+            }
+        }
         if let Some(s) = self.free_room.filter(|s| !self.shown(*s)) {
             return Err(bad(format!(
                 "`{}` can't take the free room, as it is not on the sheet: it is empty or not among the sections",
@@ -591,6 +622,44 @@ impl SideBlock {
             )));
         }
         Ok(())
+    }
+
+    /// The height asked for a text.
+    fn asked(&self, name: &str) -> Option<f64> {
+        let name = plain_name(name);
+        self.heights.iter().find(|h| h.0 == name).map(|h| h.1)
+    }
+
+    /// The height of a text, and the smallest it may get to fit.
+    fn height(&self, name: &str, usual: f64, least: f64) -> (f64, f64) {
+        match self.asked(name) {
+            Some(h) => (h, h),
+            None => (usual, if self.exact { usual } else { least }),
+        }
+    }
+
+    fn label_height(&self) -> f64 {
+        self.asked("labels").unwrap_or(LABEL)
+    }
+
+    fn heading_height(&self) -> f64 {
+        self.asked("headings").unwrap_or(HEADING)
+    }
+
+    fn caption_height(&self) -> f64 {
+        self.asked("key_plan").unwrap_or(CAPTION)
+    }
+
+    /// From the top of a box to what is under its label, and of a section to what is under its heading.
+    fn under(&self, words: f64) -> f64 {
+        OVER_LABEL + words + UNDER_LABEL
+    }
+
+    /// Set the words over a box.
+    fn set_label(&self, label: &str, height: f64, width: f64, letters: Letters, asked: bool) -> Result<Set> {
+        let least = if asked || self.exact { height } else { LEAST_LABEL };
+        let room = Fit { width: width - INSET - LABEL_CLEAR, height, least, lines: 1, stretch: letters.stretch_of(label) };
+        fit(label, room).ok_or_else(|| too_long("a label", label, room))
     }
 
     fn letters(&self, bold: bool) -> Letters {
@@ -658,7 +727,7 @@ impl SideBlock {
 
     /// The heading of a section over the whole width.
     fn put_heading(&self, block: &mut Boxes, name: &str, top: DVec2) -> Result<()> {
-        let set = set_label(self.label_text(name), HEADING, self.width, self.heading(true))?;
+        let set = self.set_label(self.label_text(name), self.heading_height(), self.width, self.heading(true), self.asked("headings").is_some())?;
         block.label(top + DVec2::new(self.anchor(self.width), -OVER_LABEL), &set, (self.align(), true));
         Ok(())
     }
@@ -670,12 +739,12 @@ impl SideBlock {
             return Ok(None);
         }
         let size = DVec2::new(self.key_plan_width, self.key_plan_height);
-        let under = UNDER_PLAN + CAPTION;
+        let under = UNDER_PLAN + self.caption_height();
         let at = DVec2::new(
             if right { hi.x - CORNER - size.x } else { lo.x + CORNER },
             if top { hi.y - CORNER - size.y } else { lo.y + CORNER + under },
         );
-        let caption = set_label(self.label_text("key_plan"), CAPTION, size.x, self.heading(false))?;
+        let caption = self.set_label(self.label_text("key_plan"), self.caption_height(), size.x, self.heading(false), self.asked("key_plan").is_some())?;
         block.label(at + DVec2::new(0.5 * size.x, -UNDER_PLAN), &caption, (Align::Center, false));
         Ok(Some((at, size)))
     }
@@ -695,33 +764,38 @@ impl SideBlock {
 
     fn part(&self, s: Section, notes_height: f64) -> Result<(f64, Part)> {
         let wide = self.width - 2.0 * INSET;
-        let field = |name: &str, text: &str, share: f64, height: f64, lines: usize| Field {
-            tag: name.to_uppercase(),
-            label: self.label_text(name).to_string(),
-            text: self.filled_in(text),
-            share,
-            height,
-            lines,
-            bold: false,
-            beside: false,
+        let field = |name: &str, text: &str, share: f64, height: f64, lines: usize| {
+            let (height, least) = self.height(name, height, LEAST_TEXT);
+            Field {
+                tag: name.to_uppercase(),
+                label: self.label_text(name).to_string(),
+                text: self.filled_in(text),
+                share,
+                height,
+                least,
+                lines,
+                bold: false,
+                beside: false,
+            }
         };
+        let (head, under_heading) = (self.under(self.label_height()), self.under(self.heading_height()));
         let bold = |f: Field| Field { bold: true, ..f };
         let boxes = |rows: Vec<Vec<Field>>| {
             let rows = rows.into_iter().map(|r| self.boxes(r)).collect::<Result<Vec<_>>>()?;
-            Ok((rows.iter().map(|r| row_height(r)).sum(), Part::Boxes(rows)))
+            Ok((rows.iter().map(|r| row_height(r, head)).sum(), Part::Boxes(rows)))
         };
         match s {
             Section::Logo => Ok((self.logo_height + 2.0 * INSET, Part::Logos)),
             Section::Company => {
                 let all = self.filled_in(self.company.trim());
                 let (name, address) = all.split_once('\n').unwrap_or((&all, ""));
-                let set = |text: &str, height: f64, lines: usize, bold: bool| {
+                let set = |text: &str, (height, least): (f64, f64), lines: usize, bold: bool| {
                     let stretch = self.letters(bold).stretch_of(text);
-                    fit(text, Fit { width: wide, height, least: LEAST_TEXT, lines, stretch })
-                        .ok_or_else(|| too_long("the company", text, wide))
+                    let room = Fit { width: wide, height, least, lines, stretch };
+                    fit(text, room).ok_or_else(|| too_long("the company", text, room))
                 };
-                let name = set(name, 3.0, 2, true)?;
-                let address = if address.trim().is_empty() { None } else { Some(set(address, 2.0, 8, false)?) };
+                let name = set(name, self.height("company", 3.0, LEAST_TEXT), 2, true)?;
+                let address = if address.trim().is_empty() { None } else { Some(set(address, self.height("address", 2.0, LEAST_TEXT), 8, false)?) };
                 let below = address.as_ref().map_or(0.0, |a| UNDER_NAME + a.size().y);
                 Ok((INSET + name.size().y + below + UNDER_TEXT, Part::Company(name, address)))
             }
@@ -757,18 +831,19 @@ impl SideBlock {
                 } else {
                     0.0
                 };
+                let least = if self.exact || self.asked("notes").is_some() { notes_height } else { LEAST_TEXT };
                 let sets = notes
                     .iter()
                     .map(|n| {
                         let n = self.filled_in(n);
                         let stretch = self.letters(false).stretch_of(&n);
-                        let room = Fit { width: wide - indent, height: notes_height, least: LEAST_TEXT, lines: 1000, stretch };
-                        fit(&n, room).ok_or_else(|| too_long("a general note", &n, room.width))
+                        let room = Fit { width: wide - indent, height: notes_height, least, lines: 1000, stretch };
+                        fit(&n, room).ok_or_else(|| too_long("a general note", &n, room))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let text: f64 = sets.iter().map(|s| s.size().y).sum();
                 let between = (sets.len() - 1) as f64 * notes_height;
-                Ok((UNDER_HEADING + text + between + UNDER_TEXT, Part::Notes(sets, indent)))
+                Ok((under_heading + text + between + UNDER_TEXT, Part::Notes(sets, indent)))
             }
             Section::Legend => {
                 let mut places = Vec::new();
@@ -789,10 +864,10 @@ impl SideBlock {
                 Ok((places.iter().map(|(inset, lo, hi)| hi.y - lo.y + 2.0 * inset).sum(), Part::Legends(places)))
             }
             Section::KeyPlan => {
-                if self.key_plan_height < UNDER_HEADING + INSET + 5.0 {
+                if self.key_plan_height < under_heading + INSET + 5.0 {
                     return Err(bad(format!(
                         "a key plan needs a `key_plan_height_mm` of {} at least, or 0 for none",
-                        (UNDER_HEADING + INSET + 5.0).ceil()
+                        (under_heading + INSET + 5.0).ceil()
                     )));
                 }
                 Ok((self.key_plan_height, Part::KeyPlan))
@@ -804,8 +879,9 @@ impl SideBlock {
             Section::Status => {
                 let status = self.filled_in(&self.status);
                 let stretch = self.letters(true).stretch_of(&status);
-                let room = Fit { width: wide - 2.0 * STAMP_PAD, height: 5.0, least: 2.5, lines: 2, stretch };
-                let set = one_line_first(&status, room).ok_or_else(|| too_long("the status", &status, room.width))?;
+                let (height, least) = self.height("status", 5.0, 2.5);
+                let room = Fit { width: wide - 2.0 * STAMP_PAD, height, least, lines: 2, stretch };
+                let set = one_line_first(&status, room).ok_or_else(|| too_long("the status", &status, room))?;
                 Ok((set.size().y + 2.0 * STAMP_PAD + 2.0 * INSET, Part::Status(set)))
             }
             Section::Space => Ok((0.0, Part::Space)),
@@ -817,15 +893,20 @@ impl SideBlock {
     fn made_up(&self, row: &[Labelled]) -> Vec<Field> {
         let beside = row.iter().all(|b| b.beside);
         row.iter()
-            .map(|b| Field {
-                tag: tag_of(&b.label),
-                label: self.filled_in(&b.label),
-                text: self.filled_in(&b.value),
-                share: 1.0,
-                height: if beside { 2.0 } else { 2.5 },
-                lines: 4,
-                bold: false,
-                beside,
+            .map(|b| {
+                let name = if self.asked(&b.label).is_some() { b.label.as_str() } else { "fields" };
+                let (height, least) = self.height(name, if beside { 2.0 } else { 2.5 }, LEAST_TEXT);
+                Field {
+                    tag: tag_of(&b.label),
+                    label: self.filled_in(&b.label),
+                    text: self.filled_in(&b.value),
+                    share: 1.0,
+                    height,
+                    least,
+                    lines: 4,
+                    bold: false,
+                    beside,
+                }
             })
             .collect()
     }
@@ -833,18 +914,20 @@ impl SideBlock {
     /// A row of boxes across the column, their texts set to fit.
     fn boxes(&self, row: Vec<Field>) -> Result<Vec<Filled>> {
         let all: f64 = row.iter().map(|f| f.share).sum();
+        let labels = self.asked("labels");
         let mut left = 0.0;
         let mut out = Vec::new();
         for f in row {
             let width = self.width * f.share / all;
             let letters = self.letters(f.bold);
             if f.beside {
-                let label = set_label(&f.label, f.height, width, self.heading(false))?;
+                let height = labels.unwrap_or(f.height);
+                let label = self.set_label(&f.label, height, width, self.heading(false), labels.is_some())?;
                 let wide = line_width(&f.label) * label.height * self.heading(false).stretch_of(&f.label);
                 let x = (BESIDE * width).max(INSET + wide + LABEL_CLEAR);
                 let (height, lines) = (f.height, f.lines);
-                let room = Fit { width: width - x - INSET, height, least: LEAST_TEXT, lines, stretch: letters.stretch_of(&f.text) };
-                let set = fit_signs(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
+                let room = Fit { width: width - x - INSET, height, least: f.least, lines, stretch: letters.stretch_of(&f.text) };
+                let set = fit_signs(&f.text, room).ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room))?;
                 out.push(Filled { label, tag: f.tag, set, height, left, width, bold: f.bold, beside: Some(x) });
                 left += width;
                 continue;
@@ -852,20 +935,20 @@ impl SideBlock {
             let room = Fit {
                 width: width - 2.0 * INSET,
                 height: f.height,
-                least: LEAST_TEXT,
+                least: f.least,
                 lines: f.lines,
                 stretch: letters.stretch_of(&f.text),
             };
             // Names and dates read best on one line, longer texts in big letters.
             let set = if all > f.share { one_line_first(&f.text, room) } else { fit_signs(&f.text, room) };
-            let set = set.ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room.width))?;
-            let label = set_label(&f.label, LABEL, width, self.heading(false))?;
+            let set = set.ok_or_else(|| too_long(&f.tag.to_lowercase(), &f.text, room))?;
+            let label = self.set_label(&f.label, self.label_height(), width, self.heading(false), labels.is_some())?;
             out.push(Filled { label, tag: f.tag, set, height: f.height, left, width, bold: f.bold, beside: None });
             left += width;
         }
         // The labels of a row are all as big as the smallest had to be.
         let named = out.iter().filter(|f| f.beside.is_none() && !f.label.lines.concat().is_empty());
-        let least = named.map(|f| f.label.height).fold(LABEL, f64::min);
+        let least = named.map(|f| f.label.height).fold(self.label_height(), f64::min);
         out.iter_mut().filter(|f| f.beside.is_none()).for_each(|f| f.label.height = least);
         // The boxes' edges are lines of the sheet: keep them on whole tenths.
         for k in 1..out.len() {
@@ -904,10 +987,12 @@ impl SideBlock {
             title: self.label_text("revisions").to_string(),
             letters: self.letters,
             heading: self.heading,
+            heading_height: self.asked("revision_headings"),
+            exact: self.exact || self.asked("revisions").is_some(),
             columns,
             rows,
             width: self.width,
-            text_height: 1.8,
+            text_height: self.asked("revisions").unwrap_or(1.8),
             row_height: 5.0,
             upward: self.newest_on_top,
             frame: false,
@@ -949,12 +1034,6 @@ fn is_frame(shape: &Shape, lo: DVec2, hi: DVec2) -> bool {
 
 /// Clear space round the text of the status stamp.
 const STAMP_PAD: f64 = 2.0;
-
-fn set_label(label: &str, height: f64, width: f64, letters: Letters) -> Result<Set> {
-    let room =
-        Fit { width: width - INSET - LABEL_CLEAR, height, least: LEAST_LABEL, lines: 1, stretch: letters.stretch_of(label) };
-    fit(label, room).ok_or_else(|| too_long("a label", label, room.width))
-}
 
 /// [`fit`] for a text that may hold signs a sheet fills in, with [`ROOM_FOR`] them.
 fn fit_signs(text: &str, room: Fit) -> Option<Set> {

@@ -25,11 +25,11 @@ impl Half {
     }
 }
 
-/// An upright rectangle, as its four sides.
+/// A rectangle or another outline that nowhere bends inwards, as its sides and the box around it.
 pub(super) struct Window {
     lo: DVec2,
     hi: DVec2,
-    sides: [Half; 4],
+    sides: Vec<Half>,
 }
 
 /// `center + p cos t + q sin t`: a circle or an ellipse.
@@ -100,7 +100,9 @@ fn line_inside(sides: &[Half], a: DVec2, b: DVec2) -> Option<(f64, f64)> {
             (false, false) => {}
         }
     }
-    (to > from).then_some((from, to))
+    // A line that only touches a corner leaves a speck, which is nothing.
+    let is_seen = to > from && (a == b || (to - from) * a.distance(b) > 10.0 * ON_EDGE);
+    is_seen.then_some((from, to))
 }
 
 /// The pieces of a path's segment on all the given sides, in order, as start, end and bulge.
@@ -149,7 +151,27 @@ fn loop_inside(side: Half, path: &Path) -> Option<Path> {
 impl Window {
     pub(super) fn new(lo: DVec2, hi: DVec2) -> Self {
         let sides = [(DVec2::X, lo.x), (-DVec2::X, -hi.x), (DVec2::Y, lo.y), (-DVec2::Y, -hi.y)];
-        Self { lo, hi, sides: sides.map(|(normal, from)| Half { normal, from: from - ON_EDGE }) }
+        Self { lo, hi, sides: sides.map(|(normal, from)| Half { normal, from: from - ON_EDGE }).to_vec() }
+    }
+
+    /// An outline by its corners, either way round; none when it bends inwards or has no area.
+    pub(super) fn outline(corners: &[DVec2]) -> Option<Self> {
+        let n = corners.len();
+        let area: f64 = (0..n).map(|i| (corners[i] - corners[0]).perp_dot(corners[(i + 1) % n] - corners[0])).sum();
+        let way = area.signum();
+        let runs = (0..n).map(|i| (corners[i], corners[(i + 1) % n])).filter(|(a, b)| a != b);
+        let sides = runs.map(|(a, b)| {
+            let normal = way * (b - a).perp().normalize();
+            Half { normal, from: normal.dot(a) - ON_EDGE }
+        });
+        let window = Self {
+            lo: corners.iter().copied().reduce(DVec2::min)?,
+            hi: corners.iter().copied().reduce(DVec2::max)?,
+            sides: sides.collect(),
+        };
+        let near = 1e-9 * (window.hi - window.lo).length();
+        let bends_out = window.sides.iter().all(|s| corners.iter().all(|c| s.depth(*c) >= -near));
+        (area != 0.0 && window.sides.len() > 2 && bends_out).then_some(window)
     }
 
     pub(super) fn holds(&self, p: DVec2) -> bool {
@@ -198,6 +220,7 @@ impl Window {
         let turn = DVec2::from_angle(*angle) * height * scale;
         let place = |x: f64, y: f64| *at + turn.rotate(DVec2::new(x * stretch, y));
         let mut out = Vec::new();
+        let mut all = true;
         for (start, line) in lay_lines(text, *align, *valign) {
             let mut x = start.x;
             let (mut first, mut kept) = (0.0, String::new());
@@ -210,6 +233,7 @@ impl Window {
                     }
                     kept.push(c);
                 }
+                all &= whole;
                 x = next;
             }
             if !kept.trim().is_empty() {
@@ -223,12 +247,16 @@ impl Window {
                 });
             }
         }
-        out
+        if all { vec![shape.clone()] } else { out }
     }
 
     /// The picture with only the part inside shown.
     fn picture(&self, p: &Picture) -> Option<Picture> {
-        let cut = Picture { window: Some([self.lo, self.hi]), ..p.clone() };
+        let window = p.window.map_or([self.lo, self.hi], |[lo, hi]| [lo.max(self.lo), hi.min(self.hi)]);
+        if !window[0].cmplt(window[1]).all() {
+            return None;
+        }
+        let cut = Picture { window: Some(window), ..p.clone() };
         (!cut.outline().is_empty()).then_some(cut)
     }
 

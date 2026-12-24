@@ -8,13 +8,15 @@ use super::sheet::PAPER_EDGE;
 use super::text::lay_lines;
 use super::{
     Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Shape, THINNEST, bulge_arc, hatch_lines, index_rgb, tidy,
+    color::plotted_rgb,
 };
 use crate::error::{CoreError, Result};
 
 /// An AutoCAD colour index on white paper: the named ones a little darker than on screen, black
-/// for 7, grey for white.
-fn css_color(index: u8) -> String {
+/// for 7, grey for white. `plotted` gives them as they come out of a plotter instead.
+fn css_color(index: u8, plotted: bool) -> String {
     let [r, g, b] = match index {
+        i if plotted => plotted_rgb(i),
         2 => [0xc8, 0xa8, 0x00],
         3 => [0x00, 0xa0, 0x00],
         4 => [0x00, 0xa0, 0xa0],
@@ -47,6 +49,8 @@ fn escape(text: &str) -> String {
 /// widths and dashes are sized for the plot scale. A drawing with sheets shows those, side by side.
 pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
     drawing.check()?;
+    // Sheets as they come out of a plotter; other drawings in colours that read well on a screen.
+    let plotted = !drawing.layouts.is_empty();
     let drawing = &*drawing.shown();
     let (lo, hi) = drawing.bounds().ok_or_else(|| CoreError::InvalidParameter("the drawing is empty".into()))?;
     let scale = drawing.resolved_scale();
@@ -123,7 +127,7 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
             let width = tidy(f64::from(own.lineweight.unwrap_or(layer.lineweight).max(least)) / 100.0 * scale);
             (format!(r#"stroke="{color}" stroke-width="{width}""#), dash)
         };
-        let (stroke, dash) = pen(&css_color(layer.color), scale, Pen::default());
+        let (stroke, dash) = pen(&css_color(layer.color, plotted), scale, Pen::default());
         writeln!(
             w,
             r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
@@ -143,11 +147,11 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                 }
                 open = look(e);
                 if open != usual {
-                    let (stroke, dash) = pen(&css_color(open.0), open.1, open.2);
+                    let (stroke, dash) = pen(&css_color(open.0, plotted), open.1, open.2);
                     writeln!(w, "<g {stroke}{dash}>")?;
                 }
             }
-            let (color, scale) = (css_color(open.0), open.1);
+            let (color, scale) = (css_color(open.0, plotted), open.1);
             let letters = flat.letters_of(e);
             for shape in e.shape.drawn_in(scale, letters).iter() {
                 match shape {

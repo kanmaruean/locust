@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::drawing::{bad, flag, number, texts};
 use crate::finish::per_branch_with;
-use crate::fonts::{both, font_port, heading_port};
+use crate::fonts::{both, font_port, heading_port, size_of, size_port};
 use crate::import::Cache;
 use crate::lists::whole;
 use crate::nodes::single_item;
@@ -26,6 +26,10 @@ type Outputs = BTreeMap<String, DataTree<Value>>;
 const TOP_LEFT: &str = "Where its upper left corner goes on the paper, from the paper's lower left corner in mm. Stack things by wiring `bottom_left` of one to `top_left` of the next";
 
 const LETTERS: &str = "Width of the letters: 1 as the font has them, 0.85 for the narrow ones often used in tables";
+
+const SHRINK: &str = "Write a text a little smaller where a word would not fit; false writes every text exactly as high as given, and says which one doesn't fit";
+const TITLE_HEIGHT: &str = "Height of the title's capitals; 0 for 1.1 times the texts'";
+const HEADING_HEIGHT: &str = "Height of the headings' capitals; 0 for that of the texts";
 
 /// The pictures read last: a graph that runs again doesn't read them again.
 static IMAGES: Cache<Arc<Image>> = Cache::new();
@@ -220,6 +224,9 @@ impl NodeOp for DrawingTableNode {
                 optional_port("column_widths_mm", ValueType::Number, ParamAccess::List, "Width of each column, 0 for one that shares what is left by what it holds. All are shared when unwired"),
                 port("align", ValueType::Text, ParamAccess::List, Some(json!(["left"])), "`left`, `center` or `right` for each column; the last repeats"),
                 port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.5)), "Height of capitals"),
+                size_port("title_height_mm", TITLE_HEIGHT),
+                size_port("heading_height_mm", HEADING_HEIGHT),
+                port("shrink_to_fit", ValueType::Bool, ParamAccess::Item, Some(json!(true)), SHRINK),
                 port("row_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Rows are at least this high; 0 for as high as their text"),
                 port("empty_rows", ValueType::Int, ParamAccess::Item, Some(json!(0)), "Empty rows after the others, to fill in by hand"),
                 port("heading_at", ValueType::Text, ParamAccess::Item, Some(json!("top")), "`top`, the rows running down, or `bottom`, the rows running up from it"),
@@ -240,7 +247,7 @@ impl NodeOp for DrawingTableNode {
         let ports = [
             "heading_row", "separator", "title", "width_mm", "align", "text_height_mm", "row_height_mm", "empty_rows",
             "heading_at", "drawing_height_mm", "lines", "border", "top_left", "letter_width",
-            "font", "heading_font",
+            "font", "heading_font", "title_height_mm", "heading_height_mm", "shrink_to_fit",
         ];
         per_branch_with(inputs, &ports, &["rows", "headings", "column_widths_mm", "drawings"], &STACKED, |b, optional| {
             let mut rows = split_rows(&texts(optional[0])?, single_item(b[1], "separator")?.as_text()?)?;
@@ -303,6 +310,9 @@ impl NodeOp for DrawingTableNode {
                 frame: flag(b[11], "border")?,
                 letters,
                 heading,
+                title_height: size_of(b[16], "title_height_mm")?,
+                heading_height: size_of(b[17], "heading_height_mm")?,
+                exact: !flag(b[18], "shrink_to_fit")?,
                 ..Table::default()
             }
             .draw()?;
@@ -340,6 +350,9 @@ impl NodeOp for DrawingLegendNode {
                 port("symbol_width_mm", ValueType::Number, ParamAccess::Item, Some(json!(12.0)), "The most width a symbol takes"),
                 port("symbol_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(6.0)), "The most height a symbol takes"),
                 port("text_height_mm", ValueType::Number, ParamAccess::Item, Some(json!(2.0)), "Height of capitals"),
+                size_port("title_height_mm", TITLE_HEIGHT),
+                size_port("heading_height_mm", HEADING_HEIGHT),
+                port("shrink_to_fit", ValueType::Bool, ParamAccess::Item, Some(json!(true)), SHRINK),
                 font_port(),
                 heading_port(),
                 port("letter_width", ValueType::Number, ParamAccess::Item, Some(json!(1.0)), LETTERS),
@@ -353,7 +366,7 @@ impl NodeOp for DrawingLegendNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let ports = [
             "title", "width_mm", "symbol_width_mm", "symbol_height_mm", "text_height_mm", "lines", "top_left", "letter_width",
-            "font", "heading_font",
+            "font", "heading_font", "title_height_mm", "heading_height_mm", "shrink_to_fit",
         ];
         let optional = ["symbols", "descriptions", "quantities", "layers_of", "layer_descriptions", "layer_bars_mm"];
         per_branch_with(inputs, &ports, &optional, &STACKED, |b, optional| {
@@ -403,6 +416,9 @@ impl NodeOp for DrawingLegendNode {
                 rules: flag(b[5], "lines")?,
                 letters,
                 heading,
+                title_height: size_of(b[10], "title_height_mm")?,
+                heading_height: size_of(b[11], "heading_height_mm")?,
+                exact: !flag(b[12], "shrink_to_fit")?,
             };
             stacked(legend(items, &style)?, b[6])
         })
@@ -455,7 +471,9 @@ impl NodeOp for TitleBlockSideNode {
                 text("project", "", "The project"),
                 optional_port("fields", ValueType::Text, ParamAccess::List, "More rows of boxes, written `LABEL=value` with the value under its label or `LABEL: value` with it beside, and `|` between boxes: `CONSULTANT=North Studio | PHASE=2`, `PR NUMBER: 1042`. For rows apart from each other put them among the `sections` instead"),
                 optional_port("notes", ValueType::Text, ParamAccess::List, "General notes; numbered when there is more than one"),
-                size("notes_text_height_mm", 2.0, "Height of the notes' capitals; made smaller, down to 1.8, when the column is too full"),
+                size("notes_text_height_mm", 2.0, "Height of the notes' capitals; made smaller, down to 1.8, when the column is too full, unless `shrink_to_fit` is off"),
+                optional_port("text_heights", ValueType::Text, ParamAccess::List, "Heights of capitals in mm for some of the texts, as `text: height` (`title: 3`, `number: 2.043`), written exactly so and refused where they don't fit. Texts: labels (the words over the boxes), headings (of the notes and the key plan), company, address, client, project, title, drawn_by, checked_by, approved_by, scale, paper, date, number, sheet, revision, notes, revisions, revision_headings, key_plan (its name in a corner), status, fields (boxes of your own), or the label of one of those"),
+                port("shrink_to_fit", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Write a text smaller where its box or the column is too full; false writes every text at its usual height or the one given, and says which one doesn't fit"),
                 optional_port("legend", ValueType::Drawing, ParamAccess::List, "From `drawing_legend`, or any drawing in paper millimetres that fits the column, such as a `drawing_table`. Several stand one under the other; one as wide as the column shares its lines"),
                 text("key_plan_at", "column", "Where the key plan goes: in the `column`, or in a corner of the drawing area with its name under it: `top_left`, `top_right`, `bottom_left` or `bottom_right`. Keep the main viewports clear of it there"),
                 size("key_plan_width_mm", 75.0, "Width of a key plan in a corner; in the column it takes the column's"),
@@ -503,9 +521,9 @@ impl NodeOp for TitleBlockSideNode {
             "notes_text_height_mm", "key_plan_at", "key_plan_width_mm", "key_plan_height_mm", "revision_headings", "revision_rows", "newest_revision",
             "status", "title", "drawn_by", "checked_by", "approved_by", "scale", "date", "number", "sheet", "revision",
             "align", "frame", "lineweight_mm", "letter_width", "status_color", "frame_lineweight_mm",
-            "font", "heading_font",
+            "font", "heading_font", "shrink_to_fit",
         ];
-        let optional = ["left_margin_mm", "logos", "fields", "notes", "legend", "revisions", "labels", "watermark"];
+        let optional = ["left_margin_mm", "logos", "fields", "notes", "legend", "revisions", "labels", "watermark", "text_heights"];
         let outs = [
             "drawing", "area_corner", "area_width_mm", "area_height_mm", "key_plan_corner", "key_plan_width_mm",
             "key_plan_height_mm",
@@ -602,6 +620,14 @@ impl NodeOp for TitleBlockSideNode {
                 lineweight: weight("lineweight_mm")?,
                 letters,
                 heading,
+                heights: labelled(&texts(more[8])?, "text_heights", "title: 3")?
+                    .into_iter()
+                    .map(|(name, height)| match height.parse::<f64>() {
+                        Ok(h) => Ok((name.to_lowercase().replace([' ', '-'], "_"), h)),
+                        Err(_) => Err(bad(format!("`text_heights` needs a number of millimetres after `{name}:`, such as `{name}: 2.5`; got '{height}'"))),
+                    })
+                    .collect::<Result<_, _>>()?,
+                exact: !flag(slot("shrink_to_fit"), "shrink_to_fit")?,
             };
             let template = block.draw()?;
             let point = |p: DVec2| vec![Value::Point(p.extend(0.0))];

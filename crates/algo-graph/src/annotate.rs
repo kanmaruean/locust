@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::drawing::{bad, flag, number, texts};
 use crate::finish::{per_branch_with, points};
-use crate::fonts::{font_port, letters};
+use crate::fonts::{font_port, letters, size_of, size_port};
 use crate::lists::whole;
 use crate::nodes::single_item;
 use crate::registry::{NodeMeta, NodeOp, ParamAccess, PortSpec, optional_port, out_port, port};
@@ -262,6 +262,9 @@ impl NodeOp for DrawingNotesNode {
                 port("ends", ValueType::Text, ParamAccess::Item, Some(json!("arrow")), "What a leader has at its point: `arrow`, `dot` (for a point on a surface, not at an edge) or `none`"),
                 port("arrow_mm", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Length of the arrows on paper, a third as wide; dots are half that across. 0 makes them as long as the text is high, up to 3.5 mm"),
                 port("leader_color", ValueType::Int, ParamAccess::Item, Some(json!(0)), "Colour index of the leaders, 1 to 255 (1 red), for leaders that stand out from their text; 0 draws both in the colour of layer `NOTES`"),
+                size_port("leader_lineweight_mm", "Thickness of the leaders on paper in mm, such as 0.05; 0 for that of layer `NOTES`"),
+                optional_port("gap_mm", ValueType::Number, ParamAccess::Item, "Between the end of a leader and its text on paper, 0 or more; half a letter's height when left out"),
+                optional_port("dogleg_mm", ValueType::Number, ParamAccess::Item, "The level piece of a leader before its text on paper, 0 for none; a letter's height when left out. With `elbow_angle_deg` it is the least"),
                 port("leader_meets", ValueType::Text, ParamAccess::Item, Some(json!("first_line")), "Where the leader reaches the text: `first_line`, just before it and level with it; `underline`, in a line under the text, which stands on it; or `between`, in a line between the first line of the text and the rest, all centred on it (`THIS DRAWING` over a room name)"),
                 port("elbow_angle_deg", ValueType::Number, ParamAccess::Item, Some(json!(0.0)), "Leaders run level from the text, then at this angle from level to their point: 90 for right-angled ones, 45 and 60 for slanted ones, and flatter where an arrow would find no room. 0 runs them straight from just before the text"),
                 optional_port("elbow_at", ValueType::Point, ParamAccess::List, "Points of the model the leaders bend at instead, one per point"),
@@ -278,9 +281,9 @@ impl NodeOp for DrawingNotesNode {
     fn eval(&self, inputs: &Outputs) -> Result<Outputs, CoreError> {
         let ports = [
             "drawing", "points", "texts", "arrow", "offset_mm", "text_height_mm", "width_mm", "ends", "leader_meets", "side",
-            "elbow_angle_deg", "column", "align", "bare_leaders", "arrow_mm", "leader_color", "font",
+            "elbow_angle_deg", "column", "align", "bare_leaders", "arrow_mm", "leader_color", "font", "leader_lineweight_mm",
         ];
-        let optional = ["elbow_at", "text_at", "tips_per_note", "column_x"];
+        let optional = ["elbow_at", "text_at", "tips_per_note", "column_x", "gap_mm", "dogleg_mm"];
         per_branch_with(inputs, &ports, &optional, &["drawing"], |b, optional| {
             let mut drawing = drawing_of(b[0])?;
             let (points, texts) = (points(b[1])?, texts(b[2])?);
@@ -301,11 +304,19 @@ impl NodeOp for DrawingNotesNode {
                 0 => Ink::ByLayer,
                 c => u8::try_from(c).map(Ink::Index).map_err(|_| bad(format!("leader_color must be from 1 to 255, or 0 for the colour of the text; got {c}")))?,
             };
+            let lineweight = match size_of(b[17], "leader_lineweight_mm")? {
+                None => None,
+                Some(w) if (0.01..=2.11).contains(&w) => Some((w * 100.0).round() as u16),
+                Some(w) => return Err(bad(format!("leader_lineweight_mm must be from 0.01 to 2.11, or 0 for that of the layer; got {w}"))),
+            };
+            let given = |i: usize| if optional[i].is_empty() { Ok(None) } else { number(optional[i], ["gap_mm", "dogleg_mm"][i - 4]).map(Some) };
+            let (gap, landing) = (given(4)?, given(5)?);
             if side == "both" && (!column || !optional[3].is_empty()) {
                 return Err(bad("`side` can be `both` for the notes of a `column` beside the drawing: set `column` and leave `column_x` out, or use `left`, `right` or `auto`"));
             }
             let placed = column || optional[..3].iter().any(|o| !o.is_empty());
             let looks = (width, end, meets, arrow, ink) != (0.0, LeaderEnd::Arrow, LeaderMeets::FirstLine, 0.0, Ink::ByLayer);
+            let looks = looks || lineweight.is_some() || gap.is_some() || landing.is_some();
             let bent = placed || looks || !side.is_empty() || lean_deg != 0.0 || flush_left || bare;
             if !flag(b[3], "arrow")? {
                 if placed {
@@ -350,7 +361,10 @@ impl NodeOp for DrawingNotesNode {
                 end,
                 arrow,
                 meets,
+                gap,
+                landing,
                 ink,
+                lineweight,
                 width,
                 height,
                 letters: font,
@@ -538,6 +552,48 @@ mod tests {
         // Without arrows a text stands on its point, wrapped all the same.
         let names = notes_with(json!({ "points": [0.0, 0.0, 5.0], "texts": ["CONTROL ROOM AND STORE"], "arrow": false, "width_mm": 20.0 })).unwrap();
         assert!(names.entities.iter().any(|e| matches!(&e.shape, Shape::Text { text, .. } if text.lines().count() > 1)));
+    }
+
+    #[test]
+    fn leaders_take_a_gap_a_dogleg_and_a_line_weight_of_their_own() {
+        let written = |more: serde_json::Value| {
+            let mut inputs = json!({
+                "points": [[5.0, 5.0, 5.0]], "texts": ["SPEAKER"], "text_at": [[60.0, 40.0, 0.0]], "elbow_angle_deg": 45.0,
+                "arrow_mm": 4.0, "leader_color": 1, "text_height_mm": 2.0
+            });
+            inputs.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let d = notes_with(inputs).unwrap();
+            let Some(Shape::Note(n)) = d.entities.iter().map(|e| &e.shape).find(|s| matches!(s, Shape::Note(_))) else { panic!("no note") };
+            let mut out = Vec::new();
+            algo_core::drawing::write_dxf(&d, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap().replace("\r\n", "\n");
+            let leader = text.split("\nLEADER\n").nth(1).unwrap().split("\n  0\n").next().unwrap().to_string();
+            let mut svg = Vec::new();
+            algo_core::drawing::write_svg(&d, &mut svg).unwrap();
+            let svg = String::from_utf8(svg).unwrap();
+            ((n.gap, n.landing, n.lineweight), leader, svg)
+        };
+        let (own, leader, svg) = written(json!({ "gap_mm": 0.0, "dogleg_mm": 20.0, "leader_lineweight_mm": 0.05 }));
+        assert_eq!(own, (Some(0.0), 20.0, Some(5)));
+        let codes: Vec<&str> = leader.lines().map(str::trim).collect();
+        assert!(codes.as_chunks::<2>().0.contains(&["370", "5"]), "{leader}");
+        assert!(leader.contains("GAP0"), "{leader}");
+        // 0.05 mm on paper, in a drawing plotted at twice its size.
+        assert!(svg.contains(r##"stroke="#ff0000" stroke-width="0.025""##), "{svg}");
+        // Left out they are as they were.
+        let (usual, leader, _) = written(json!({}));
+        assert_eq!(usual, (None, 2.0, None));
+        assert!(!leader.contains("GAP") && !leader.contains("370"), "{leader}");
+        for (inputs, says) in [
+            (json!({ "leader_lineweight_mm": 5.0 }), "leader_lineweight_mm must be from 0.01 to 2.11"),
+            (json!({ "gap_mm": -1.0 }), "gap_mm must be from 0 to 200"),
+            (json!({ "dogleg_mm": 900.0 }), "dogleg_mm must be from 0 to 200"),
+        ] {
+            let mut all = json!({ "points": [[5.0, 5.0, 5.0]], "texts": ["A"] });
+            all.as_object_mut().unwrap().extend(inputs.as_object().unwrap().clone());
+            let e = notes_with(all).err().unwrap();
+            assert!(e.contains(says), "{e}");
+        }
     }
 
     #[test]

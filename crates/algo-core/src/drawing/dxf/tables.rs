@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::annotations::Style;
+use super::clips::Clips;
 use super::fonts::Fonts;
 use super::images::Pictures;
 use super::own::{OwnLineTypes, OwnStyles};
@@ -39,6 +40,7 @@ pub(super) struct Tables {
     pub blocks: Vec<FileBlock>,
     pub styles: Vec<Style>,
     pub pictures: Pictures,
+    pub clips: Clips,
     pub fonts: Fonts,
     /// Line types and text styles that came with files.
     pub lines: OwnLineTypes,
