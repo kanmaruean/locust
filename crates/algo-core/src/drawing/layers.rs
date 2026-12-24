@@ -21,6 +21,8 @@ pub struct Relayer<'a> {
     pub lineweight: Option<u16>,
     /// What looks different on its new layer keeps its colour, line type and thickness as its own.
     pub keep_look: bool,
+    /// The layers of `like` that nothing lies on are added too.
+    pub add_all: bool,
 }
 
 impl Relayer<'_> {
@@ -141,6 +143,12 @@ impl Drawing {
         let mut out = work.drawing(self, false);
         let moved = |l: Layer| by.goes_to(&l.name).map(|(_, to)| (l.name, to.clone()));
         let gone: Vec<(String, String)> = self.all_layers().into_iter().filter_map(moved).collect();
+        if by.add_all {
+            // Those of references in that file are no layers of this one.
+            by.like.iter().filter(|l| !l.name.contains('|')).for_each(|l| {
+                out.layer(l.clone());
+            });
+        }
         out.layouts = self.layouts.clone();
         for layout in &mut out.layouts {
             layout.sheet = work.drawing(&layout.sheet, false);
@@ -233,7 +241,7 @@ mod tests {
             Layer::new("BORDER", 8, Linetype::Continuous, 5),
         ];
         let moves = vec![("CONDUIT".to_string(), "Office-Lines".to_string()), ("VIS*".into(), "Office-Lines".into())];
-        let by = Relayer { like: &like, moves, lineweight: Some(9), keep_look: false };
+        let by = Relayer { like: &like, moves, lineweight: Some(9), ..Relayer::default() };
         let d = set().relayered(&by).unwrap();
         assert_eq!(d.layers.iter().map(look).collect::<Vec<_>>(), [("Office-Lines", 3, 5), ("av-rack", 5, 5)]);
         assert_eq!(d.layers[1].linetype, Linetype::Hidden);
@@ -274,6 +282,13 @@ mod tests {
         let seen = d.sheet_view(0).unwrap();
         assert!(seen.layers.iter().any(|l| l.name == "VIEWPORT-BORDERS" && l.lineweight == 5));
         assert_eq!(seen.layers.iter().filter(|l| l.name.starts_with("VIEWPORT-BORDERS")).count(), 1);
+    }
+
+    #[test]
+    fn all_layers_of_the_office_can_be_added() {
+        let like = ["ONE", "AV-RACK", "PLAN|WALLS"].map(|n| Layer::new(n, 3, Linetype::Continuous, 5));
+        let d = set().relayered(&Relayer { like: &like, add_all: true, ..Relayer::default() }).unwrap();
+        assert_eq!(d.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["CONDUIT", "VISIBLE", "AV-RACK", "ONE"]);
     }
 
     #[test]

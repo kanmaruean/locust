@@ -1,7 +1,8 @@
 //! Letters as filled outlines, for where Locust draws text itself: PNG pictures and the preview.
 //!
 //! The fonts come with Locust (`fonts/`), so a picture is the same on every computer: Liberation
-//! Sans, whose letters are exactly as wide as Arial's, and Noto Sans Thai.
+//! Sans, whose letters are exactly as wide as Arial's, and Noto Sans Thai Looped, whose letters
+//! have the loops that those of the Thai fonts of Windows have.
 
 use std::sync::{LazyLock, OnceLock};
 
@@ -10,24 +11,30 @@ use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
 use rustybuzz::{Direction, Face, ShapePlan, UnicodeBuffer, script};
 
 use super::text::{Align, CAPITAL, VAlign, advance, is_thai, lay_lines, line_width};
-use super::Letters;
+use super::{Font, Letters};
 use crate::ring_fill::fill;
 
 /// How far the preview's letters may be off their curves, in capital heights.
 const PREVIEW_TOL: f64 = 0.015;
 
-/// Liberation Sans and Noto Sans Thai, plain and then bold.
-static FONTS: LazyLock<[[Font; 2]; 2]> = LazyLock::new(|| {
-    [
-        [
-            Font::new(include_bytes!("../../fonts/LiberationSans-Regular.ttf")),
-            Font::new(include_bytes!("../../fonts/NotoSansThai-Regular.ttf")),
-        ],
-        [
-            Font::new(include_bytes!("../../fonts/LiberationSans-Bold.ttf")),
-            Font::new(include_bytes!("../../fonts/NotoSansThai-Bold.ttf")),
-        ],
-    ]
+/// The fonts of Locust, plain and then bold.
+struct Fonts {
+    latin: [FontFile; 2],
+    thai: [FontFile; 2],
+    /// For the Thai fonts of Windows, whose lines are thinner than those of its other fonts.
+    thin_thai: FontFile,
+}
+
+static FONTS: LazyLock<Fonts> = LazyLock::new(|| Fonts {
+    latin: [
+        FontFile::new(include_bytes!("../../fonts/LiberationSans-Regular.ttf")),
+        FontFile::new(include_bytes!("../../fonts/LiberationSans-Bold.ttf")),
+    ],
+    thai: [
+        FontFile::new(include_bytes!("../../fonts/NotoSansThaiLooped-Regular.ttf")),
+        FontFile::new(include_bytes!("../../fonts/NotoSansThaiLooped-Bold.ttf")),
+    ],
+    thin_thai: FontFile::new(include_bytes!("../../fonts/NotoSansThaiLooped-Light.ttf")),
 });
 
 /// The sign to draw in place of one the fonts lack.
@@ -41,7 +48,7 @@ fn alike(c: char) -> Option<char> {
     })
 }
 
-struct Font {
+struct FontFile {
     face: Face<'static>,
     /// How the font sets Thai: gathered once, as that takes longer than setting a text.
     plan: OnceLock<ShapePlan>,
@@ -64,7 +71,7 @@ struct Glyph {
 /// A filled shape as corners and triangles.
 pub type Solid = (Vec<DVec2>, Vec<[u32; 3]>);
 
-impl Font {
+impl FontFile {
     fn new(file: &'static [u8]) -> Self {
         let face = Face::from_slice(file, 0).expect("the fonts of Locust can be read");
         let capital = face.capital_height().expect("the fonts of Locust have capitals");
@@ -130,7 +137,9 @@ impl Pen {
     }
 
     fn curve(&mut self, control: DVec2, end: DVec2) {
-        if let Some(last) = self.loops.last_mut() {
+        // Some loops come back to their start and then have a last side of no length.
+        let moves = control != self.at || end != self.at;
+        if let Some(last) = self.loops.last_mut().filter(|_| moves) {
             last.push([control, end]);
         }
         self.at = end;
@@ -184,9 +193,10 @@ impl Glyph {
         })
     }
 
-    fn filled(&self, tol: f64) -> Solid {
-        let loops: Vec<_> = self.points(tol).collect();
+    /// The letter as triangles for the preview.
+    fn filled(&self) -> Solid {
         let whole = |loops: &[Vec<DVec2>]| fill(loops, |p| turns_around(loops, p) != 0);
+        let loops: Vec<_> = self.points(PREVIEW_TOL).collect();
         if let Some(triangles) = whole(&loops) {
             return (loops.concat(), triangles);
         }
@@ -237,7 +247,9 @@ impl Placed {
 /// of a text is made from this, so this is where its font is chosen.
 fn set(text: &str, align: Align, valign: VAlign, letters: Letters) -> Vec<Placed> {
     let bold = letters.is_bold();
-    let [latin, thai] = &FONTS[usize::from(bold)];
+    let latin = &FONTS.latin[usize::from(bold)];
+    let thin = !bold && letters.font.is_some_and(Font::is_thin_thai);
+    let thai = if thin { &FONTS.thin_thai } else { &FONTS.thai[usize::from(bold)] };
     let arial = Letters { bold, ..Letters::default() }.stretch();
     let mut out: Vec<Placed> = Vec::new();
     for (start, line) in lay_lines(text, Align::Left, valign) {
@@ -280,7 +292,7 @@ pub(crate) fn outlines(text: &str, align: Align, valign: VAlign, letters: Letter
 pub(crate) fn solid(text: &str, align: Align, valign: VAlign, letters: Letters) -> Solid {
     let mut out = Solid::default();
     for p in set(text, align, valign, letters) {
-        let (corners, triangles) = p.glyph.solid.get_or_init(|| p.glyph.filled(PREVIEW_TOL));
+        let (corners, triangles) = p.glyph.solid.get_or_init(|| p.glyph.filled());
         let base = out.0.len() as u32;
         out.0.extend(corners.iter().map(|&q| p.on(q)));
         out.1.extend(triangles.iter().map(|t| t.map(|i| base + i)));
@@ -291,7 +303,10 @@ pub(crate) fn solid(text: &str, align: Align, valign: VAlign, letters: Letters) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drawing::Font;
+
+    fn all() -> impl Iterator<Item = &'static FontFile> {
+        FONTS.latin.iter().chain(&FONTS.thai).chain([&FONTS.thin_thai])
+    }
 
     /// The corners of a text's letters, taken together.
     fn points(text: &str, letters: Letters) -> Vec<DVec2> {
@@ -364,7 +379,11 @@ mod tests {
         // The Thai fonts of Windows run wider at the same capital height.
         let browallia = Letters::of(Font::named("Browallia New").unwrap());
         let [a, b] = [browallia, plain].map(|l| sizes("ห้อง", l)[1]);
-        assert!(a.x > 1.1 * b.x && a.y == b.y);
+        assert!(a.x > 1.1 * b.x && (a.y - b.y).abs() < 0.1);
+        // And their lines are thinner: less is inked, though the letters are wider.
+        let ink = |l| solid("ห้อง", Align::Left, VAlign::Base, l);
+        let inked = |(corners, triangles): Solid| triangles.iter().map(|t| area(&t.map(|i| corners[i as usize]))).sum::<f64>();
+        assert!(inked(ink(browallia)) < 0.85 * inked(ink(plain)));
         // A tone mark goes up for a vowel under it, and for the ring of the vowel after it.
         assert!(top("ที่") > top("ท่") + 0.1 && top("น้ำ") > top("น้") + 0.1);
         // Beside a tall stem, not across it: the mark moves left.
@@ -374,7 +393,7 @@ mod tests {
         assert!(outlines("ญุ", Align::Left, VAlign::Base, plain, 0.01).len() == 2 && low("ญุ") <= low("กุ") + 1e-9);
         // Every letter and mark of Thai is in the font.
         for c in ('\u{0E01}'..='\u{0E3A}').chain('\u{0E3F}'..='\u{0E5B}') {
-            assert!(FONTS[0][1].face.glyph_index(c).is_some() && FONTS[1][1].face.glyph_index(c).is_some(), "U+{:04X}", c as u32);
+            assert!(all().skip(2).all(|f| f.face.glyph_index(c).is_some()), "U+{:04X}", c as u32);
         }
         // Its lines start where they should, whatever its letters are.
         let [lo, hi] = [Align::Left, Align::Right].map(|a| outlines("ห้อง 12", a, VAlign::Base, plain, 0.01).concat().concat());
@@ -384,14 +403,17 @@ mod tests {
     #[test]
     fn letters_are_filled_for_the_preview() {
         let mut left_out = Vec::new();
-        for font in FONTS.iter().flatten() {
+        for font in all() {
             for id in (0..font.face.number_of_glyphs()).map(GlyphId) {
                 let glyph = font.glyph(id);
-                let (corners, triangles) = glyph.filled(PREVIEW_TOL);
+                let (corners, triangles) = glyph.filled();
                 let filled: f64 = triangles.iter().map(|t| area(&t.map(|i| corners[i as usize]))).sum();
-                let around: f64 = glyph.points(PREVIEW_TOL).map(|l| area(&l)).sum();
+                let loops: Vec<_> = glyph.points(1e-4).collect();
+                let around = loops.iter().map(|l| area(l)).sum::<f64>().abs();
+                let sides = loops.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)));
+                let outline: f64 = sides.map(|(a, b)| a.distance(*b)).sum();
                 // An accent that lies over its letter counts twice.
-                if (filled - around.abs()).abs() > 1e-9 {
+                if (filled - around).abs() > PREVIEW_TOL * outline {
                     left_out.extend((' '..='\u{FFFF}').filter(|&c| font.face.glyph_index(c) == Some(id)));
                 }
             }

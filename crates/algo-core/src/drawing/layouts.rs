@@ -58,6 +58,8 @@ pub struct PageSetup {
     pub margins: [f64; 4],
     /// Where the plot starts from there.
     pub origin: DVec2,
+    /// The file's marks for how it is plotted: centred on the paper, with its line weights, and so on.
+    pub flags: i64,
     /// The part of the sheet that is plotted, when not all of it is.
     pub window: Option<[DVec2; 2]>,
 }
@@ -193,6 +195,12 @@ fn on_paper(d: &Drawing, paper: &Paper) -> Result<Drawing> {
         }
         let k = 1.0 / d.resolved_scale();
         let mut out = Drawing { plot_scale: 1.0, ..Drawing::default() };
+        if d.plotting.is_some() {
+            // Edges of viewports can lie on layers of a file with nothing else on them.
+            d.layers.iter().filter(|l| l.name != PAPER_EDGE).for_each(|l| {
+                out.layer(l.clone());
+            });
+        }
         for e in &d.entities {
             // The paper's edge is not drawn on the paper itself.
             if d.layers[e.layer].name != PAPER_EDGE {

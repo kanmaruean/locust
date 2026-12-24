@@ -127,7 +127,7 @@ impl Page {
         let shift = from + origin - window.map_or(DVec2::ZERO, |w| w[0]) * scale;
         // Kept as it is where a millimetre is a millimetre, so that things keep their numbers.
         let plain = !turned && scale == 1.0;
-        let setup = plain.then(|| PageSetup { corner: -shift, margins, origin, window: window.filter(|_| plot.whole(74) == Some(4)) });
+        let setup = plain.then(|| PageSetup { corner: -shift, margins, origin, flags: plot.flags(70), window: window.filter(|_| plot.whole(74) == Some(4)) });
         Self { size, scale, shift, setup }
     }
 }

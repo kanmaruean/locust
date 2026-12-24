@@ -255,9 +255,10 @@ impl<'a, W: Write> Dxf<'a, W> {
         self.num(143, 1.0)?;
         // The model's tab; or viewports first, with line weights and plot styles at a usual scale.
         let how = tab.plotting.map_or(128 + 32, |p| {
-            32 * i32::from(p.with_styles) + 64 * i32::from(p.scaled_weights) + 128 * i32::from(p.with_weights)
+            32 * i64::from(p.with_styles) + 64 * i64::from(p.scaled_weights) + 128 * i64::from(p.with_weights)
         });
-        self.put(70, if tab.order == 0 { 1024 } else if tab.paper.is_some() { 512 + 16 + how } else { 0 })?;
+        let how = page.map_or(512 + 16 + how, |p| p.flags);
+        self.put(70, if tab.order == 0 { 1024 } else if tab.paper.is_some() { how } else { 0 })?;
         // In millimetres, not turned, and the whole sheet or a window of it.
         for (code, v) in [(72, 1), (73, 0), (74, if window.is_some() { 4 } else { 5 })] {
             self.put(code, v)?;
