@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 use glam::DVec2;
 
 use super::text::{advance, lay_lines};
-use super::{Align, Fill, Path, Picture, Shape, VAlign, bulge_arc};
+use super::{Align, Fill, Letters, Path, Picture, Shape, VAlign, bulge_arc};
 
 /// Points this far over an edge count as on it, in the drawing's millimetres: less than files are
 /// written with.
@@ -192,8 +192,9 @@ impl Window {
     }
 
     /// The letters of a text that are whole inside, line by line.
-    fn text(&self, shape: &Shape, scale: f64, stretch: f64) -> Vec<Shape> {
+    fn text(&self, shape: &Shape, scale: f64, letters: Letters) -> Vec<Shape> {
         let Shape::Text { at, height, text, angle, align, valign } = shape else { return Vec::new() };
+        let stretch = letters.stretch_of(text);
         let turn = DVec2::from_angle(*angle) * height * scale;
         let place = |x: f64, y: f64| *at + turn.rotate(DVec2::new(x * stretch, y));
         let mut out = Vec::new();
@@ -235,11 +236,11 @@ impl Window {
     /// notes and inserts must be taken apart first.
     #[cfg(test)]
     pub(super) fn cut(&self, shape: &Shape, scale: f64) -> Vec<Shape> {
-        self.cut_in(shape, scale, 1.0)
+        self.cut_in(shape, scale, Letters::default())
     }
 
-    /// The same for letters `stretch` times as wide as plain ones.
-    pub(super) fn cut_in(&self, shape: &Shape, scale: f64, stretch: f64) -> Vec<Shape> {
+    /// The same for texts in `letters`.
+    pub(super) fn cut_in(&self, shape: &Shape, scale: f64, letters: Letters) -> Vec<Shape> {
         match shape {
             Shape::Line(a, b) => line_inside(&self.sides, *a, *b)
                 .map(|(s, t)| Shape::Line(a.lerp(*b, s), a.lerp(*b, t)))
@@ -278,7 +279,7 @@ impl Window {
                 let corners = Path { vertices: p.map(|p| (p, 0.0)).to_vec(), closed: true };
                 some(self.loops(&[corners])).map(|loops| Shape::Fill(Fill::solid(loops))).into_iter().collect()
             }
-            Shape::Text { .. } => self.text(shape, scale, stretch),
+            Shape::Text { .. } => self.text(shape, scale, letters),
             Shape::Image(p) => self.picture(p).map(Shape::Image).into_iter().collect(),
             // Wide lines are drawn as what they fill.
             Shape::Wide(w) => self.path(&w.middle()).into_iter().map(Shape::Path).collect(),

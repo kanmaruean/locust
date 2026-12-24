@@ -22,7 +22,7 @@ pub(super) const DOT_ACROSS: f64 = 0.25;
 
 impl<W: Write> Dxf<'_, W> {
     pub(super) fn note(&mut self, layer: &str, note: &Note, scale: f64) -> Result<()> {
-        let laid = note.laid_out(scale);
+        let laid = note.laid_out(scale, self.letters);
         let leaders: Vec<&Vec<DVec2>> = laid.leaders.iter().filter(|l| l.len() > 1).collect();
         let styled = note.given.as_ref().and_then(|g| g.text.as_ref());
         let text = (styled.is_some() || note.given.is_none() && !note.text.is_empty()).then(|| self.free());
@@ -31,7 +31,7 @@ impl<W: Write> Dxf<'_, W> {
             self.tied("MTEXT", text, &handles, self.owner, layer, &["AcDbMText"])?;
             match styled {
                 Some(t) => self.styled_paragraph(t)?,
-                None => self.mtext(layer, laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?,
+                None => self.mtext(laid.text_at, note.height * scale, &note.text, 0.0, (laid.align, laid.valign))?,
             }
         }
 
@@ -39,7 +39,7 @@ impl<W: Write> Dxf<'_, W> {
         if note.ink != Ink::ByLayer {
             self.ink = note.ink;
         }
-        let style = self.tables.style_name(&Shape::Note(Box::new(note.clone())), scale);
+        let style = self.tables.style_name(&Shape::Note(Box::new(note.clone())), scale, self.letters);
         for (points, h) in leaders.into_iter().zip(handles) {
             self.part("LEADER", h, self.owner, layer, &["AcDbLeader"])?;
             self.put(3, &style)?;

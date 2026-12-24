@@ -22,7 +22,7 @@ use images::Pictures;
 use layouts::{Space, Tab};
 use tables::Tables;
 
-use super::{Drawing, Entity, Fill, HATCH_SPACING, Ink, Linetype, Path, Pen, Shape, tidy};
+use super::{Drawing, Entity, Fill, HATCH_SPACING, Ink, Letters, Linetype, Path, Pen, Shape, tidy};
 use crate::error::{CoreError, Result};
 
 /// The line weights DXF knows, in hundredths of a millimetre.
@@ -93,18 +93,22 @@ struct Dxf<'a, W: Write> {
     /// How many units of the drawing the dashes of the entity count for one: its plot scale, where
     /// dashes are sized in the model.
     dashes: f64,
+    /// How its texts are written.
+    letters: Letters,
     tables: &'a Tables,
 }
 
 impl<'a, W: Write> Dxf<'a, W> {
     /// For writing entities of model space, with handles from `next` on.
     fn new(w: &'a mut W, next: u32, tables: &'a Tables) -> Self {
-        Self { w, next, owner: MODEL, paper: false, ink: Ink::ByLayer, pen: Pen::default(), dashes: 1.0, tables }
+        let (ink, pen, letters) = (Ink::ByLayer, Pen::default(), Letters::default());
+        Self { w, next, owner: MODEL, paper: false, ink, pen, dashes: 1.0, letters, tables }
     }
 
-    /// For writing the entities of the block `owner` into memory, with handles after `from`'s.
+    /// For writing the entities of the block `owner` into memory, with handles after `from`'s and in
+    /// the same letters.
     fn inside(w: &'a mut W, from: &Dxf<'a, impl Write>, owner: u32) -> Self {
-        Self { owner, dashes: from.dashes, ..Self::new(w, from.next, from.tables) }
+        Self { owner, dashes: from.dashes, letters: from.letters, ..Self::new(w, from.next, from.tables) }
     }
 
     fn put(&mut self, code: u16, value: impl Display) -> Result<()> {
@@ -254,7 +258,7 @@ impl<'a, W: Write> Dxf<'a, W> {
     ) -> Result<()> {
         let names = self.tables.layer_names(drawing);
         for e in some {
-            (self.ink, self.pen) = (e.ink, e.pen);
+            (self.ink, self.pen, self.letters) = (e.ink, e.pen, drawing.letters_of(e));
             let scale = e.scale.unwrap_or(scale);
             // Blocks are drawn once for all places, and what is on paper is sized there.
             if self.owner == MODEL {
@@ -262,7 +266,7 @@ impl<'a, W: Write> Dxf<'a, W> {
             }
             self.shape(&names[e.layer], &e.shape, scale, dims)?;
         }
-        (self.ink, self.pen) = (Ink::ByLayer, Pen::default());
+        (self.ink, self.pen, self.letters) = (Ink::ByLayer, Pen::default(), Letters::default());
         Ok(())
     }
 
@@ -446,7 +450,9 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     }
     blocks.extend(dims.into_iter().map(Definition::from));
     blocks.extend(d.dot_block()?);
-    let seed = d.next;
+    // Fonts are known once every text that uses them is written.
+    styles.iter().for_each(|s| s.register(&tables.fonts));
+    let seed = tables.fonts.number_rest(d.next);
 
     let mut d = Dxf::new(writer, FIRST_FREE, &tables);
     d.put(999, "Written by Locust")?;

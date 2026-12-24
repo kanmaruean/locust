@@ -46,7 +46,7 @@ fn check_apart(d: &Drawing, lo: DVec2, hi: DVec2) {
         .iter()
         .filter_map(|e| {
             let Shape::Text { text, .. } = &e.shape else { return None };
-            let (a, b) = e.shape.bounds_in(1.0, flat.stretch(e.layer))?;
+            let (a, b) = e.shape.bounds_in(1.0, flat.letters_of(e))?;
             Some((text.as_str(), a, b))
         })
         .collect();
@@ -327,10 +327,10 @@ fn narrow_and_bold_letters_are_drawn_and_measured_so() {
     };
     let usual = width(Letters::default());
     assert!((width(narrow) / usual - 0.8).abs() < 1e-9);
-    assert!(width(Letters { bold: true, width: 1.0 }) > 1.05 * usual);
+    assert!(width(Letters { font: None, bold: true, width: 1.0 }) > 1.05 * usual);
     let text = svg(&says("Width", narrow));
     assert!(text.contains("matrix(0.8 0 0 1"), "{text}");
-    assert!(svg(&says("Width", Letters { bold: true, width: 1.0 })).contains(r#"font-weight="bold""#));
+    assert!(svg(&says("Width", Letters { font: None, bold: true, width: 1.0 })).contains(r#"font-weight="bold""#));
     // The text itself carries the width, so it doesn't hang on the style.
     let file = dxf(&says("Width", narrow));
     let entity = file.split("ENTITIES").nth(1).unwrap();

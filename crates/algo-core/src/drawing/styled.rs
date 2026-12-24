@@ -12,7 +12,8 @@ use glam::{DAffine2, DVec2};
 use super::dxf_read::{key_for_thai, thai_from_keys, thai_in_western};
 use super::flat::mean_scale;
 use super::text::text_size;
-use super::{Align, Ink, Letters, Shape, VAlign};
+use super::font::is_bold_file;
+use super::{Align, Font, Ink, Letters, Shape, VAlign};
 use codes::{Token, What, tokens};
 
 /// A text style of a file.
@@ -98,8 +99,6 @@ pub(crate) struct Run {
     pub height: f64,
     pub angle: f64,
     pub letters: Letters,
-    /// The font's name or file.
-    pub font: String,
     pub italic: bool,
     /// Slant to the right in degrees.
     pub oblique: f64,
@@ -172,18 +171,14 @@ pub(crate) fn stand(at: DVec2, to: Option<DVec2>, [across, up, drawn]: [i64; 3],
 impl TextStyle {
     pub(crate) fn letters(&self) -> Letters {
         const BOLD: i64 = 1 << 25;
-        let file = self.font.to_lowercase();
         let noted = self.family.as_ref().is_some_and(|f| f.1 & BOLD != 0);
-        Letters { bold: noted || file.ends_with("bd.ttf") || file.ends_with("bold.ttf"), width: self.width }
+        // The font as people know it: its name in Windows, or its file.
+        let name = self.family.as_ref().map(|f| f.0.as_str()).filter(|f| !f.is_empty()).unwrap_or(&self.font);
+        Letters { font: Font::named(name).ok().flatten(), bold: noted || is_bold_file(&self.font), width: self.width }
     }
 
     fn is_italic(&self) -> bool {
         self.family.as_ref().is_some_and(|f| f.1 & (1 << 24) != 0)
-    }
-
-    /// The font as people know it: its name in Windows, or its file.
-    pub(crate) fn font_name(&self) -> &str {
-        self.family.as_ref().map(|f| f.0.as_str()).filter(|f| !f.is_empty()).unwrap_or(&self.font)
     }
 }
 
@@ -313,7 +308,7 @@ impl StyledText {
     /// The corners of the space it takes; none when it says nothing.
     pub(crate) fn bounds(&self) -> Option<(DVec2, DVec2)> {
         let corners = self.runs().into_iter().flat_map(|r| {
-            let size = text_size(&r.text).x * r.height * r.letters.stretch();
+            let size = text_size(&r.text).x * r.height * r.letters.stretch_of(&r.text);
             let turn = DVec2::from_angle(r.angle);
             [(0.0, 0.0), (size, 0.0), (0.0, r.height), (size, r.height)].map(|(x, y)| r.at + turn.rotate(DVec2::new(x, y)))
         });

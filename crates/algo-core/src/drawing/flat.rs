@@ -10,7 +10,7 @@ use glam::{DAffine2, DMat2, DVec2, DVec3};
 
 use super::annotate::readable;
 use super::{
-    Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Path, PatternLine, Pen, Shape, VAlign, host_layer,
+    Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Letters, Path, PatternLine, Pen, Shape, VAlign, host_layer,
 };
 use crate::geometry::Polyline;
 
@@ -140,22 +140,35 @@ impl Shape {
 }
 
 impl Entity {
-    /// What it is drawn with at a plot scale, each shape with its colour.
-    fn pieces(&self, scale: f64) -> Vec<(Cow<'_, Shape>, Ink)> {
-        if let Shape::Styled(t) = &self.shape {
-            return t.runs().into_iter().map(|r| (r.ink.unwrap_or(self.ink), r)).map(|(ink, r)| (Cow::Owned(r.shape(scale)), ink)).collect();
-        }
+    /// What it is drawn with at a plot scale, each shape with its colour and, for texts, their
+    /// letters. `letters` are those of the entity.
+    fn pieces(&self, scale: f64, letters: Letters) -> Vec<(Cow<'_, Shape>, Ink, Letters)> {
+        let formatted = match &self.shape {
+            Shape::Styled(t) => Some(&**t),
+            Shape::Note(n) => n.given.as_ref().and_then(|g| g.text.as_ref()),
+            _ => None,
+        };
         let ink = |s: &Shape| self.shape.ink_of(s, self.ink);
-        match self.shape.drawn(scale) {
-            Cow::Borrowed(all) => all.iter().map(|s| (Cow::Borrowed(s), ink(s))).collect(),
-            Cow::Owned(all) => all.into_iter().map(|s| (ink(&s), s)).map(|(ink, s)| (Cow::Owned(s), ink)).collect(),
+        let mut out: Vec<(Cow<Shape>, Ink, Letters)> = match self.shape.drawn_in(scale, letters) {
+            Cow::Borrowed(all) => all.iter().map(|s| (Cow::Borrowed(s), ink(s), letters)).collect(),
+            Cow::Owned(all) => all.into_iter().map(|s| (ink(&s), s)).map(|(ink, s)| (Cow::Owned(s), ink, letters)).collect(),
+        };
+        if let Some(t) = formatted {
+            out.retain(|p| !matches!(*p.0, Shape::Text { .. }));
+            out.extend(t.runs().into_iter().map(|r| {
+                let (ink, letters) = (r.ink.unwrap_or(self.ink), r.letters);
+                (Cow::Owned(r.shape(scale)), ink, letters)
+            }));
         }
+        out
     }
 
     /// A formatted text as plain ones, sized with the drawing.
     fn taken_apart(&self, out: &mut Vec<Entity>) {
-        let part = |(shape, ink): (Cow<Shape>, Ink)| Entity { ink, scale: Some(1.0), shape: shape.into_owned(), ..*self };
-        out.extend(self.pieces(1.0).into_iter().map(part));
+        let part = |(shape, ink, letters): (Cow<Shape>, Ink, Letters)| {
+            Entity { ink, scale: Some(1.0), letters: Some(letters), shape: shape.into_owned(), ..*self }
+        };
+        out.extend(self.pieces(1.0, Letters::default()).into_iter().map(part));
     }
 }
 
@@ -217,6 +230,11 @@ impl Flattening<'_> {
             self.out.layers.push(layer);
             self.out.layers.len() - 1
         })
+    }
+
+    /// The letters a text of a block needs of its own on a layer of the finished drawing.
+    fn own_letters(&self, shape: &Shape, letters: Letters, layer: usize) -> Option<Letters> {
+        Some(letters).filter(|l| shape.on_paper() && *l != self.out.layers[layer].letters)
     }
 
     fn spots(&mut self, block: &Block, link: Option<&Block>) -> Rc<[Option<Spot>]> {
@@ -284,11 +302,12 @@ impl Flattening<'_> {
             if self.out.layers[layer].off {
                 continue;
             }
-            for (shape, ink) in e.pieces(paper) {
+            for (shape, ink, letters) in e.pieces(paper, block.drawing.letters_of(e)) {
                 let (_, ink, _) = look(ink, e.pen, spot);
                 let sized = matches!(*shape, Shape::Text { .. } | Shape::Hatch(_));
                 let scale = Some(if sized { paper * times } else { put.pens });
-                self.out.entities.push(Entity { layer, ink, pen, scale, shape: shape.transformed(&m, self.tol) });
+                let letters = self.own_letters(&shape, letters, layer);
+                self.out.entities.push(Entity { layer, ink, pen, scale, letters, shape: shape.transformed(&m, self.tol) });
             }
         }
         for (def, value) in insert.shown() {
@@ -299,7 +318,9 @@ impl Flattening<'_> {
             if self.out.layers[layer].off {
                 continue;
             }
-            let text = Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, def.text(value, &m, true)) };
+            let shape = def.text(value, &m, true);
+            let own_letters = self.own_letters(&shape, block.letters_of(def), layer);
+            let text = Entity { layer, shape, ink, pen, scale: Some(own * times), letters: own_letters };
             if def.styled.is_some() { text.taken_apart(&mut self.out.entities) } else { self.out.entities.push(text) }
         }
     }
@@ -320,7 +341,7 @@ impl Drawing {
         let plain = self.layers.iter().all(|l| !l.frozen && !l.off && !hidden(&l.name))
             && self.entities.iter().all(|e| match &e.shape {
                 Shape::Insert(_) => false,
-                Shape::Note(n) => n.ink == Ink::ByLayer,
+                Shape::Note(n) => n.ink == Ink::ByLayer && n.given.is_none(),
                 Shape::Styled(_) => false,
                 _ => true,
             });
@@ -357,9 +378,9 @@ impl Drawing {
                     flat.explode(i, &put);
                 }
                 _ if self.layers[e.layer].off => {}
-                Shape::Note(n) if n.ink != Ink::ByLayer => {
-                    for (part, ink) in e.pieces(e.scale.unwrap_or(scale)) {
-                        flat.out.entities.push(Entity { ink, shape: part.into_owned(), ..*e });
+                Shape::Note(n) if n.ink != Ink::ByLayer || n.given.is_some() => {
+                    for (part, ink, letters) in e.pieces(e.scale.unwrap_or(scale), self.letters_of(e)) {
+                        flat.out.entities.push(Entity { ink, letters: Some(letters), shape: part.into_owned(), ..*e });
                     }
                 }
                 Shape::Styled(_) => e.taken_apart(&mut flat.out.entities),

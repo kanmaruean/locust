@@ -2,7 +2,7 @@ use super::*;
 use crate::drawing::text::LINE_PITCH;
 
 fn style() -> Arc<TextStyle> {
-    Arc::new(TextStyle { name: "OFFICE".into(), font: "arialn.ttf".into(), width: 1.0, ..TextStyle::default() })
+    Arc::new(TextStyle { name: "OFFICE".into(), font: "arial.ttf".into(), width: 1.0, ..TextStyle::default() })
 }
 
 fn paragraph(raw: &str, width: f64) -> StyledText {

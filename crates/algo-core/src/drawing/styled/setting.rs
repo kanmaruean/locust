@@ -3,9 +3,9 @@
 use glam::DVec2;
 
 use super::codes::{Side, Token, What};
-use super::{Form, Run, StyledText, stand};
+use super::{Form, Run, Stored, StyledText, stand};
 use crate::drawing::text::{BREAK, LINE_PITCH, advance, line_width, may_part};
-use crate::drawing::{Align, Ink, Letters, VAlign};
+use crate::drawing::{Align, Font, Ink, Letters, VAlign};
 
 /// How letters look.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,7 +15,7 @@ struct Look {
     italic: bool,
     width: f64,
     oblique: f64,
-    font: String,
+    font: Option<Font>,
     ink: Option<Ink>,
 }
 
@@ -42,25 +42,32 @@ struct Paragraph {
 const TAB: f64 = 4.0;
 
 fn letters(look: &Look) -> Letters {
-    Letters { bold: look.bold, width: look.width }
+    Letters { font: look.font, bold: look.bold, width: look.width }
+}
+
+/// How wide a letter is.
+fn room(c: char, look: &Look) -> f64 {
+    advance(c) * look.height * letters(look).stretch_of(c.encode_utf8(&mut [0; 4]))
 }
 
 pub(super) fn runs(text: &StyledText, tokens: Vec<Token>) -> Vec<Run> {
     let base = text.style.letters();
+    // Thai stored for a font that shows other letters as Thai is Thai here, and needs another font.
+    let keeps = |f: &Font| text.stored == Stored::Plainly || !f.is_shx();
     let usual = Look {
         height: text.height,
         bold: base.bold,
         italic: text.style.is_italic(),
         width: base.width,
         oblique: text.style.oblique,
-        font: text.style.font_name().to_string(),
+        font: base.font.filter(keeps),
         ink: None,
     };
     if let Form::Line { to, across, up, width, oblique, drawn } = text.form {
         return line(text, tokens, Look { width, oblique, ..usual }, to, [across, up, drawn]);
     }
     let Form::Paragraph { width, place, spacing, tall } = text.form else { return Vec::new() };
-    let (looks, paragraphs) = parted(tokens, usual, text.height, |l| letters(l).stretch());
+    let (looks, paragraphs) = parted(tokens, usual, text.height);
     // Letters here are a little wider or narrower than the font's: no more lines than the program
     // that wrote the file made of it, told by their height.
     let heights = |lines: &[Vec<&[Glyph]>]| -> Vec<f64> {
@@ -118,7 +125,6 @@ pub(super) fn runs(text: &StyledText, tokens: Vec<Token>) -> Vec<Run> {
                         height: look.height,
                         angle: text.angle,
                         letters: letters(look),
-                        font: look.font.clone(),
                         italic: look.italic,
                         oblique: look.oblique,
                         ink: look.ink,
@@ -139,7 +145,7 @@ fn line(text: &StyledText, tokens: Vec<Token>, look: Look, to: Option<DVec2>, ho
     }
     let (at, angle, align, valign) = stand(text.at, to, how, text.height, text.angle);
     let letters = letters(&look);
-    let wide = line_width(&said) * text.height * letters.stretch();
+    let wide = line_width(&said) * text.height * letters.stretch_of(&said);
     let x = match align {
         Align::Left => 0.0,
         Align::Center => -0.5 * wide,
@@ -151,11 +157,11 @@ fn line(text: &StyledText, tokens: Vec<Token>, look: Look, to: Option<DVec2>, ho
         VAlign::Base => 0.0,
     };
     let at = at + DVec2::from_angle(angle).rotate(DVec2::new(x, y));
-    vec![Run { text: said, at, height: text.height, angle, letters, font: look.font, italic: look.italic, oblique: look.oblique, ink: None }]
+    vec![Run { text: said, at, height: text.height, angle, letters, italic: look.italic, oblique: look.oblique, ink: None }]
 }
 
 /// The looks of a text's letters, and its lines.
-fn parted(tokens: Vec<Token>, usual: Look, height: f64, stretch: impl Fn(&Look) -> f64) -> (Vec<Look>, Vec<Paragraph>) {
+fn parted(tokens: Vec<Token>, usual: Look, height: f64) -> (Vec<Look>, Vec<Paragraph>) {
     let mut looks = vec![usual.clone()];
     let mut now = usual;
     let mut outside: Vec<Look> = Vec::new();
@@ -173,8 +179,7 @@ fn parted(tokens: Vec<Token>, usual: Look, height: f64, stretch: impl Fn(&Look) 
             looks.push(now.clone());
             looks.len() - 1
         });
-        let k = now.height * stretch(now);
-        p.glyphs.extend(said.chars().map(|c| Glyph { c, look, wide: advance(c) * k }));
+        p.glyphs.extend(said.chars().map(|c| Glyph { c, look, wide: room(c, now) }));
     };
     for t in tokens {
         let p = out.last_mut().expect("never empty");
@@ -197,7 +202,10 @@ fn parted(tokens: Vec<Token>, usual: Look, height: f64, stretch: impl Fn(&Look) 
             }
             What::Open => outside.push(now.clone()),
             What::Close => now = outside.pop().unwrap_or(now),
-            What::Font(name, bold, italic) => (now.font, now.bold, now.italic) = (name, bold, italic),
+            What::Font(name, bold, italic) => {
+                let font = Font::named(&name).ok().flatten().or(now.font);
+                (now.font, now.bold, now.italic) = (font, bold, italic);
+            },
             What::Height(h, times) => now.height = if times { now.height * h } else { h },
             What::Width(w, times) => now.width = if times { now.width * w } else { w },
             What::Oblique(q) => now.oblique = q,

@@ -8,7 +8,7 @@ use glam::{DAffine2, DVec2};
 
 use super::flat::text_under;
 use super::text::text_size;
-use super::{Align, Drawing, Entity, Ink, Layer, Linetype, Shape, StyledText, VAlign};
+use super::{Align, Drawing, Entity, Ink, Layer, Letters, Linetype, Shape, StyledText, VAlign};
 
 /// A block: what it shows, and the point of it that lands where it is inserted.
 ///
@@ -69,6 +69,8 @@ pub struct AttributeDef {
     pub layer: usize,
     /// Its colour: that of the insert (`ByBlock`) unless it has its own.
     pub ink: Ink,
+    /// How it is written, where that is not the way of its layer.
+    pub letters: Option<Letters>,
     pub invisible: bool,
     /// The text as a file has it, sized with the block, in place of the plain one that the fields
     /// above describe. Its values are then in the file's own letters, codes and all.
@@ -114,6 +116,11 @@ impl Block {
         drawing.plot_scale = drawing.resolved_scale();
         let corners = drawing.bounds();
         Self { name: name.into(), base, drawing, attributes, link: None, corners }
+    }
+
+    /// How one of its attributes is written: its own way, or that of its layer.
+    pub(crate) fn letters_of(&self, def: &AttributeDef) -> Letters {
+        def.letters.unwrap_or_else(|| self.drawing.layers.get(def.layer).map_or_else(Letters::default, |l| l.letters))
     }
 
     /// The same block standing for the file at `link`.
@@ -176,7 +183,7 @@ impl Insert {
         let inside = &self.block.drawing;
         let texts = self.shown().filter_map(|(a, value)| {
             let text = a.text(value, &DAffine2::IDENTITY, false);
-            text.bounds_in(inside.plot_scale, inside.stretch(a.layer))
+            text.bounds_in(inside.plot_scale, self.block.letters_of(a))
         });
         self.block
             .corners
@@ -204,6 +211,7 @@ impl AttributeDef {
             valign: VAlign::Base,
             layer: 0,
             ink: Ink::ByBlock,
+            letters: None,
             invisible: false,
             styled: None,
         }
@@ -222,7 +230,7 @@ impl AttributeDef {
 
     /// Width and height of `value` in paper millimetres.
     pub fn size(&self, value: &str) -> DVec2 {
-        text_size(value) * self.height
+        text_size(value) * self.height * DVec2::new(self.letters.unwrap_or_default().stretch_of(value), 1.0)
     }
 }
 

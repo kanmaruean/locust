@@ -7,7 +7,7 @@ use glam::{DAffine2, DVec2, DVec3};
 
 use super::annotate::arrow;
 use super::text::{LINE_PITCH, line_width, text_size, wrap};
-use super::{Align, Drawing, Fill, Ink, Layer, Linetype, Path, Shape, StyledText, VAlign, bad, check_text_height};
+use super::{Align, Drawing, Fill, Ink, Layer, Letters, Linetype, Path, Shape, StyledText, VAlign, bad, check_text_height};
 use crate::error::Result;
 
 /// What a leader has at its tip.
@@ -158,7 +158,7 @@ impl Note {
         (above, (tall - above).max(0.0))
     }
 
-    pub(crate) fn laid_out(&self, scale: f64) -> Laid {
+    pub(crate) fn laid_out(&self, scale: f64, letters: Letters) -> Laid {
         if let Some(g) = &self.given {
             let end = g.leaders.first().and_then(|l| l.last().copied()).unwrap_or(self.from);
             let (align, valign) = (Align::Left, VAlign::Top);
@@ -166,11 +166,12 @@ impl Note {
         }
         let side = if self.leftward { -1.0 } else { 1.0 };
         let gap = self.gap() * scale;
-        let width = text_size(&self.text).x * self.height * scale;
+        let wide = self.height * scale * letters.stretch_of(&self.text);
+        let width = text_size(&self.text).x * wide;
         // The near edge of the text; a first line that starts at the far one can end before it.
         let edge = self.from + self.out * scale;
         let flush = self.flush();
-        let first = line_width(self.text.split('\n').next().unwrap_or_default()) * self.height * scale;
+        let first = line_width(self.text.split('\n').next().unwrap_or_default()) * wide;
         let end = if flush && self.meets == LeaderMeets::FirstLine { edge - DVec2::X * (width - first) } else { edge };
         let mut leaders: Vec<Vec<DVec2>> = Vec::with_capacity(self.tips.len());
         for (i, &tip) in self.tips.iter().enumerate() {
@@ -212,9 +213,9 @@ impl Note {
         laid
     }
 
-    /// The lines, arrows and text it is drawn with at a plot scale.
-    pub(crate) fn parts(&self, scale: f64) -> Vec<Shape> {
-        let laid = self.laid_out(scale);
+    /// The lines, arrows and text it is drawn with at a plot scale, in `letters`.
+    pub(crate) fn parts(&self, scale: f64, letters: Letters) -> Vec<Shape> {
+        let laid = self.laid_out(scale, letters);
         let mut out: Vec<Shape> = Vec::new();
         for l in &laid.leaders {
             for w in l.windows(2) {

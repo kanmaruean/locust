@@ -265,7 +265,7 @@ impl Table {
     }
 
     fn letters(&self) -> Letters {
-        Letters { bold: false, width: self.letter_width }
+        Letters { width: self.letter_width, ..Letters::default() }
     }
 
     /// The room for a drawing in a cell of a column this wide.
@@ -453,7 +453,7 @@ pub fn legend(items: Vec<LegendItem>, style: &LegendStyle) -> Result<Laid> {
         // Beside the title, over the numbers: without lines there is no row of headings.
         let height = TITLE * style.text_height;
         let at = DVec2::new(laid.size.x - PAD, -PAD_TEXT * height);
-        let words = text_layer(&mut laid.drawing, Letters { bold: false, width: style.letter_width });
+        let words = text_layer(&mut laid.drawing, Letters { width: style.letter_width, ..Letters::default() });
         let heading = Set { lines: vec!["QTY".into()], height: style.text_height };
         laid.drawing.push(words, text(at, &heading, Align::Right, VAlign::Top));
     }

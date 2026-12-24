@@ -82,6 +82,10 @@ impl OwnStyles {
         self.styles.push((Arc::clone(style), name));
     }
 
+    pub fn names(&self) -> Vec<String> {
+        self.styles.iter().map(|s| s.1.clone()).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.styles.len()
     }
