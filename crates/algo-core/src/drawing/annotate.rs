@@ -10,7 +10,7 @@ use glam::{DVec2, DVec3};
 
 use super::text::{line_width, text_size};
 use super::view::along_axis;
-use super::{Align, Drawing, Layer, Linetype, Shape, VAlign, ViewFrame, bad, bulge_arc};
+use super::{Align, Drawing, Layer, Letters, Linetype, Shape, VAlign, ViewFrame, bad, bulge_arc};
 use crate::error::{CoreError, Result};
 
 /// How the ends of a linear dimension line are marked.
@@ -155,6 +155,14 @@ impl Dimension {
         }
     }
 
+    /// What its texts say in place of the sizes, one per line.
+    pub(crate) fn own_texts(&self) -> String {
+        match self {
+            Self::Linear { texts, .. } => texts.join("\n"),
+            Self::Round { text, .. } | Self::Angle { text, .. } => text.clone(),
+        }
+    }
+
     /// Real size over size on the drawing.
     pub(crate) fn times(&self) -> f64 {
         if let Self::Linear { times, .. } = self { *times } else { 1.0 }
@@ -197,11 +205,11 @@ impl Dimension {
         d
     }
 
-    /// The dimensions at a plot scale (real millimetres per paper millimetre).
-    pub(crate) fn drawn(&self, scale: f64) -> Vec<Drawn> {
+    /// The dimensions at a plot scale (real millimetres per paper millimetre), written in `letters`.
+    pub(crate) fn drawn(&self, scale: f64, letters: Letters) -> Vec<Drawn> {
         match self {
             Self::Linear { stations, dir, line, out, times, texts, style } => {
-                linear(stations, *dir, *line + *out * scale, *times, texts, *style, scale)
+                linear(stations, *dir, *line + *out * scale, *times, texts, *style, scale, letters)
             }
             Self::Round { center, radius, diameter, toward, clear, out, text, style } => {
                 let u = DVec2::from_angle(*toward);
@@ -213,7 +221,7 @@ impl Dimension {
                 let side = if u.x < -1e-9 { -1.0 } else { 1.0 };
                 let h = style.text_height;
                 let end = elbow + DVec2::X * (side * h * scale);
-                let half = 0.5 * h * text_size(&written).x;
+                let half = 0.5 * h * text_size(&written).x * letters.stretch_of(&written);
                 let text_at = end + DVec2::X * (side * (style.gap() + half) * scale);
                 let parts = vec![
                     Shape::Line(tip, elbow),
@@ -230,7 +238,7 @@ impl Dimension {
                 vec![Drawn { measure, size, text: text.clone(), text_at, moved: true, parts }]
             }
             Self::Angle { vertex, from, to, radius_mm, text, style } => {
-                vec![angular(*vertex, *from, *to, *radius_mm, text, *style, scale)]
+                vec![angular(*vertex, *from, *to, *radius_mm, text, *style, scale, letters)]
             }
         }
     }
@@ -245,6 +253,7 @@ fn round_text(radius: f64, diameter: bool, style: DimStyle) -> String {
 }
 
 /// A chain of dimensions with their line through `through`.
+#[allow(clippy::too_many_arguments)]
 fn linear(
     stations: &[DVec2],
     dir: DVec2,
@@ -253,6 +262,7 @@ fn linear(
     texts: &[String],
     style: DimStyle,
     scale: f64,
+    letters: Letters,
 ) -> Vec<Drawn> {
     let up = dir.perp();
     let foot = |p: DVec2| p + up * (through - p).dot(up);
@@ -264,7 +274,7 @@ fn linear(
     let written: Vec<String> = (0..n)
         .map(|i| label(texts.get(i).map_or("", |t| t), &size_text(sizes[i] * times, style.decimals)))
         .collect();
-    let widths: Vec<f64> = written.iter().map(|t| line_width(t) * h).collect();
+    let widths: Vec<f64> = written.iter().map(|t| line_width(t) * h * letters.stretch_of(t)).collect();
     let spans: Vec<(f64, f64)> =
         stations.windows(2).map(|w| (along(w[0]).min(along(w[1])), along(w[0]).max(along(w[1])))).collect();
 
@@ -354,7 +364,17 @@ fn linear(
         .collect()
 }
 
-fn angular(vertex: DVec2, from: DVec2, to: DVec2, radius_mm: f64, text: &str, style: DimStyle, scale: f64) -> Drawn {
+#[allow(clippy::too_many_arguments)]
+fn angular(
+    vertex: DVec2,
+    from: DVec2,
+    to: DVec2,
+    radius_mm: f64,
+    text: &str,
+    style: DimStyle,
+    scale: f64,
+    letters: Letters,
+) -> Drawn {
     let r = radius_mm * scale;
     let h = style.text_height * scale;
     let gap = style.gap() * scale;
@@ -382,7 +402,7 @@ fn angular(vertex: DVec2, from: DVec2, to: DVec2, radius_mm: f64, text: &str, st
     parts.push(Shape::Arc { center: vertex, radius: r, start: start - extra, end: start + sweep + extra });
     let written = label(text, &format!("{}°", size_text(sweep.to_degrees(), style.decimals)));
     let mid = start + 0.5 * sweep;
-    let width = line_width(&written) * h;
+    let width = line_width(&written) * h * letters.stretch_of(&written);
     // Far enough out to stand between the two sides, where that is not too far.
     let usual = r + gap + 0.5 * h;
     let out = if sweep >= PI { usual } else { usual.max((0.5 * width + gap) / (0.5 * sweep).tan()).min(3.0 * r + usual) };

@@ -138,7 +138,8 @@ pub struct Equipment {
     pub base: DVec3,
     pub hidden_lines: bool,
     pub crease_deg: f64,
-    /// The layer the blocks go on. Their lines lie on layer 0 and so take its colour and weight.
+    /// The layer the blocks go on. Their lines lie on layer 0 and are drawn "by block", so they take the
+    /// colour the block is put in, and the layer's weight.
     pub layer: Layer,
     pub tags: Tags,
     /// The scale text and dashes are sized for.
@@ -187,7 +188,8 @@ impl Equipment {
                 Linetype::Continuous => lines,
                 _ => d.layer(Layer { name: format!("{layer}-HIDDEN"), ..seen.layers[e.layer].clone() }),
             };
-            d.entities.push(Entity { layer: on, ..e });
+            let ink = if on == lines { Ink::ByBlock } else { e.ink };
+            d.entities.push(Entity { layer: on, ink, ..e });
         }
         let attributes = if self.tags.tags.is_empty() {
             Vec::new()
@@ -211,7 +213,8 @@ pub struct Placing {
     pub mirror: Vec<bool>,
     /// The layer they go on, or that of each block.
     pub layer: Option<String>,
-    /// The colour of that layer, when the drawing doesn't have it yet, instead of the block's.
+    /// The colour of what the block draws in the colour it is put in. A layer that is new gets it,
+    /// and on one that has another colour it is the block's own.
     pub color: Option<u8>,
     pub on_paper: bool,
     /// What the attributes say, such as `ID=SP-01; MODEL=X12`: none, one line for all, or one
@@ -344,7 +347,11 @@ impl Drawing {
                 None => usual.clone(),
             };
             let layer = self.layer(Layer { color: put.color.unwrap_or(layer.color), ..layer });
-            let ink = if put.color.is_some() { Ink::ByLayer } else { *ink };
+            let ink = match put.color {
+                None => *ink,
+                Some(c) if c == self.layers[layer].color => Ink::ByLayer,
+                Some(c) => Ink::Index(c),
+            };
             self.entities.push(Entity { ink, ..Entity::new(layer, Shape::Insert(insert)) });
         }
         Ok(())

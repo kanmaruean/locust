@@ -74,8 +74,10 @@ impl Viewport {
 pub(crate) fn edge_layer<'a>(border: bool, taken: impl Fn(&str) -> Option<&'a Layer>) -> Layer {
     let (name, color) = if border { ("VIEWPORT-BORDERS", 7) } else { ("VIEWPORTS", 8) };
     let free = |n: &String| taken(n).is_none_or(|l| l.plotted == border && !l.frozen);
-    let name = std::iter::once(name.to_string()).chain((2..).map(|k| format!("{name}_{k}"))).find(free);
-    Layer { plotted: border, ..Layer::new(name.unwrap_or_default(), color, Linetype::Continuous, 25) }
+    let name = std::iter::once(name.to_string()).chain((2..).map(|k| format!("{name}_{k}"))).find(free).unwrap_or_default();
+    // One that is there already keeps its look.
+    let new = || Layer { plotted: border, ..Layer::new(name.as_str(), color, Linetype::Continuous, 25) };
+    taken(&name).cloned().unwrap_or_else(new)
 }
 
 impl Layout {

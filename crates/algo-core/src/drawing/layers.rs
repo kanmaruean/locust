@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::blocks::Block;
+use super::layouts::edge_layer;
 use super::{Drawing, Entity, Ink, Layer, Pen, Shape, bad, layer_name, matches_name};
 use crate::error::Result;
 
@@ -72,10 +73,13 @@ impl Work<'_> {
         let (layers, place) = self.layers(&d.layers, in_block);
         let entities = d.entities.iter().map(|e| {
             let (was, is) = (&d.layers[e.layer], &layers[place[e.layer]]);
-            let mut new = Entity { layer: place[e.layer], ..e.clone() };
+            // Several layers can have become one: texts keep the letters they had.
+            let letters = d.letters_on(e, is);
+            let mut new = Entity { layer: place[e.layer], letters, ..e.clone() };
             if let Shape::Insert(i) = &mut new.shape {
                 i.block = self.block(&i.block);
-            } else if self.by.keep_look && !(in_block && was.name == "0") {
+            }
+            if self.by.keep_look && !(in_block && was.name == "0") {
                 if e.ink == Ink::ByLayer && was.color != is.color {
                     new.ink = Ink::Index(was.color);
                 }
@@ -101,9 +105,11 @@ impl Work<'_> {
         let inside = self.drawing(&b.drawing, true);
         let mut attributes = b.attributes.clone();
         for a in &mut attributes {
-            let name = &b.drawing.layers[a.layer].name;
-            let new = self.layer(&b.drawing.layers[a.layer], true).name;
-            a.layer = inside.layers.iter().position(|l| l.name.eq_ignore_ascii_case(&new) || l.name == *name).unwrap_or(0);
+            let was = &b.drawing.layers[a.layer];
+            let name = self.layer(was, true).name;
+            a.layer = inside.layers.iter().position(|l| l.name.eq_ignore_ascii_case(&name)).unwrap_or(0);
+            let is = inside.layers.get(a.layer).map_or(was.letters, |l| l.letters);
+            a.letters = a.letters.or((was.letters != is).then_some(was.letters));
         }
         let new = Arc::new(Block::new(b.name.clone(), b.base, inside, attributes));
         self.blocks.insert(Arc::as_ptr(b), Arc::clone(&new));
@@ -131,6 +137,10 @@ impl Drawing {
         out.layouts = self.layouts.clone();
         for layout in &mut out.layouts {
             layout.sheet = work.drawing(&layout.sheet, false);
+            if let Some(lineweight) = by.lineweight.filter(|_| layout.viewports.iter().any(|v| v.border)) {
+                let edge = edge_layer(true, |n| layout.sheet.layers.iter().find(|l| l.name.eq_ignore_ascii_case(n)));
+                layout.sheet.layer(Layer { lineweight, ..edge });
+            }
             for view in &mut layout.viewports {
                 // What was hidden stays hidden on its new layer.
                 for (from, to) in &gone {
@@ -169,7 +179,7 @@ fn some_names(layers: &[Layer]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Insert, Layout, Linetype, Paper, Viewport};
+    use super::super::{Align, Insert, Layout, Letters, Linetype, Paper, VAlign, Viewport};
     use super::*;
     use glam::DVec2;
 
@@ -228,6 +238,32 @@ mod tests {
         assert_eq!(look(&d.layouts[0].sheet.layers[0]), ("BORDER", 8, 5));
         assert_eq!(d.layouts[0].viewports[0].frozen, ["PLAN|*", "Office-Lines"]);
         assert_eq!((d.plot_scale, d.bounds()), (50.0, set().bounds()));
+    }
+
+    #[test]
+    fn texts_keep_their_letters_on_a_shared_layer() {
+        let mut d = Drawing::default();
+        for (name, bold) in [("HEAD", true), ("BODY", false)] {
+            let plain = Layer::new(name, 7, Linetype::Continuous, 25);
+            let layer = d.layer(Layer { letters: Letters { bold, ..plain.letters }, ..plain });
+            let text = Shape::Text { at: DVec2::ZERO, height: 2.5, text: name.into(), angle: 0.0, align: Align::Left, valign: VAlign::Middle };
+            d.push(layer, text);
+        }
+        let by = Relayer { moves: vec![("*".into(), "NOTES".into())], ..Relayer::default() };
+        let d = d.relayered(&by).unwrap();
+        assert_eq!(d.layers.len(), 1);
+        let bold = |k: usize| d.entities[k].letters.unwrap_or(d.layers[0].letters).bold;
+        assert!(bold(0) && !bold(1));
+    }
+
+    #[test]
+    fn the_borders_of_viewports_get_the_thickness_too() {
+        let mut d = set();
+        d.layouts[0].viewports[0].border = true;
+        let d = d.relayered(&Relayer { lineweight: Some(5), ..Relayer::default() }).unwrap();
+        let seen = d.sheet_view(0).unwrap();
+        assert!(seen.layers.iter().any(|l| l.name == "VIEWPORT-BORDERS" && l.lineweight == 5));
+        assert_eq!(seen.layers.iter().filter(|l| l.name.starts_with("VIEWPORT-BORDERS")).count(), 1);
     }
 
     #[test]

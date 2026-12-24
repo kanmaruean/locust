@@ -10,7 +10,7 @@ use glam::{DAffine2, DMat2, DVec2, DVec3};
 
 use super::annotate::readable;
 use super::{
-    Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Path, PatternLine, Pen, Shape, VAlign, host_layer,
+    Align, Block, Drawing, Entity, Fill, Ink, Insert, Layer, Letters, Path, PatternLine, Pen, Shape, VAlign, host_layer,
 };
 use crate::geometry::Polyline;
 
@@ -196,6 +196,11 @@ impl Flattening<'_> {
         })
     }
 
+    /// The letters a text of a block needs of its own on a layer of the finished drawing.
+    fn own_letters(&self, shape: &Shape, letters: Letters, layer: usize) -> Option<Letters> {
+        Some(letters).filter(|l| shape.on_paper() && *l != self.out.layers[layer].letters)
+    }
+
     fn spots(&mut self, block: &Block, link: Option<&Block>) -> Rc<[Option<Spot>]> {
         let key = (std::ptr::from_ref(block), link.map_or(std::ptr::null(), std::ptr::from_ref));
         if let Some(known) = self.known.get(&key) {
@@ -261,11 +266,13 @@ impl Flattening<'_> {
             if self.out.layers[layer].off {
                 continue;
             }
-            for shape in e.shape.drawn(paper).iter() {
+            let letters = block.drawing.letters_of(e);
+            for shape in e.shape.drawn_in(paper, letters).iter() {
                 let (_, ink, _) = look(e.shape.ink_of(shape, e.ink), e.pen, spot);
                 let sized = matches!(*shape, Shape::Text { .. } | Shape::Hatch(_));
                 let scale = Some(if sized { paper * times } else { put.pens });
-                self.out.entities.push(Entity { layer, ink, pen, scale, shape: shape.transformed(&m, self.tol) });
+                let letters = self.own_letters(shape, letters, layer);
+                self.out.entities.push(Entity { layer, ink, pen, scale, letters, shape: shape.transformed(&m, self.tol) });
             }
         }
         for def in insert.shown() {
@@ -276,7 +283,9 @@ impl Flattening<'_> {
             if self.out.layers[layer].off {
                 continue;
             }
-            self.out.entities.push(Entity { ink, pen, scale: Some(own * times), ..Entity::new(layer, insert.written(def, &m)) });
+            let shape = insert.written(def, &m);
+            let letters = self.own_letters(&shape, block.letters_of(def), layer);
+            self.out.entities.push(Entity { layer, shape, ink, pen, scale: Some(own * times), letters });
         }
     }
 }
@@ -333,7 +342,7 @@ impl Drawing {
                 }
                 _ if self.layers[e.layer].off => {}
                 Shape::Note(n) if n.ink != Ink::ByLayer => {
-                    for part in e.shape.drawn(e.scale.unwrap_or(scale)).iter() {
+                    for part in e.shape.drawn_in(e.scale.unwrap_or(scale), self.letters_of(e)).iter() {
                         flat.out.entities.push(Entity { ink: e.shape.ink_of(part, e.ink), shape: part.clone(), ..*e });
                     }
                 }

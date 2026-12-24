@@ -19,6 +19,7 @@ mod dxf_read;
 mod equipment;
 mod fill;
 mod flat;
+mod font;
 mod image;
 mod layers;
 mod layouts;
@@ -60,6 +61,7 @@ pub use dxf_read::{DxfImport, DxfOptions, UNITS, read_dxf, read_dxf_with};
 pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSide, Tags};
 pub use fill::{Fill, PatternLine};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
+pub use font::Font;
 pub use image::{Image, Picture};
 pub use layers::Relayer;
 pub use layouts::{Layout, Viewport, matches_name};
@@ -133,9 +135,11 @@ pub struct Layer {
     pub letters: Letters,
 }
 
-/// How the texts of a layer are written.
+/// How texts are written: those of a layer, or a single one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Letters {
+    /// None for the usual one: Arial, or a font like it with Thai letters where a file needs them.
+    pub font: Option<Font>,
     pub bold: bool,
     /// Their width: 1 as the font has them, 0.85 for the narrow ones usual in tables.
     pub width: f64,
@@ -143,15 +147,7 @@ pub struct Letters {
 
 impl Default for Letters {
     fn default() -> Self {
-        Self { bold: false, width: 1.0 }
-    }
-}
-
-impl Letters {
-    /// How much wider than plain letters these run.
-    pub(crate) fn stretch(self) -> f64 {
-        // Arial's bold capitals are 8 % wider than its others.
-        if self.bold { 1.08 * self.width } else { self.width }
+        Self { font: None, bold: false, width: 1.0 }
     }
 }
 
@@ -301,10 +297,15 @@ impl Shape {
     /// Dimensions and notes as the lines, arrows and text they are drawn with at a plot scale;
     /// any other shape as it is.
     fn drawn(&self, scale: f64) -> Cow<'_, [Shape]> {
+        self.drawn_in(scale, Letters::default())
+    }
+
+    /// The same with texts in `letters`, whose width decides where some of them stand.
+    fn drawn_in(&self, scale: f64, letters: Letters) -> Cow<'_, [Shape]> {
         match self {
-            Self::Dimension(d) => d.drawn(scale).into_iter().flat_map(|d| d.parts).collect(),
+            Self::Dimension(d) => d.drawn(scale, letters).into_iter().flat_map(|d| d.parts).collect(),
             Self::Leader { tip, out, height, text } => leader_parts(*tip, *out, *height, text, scale).into(),
-            Self::Note(n) => n.parts(scale).into(),
+            Self::Note(n) => n.parts(scale, letters).into(),
             s => Cow::Borrowed(std::slice::from_ref(s)),
         }
     }
@@ -426,11 +427,11 @@ impl Shape {
 
     /// Lower and upper corners, exact for arcs. Text is sized by `scale`, its width estimated.
     fn bounds(&self, scale: f64) -> Option<(DVec2, DVec2)> {
-        self.bounds_in(scale, 1.0)
+        self.bounds_in(scale, Letters::default())
     }
 
     /// The same for letters `stretch` times as wide as plain ones.
-    fn bounds_in(&self, scale: f64, stretch: f64) -> Option<(DVec2, DVec2)> {
+    fn bounds_in(&self, scale: f64, letters: Letters) -> Option<(DVec2, DVec2)> {
         let mut lo = DVec2::splat(f64::INFINITY);
         let mut hi = DVec2::splat(f64::NEG_INFINITY);
         let mut add = |p: DVec2| {
@@ -486,7 +487,7 @@ impl Shape {
             }
             Self::Text { at, height, text, angle, align, valign } => {
                 let h = height * scale;
-                let size = text_size(text) * h * DVec2::new(stretch, 1.0);
+                let size = text_size(text) * h * DVec2::new(letters.stretch_of(text), 1.0);
                 let x = match align {
                     Align::Left => 0.0,
                     Align::Center => -0.5 * size.x,
@@ -503,7 +504,7 @@ impl Shape {
                 }
             }
             Self::Dimension(_) | Self::Leader { .. } | Self::Note(_) => {
-                for (a, b) in self.drawn(scale).iter().filter_map(|s| s.bounds(scale)) {
+                for (a, b) in self.drawn_in(scale, letters).iter().filter_map(|s| s.bounds_in(scale, letters)) {
                     add(a);
                     add(b);
                 }
@@ -527,12 +528,14 @@ pub struct Entity {
     /// The plot scale its paper sizes are for, where that is not the drawing's: views drawn for
     /// different scales can lie in one model.
     pub scale: Option<f64>,
+    /// How its texts are written, where that is not the way of its layer.
+    pub letters: Option<Letters>,
 }
 
 impl Entity {
     /// In its layer's colour, at the drawing's plot scale.
     pub fn new(layer: usize, shape: Shape) -> Self {
-        Self { layer, shape, ink: Ink::ByLayer, pen: Pen::default(), scale: None }
+        Self { layer, shape, ink: Ink::ByLayer, pen: Pen::default(), scale: None, letters: None }
     }
 }
 
@@ -614,8 +617,18 @@ impl Drawing {
         self.entities
             .iter()
             .filter(|e| keep(&e.shape) && shows(e))
-            .filter_map(|e| e.shape.bounds_in(e.scale.unwrap_or(scale), self.stretch(e.layer)))
+            .filter_map(|e| e.shape.bounds_in(e.scale.unwrap_or(scale), self.letters_of(e)))
             .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+    }
+
+    /// How the texts of an entity are written: its own way, or that of its layer.
+    pub fn letters_of(&self, e: &Entity) -> Letters {
+        e.letters.unwrap_or_else(|| self.layers.get(e.layer).map_or_else(Letters::default, |l| l.letters))
+    }
+
+    /// The letters an entity must have of its own to look the same on the layer `onto`.
+    fn letters_on(&self, e: &Entity, onto: &Layer) -> Option<Letters> {
+        Some(self.letters_of(e)).filter(|own| e.shape.on_paper() && *own != onto.letters)
     }
 
     /// How much wider than plain letters those of a layer run.
@@ -660,7 +673,8 @@ impl Drawing {
         let map: Vec<usize> = other.layers.iter().map(|l| self.layer(l.clone())).collect();
         for e in &other.entities {
             let shape = if by == DVec2::ZERO { e.shape.clone() } else { e.shape.moved(by) };
-            self.entities.push(Entity { layer: map[e.layer], shape, ..*e });
+            let layer = map[e.layer];
+            self.entities.push(Entity { layer, shape, letters: other.letters_on(e, &self.layers[layer]), ..*e });
         }
         for l in &other.layouts {
             let mut l = l.clone();
@@ -752,6 +766,8 @@ fn unit(v: DVec3, what: &str) -> Result<DVec3> {
 mod annotate_tests;
 #[cfg(test)]
 mod block_tests;
+#[cfg(test)]
+mod font_tests;
 #[cfg(test)]
 mod image_tests;
 #[cfg(test)]

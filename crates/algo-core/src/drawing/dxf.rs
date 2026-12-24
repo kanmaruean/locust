@@ -21,7 +21,7 @@ use images::Pictures;
 use layouts::{Space, Tab};
 use tables::Tables;
 
-use super::{Drawing, Entity, Fill, HATCH_SPACING, Ink, Linetype, Path, Pen, Shape, tidy};
+use super::{Drawing, Entity, Fill, HATCH_SPACING, Ink, Letters, Linetype, Path, Pen, Shape, tidy};
 use crate::error::{CoreError, Result};
 
 /// The line weights DXF knows, in hundredths of a millimetre.
@@ -89,13 +89,22 @@ struct Dxf<'a, W: Write> {
     /// The colour, line type and line weight of the entity being written.
     ink: Ink,
     pen: Pen,
+    /// How its texts are written.
+    letters: Letters,
     tables: &'a Tables,
 }
 
 impl<'a, W: Write> Dxf<'a, W> {
-    /// For writing the entities of the block `owner` into memory, with handles after `from`'s.
+    /// For writing entities of model space, with handles from `next` on.
+    fn new(w: &'a mut W, next: u32, tables: &'a Tables) -> Self {
+        let (ink, pen, letters) = (Ink::ByLayer, Pen::default(), Letters::default());
+        Self { w, next, owner: MODEL, paper: false, ink, pen, letters, tables }
+    }
+
+    /// For writing the entities of the block `owner` into memory, with handles after `from`'s and in
+    /// the same letters.
     fn inside(w: &'a mut W, from: &Dxf<'a, impl Write>, owner: u32) -> Self {
-        Self { w, next: from.next, owner, paper: false, ink: Ink::ByLayer, pen: Pen::default(), tables: from.tables }
+        Self { owner, letters: from.letters, ..Self::new(w, from.next, from.tables) }
     }
 
     fn put(&mut self, code: u16, value: impl Display) -> Result<()> {
@@ -240,10 +249,10 @@ impl<'a, W: Write> Dxf<'a, W> {
     ) -> Result<()> {
         let names = self.tables.layer_names(drawing);
         for e in some {
-            (self.ink, self.pen) = (e.ink, e.pen);
+            (self.ink, self.pen, self.letters) = (e.ink, e.pen, drawing.letters_of(e));
             self.shape(&names[e.layer], &e.shape, e.scale.unwrap_or(scale), dims)?;
         }
-        (self.ink, self.pen) = (Ink::ByLayer, Pen::default());
+        (self.ink, self.pen, self.letters) = (Ink::ByLayer, Pen::default(), Letters::default());
         Ok(())
     }
 
@@ -411,7 +420,7 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     let named = tables.layers.len() - !zero as usize;
     let fixed = FIRST_FREE + (2 * named + styles.len()) as u32 + 16;
     let next = tables.fonts.number(tables.pictures.number(fixed));
-    let mut d = Dxf { w: &mut body, next, owner: MODEL, paper: false, ink: Ink::ByLayer, pen: Pen::default(), tables: &tables };
+    let mut d = Dxf::new(&mut body, next, &tables);
     d.entities(drawing, scale, &mut dims)?;
     let mut sheets = d.paper_spaces(&drawing.layouts, &mut dims)?;
     if sheets.is_empty() {
@@ -423,9 +432,11 @@ pub fn write_dxf<W: Write>(drawing: &Drawing, writer: &mut W) -> Result<()> {
     }
     blocks.extend(dims.into_iter().map(Definition::from));
     blocks.extend(d.dot_block()?);
-    let seed = d.next;
+    // Fonts are known once every text that uses them is written.
+    styles.iter().for_each(|s| s.register(&tables.fonts));
+    let seed = tables.fonts.number_rest(d.next);
 
-    let mut d = Dxf { w: writer, next: FIRST_FREE, owner: MODEL, paper: false, ink: Ink::ByLayer, pen: Pen::default(), tables: &tables };
+    let mut d = Dxf::new(writer, FIRST_FREE, &tables);
     d.put(999, "Written by Locust")?;
     d.section("HEADER")?;
     d.put(9, "$ACADVER")?;

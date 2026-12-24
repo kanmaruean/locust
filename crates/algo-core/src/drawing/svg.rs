@@ -4,7 +4,7 @@ use std::io::Write;
 
 use glam::DVec2;
 
-use super::text::{CAPITAL, lay_lines};
+use super::text::lay_lines;
 use super::{Align, Drawing, Entity, HATCH_SPACING, Ink, Path, Pen, Shape, bulge_arc, hatch_lines, index_rgb, tidy};
 use crate::error::{CoreError, Result};
 
@@ -120,7 +120,6 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
             r#"<g id="layer{i}" inkscape:groupmode="layer" inkscape:label="{name}" data-layer="{name}" fill="none" {stroke} stroke-linecap="round" stroke-linejoin="round"{dash}>"#,
         )?;
         let usual = (layer.color, scale, Pen::default());
-        let letters = layer.letters;
         // Entities in a colour or with a pen of their own, or drawn for another plot scale, get
         // groups of theirs.
         let look = |e: &Entity| match e.ink {
@@ -140,7 +139,8 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                 }
             }
             let (color, scale) = (css_color(open.0), open.1);
-            for shape in e.shape.drawn(scale).iter() {
+            let letters = flat.letters_of(e);
+            for shape in e.shape.drawn_in(scale, letters).iter() {
                 match shape {
                     Shape::Line(a, b) => writeln!(w, r#"<path d="M{}L{}"/>"#, at(*a), at(*b))?,
                     Shape::Circle { center, radius } => writeln!(
@@ -224,13 +224,15 @@ pub fn write_svg<W: Write>(drawing: &Drawing, w: &mut W) -> Result<()> {
                             if !changes.is_empty() {
                                 turned = format!(r#" transform="{}""#, changes.join(" "));
                             }
-                            if letters.bold {
+                            if letters.is_bold() {
                                 turned += r#" font-weight="bold""#;
                             }
                             writeln!(
                                 w,
-                                r##"<text x="{x}" y="{y}" font-size="{}" font-family="Arial, Helvetica, sans-serif" text-anchor="{anchor}" fill="{}" stroke="none"{turned}>{}</text>"##,
-                                tidy(h / CAPITAL),
+                                r##"<text x="{x}" y="{y}" font-size="{}" font-family="{}"{} text-anchor="{anchor}" fill="{}" stroke="none"{turned}>{}</text>"##,
+                                tidy(h / letters.capital()),
+                                letters.css_family(),
+                                letters.css_adjust(),
                                 color,
                                 escape(line)
                             )?;

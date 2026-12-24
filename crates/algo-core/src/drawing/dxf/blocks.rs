@@ -52,6 +52,7 @@ impl<W: Write> Dxf<'_, W> {
             let names = inside.tables.layer_names(&block.drawing);
             for a in &block.attributes {
                 flags |= HAS_ATTRIBUTES;
+                inside.letters = block.letters_of(a);
                 let layer = names.get(a.layer).map_or("0", |n| n);
                 let shown = a.text(&a.default, &DAffine2::IDENTITY, false);
                 inside.attribute("ATTDEF", layer, a, record, &shown, block.drawing.plot_scale)?;
@@ -83,6 +84,7 @@ impl<W: Write> Dxf<'_, W> {
         let height = insert.block.drawing.plot_scale * mean_scale(&m.matrix2);
         let names = self.tables.layer_names(&insert.block.drawing);
         for a in attributes {
+            self.letters = insert.block.letters_of(a);
             // What lies on layer 0 of the block goes where the insert lies.
             let own = names.get(a.layer).filter(|n| *n != "0").map_or(layer, |n| n);
             self.attribute("ATTRIB", own, a, owner, &insert.written(a, &m), height)?;
@@ -113,8 +115,8 @@ impl<W: Write> Dxf<'_, W> {
             VAlign::Middle => 0.5 * height,
             VAlign::Base => 0.0,
         };
-        let letters = self.tables.fonts.on(layer);
-        let left = -0.5 * f64::from(column) * text_size(text).x * height * letters.stretch();
+        let left = -0.5 * f64::from(column) * text_size(text).x * height * self.letters.stretch_of(text);
+        let letters = self.letters.for_text(text);
         self.at3(10, (at + DVec2::from_angle(angle).rotate(DVec2::new(left, -down))).extend(0.0))?;
         self.num(40, height)?;
         self.put(1, words(text, false))?;
@@ -124,7 +126,7 @@ impl<W: Write> Dxf<'_, W> {
         if letters.width != 1.0 {
             self.num(41, letters.width)?;
         }
-        self.put(7, self.tables.fonts.style(layer))?;
+        self.put(7, self.tables.fonts.style_for(letters, text))?;
         self.put(72, column)?;
         self.at3(11, at.extend(0.0))?;
         let definition = kind == "ATTDEF";

@@ -24,7 +24,7 @@ fn note(tips: &[(f64, f64)], from: (f64, f64), out: (f64, f64)) -> Note {
 }
 
 fn leader(n: &Note) -> Vec<(f64, f64)> {
-    n.laid_out(1.0).leaders[0].iter().map(|p| ((p.x * 1e6).round() / 1e6, (p.y * 1e6).round() / 1e6)).collect()
+    n.laid_out(1.0, Letters::default()).leaders[0].iter().map(|p| ((p.x * 1e6).round() / 1e6, (p.y * 1e6).round() / 1e6)).collect()
 }
 
 fn spec(points: &[(f64, f64)], place: NotePlace) -> NotesSpec {
@@ -77,15 +77,15 @@ fn text_stands_beside_over_or_round_the_end_of_its_leader() {
     let n = Note { lean: FRAC_PI_4, ..note(&[(0.0, 0.0)], (0.0, 0.0), (30.0, 10.0)) };
     let wide = text_size(&n.text).x * 20.0;
     // Half a letter on, its first line's middle level with the leader.
-    let laid = n.laid_out(10.0);
+    let laid = n.laid_out(10.0, Letters::default());
     assert_eq!((laid.end, laid.text_at), (DVec2::new(300.0, 100.0), DVec2::new(310.0, 110.0)));
     // Underlined it stands on the leader, which runs on to its end.
-    let laid = Note { meets: LeaderMeets::Underline, ..n.clone() }.laid_out(10.0);
+    let laid = Note { meets: LeaderMeets::Underline, ..n.clone() }.laid_out(10.0, Letters::default());
     assert_eq!((laid.text_at, laid.valign), (DVec2::new(305.0, 105.0), VAlign::Base));
     assert!((laid.under - 5.0 - wide).abs() < 1e-9);
     // Between its lines the leader runs on past both, as far from one as from the other.
     let between = Note { meets: LeaderMeets::Between, ..n.clone() };
-    let laid = between.laid_out(10.0);
+    let laid = between.laid_out(10.0, Letters::default());
     let last = *laid.leaders[0].last().unwrap();
     assert!(last.distance(DVec2::new(310.0 + wide, 100.0)) < 1e-9, "{last}");
     assert_eq!((laid.align, laid.under), (Align::Center, 0.0));
@@ -95,9 +95,9 @@ fn text_stands_beside_over_or_round_the_end_of_its_leader() {
 
     // Left of its point: lines end below each other, or start so, the leader reaching the first.
     let left = Note { leftward: true, out: DVec2::new(-30.0, 10.0), text: "AB\nLONGER LINE".into(), ..n };
-    let laid = left.laid_out(10.0);
+    let laid = left.laid_out(10.0, Letters::default());
     assert_eq!((laid.text_at, laid.align), (DVec2::new(-310.0, 110.0), Align::Right));
-    let flush = Note { flush_left: true, ..left }.laid_out(10.0);
+    let flush = Note { flush_left: true, ..left }.laid_out(10.0, Letters::default());
     assert_eq!(flush.align, Align::Left);
     let first = line_width("AB") * 20.0;
     assert!((flush.text_at.x + 310.0 + flush.width).abs() < 1e-9);
@@ -113,7 +113,7 @@ fn leaders_can_do_without_a_text() {
     d.add_notes(&NotesSpec { bare: true, ..s }).unwrap();
     let n = &notes(&d)[0];
     assert_eq!(leader(n), [(0.0, 0.0), (20.0, 8.0)]);
-    assert!(n.parts(1.0).iter().all(|s| !matches!(s, Shape::Text { .. })));
+    assert!(n.parts(1.0, Letters::default()).iter().all(|s| !matches!(s, Shape::Text { .. })));
     let mut out = Vec::new();
     write_dxf(&d, &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
@@ -135,12 +135,12 @@ fn leaders_can_have_a_colour_and_arrows_of_their_own() {
 #[test]
 fn several_tips_share_the_level_part_and_each_has_its_end() {
     let n = Note { end: LeaderEnd::Dot, ..note(&[(0.0, 0.0), (3.0, 40.0)], (0.0, 0.0), (30.0, 10.0)) };
-    let parts = n.parts(1.0);
+    let parts = n.parts(1.0, Letters::default());
     let count = |f: fn(&Shape) -> bool| parts.iter().filter(|s| f(s)).count();
     assert_eq!(count(|s| matches!(s, Shape::Line(..))), 3, "the level part is drawn once");
     assert_eq!(count(|s| matches!(s, Shape::Fill(_))), 2);
     let plain = Note { end: LeaderEnd::Plain, ..n };
-    assert_eq!(plain.parts(1.0).len(), 4);
+    assert_eq!(plain.parts(1.0, Letters::default()).len(), 4);
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn columns_never_cross_their_leaders_or_overlap() {
             let s = NotesSpec { texts, meets, lean_deg, leftward: Some(left), ..spec(points, NotePlace::Column(None)) };
             d.add_notes(&s).unwrap();
             let got = notes(&d);
-            let laid: Vec<Laid> = got.iter().map(|n| n.laid_out(50.0)).collect();
+            let laid: Vec<Laid> = got.iter().map(|n| n.laid_out(50.0, Letters::default())).collect();
             assert!(got.iter().all(|n| n.out.x == got[0].out.x && n.leftward == left));
             // Only points right above each other make a column give up its angle.
             assert!(k == 2 || got.iter().all(|n| n.lean == lean_deg.to_radians()), "case {k}: {} notes went straight", got.len());
@@ -229,7 +229,7 @@ fn columns_never_cross_their_leaders_or_overlap() {
 fn notes_near_their_points_stay_level_with_them() {
     let mut d = Drawing { plot_scale: 1.0, ..Drawing::default() };
     d.add_notes(&spec(&[(0.0, 0.0), (10.0, 90.0), (20.0, 40.0)], NotePlace::Column(Some(100.0)))).unwrap();
-    let levels: Vec<f64> = notes(&d).iter().map(|n| n.laid_out(1.0).end.y).collect();
+    let levels: Vec<f64> = notes(&d).iter().map(|n| n.laid_out(1.0, Letters::default()).end.y).collect();
     assert_eq!(levels, [0.0, 90.0, 40.0]);
 }
 
@@ -244,7 +244,7 @@ fn columns_on_both_sides_take_the_notes_nearer_to_them() {
     let got = notes(&d);
     assert_eq!(got.iter().map(|n| n.leftward).collect::<Vec<_>>(), [true, false, true, false, true]);
     for (n, p) in got.iter().zip(points) {
-        let laid = n.laid_out(50.0);
+        let laid = n.laid_out(50.0, Letters::default());
         assert_eq!(laid.end.x, if n.leftward { -750.0 } else { 9750.0 }, "15 mm beside the drawing");
         assert!((laid.end.y - p.1).abs() < 1e-6, "level with its point: {}", laid.end);
         assert_eq!(laid.align, if n.leftward { Align::Right } else { Align::Left });
