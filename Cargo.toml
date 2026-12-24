@@ -39,6 +39,10 @@ truck-stepio = "0.3"
 # STEP file parser, for reading files (truck-stepio reads the shells from its parse).
 ruststep = "0.4"
 truck-topology = "0.6"
+# Reads Revit files (Apache-2.0, pure Rust). The shapes come from its research modules, which change
+# from release to release, so the version is fixed: read its changelog and run the checks in
+# `revit_import/tests.rs` before raising it.
+rvt = { version = "=0.31.0", default-features = false, features = ["unstable-research"] }
 # Constrained Delaunay triangulation, which truck meshes its faces with too.
 spade = "2.15"
 # Pure-Rust embedded scripting for the `script` nodes. No default features: no random hash

@@ -17,6 +17,7 @@ truck-modeling.workspace = true
 truck-meshalgo.workspace = true
 truck-stepio.workspace = true
 ruststep.workspace = true
+rvt.workspace = true
 base64.workspace = true
 truck-topology.workspace = true
 spade.workspace = true

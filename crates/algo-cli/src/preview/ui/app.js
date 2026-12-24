@@ -736,7 +736,7 @@ function openFileButton(ep, label) {
     title: 'Open a file from this computer',
     text: label,
     onclick: () => {
-      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21,.dxf,.png,.jpg,.jpeg' });
+      const picker = el('input', { type: 'file', accept: '.obj,.stl,.step,.stp,.p21,.ifc,.rfa,.dxf,.png,.jpg,.jpeg' });
       picker.addEventListener('change', () => {
         const file = picker.files && picker.files[0];
         if (!file) return;

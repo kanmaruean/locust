@@ -4,7 +4,7 @@
 
 An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP server written in pure Rust.
 
-> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 172-operator reference, and MCP workflow.
+> **AI Agents**: Read [docs/AI_GUIDE.md](docs/AI_GUIDE.md) (or [llms.txt](llms.txt) / [AGENTS.md](AGENTS.md)) for the full JSON graph spec, DataTree semantics, 174-operator reference, and MCP workflow.
 
 ## Highlights
 
@@ -24,7 +24,7 @@ An AI-first, Grasshopper-inspired algorithmic 3D design engine, CLI, and MCP ser
 - **2D Drawings**: plans, elevations, isometrics and hatched sections of solids and meshes, with hidden lines removed exactly (`drawing_view`, `drawing_section`), grid and centre lines (`drawing_curves`), and sheets with titles and a plot scale (`drawing_sheet`), framed on A0 to A4 paper with a title block (`title_block`) and general notes. **Dimensions and notes** are added by nodes too: chains and overall sizes (`drawing_dimensions`), hole diameters and corner radii read from the drawing (`drawing_radius_dimensions`), angles (`drawing_angle_dimensions`), arrows with text and room names (`drawing_notes`). In DXF they are real dimensions and leaders that CAD programs measure and edit as their own. Drawings export to **DXF** (AutoCAD 2000 format, millimetres at real size) and **SVG** on clean layers (`CUT`, `HATCH`, `VISIBLE`, `HIDDEN`, with a prefix per part), with circles and arcs of B-Rep solids as true circles and arcs. `section_curves` and `contour_curves` give the same cuts as curves in space.
 - **Drawing Sets**: one model on many sheets, as real layouts with viewports, each with its own scale and frozen layers (`drawing_model`, `drawing_layout`). Equipment becomes named CAD blocks with attributes, one for each side of its 3D model or picked from a DXF library (`equipment_blocks`, `dxf_block`, `insert_blocks`), with title, elevation and section marks (`title_symbol`, `elevation_symbol`, `section_symbol`) and lists of notes on bent leaders. Sheet templates have a title block down the side, legends, revision tables, logos and watermarks (`title_block_side`, `drawing_legend`, `drawing_table`, `drawing_image`).
 - **Your Office's Template**: read a sheet out of a DXF file of your own and put new drawings on it, with border, title block, logos, fonts, line weights and dimension styles as they are there (`dxf_sheet`, `drawing_layers`, `style_from`). An architect's plan can stay in its own DWG and be referenced, whole or clipped (`import_dxf`, `drawing_xref`).
-- **File Import**: bring in parts you already have. `import_step` reads STEP files (AP203/AP214/AP242) as exact B-Rep solids: planes, cylinders, cones, spheres, tori, B-spline and NURBS surfaces, extrusions and revolutions come in exact, units are converted to millimetres and assembly parts are placed where the file puts them, so an imported part can be cut, joined, latticed and exported to STEP again. `import_mesh` reads OBJ (objects and groups, polygons triangulated) and binary or ASCII STL. Pass a file with `--file NODE.file=part.step`, the MCP tools' `files` argument, or the Open file button in `locust preview`.
+- **File Import**: bring in parts you already have. `import_step` reads STEP files (AP203/AP214/AP242) as exact B-Rep solids: planes, cylinders, cones, spheres, tori, B-spline and NURBS surfaces, extrusions and revolutions come in exact, units are converted to millimetres and assembly parts are placed where the file puts them, so an imported part can be cut, joined, latticed and exported to STEP again. `import_mesh` reads OBJ (objects and groups, polygons triangulated) and binary or ASCII STL. `import_ifc` reads the IFC files product makers and building programs export (IFC2x3, IFC4, IFC4x3): every object as a coloured mesh in mm with its name, type, materials, size and properties, ready for `orient` and `drawing_view`. `import_revit` reads Revit families (`.rfa`, Revit 2015 to 2027) without Revit, as coloured meshes with the type and its parameters. Pass a file with `--file NODE.file=part.step`, the MCP tools' `files` argument, or the Open file button in `locust preview`.
 - **Loops**: a `loop_start` / `loop_end` pair repeats the nodes between them, carrying up to four data slots from pass to pass, with a pass count, an early `stop` condition, optional history of every pass, and nesting. The graph stays a validated DAG.
 - **Everyday Geometry**: `mirror`, `orient` (from plane to plane) and `polar_array` for points, curves, meshes and exact solids alike; planes as their own wire type (`plane`, `plane_3pt`, or typed as `"XY"`); circular arcs by angle, three points or start direction (`arc`, `arc_3pt`, `arc_tangent`); `offset_curve` with sharp or round corners, trimmed where it would cross itself; and vector maths (`vector_between`, `vector_unit`, `vector_cross`, `vector_angle`, ...).
 - **Reusable Groups**: save a set of nodes as one node and use it as often as you like. Select nodes in `locust preview` and press Ctrl+G; open a group to edit the nodes inside, and every use of it follows. Groups can hold loops and other groups, their inputs work as sliders and optimizer genes, and saved ones can be added to any graph. The definitions travel in the graph file, so a graph never depends on anything outside it.
@@ -113,7 +113,7 @@ The app is a program of its own, `locust-app`. AI tools reach its windows throug
 ## Quick Start
 
 ```bash
-# Discover all 190 operators as JSON
+# Discover all 192 operators as JSON
 locust catalog --json
 
 # Validate a parametric graph (supports '-' for stdin)
@@ -168,6 +168,7 @@ locust group add column --to my_graph.json
 # Bring in a part from another CAD program: cut a hole in a STEP bracket, or lattice an STL
 locust eval examples/import_step_bracket.json --file part.file=examples/files/angle_bracket.step --out out/bracket.step
 locust eval examples/import_stl_lattice.json --file part.file=examples/files/angle_bracket.stl --out out/bracket_lattice.stl
+locust eval examples/import_ifc_speaker.json --file part.file=examples/files/wall_speaker.ifc --out out/speaker.dxf
 
 # Look over and edit a graph in your browser (live 3D view, sliders, Save writes the file back)
 locust preview examples/twisted_tower.json
@@ -211,8 +212,8 @@ Run `locust preview graph.json`, or open the graph in the [desktop app](#desktop
 
 ## Workspace Layout
 
-- `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings (sheets with viewports, blocks, title blocks) with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, parts lists and nested cutting sheets, OBJ/STL/STEP readers, and headless PNG renderer.
-- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 190 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
+- `crates/algo-core`: Pure geometry (`Polyline`, `Mesh`, `Brep`, `BBox`, `MeshStats`), `DataTree<T>`, BSP-tree CSG, MultiPipe SDF Surface Nets, OBJ/STL/GLB/STEP exporters, 2D drawings (sheets with viewports, blocks, title blocks) with DXF/SVG writers, buildings (frames, walls, slabs) with an IFC writer, parts lists and nested cutting sheets, OBJ/STL/STEP/IFC/Revit family/DXF readers, and headless PNG renderer.
+- `crates/algo-graph`: Declarative JSON DAG schema, static validator, 192 built-in operators, deterministic topological evaluator with `loop_start` / `loop_end` loops (`loops.rs`), node groups (`groups.rs`), Rhai scripting nodes (`script.rs`), surface panelling (`panel.rs`), parts lists and cutting sheets (`fabrication.rs`), and the optimizer (`optimize.rs`, with the Pareto solver in `optimize/pareto.rs`).
 - `crates/algo-cli`: Command-line interface (`locust`) and stdio MCP server, and the preview server as a library.
 - `crates/algo-app`: Desktop app (`locust-app`) around the preview, with its icon and the packaging for each system.
 - `docs/AI_GUIDE.md`: Complete parametric design manual for AI agents.
@@ -267,6 +268,7 @@ Run `locust preview graph.json`, or open the graph in the [desktop app](#desktop
   - `lattice_column_analysis.json` — Octet lattice column checked with `truss_analysis`
   - `import_step_bracket.json` — An angle bracket read from a STEP file (`examples/files/angle_bracket.step`) as an exact solid, with a cable hole cut through it (→ `.step`)
   - `import_stl_lattice.json` — The same bracket read from an STL file (`examples/files/angle_bracket.stl`) and filled with an octet lattice inside a skin (→ `.stl`)
+  - `import_ifc_speaker.json` — A wall speaker read from an IFC file (`examples/files/wall_speaker.ifc`) and drawn from the top, front and side (→ `.dxf`)
   - `rounded_tray.json` — A box hollowed into 3 mm walls with the top open, outer and inner corners rounded so the wall keeps its thickness, then measured (`brep_shell`, `brep_fillet`, `brep_measure` → `.step`)
   - `chamfered_bracket.json` — An extruded angle bracket with its inside corner filleted and its outer edges chamfered (`brep_fillet`, `brep_chamfer`, `brep_edges` → `.step`)
   - `mould_cavity.json` — A part with every edge rounded, grown by a 0.5 mm clearance and cut out of a mould block (`brep_fillet`, `brep_offset`, `brep_difference` → `.step`)

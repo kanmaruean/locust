@@ -16,6 +16,7 @@ mod fonts;
 pub mod frame;
 pub mod groups;
 pub mod import;
+pub mod import_ifc;
 pub mod lattice;
 pub mod layers;
 pub mod layouts;

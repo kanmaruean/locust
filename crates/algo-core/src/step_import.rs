@@ -10,6 +10,7 @@
 //! Coordinates are converted to millimetres from the file's length unit.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use glam::DVec3;
@@ -71,6 +72,15 @@ const BUILD_REACH: f64 = 1e5;
 /// Read a STEP file's text. `scale` multiplies every coordinate after the file's unit has been
 /// converted to millimetres (1 keeps millimetres).
 pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
+    read(text, scale, false)
+}
+
+/// As [`read_step`], for the exact solids alone: what is not one is left out, not meshed.
+pub(crate) fn read_step_solids(text: &str) -> Result<Vec<Brep>> {
+    read(text, 1.0, true).map(|r| r.breps)
+}
+
+fn read(text: &str, scale: f64, solids_only: bool) -> Result<StepImport> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(CoreError::InvalidParameter(format!(
             "import scale must be a finite number > 0, got {scale}"
@@ -127,6 +137,10 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
     let (mm, unit_name) = Entities::new(&data.entities).length_unit(&mut out.notes);
     out.mm_per_unit = mm;
     out.unit_name = unit_name;
+    let radians = Entities::new(&data.entities).angle_unit(&mut out.notes);
+    if radians != 1.0 {
+        for_each_angle(&mut data.entities, |x| *x *= radians);
+    }
     // Truck's tolerances suit solids of a few mm and up, so a file in inches or metres grows to
     // mm before truck reads it, as far as its size allows. The rest of the scale, and one below
     // 1, waits until the solids are built.
@@ -214,12 +228,12 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
         let res = catch_unwind(AssertUnwindSafe(|| {
             import_shell(
                 &table,
-                id,
                 shell,
                 &voids,
                 kind.closed,
                 factor,
                 &instances[&id],
+                solids_only,
             )
         }));
         match res {
@@ -253,7 +267,34 @@ pub fn read_step(text: &str, scale: f64) -> Result<StepImport> {
 }
 
 /// Every length in a STEP file's shapes: coordinates, radii and the lengths of vectors.
-fn for_each_length(entities: &mut [EntityInstance], mut visit: impl FnMut(&mut f64)) {
+fn for_each_length(entities: &mut [EntityInstance], visit: impl FnMut(&mut f64)) {
+    let lengths = |name: &str| match name {
+        "CARTESIAN_POINT" => Some(1..2),
+        "VECTOR"
+        | "CIRCLE"
+        | "PARABOLA"
+        | "SPHERICAL_SURFACE"
+        | "CYLINDRICAL_SURFACE"
+        | "CONICAL_SURFACE" => Some(2..3),
+        "ELLIPSE" | "HYPERBOLA" | "TOROIDAL_SURFACE" => Some(2..4),
+        _ => None,
+    };
+    for_each_number(entities, lengths, visit);
+}
+
+/// Every angle in a STEP file's shapes that is read: the half angle of cones. Curves trimmed by
+/// angles aren't, as edges end at their corners.
+fn for_each_angle(entities: &mut [EntityInstance], visit: impl FnMut(&mut f64)) {
+    let angles = |name: &str| (name == "CONICAL_SURFACE").then_some(3..4);
+    for_each_number(entities, angles, visit);
+}
+
+/// The numbers in the parameters that `places` gives for an entity's name.
+fn for_each_number(
+    entities: &mut [EntityInstance],
+    places: impl Fn(&str) -> Option<Range<usize>>,
+    mut visit: impl FnMut(&mut f64),
+) {
     fn walk(p: &mut Parameter, visit: &mut impl FnMut(&mut f64)) {
         match p {
             Parameter::Real(x) => visit(x),
@@ -271,19 +312,11 @@ fn for_each_length(entities: &mut [EntityInstance], mut visit: impl FnMut(&mut f
         let EntityInstance::Simple { record, .. } = entity else {
             continue;
         };
-        let lengths = match record.name.as_str() {
-            "CARTESIAN_POINT" => 1..2,
-            "VECTOR"
-            | "CIRCLE"
-            | "PARABOLA"
-            | "SPHERICAL_SURFACE"
-            | "CYLINDRICAL_SURFACE"
-            | "CONICAL_SURFACE" => 2..3,
-            "ELLIPSE" | "HYPERBOLA" | "TOROIDAL_SURFACE" => 2..4,
-            _ => continue,
+        let Some(places) = places(&record.name) else {
+            continue;
         };
         if let Parameter::List(params) = &mut record.parameter {
-            for p in params.get_mut(lengths).into_iter().flatten() {
+            for p in params.get_mut(places).into_iter().flatten() {
                 walk(p, &mut visit);
             }
         }
@@ -409,9 +442,13 @@ impl<'a> Entities<'a> {
         }
     }
 
-    /// Millimetres per length unit of the file, and the unit's name. Uses the units every
-    /// `GLOBAL_UNIT_ASSIGNED_CONTEXT` assigns; millimetres when none says.
-    fn length_unit(&self, notes: &mut Vec<String>) -> (f64, String) {
+    /// The different units of one kind that every `GLOBAL_UNIT_ASSIGNED_CONTEXT` assigns, with
+    /// their sizes and names as `size` gives them.
+    fn assigned_units(
+        &self,
+        kind: &str,
+        size: impl Fn(u64) -> Option<(f64, String)>,
+    ) -> Vec<(f64, String)> {
         let mut found: Vec<(f64, String)> = Vec::new();
         for records in self.by_id.values() {
             for r in records
@@ -420,8 +457,8 @@ impl<'a> Entities<'a> {
             {
                 for unit in params(r).first().map(as_list).unwrap_or_default() {
                     if let Some(id) = as_ref(unit)
-                        && self.record(id, "LENGTH_UNIT").is_some()
-                        && let Some(u) = self.unit_mm(id, 0)
+                        && self.record(id, kind).is_some()
+                        && let Some(u) = size(id)
                         && !found.iter().any(|f| f.0 == u.0)
                     {
                         found.push(u);
@@ -429,6 +466,64 @@ impl<'a> Entities<'a> {
                 }
             }
         }
+        found
+    }
+
+    /// Radians per angle unit of the file; 1 when none is named.
+    fn angle_unit(&self, notes: &mut Vec<String>) -> f64 {
+        let found = self.assigned_units("PLANE_ANGLE_UNIT", |id| self.unit_radians(id, 0));
+        if found.len() > 1 {
+            let names: Vec<&str> = found.iter().map(|f| f.1.as_str()).collect();
+            notes.push(format!(
+                "the file uses several angle units ({}); the first is used for all",
+                names.join(", ")
+            ));
+        }
+        found.first().map_or(1.0, |f| f.0)
+    }
+
+    fn unit_radians(&self, id: u64, depth: usize) -> Option<(f64, String)> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(si) = self.record(id, "SI_UNIT") {
+            let radian = matches!(
+                params(si),
+                [Parameter::NotProvided, Parameter::Enumeration(name)] if name == "RADIAN"
+            );
+            return radian.then(|| (1.0, "radian".into()));
+        }
+        self.converted_unit(id, "PLANE_ANGLE_MEASURE_WITH_UNIT", |base| {
+            self.unit_radians(base, depth + 1)
+        })
+    }
+
+    /// The size and name of a `CONVERSION_BASED_UNIT`, a number of another unit, whose size
+    /// `base` gives.
+    fn converted_unit(
+        &self,
+        id: u64,
+        measure_name: &str,
+        base: impl Fn(u64) -> Option<(f64, String)>,
+    ) -> Option<(f64, String)> {
+        let p = params(self.record(id, "CONVERSION_BASED_UNIT")?);
+        let label = match p.first() {
+            Some(Parameter::String(s)) => s.to_lowercase(),
+            _ => "unit".into(),
+        };
+        let measure = as_ref(p.get(1)?)?;
+        let m = self
+            .record(measure, measure_name)
+            .or_else(|| self.record(measure, "MEASURE_WITH_UNIT"))?;
+        let mp = params(m);
+        let size = as_real(mp.first()?)? * base(as_ref(mp.get(1)?)?)?.0;
+        (size.is_finite() && size > 0.0).then_some((size, label))
+    }
+
+    /// Millimetres per length unit of the file, and the unit's name; millimetres when none is
+    /// named.
+    fn length_unit(&self, notes: &mut Vec<String>) -> (f64, String) {
+        let mut found = self.assigned_units("LENGTH_UNIT", |id| self.unit_mm(id, 0));
         match found.len() {
             0 => {
                 notes.push("the file names no length unit; millimetres assumed".into());
@@ -473,23 +568,9 @@ impl<'a> Entities<'a> {
             };
             return Some((factor, word.into()));
         }
-        if let Some(cb) = self.record(id, "CONVERSION_BASED_UNIT") {
-            let p = params(cb);
-            let label = match p.first() {
-                Some(Parameter::String(s)) => s.to_lowercase(),
-                _ => "unit".into(),
-            };
-            let measure = as_ref(p.get(1)?)?;
-            let m = self
-                .record(measure, "LENGTH_MEASURE_WITH_UNIT")
-                .or_else(|| self.record(measure, "MEASURE_WITH_UNIT"))?;
-            let mp = params(m);
-            let value = as_real(mp.first()?)?;
-            let (base, _) = self.unit_mm(as_ref(mp.get(1)?)?, depth + 1)?;
-            let mm = value * base;
-            return (mm.is_finite() && mm > 0.0).then_some((mm, label));
-        }
-        None
+        self.converted_unit(id, "LENGTH_MEASURE_WITH_UNIT", |base| {
+            self.unit_mm(base, depth + 1)
+        })
     }
 
     /// Every closed and open shell, with which are solids' voids.
@@ -908,12 +989,12 @@ type KernelShell = CompressedShell<Point3, Curve, Surface>;
 
 fn import_shell(
     table: &Table,
-    id: u64,
     shell: &ShellHolder,
     voids: &[(&ShellHolder, bool)],
     closed: bool,
     factor: f64,
     placements: &[Matrix4],
+    solids_only: bool,
 ) -> Result<Imported> {
     let maps: Vec<Matrix4> = placements
         .iter()
@@ -965,6 +1046,9 @@ fn import_shell(
         return Ok(Imported::Mesh(meshes(mesh)?, why));
     }
     let why_mesh = |why: String| -> Result<Imported> {
+        if solids_only {
+            return Err(CoreError::InvalidParameter(why));
+        }
         let meshed = shells
             .iter()
             .map(|s| tessellate_step_shell(s, 1.0))
@@ -1069,7 +1153,6 @@ fn import_shell(
         }
         breps.push(if flipped { brep.inverted() } else { brep });
     }
-    let _ = id;
     Ok(Imported::Solid(breps, approximated))
 }
 
@@ -2676,6 +2759,50 @@ mod tests {
             let (t0, t1) = curve.range_tuple();
             let (p, q) = (edge.absolute_front().point(), edge.absolute_back().point());
             assert!(curve.subs(t0).distance(p) < 1e-6 && curve.subs(t1).distance(q) < 1e-6);
+        }
+    }
+
+    /// The file with its angles written in degrees, as some CAD programs do.
+    fn in_degrees(text: &str, radians_per_degree: &str) -> String {
+        const RADIANS: &str = "( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )";
+        let mut lines: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if let Some((id, _)) = line.split_once(&format!(" = {RADIANS}")) {
+                lines.push(format!(
+                    "{id} = ( CONVERSION_BASED_UNIT('DEGREE',#900001) NAMED_UNIT(#900002) PLANE_ANGLE_UNIT() );"
+                ));
+                lines.push(format!(
+                    "#900001 = PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({radians_per_degree}),#900003);"
+                ));
+                lines.push("#900002 = DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.);".into());
+                lines.push(format!("#900003 = {RADIANS};"));
+            } else if let Some((id, rest)) = line.split_once(" = CONICAL_SURFACE(") {
+                let (start, angle) = rest.trim_end_matches(");").rsplit_once(',').unwrap();
+                let degrees = angle.parse::<f64>().unwrap().to_degrees();
+                lines.push(format!("{id} = CONICAL_SURFACE({start},{degrees:?});"));
+            } else {
+                lines.push(line.into());
+            }
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn cones_in_degrees_read_like_those_in_radians() {
+        for (name, unit) in [
+            ("cone_sections.step", "0.017453292519943295"),
+            ("cone_sections.step", "1.745329252E-02"),
+            ("cone.step", "0.0174532925199433"),
+        ] {
+            let text = fixture(name);
+            let degrees = in_degrees(&text, unit);
+            assert!(degrees.contains("'DEGREE'"), "{name}");
+            let [a, b] = [&text, &degrees].map(|t| read_step(t, 1.0).unwrap());
+            assert_eq!(b.notes, a.notes, "{name}");
+            assert_eq!((b.breps.len(), b.meshes.len()), (1, 0), "{name}");
+            let [va, vb] =
+                [a, b].map(|r| crate::finish::measure(&r.breps[0], None).unwrap().volume);
+            assert!((vb / va - 1.0).abs() < 1e-8, "{name}: {vb} vs {va}");
         }
     }
 
