@@ -19,6 +19,7 @@ mod color;
 mod dxf;
 mod dxf_read;
 mod equipment;
+mod equipment_list;
 mod fill;
 mod flat;
 mod font;
@@ -61,13 +62,14 @@ use text::text_size;
 pub use annotate::{
     Along, DimStyle, Dimension, Ends, LinearSpec, RoundKind, RoundSpec, Side, Sizes, check_text_height, size_text,
 };
-pub use blocks::{AttributeDef, Block, Insert, Link, clip_outline};
+pub use blocks::{AttributeDef, Block, Insert, Link, SeenFrom, clip_outline};
 pub(crate) use blocks::host_layer;
 pub use cad_style::{CadStyle, InUse};
 pub use color::{Ink, Pen, index_rgb, nearest_index};
 pub use dxf::write_dxf;
 pub use dxf_read::{DxfImport, DxfOptions, DxfSheet, SheetOptions, UNITS, read_dxf, read_dxf_sheet, read_dxf_with};
 pub use equipment::{BasePoint, EQUIPMENT_VIEWS, Equipment, Placing, Reuse, TagSide, Tags};
+pub use equipment_list::{CountSpec, EquipmentLine, EquipmentList, equipment_list};
 pub use fill::{Fill, PatternLine, PatternSize};
 pub(crate) use fill::{HATCH_SPACING, hatch_lines};
 pub use font::Font;
@@ -829,6 +831,8 @@ mod annotate_tests;
 mod block_tests;
 #[cfg(test)]
 mod cad_dims_tests;
+#[cfg(test)]
+mod equipment_list_tests;
 #[cfg(test)]
 mod font_tests;
 #[cfg(test)]

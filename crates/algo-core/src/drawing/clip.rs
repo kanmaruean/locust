@@ -26,6 +26,7 @@ impl Half {
 }
 
 /// A rectangle or another outline that nowhere bends inwards, as its sides and the box around it.
+#[derive(Clone)]
 pub(super) struct Window {
     lo: DVec2,
     hi: DVec2,

@@ -356,7 +356,8 @@ impl Drawing {
                     let old = &*i.block;
                     let mut attributes = old.attributes.clone();
                     attributes.iter_mut().filter_map(|a| a.letters.as_mut()).for_each(change);
-                    let block = Block::new(old.name.clone(), old.base, old.drawing.in_font(usual, known), attributes);
+                    let block = Block::new(old.name.clone(), old.base, old.drawing.in_font(usual, known), attributes)
+                        .showing(old.side.clone());
                     known.insert(key, Arc::new(block));
                 }
                 i.block = Arc::clone(&known[&key]);

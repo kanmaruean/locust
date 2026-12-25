@@ -108,6 +108,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 | A set of sheets that show one model at several scales, with a key plan | `drawing_model`, then one `drawing_layout` per sheet | `.dxf` with layout tabs, `.pdf` with a page per sheet, `.svg`, `.png` |
 | Equipment as CAD blocks with IDs on plans and elevations, shop drawing notes and symbols | `equipment_blocks` or `dxf_block`, `insert_blocks`; `drawing_notes` with `column`; `title_symbol`, `elevation_symbol` | `.dxf`, `.svg`, `.pdf` |
 | A drawing sheet with a title block down its right side, logos, legend, revisions, watermark | `title_block_side` with `drawing_image`, `drawing_legend`, `drawing_table`, then `drawing_layout` for the viewports | `.dxf`, `.svg`, `.pdf` |
+| Equipment lists and legends counted from the sheets | `insert_blocks` on plans and elevations, `drawing_layout`, then `equipment_list` into `drawing_legend` and `drawing_on_sheets` | `.csv` (the list), `.dxf`, `.pdf`, `.svg` (the sheets) |
 | Shop drawings on an office's own template, over an architect's plan | `dxf_sheet` for the template, `import_dxf` with `drawing_xref` for the plan, `drawing_layers`, then `drawing_layout` | `.dxf`, `.svg`, `.pdf` |
 | Sunlight, shading and energy studies | `weather_data` or `weather_clear_sky`, `solar_radiation`, `sun_hours`, `sun_path`, `energy_balance` | `.glb` (legend colours), `.png` via `render` |
 | Generative architecture / attractors / mesh CSG | `series`, `range`, `grid_2d`, `polygon`, `bspline_curve`, `loft`, `csg_*` | `.glb`, `.stl`, `.obj`, `.step` (`faceted_brep`) |
@@ -125,7 +126,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 
 **Far from the origin** (site or survey coordinates): `.glb` writes positions relative to the model's center and keeps the offset in the node's translation, so detail survives. `.stl` stores plain 32-bit coordinates, so it stops with an error when the rounding there would distort the model; use `.glb`, `.obj` or `.step` instead, or move the model nearer the origin. The `locust preview` window also draws such a model relative to its own center, with the grid on world coordinates around it.
 
-## 5. Operator Quick Reference (192 Operators)
+## 5. Operator Quick Reference (194 Operators)
 
 - **List**: `series`, `range`, `list_item`, `merge_lists`, `list_length`, `reverse_list`, `sort_list`, `shift_list`, `sublist`, `split_list`, `cull_index`, `cull_pattern`, `cull_nth`, `repeat_list`, `partition_list`, `cross_reference`, `unique_list`, `shuffle_list`
 - **Tree**: `flatten`, `graft`, `flip_tree`, `simplify_tree`, `trim_tree`
@@ -148,7 +149,7 @@ These rules work like Grasshopper's data trees, if you know them. Every wire car
 - **Fabrication**: `parts_list` (members with lengths and weights as CSV), `cutting_sheets` (panels laid flat, labelled and packed on sheets)
 - **Physics**: `form_find`
 - **Script**: `script`, `script_list`
-- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF, SVG and PDF), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `drawing_model`, `drawing_layout` (sheets with viewports), `title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image` (sheet templates, tables, logos and watermarks), `equipment_blocks`, `drawing_block`, `dxf_block`, `insert_blocks` (CAD blocks with attributes), `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_layers` (an office's layers), `drawing_font` (one font for all texts that have none of their own), `import_dxf`, `drawing_xref` (plans from DXF files, references to DWG files), `dxf_sheet` (a sheet of an office's own template), `section_curves`, `contour_curves` (cuts as curves in space)
+- **Drawing**: `drawing_view`, `drawing_section`, `drawing_curves`, `drawing_sheet` (2D drawings for DXF, SVG and PDF), `drawing_dimensions`, `drawing_radius_dimensions`, `drawing_angle_dimensions`, `drawing_notes`, `title_block` (sizes, notes and the title block), `drawing_model`, `drawing_layout` (sheets with viewports), `title_block_side`, `drawing_table`, `drawing_legend`, `drawing_image` (sheet templates, tables, logos and watermarks), `equipment_blocks`, `drawing_block`, `dxf_block`, `insert_blocks` (CAD blocks with attributes), `equipment_list` (devices counted for a CSV and legends), `drawing_on_sheets` (legends and tables on finished sheets), `title_symbol`, `elevation_symbol`, `section_symbol`, `drawing_layers` (an office's layers), `drawing_font` (one font for all texts that have none of their own), `import_dxf`, `drawing_xref` (plans from DXF files, references to DWG files), `dxf_sheet` (a sheet of an office's own template), `section_curves`, `contour_curves` (cuts as curves in space)
 - **Import**: `import_step` (STEP → exact B-Rep solids), `import_mesh` (OBJ, STL → meshes), `import_ifc` (IFC → coloured meshes with names, types, materials and properties), `import_revit` (Revit families → coloured meshes)
 - **Climate**: `weather_clear_sky`, `weather_data`, `sun_position`, `sun_path`, `solar_radiation`, `sun_hours`
 - **Energy**: `energy_balance`
@@ -420,6 +421,29 @@ A block is something drawn once and put on drawings many times: a loudspeaker, a
 - Lines of `equipment_blocks` take the colour and weight of the layer they are put on (`layer` of either node).
 - One block shows one side. There is no block with a dropdown for its views, as AutoCAD's dynamic blocks have.
 - For a legend put blocks on the sheet itself, scaled: `insert_blocks` with `scales` 0.03, wired to `sheet` of `drawing_layout`.
+
+#### Equipment lists and legends that count themselves (`equipment_list`, `drawing_on_sheets`)
+
+`equipment_list` counts the blocks the sheets show. Change the layout and the list and the legends follow; no quantity is typed.
+
+1. Put the devices on plans and elevations with `insert_blocks`, best with an `ID` for each (`values`: `ID=SP-01`), and make the sheets with `drawing_layout`. For a legend in the column of `title_block_side` set its `legend_height_mm`: it keeps that much room free.
+2. Wire the last `drawing_layout` into `equipment_list.drawing`. Output its `table` for `--out equipment.csv`.
+3. For a legend on every sheet, wire `sheet_symbols`, `sheet_descriptions` and `sheet_quantities` into **one** `drawing_legend` (they have a branch per sheet, so it makes a legend for each), with `legend_corner` and `legend_width_mm` of the template as `top_left` and `width_mm`, and `lines` on.
+4. Wire that legend into `drawing_on_sheets.put`, `sheet_names` into `sheets`, the finished drawing into `drawing`, and the template's `legend_height_mm` into `room_height_mm`: a legend that has grown too high is refused instead of running over the next box. Export its `drawing`.
+
+For one legend with the numbers of the whole set, wire `symbols`, `descriptions` and `quantities` instead, and leave `sheets` unwired.
+
+How devices are counted:
+
+- **One block in the model is one device**, however many viewports and sheets show it. A sheet shows a device when the middle of its block is inside one of its viewports and its layer is not frozen there, off or not plotted. `quantity` is what the whole set shows, so it can be less than the sum of the sheets' columns.
+- **Views of one device**: `SPEAKER-TOP` and `SPEAKER-FRONT` are one kind of device, told by `equipment_blocks` (whatever its `suffixes`) or, for blocks from files, by `view_suffixes`. `-LEFT` and `-RIGHT` are not among those, as they are as often a handed pair. For other names say it in `same_device`: `DISPLAY: TV55_PLAN, TV55_ELEV`.
+- **With IDs**, blocks with the same ID are the same device, on whatever view. **Without IDs**, only the plan counts (or the first view there is), so elevations add nothing. A plan drawn a second time, as an enlarged detail, does count again: give those devices IDs.
+- An ID that is left as the block has it (`SP-?`, or the same default on several) is none. The same ID twice on plans counts once and is noted, as it can be a slip.
+- `kind_tags` (`MODEL`) give a line for each model. `descriptions` name and order the lines: `SPEAKER: Wall loudspeaker <MODEL>`.
+- What is on the paper itself (legends, title blocks), symbols, and lines that are no blocks never count. External references count only with `in_references`; one put in several places is still one plan. An imported plan's doors and chairs are blocks too: name the devices in `blocks` (`AV-*`) or leave the others out with `skip_blocks`.
+- Devices inside another block, such as a typical room, are found when `blocks` names them; otherwise the room is counted as one thing.
+
+**Read `notes`.** It lists devices in the model that no sheet shows, views that show more than was counted, IDs given twice, variants of dynamic blocks (counted together), and references left out.
 
 #### Plans and blocks from DXF files (`import_dxf`, `drawing_xref`)
 
@@ -710,6 +734,7 @@ See `examples/` for complete working graphs:
 - `examples/drawing_layouts.json` — Two A3 sheets of a made-up hall from one model: a plan at 1:200, details at 1:60, 1:50 and 1:40, and a 1:1000 key plan with layers frozen (`drawing_model` + `drawing_layout` → `.dxf` with layout tabs)
 - `examples/drawing_equipment_blocks.json` — A made-up loudspeaker and projector, modelled in 3D, as blocks for their sides, put on the plan and the front elevation of a small hall by the same points, with IDs, elevation and section marks, view titles, and equipment lists on right-angled leaders in columns left and right of the plan.
 - `examples/drawing_sheet_template.json` — An A3 shop drawing of a made-up audio-visual contractor: a plan at 1:50 and as a 1:200 key plan, in a template with logo, notes, legends, revisions and a watermark (`title_block_side` + `drawing_legend` + `drawing_image` + `drawing_layout` → `.dxf` / `.svg`); run with `--file logo.file=examples/files/heron_reed_logo.png --file mark.file=examples/files/heron_reed_logo.png`
+- `examples/drawing_equipment_list.json` — Two A3 sheets of a made-up training suite, each with a plan, an elevation and a key plan, whose legends and equipment list are counted from the drawing (`equipment_list` + `drawing_legend` + `drawing_on_sheets` → `.dxf` / `.pdf`, `.csv`)
 - `examples/drawing_referenced_plan.json` — Loudspeakers over a made-up architect's plan that stays in its own DWG (`import_dxf` + `drawing_xref` + `equipment_blocks` + `drawing_layout` → `.dxf`); run with `--file plan.file=examples/files/hall_plan.dxf`
 - `examples/drawing_shop_drawing.json` — From a 3D model to a shop drawing: a made-up hall with speakers as solids, cut and looked at, on the paper, layers and dimension style of an office's own DXF template (`drawing_section` + `equipment_blocks` + `dxf_sheet` + `drawing_layers` + `drawing_layout` → `.dxf` / `.svg`); run with `--file template.file=examples/files/heron_template.dxf --file office.file=examples/files/heron_template.dxf`
 - `examples/drawing_office_style.json` — The front wall of a made-up lecture hall in an office's dimension style, with exact text heights and fonts (`import_dxf` → `drawing_dimensions` + `title_symbol` + `drawing_notes` + `title_block_side` → `.dxf` / `.svg`); run with `--file office.file=examples/files/heron_office.dxf`

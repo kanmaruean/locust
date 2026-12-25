@@ -17,7 +17,7 @@ use super::DxfOptions;
 use crate::drawing::clip::Window;
 use crate::drawing::flat::{even_scale, mean_scale};
 use crate::drawing::{
-    AttributeDef, Block, Drawing, Entity, Fill, Image, Ink, Insert, Letters as Lettering, Link, Pen, Shape, StyledText, matches_name,
+    AttributeDef, Block, Drawing, Entity, Fill, Image, Ink, Insert, Letters as Lettering, Link, Pen, SeenFrom, Shape, StyledText, matches_name,
     standard_scale,
 };
 
@@ -611,7 +611,8 @@ impl<'a, 'f> Build<'a, 'f> {
             }
         }
         self.open.pop();
-        let block = Block::new(self.shown_name(key, &raw.name), raw.base.truncate() * self.unit, target.drawing, target.attributes);
+        let block = Block::new(self.shown_name(key, &raw.name), raw.base.truncate() * self.unit, target.drawing, target.attributes)
+            .showing(self.variant_of(key, &raw.name));
         let block = Arc::new(match link {
             Some(l) => block.linked(l),
             None => block,
@@ -667,14 +668,22 @@ impl<'a, 'f> Build<'a, 'f> {
     /// like, get a proper one; those of dynamic blocks are told by the block they come from.
     pub fn shown_name(&self, key: &str, name: &str) -> String {
         let Some(number) = name.strip_prefix('*') else { return name.to_string() };
-        let known = self.tables.shows.get(key).and_then(|h| self.tables.block_names.get(h)).or(self.tables.true_names.get(key));
-        let name = match known {
-            Some(of) if !of.starts_with('*') => format!("{of}_{number}"),
-            _ => number.to_string(),
-        };
+        let name = self.dynamic_name(key).map_or_else(|| number.to_string(), |of| format!("{of}_{number}"));
         let taken = |n: &String| self.file.blocks.contains_key(&n.to_uppercase());
         let others = (2..1000).map(|k| format!("{name}_{k}"));
         std::iter::once(name.clone()).chain(others).find(|n| !taken(n)).unwrap_or(name)
+    }
+
+    /// The name of the dynamic block a block comes from.
+    fn dynamic_name(&self, key: &str) -> Option<&String> {
+        let known = self.tables.shows.get(key).and_then(|h| self.tables.block_names.get(h)).or(self.tables.true_names.get(key));
+        known.filter(|of| !of.starts_with('*'))
+    }
+
+    /// The dynamic block a nameless block is a variant of, for counting them together.
+    fn variant_of(&self, key: &str, name: &str) -> Option<SeenFrom> {
+        let of = self.dynamic_name(key).filter(|_| name.starts_with('*'))?;
+        Some(SeenFrom { of: of.clone(), view: String::new() })
     }
 
     /// Put what the entity's block shows on the drawing, as part of it.

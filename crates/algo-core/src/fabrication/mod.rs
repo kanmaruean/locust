@@ -27,7 +27,7 @@ fn bad(msg: impl Into<String>) -> CoreError {
 }
 
 /// Rows of cells as CSV, quoted where a cell needs it (RFC 4180).
-fn csv(header: &[&str], rows: impl IntoIterator<Item = Vec<String>>) -> String {
+pub(crate) fn csv(header: &[&str], rows: impl IntoIterator<Item = Vec<String>>) -> String {
     let cell = |c: &str| {
         if c.contains([',', '"', '\n', '\r']) || c.trim() != c { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.to_string() }
     };

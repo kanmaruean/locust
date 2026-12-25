@@ -151,7 +151,7 @@ impl Walk<'_> {
         let mut inside = b.drawing.clone();
         self.drawing(&mut inside);
         let new = match self.changed > before {
-            true => Arc::new(Block::new(b.name.clone(), b.base, inside, b.attributes.clone())),
+            true => Arc::new(Block::new(b.name.clone(), b.base, inside, b.attributes.clone()).showing(b.side.clone())),
             false => Arc::clone(b),
         };
         self.blocks.insert(Arc::as_ptr(b), Arc::clone(&new));

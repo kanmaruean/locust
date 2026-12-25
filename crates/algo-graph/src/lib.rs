@@ -6,6 +6,7 @@ pub mod curves;
 pub mod drawing;
 pub mod dxf;
 pub mod dxf_sheet;
+pub mod equipment_list;
 pub mod error;
 pub mod eval;
 pub mod fabrication;
