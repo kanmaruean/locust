@@ -58,7 +58,7 @@ fn rectangle(lo: DVec2, hi: DVec2) -> Path {
     Path { vertices: vec![(lo, 0.0), (at(hi.x, lo.y), 0.0), (hi, 0.0), (at(lo.x, hi.y), 0.0)], closed: true }
 }
 
-fn viewport(corner: DVec2, size: DVec2, look_at: DVec2, scale: f64) -> Viewport {
+pub(super) fn viewport(corner: DVec2, size: DVec2, look_at: DVec2, scale: f64) -> Viewport {
     Viewport { at: corner, size, look_at, scale, turn: 0.0, frozen: Vec::new(), border: false, edge: None }
 }
 

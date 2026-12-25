@@ -120,7 +120,7 @@ impl Work<'_> {
             let is = inside.layers.get(a.layer).map_or(was.letters, |l| l.letters);
             a.letters = a.letters.or((was.letters != is).then_some(was.letters));
         }
-        let new = Arc::new(Block::new(b.name.clone(), b.base, inside, attributes));
+        let new = Arc::new(Block::new(b.name.clone(), b.base, inside, attributes).showing(b.side.clone()));
         self.blocks.insert(Arc::as_ptr(b), Arc::clone(&new));
         new
     }

@@ -383,7 +383,7 @@ impl EvalOutput {
         let tables: Vec<String> =
             texts.map(str::trim_end).filter(|t| t.contains('\n')).map(|t| format!("{t}\n")).collect();
         if tables.is_empty() {
-            return Err("the graph outputs no table; output the `table` of a parts_list or cutting_sheets node".into());
+            return Err("the graph outputs no table; output the `table` of a parts_list or cutting_sheets node, or of an equipment_list".into());
         }
         Ok(tables.join("\n"))
     }

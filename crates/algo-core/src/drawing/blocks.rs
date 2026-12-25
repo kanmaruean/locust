@@ -25,8 +25,19 @@ pub struct Block {
     pub attributes: Vec<AttributeDef>,
     /// The file it stands for (an external reference); `drawing` is then only what it shows here.
     pub link: Option<Link>,
+    /// Which piece of equipment it shows and from where, when whoever made the block knew; names alone
+    /// can't always tell. Counting goes by it, and nothing that is drawn or written does.
+    pub side: Option<SeenFrom>,
     /// Corners of everything it shows, attributes left out.
     corners: Option<(DVec2, DVec2)>,
+}
+
+/// One side of a piece of equipment: `SPEAKER` from its `top`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenFrom {
+    pub of: String,
+    /// One of [`super::EQUIPMENT_VIEWS`], or empty for a block that is not known to be a view.
+    pub view: String,
 }
 
 /// An external reference: the file a CAD program loads in place of the block.
@@ -122,7 +133,7 @@ impl Block {
     pub fn new(name: impl Into<String>, base: DVec2, mut drawing: Drawing, attributes: Vec<AttributeDef>) -> Self {
         drawing.plot_scale = drawing.resolved_scale();
         let corners = drawing.bounds();
-        Self { name: name.into(), base, drawing, attributes, link: None, corners }
+        Self { name: name.into(), base, drawing, attributes, link: None, side: None, corners }
     }
 
     /// How one of its attributes is written: its own way, or that of its layer.
@@ -133,6 +144,16 @@ impl Block {
     /// The same block standing for the file at `link`.
     pub fn linked(self, link: Link) -> Self {
         Self { link: Some(link), ..self }
+    }
+
+    /// The same block, known to show a side of some equipment.
+    pub fn showing(self, side: Option<SeenFrom>) -> Self {
+        Self { side, ..self }
+    }
+
+    /// The middle of its lines, in its own coordinates; its base point when it has none.
+    pub(super) fn middle(&self) -> DVec2 {
+        self.corners.map_or(self.base, |(lo, hi)| 0.5 * (lo + hi))
     }
 }
 

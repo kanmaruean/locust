@@ -198,6 +198,8 @@ pub fn default_registry() -> NodeRegistry {
     reg.register(crate::template::DrawingImageNode);
     reg.register(crate::template::DrawingTableNode);
     reg.register(crate::template::DrawingLegendNode);
+    reg.register(crate::equipment_list::EquipmentListNode);
+    reg.register(crate::equipment_list::DrawingOnSheetsNode);
     reg.register(crate::template::TitleBlockSideNode);
     reg.register(crate::fonts::DrawingFontNode);
     reg.register(crate::finish::BrepEdgesNode);

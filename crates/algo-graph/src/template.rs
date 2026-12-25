@@ -475,6 +475,7 @@ impl NodeOp for TitleBlockSideNode {
                 optional_port("text_heights", ValueType::Text, ParamAccess::List, "Heights of capitals in mm for some of the texts, as `text: height` (`title: 3`, `number: 2.043`), written exactly so and refused where they don't fit. Texts: labels (the words over the boxes), headings (of the notes and the key plan), company, address, client, project, title, drawn_by, checked_by, approved_by, scale, paper, date, number, sheet, revision, notes, revisions, revision_headings, key_plan (its name in a corner), status, fields (boxes of your own), or the label of one of those"),
                 port("shrink_to_fit", ValueType::Bool, ParamAccess::Item, Some(json!(true)), "Write a text smaller where its box or the column is too full; false writes every text at its usual height or the one given, and says which one doesn't fit"),
                 optional_port("legend", ValueType::Drawing, ParamAccess::List, "From `drawing_legend`, or any drawing in paper millimetres that fits the column, such as a `drawing_table`. Several stand one under the other; one as wide as the column shares its lines"),
+                size("legend_height_mm", 0.0, "Height kept free in the column for a legend that is only known once the sheets are finished, as `equipment_list` counts it: put it there with `drawing_on_sheets`. The outputs say where. A `legend` wired as well goes under it"),
                 text("key_plan_at", "column", "Where the key plan goes: in the `column`, or in a corner of the drawing area with its name under it: `top_left`, `top_right`, `bottom_left` or `bottom_right`. Keep the main viewports clear of it there"),
                 size("key_plan_width_mm", 75.0, "Width of a key plan in a corner; in the column it takes the column's"),
                 size("key_plan_height_mm", 0.0, "Height of the key plan, or of its box in the column; 0 for none. The outputs say where its viewport goes"),
@@ -511,6 +512,9 @@ impl NodeOp for TitleBlockSideNode {
                 out_port("key_plan_corner", ValueType::Point, "Lower left corner of the key plan's place (the paper's corner without one)"),
                 out_port("key_plan_width_mm", ValueType::Number, "Its width; 0 without a key plan"),
                 out_port("key_plan_height_mm", ValueType::Number, "Its height; 0 without a key plan"),
+                out_port("legend_corner", ValueType::Point, "Upper left corner of the room kept by `legend_height_mm` (the paper's corner without any): the `top_left` of a `drawing_legend`"),
+                out_port("legend_width_mm", ValueType::Number, "Its width, for a legend with `lines`; 0 without"),
+                out_port("legend_height_mm", ValueType::Number, "Its height, for `room_height_mm` of `drawing_on_sheets`; 0 without"),
             ],
         }
     }
@@ -521,12 +525,12 @@ impl NodeOp for TitleBlockSideNode {
             "notes_text_height_mm", "key_plan_at", "key_plan_width_mm", "key_plan_height_mm", "revision_headings", "revision_rows", "newest_revision",
             "status", "title", "drawn_by", "checked_by", "approved_by", "scale", "date", "number", "sheet", "revision",
             "align", "frame", "lineweight_mm", "letter_width", "status_color", "frame_lineweight_mm",
-            "font", "heading_font", "shrink_to_fit",
+            "font", "heading_font", "shrink_to_fit", "legend_height_mm",
         ];
         let optional = ["left_margin_mm", "logos", "fields", "notes", "legend", "revisions", "labels", "watermark", "text_heights"];
         let outs = [
             "drawing", "area_corner", "area_width_mm", "area_height_mm", "key_plan_corner", "key_plan_width_mm",
-            "key_plan_height_mm",
+            "key_plan_height_mm", "legend_corner", "legend_width_mm", "legend_height_mm",
         ];
         per_branch_with(inputs, &ports, &optional, &outs, |b, more| {
             let slot = |name: &str| ports.iter().position(|p| *p == name).map_or(&[][..], |i| b[i]);
@@ -588,6 +592,7 @@ impl NodeOp for TitleBlockSideNode {
                 notes: texts(more[3])?,
                 notes_height: size("notes_text_height_mm")?,
                 legends: drawings(more[4])?,
+                legend_height: size("legend_height_mm")?,
                 key_plan_at,
                 key_plan_width: size("key_plan_width_mm")?,
                 key_plan_height: size("key_plan_height_mm")?,
@@ -633,6 +638,7 @@ impl NodeOp for TitleBlockSideNode {
             let point = |p: DVec2| vec![Value::Point(p.extend(0.0))];
             let (corner, area) = template.area;
             let (key, room) = template.key_plan.unwrap_or_default();
+            let (legend, kept) = template.legend.unwrap_or_default();
             Ok(vec![
                 vec![Value::Drawing(template.drawing)],
                 point(corner),
@@ -641,6 +647,9 @@ impl NodeOp for TitleBlockSideNode {
                 point(key),
                 vec![Value::Number(room.x)],
                 vec![Value::Number(room.y)],
+                point(legend),
+                vec![Value::Number(kept.x)],
+                vec![Value::Number(kept.y)],
             ])
         })
     }

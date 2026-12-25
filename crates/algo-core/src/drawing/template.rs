@@ -164,6 +164,8 @@ pub struct SideBlock {
     pub notes_height: f64,
     /// Legends and other tables, one under the other.
     pub legends: Vec<Drawing>,
+    /// Room kept over them for a legend that is put on the finished sheet; zero for none.
+    pub legend_height: f64,
     pub key_plan_at: KeyPlanAt,
     /// Of a key plan in a corner; in the column it is as wide as that.
     pub key_plan_width: f64,
@@ -227,6 +229,8 @@ pub struct Template {
     pub drawing: Drawing,
     pub area: (DVec2, DVec2),
     pub key_plan: Option<(DVec2, DVec2)>,
+    /// The room kept for a legend: its upper left corner, and its size.
+    pub legend: Option<(DVec2, DVec2)>,
 }
 
 impl Default for SideBlock {
@@ -249,6 +253,7 @@ impl Default for SideBlock {
             notes: Vec::new(),
             notes_height: 2.0,
             legends: Vec::new(),
+            legend_height: 0.0,
             key_plan_at: KeyPlanAt::Column,
             key_plan_width: 75.0,
             key_plan_height: 0.0,
@@ -426,6 +431,7 @@ impl SideBlock {
         let mut over = Drawing { plot_scale: 1.0, ..Drawing::default() };
         text_layer(&mut over, self.letters(false));
         let mut key_plan = self.corner_plan(&mut block, (lo, DVec2::new(left, hi.y)))?;
+        let mut legend_room = None;
         let hi_x = hi.x;
         let mut y = hi.y;
         for (i, (_, height, part)) in parts.iter().enumerate() {
@@ -495,6 +501,14 @@ impl SideBlock {
                 }
                 Part::Legends(places) => {
                     let mut at = top;
+                    if self.legend_height > 0.0 {
+                        let tall = if places.is_empty() { *height } else { self.legend_height };
+                        legend_room = Some((top, DVec2::new(self.width, tall)));
+                        at.y -= tall;
+                        if !places.is_empty() {
+                            block.rule(at, DVec2::new(hi_x, at.y));
+                        }
+                    }
                     for (k, (legend, &(inset, lo, hi))) in self.legends.iter().zip(places).enumerate() {
                         let scale = legend.resolved_scale();
                         let mut legend = legend.clone();
@@ -545,7 +559,7 @@ impl SideBlock {
         }
         block.insert(&format!("TITLE-BLOCK-{}", self.paper.name), &mut out);
         out.add_moved(&over, DVec2::ZERO);
-        Ok(Template { drawing: out, area: (lo, DVec2::new(left, hi.y) - lo), key_plan })
+        Ok(Template { drawing: out, area: (lo, DVec2::new(left, hi.y) - lo), key_plan, legend: legend_room })
     }
 
     fn check(&self) -> Result<()> {
@@ -585,6 +599,7 @@ impl SideBlock {
             ("logo_height_mm", self.logo_height, 3.0..=200.0),
             ("notes_text_height_mm", self.notes_height, SMALLEST..=10.0),
             ("key_plan_height_mm", self.key_plan_height, 0.0..=1000.0),
+            ("legend_height_mm", self.legend_height, 0.0..=1000.0),
         ] {
             if !range.contains(&v) {
                 return Err(bad(format!("{what} must be from {} to {}, got {v}", range.start(), range.end())));
@@ -701,7 +716,7 @@ impl SideBlock {
                 Section::Company => !self.company.trim().is_empty(),
                 Section::Fields => !self.fields.is_empty(),
                 Section::Notes => self.notes.iter().any(|n| !n.trim().is_empty()),
-                Section::Legend => !self.legends.is_empty(),
+                Section::Legend => !self.legends.is_empty() || self.legend_height > 0.0,
                 Section::KeyPlan => self.key_plan_height > 0.0 && self.key_plan_at == KeyPlanAt::Column,
                 Section::Revisions => self.revision_rows > 0 || !self.revisions.is_empty(),
                 Section::Status => !self.status.trim().is_empty(),
@@ -862,7 +877,8 @@ impl SideBlock {
                     }
                     places.push((if spare < 0.01 { 0.0 } else { INSET.min(0.5 * spare) }, lo, hi));
                 }
-                Ok((places.iter().map(|(inset, lo, hi)| hi.y - lo.y + 2.0 * inset).sum(), Part::Legends(places)))
+                let drawn: f64 = places.iter().map(|(inset, lo, hi)| hi.y - lo.y + 2.0 * inset).sum();
+                Ok((self.legend_height + drawn, Part::Legends(places)))
             }
             Section::KeyPlan => {
                 if self.key_plan_height < under_heading + INSET + 5.0 {

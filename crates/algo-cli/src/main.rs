@@ -65,7 +65,7 @@ enum Commands {
         file: Vec<String>,
         /// Output geometry path (.obj, .stl, .glb, or .step/.stp for geometry; .dxf, .svg or .pdf for drawings and curves;
         /// .ifc for buildings from `building_frame`, `building_walls` and `building_slabs`; .csv for the tables of
-        /// `parts_list` and `cutting_sheets`).
+        /// `parts_list`, `cutting_sheets` and `equipment_list`).
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Explicit export format (defaults to inferring from --out extension).

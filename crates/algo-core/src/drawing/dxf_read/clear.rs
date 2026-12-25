@@ -85,7 +85,7 @@ impl Clear {
         let before = self.texts;
         let mut inside = b.drawing.clone();
         self.drawing(&mut inside, there);
-        (self.texts > before).then(|| Arc::new(Block::new(b.name.clone(), b.base, inside, b.attributes.clone())))
+        (self.texts > before).then(|| Arc::new(Block::new(b.name.clone(), b.base, inside, b.attributes.clone()).showing(b.side.clone())))
     }
 
     fn drawing(&mut self, d: &mut Drawing, there: &DAffine2) {

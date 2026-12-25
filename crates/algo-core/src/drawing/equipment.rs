@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3};
 
 use super::text::LINE_PITCH;
 use super::{
-    Align, AttributeDef, Block, Drawing, Entity, Ink, Insert, Layer, Linetype, Shape, Source, VAlign, ViewFrame, ViewSpec, bad,
+    Align, AttributeDef, Block, Drawing, Entity, Ink, Insert, Layer, Linetype, SeenFrom, Shape, Source, VAlign, ViewFrame, ViewSpec, bad,
     check_text_height, layer_name, view_drawing,
 };
 use crate::error::Result;
@@ -197,7 +197,8 @@ impl Equipment {
             let on = tag_layer(&mut d, &layer);
             self.tags.attributes(&d, on)?
         };
-        let block = Block::new(name, frame.flat(self.base), d, attributes);
+        let side = SeenFrom { of: layer_name(&self.name), view };
+        let block = Block::new(name, frame.flat(self.base), d, attributes).showing(Some(side));
         Ok(Drawing::carrying(Insert::new(Arc::new(block), DVec2::ZERO), Layer { name: layer, ..self.layer.clone() }))
     }
 }
@@ -390,6 +391,8 @@ impl Reuse {
             Arc::clone(block)
         } else {
             let mut block = (**block).clone();
+            // Under another name it is whatever that name says.
+            block.side = block.side.filter(|_| name == block.name);
             (block.name, block.base) = (name, base);
             Arc::new(block)
         };

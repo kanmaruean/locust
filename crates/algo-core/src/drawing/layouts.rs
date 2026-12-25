@@ -148,18 +148,7 @@ impl Layout {
     /// is framed itself, as a [`super::SideBlock`] is: a sheet has one frame.
     /// `<SCALE>`, `<PAPER>` and `<SHEET>` in their texts become the sheet's.
     pub fn new(name: &str, paper: Paper, title_block: Option<&Drawing>, drawings: &[&Drawing], viewports: Vec<Viewport>) -> Result<Self> {
-        let scales = || viewports.iter().map(|v| v.scale);
-        let scale = match scales().next() {
-            None => String::new(),
-            Some(first) if scales().all(|s| s == first) => scale_label(first),
-            Some(_) => "AS SHOWN".into(),
-        };
-        let words = [("<SCALE>", scale.as_str()), ("<PAPER>", paper.name.as_str()), ("<SHEET>", name.trim())];
-        let filled = |d: &Drawing| {
-            let mut d = d.clone();
-            d.entities.iter_mut().for_each(|e| fill_in(&mut e.shape, &words));
-            d
-        };
+        let filled = |d: &Drawing| filled(d, name, &paper, &viewports);
         let mut sheet = Drawing { plot_scale: 1.0, ..Drawing::default() };
         let frames = drawings.iter().filter(|d| d.page.is_some()).count();
         if frames + title_block.is_some() as usize > 1 {
@@ -179,6 +168,20 @@ impl Layout {
         let plotting = title_block.into_iter().chain(drawings.iter().copied()).find_map(|d| d.plotting.clone());
         Ok(Self { name: name.trim().to_string(), paper, sheet, viewports, plotting })
     }
+}
+
+/// A drawing with the signs for what its sheet is filled in.
+fn filled(d: &Drawing, name: &str, paper: &Paper, viewports: &[Viewport]) -> Drawing {
+    let scales = || viewports.iter().map(|v| v.scale);
+    let scale = match scales().next() {
+        None => String::new(),
+        Some(first) if scales().all(|s| s == first) => scale_label(first),
+        Some(_) => "AS SHOWN".into(),
+    };
+    let words = [("<SCALE>", scale.as_str()), ("<PAPER>", paper.name.as_str()), ("<SHEET>", name.trim())];
+    let mut d = d.clone();
+    d.entities.iter_mut().for_each(|e| fill_in(&mut e.shape, &words));
+    d
 }
 
 /// A drawing in millimetres on the paper, at a plot scale of 1.
@@ -375,6 +378,28 @@ impl Drawing {
             f.truncate(f.trim_end_matches('?').len());
         }
         self.layouts.push(layout);
+        Ok(())
+    }
+
+    /// Lay `d` over what is on the paper of a sheet already, in millimetres from the paper's lower
+    /// left corner, with its signs such as `<SHEET>` filled in.
+    pub fn put_on_sheet(&mut self, index: usize, d: &Drawing) -> Result<()> {
+        let count = self.layouts.len();
+        let layout = self.layouts.get_mut(index).ok_or_else(|| bad(format!("there is no sheet {}: the drawing has {count}", index + 1)))?;
+        if d.page.is_some() {
+            return Err(bad(format!("sheet {} has its border already, and the drawing to put on it is framed on paper of its own; give only what goes on the sheet", layout.name)));
+        }
+        let d = filled(&on_paper(d, &layout.paper)?, &layout.name, &layout.paper, &layout.viewports);
+        if let Some((lo, hi)) = d.bounds()
+            && (lo.min_element() < -1e-6 || (layout.paper.size - hi).min_element() < -1e-6)
+        {
+            return Err(bad(format!(
+                "what is put on sheet {} reaches from {}, {} to {}, {} mm, off its {} x {} mm of {} paper",
+                layout.name, tidy(lo.x), tidy(lo.y), tidy(hi.x), tidy(hi.y), tidy(layout.paper.size.x), tidy(layout.paper.size.y), layout.paper.name
+            )));
+        }
+        // Its texts keep their size and letters whatever was on the sheet before.
+        layout.sheet.add_moved(&d, DVec2::ZERO);
         Ok(())
     }
 
