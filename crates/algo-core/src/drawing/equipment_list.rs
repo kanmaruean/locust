@@ -113,6 +113,7 @@ pub fn equipment_list(drawings: &[&Drawing], spec: &CountSpec) -> Result<Equipme
         return Err(bad("this drawing is framed on paper already, and its legends and title block hold blocks too: count the plans and elevations before `drawing_sheet` puts them on it"));
     }
     let mut count = Count::new(spec);
+    count.look_for_views(&models);
     for d in &models {
         count.model(d)?;
     }
@@ -170,9 +171,22 @@ enum Task<'v> {
     See { hides: &'v dyn Fn(&str) -> bool, windows: Vec<(usize, Option<(DAffine2, Window)>)> },
 }
 
+/// What a block shows.
+struct Side {
+    of: String,
+    /// How soon this view is the one to count, and what it is called.
+    view: (usize, String),
+    /// Whether it is taken for a view only because there are others of the same equipment.
+    guessed: bool,
+}
+
 struct Count<'a> {
     spec: &'a CountSpec,
     names: Vec<String>,
+    /// The equipment there are other views of than from the left and the right, in upper case.
+    viewed: HashSet<String>,
+    /// Blocks taken for views from the left or the right, and what they show.
+    guessed: BTreeSet<(String, String)>,
     /// The external references met so far.
     links: Vec<Arc<Block>>,
     models: usize,
@@ -193,6 +207,15 @@ struct Count<'a> {
 /// The views a name can end in by themselves, in the order they count.
 fn view_rank(view: &str) -> Option<usize> {
     if view.is_empty() { Some(0) } else { EQUIPMENT_VIEWS.iter().position(|v| v.eq_ignore_ascii_case(view)).map(|i| i + 1) }
+}
+
+/// Ends of names that are as often a handed pair, which is two devices, as two views of one.
+const HANDED: [&str; 2] = ["-LEFT", "-RIGHT"];
+
+/// Where a name ends in `end`, with something before it.
+fn ends_in(name: &str, end: &str) -> Option<usize> {
+    let at = name.len().checked_sub(end.len()).filter(|at| *at > 0 && !end.is_empty() && name.is_char_boundary(*at))?;
+    name[at..].eq_ignore_ascii_case(end).then_some(at)
 }
 
 /// Texts in the order people count: `SP-2` before `SP-10`.
@@ -232,6 +255,8 @@ impl<'a> Count<'a> {
         Self {
             spec,
             names: Vec::new(),
+            viewed: HashSet::new(),
+            guessed: BTreeSet::new(),
             links: Vec::new(),
             models: 0,
             found: Vec::new(),
@@ -292,37 +317,59 @@ impl<'a> Count<'a> {
         Ok(())
     }
 
+    /// Note the equipment that some block shows from another side than the left or the right.
+    fn look_for_views(&mut self, models: &[&Drawing]) {
+        let mut met: HashSet<*const Block> = HashSet::new();
+        let mut left: Vec<&Drawing> = models.to_vec();
+        while let Some(d) = left.pop() {
+            for e in &d.entities {
+                let Shape::Insert(i) = &e.shape else { continue };
+                if i.on_paper || !met.insert(Arc::as_ptr(&i.block)) {
+                    continue;
+                }
+                if i.block.link.is_none() || self.spec.in_references {
+                    left.push(&i.block.drawing);
+                }
+                let side = self.side_of(&i.block);
+                if side.view.0 > 0 && !HANDED.iter().any(|h| h[1..] == side.view.1) {
+                    self.viewed.insert(side.of.to_uppercase());
+                }
+            }
+        }
+    }
+
     /// The equipment a block shows and from where, by what the user says, what the block knows, or
     /// its name.
-    fn side_of(&self, block: &Block) -> (String, (usize, String)) {
+    fn side_of(&self, block: &Block) -> Side {
+        let sure = |of: &str, view: (usize, String)| Side { of: of.to_string(), view, guessed: false };
         for (name, patterns) in &self.spec.same_device {
             if let Some(i) = patterns.iter().position(|p| matches_name(p, &block.name)) {
-                return (name.clone(), (i + 1, patterns[i].clone()));
+                return sure(name, (i + 1, patterns[i].clone()));
             }
         }
         let name = match &block.side {
             Some(SeenFrom { of, view }) if !view.is_empty() => {
-                return (of.clone(), (view_rank(view).unwrap_or(EQUIPMENT_VIEWS.len() + 1), view.to_uppercase()));
+                return sure(of, (view_rank(view).unwrap_or(EQUIPMENT_VIEWS.len() + 1), view.to_uppercase()));
             }
             Some(side) => &side.of,
             None => &block.name,
         };
-        let ends = |s: &str| {
-            let at = name.len().checked_sub(s.len()).filter(|at| *at > 0 && !s.is_empty() && name.is_char_boundary(*at))?;
-            name[at..].eq_ignore_ascii_case(s).then_some(at)
-        };
         for (i, suffix) in self.spec.view_suffixes.iter().enumerate() {
-            if let Some(at) = ends(suffix.trim()) {
+            if let Some(at) = ends_in(name, suffix.trim()) {
                 let view = name[at..].trim_matches(|c: char| !c.is_alphanumeric());
                 let rank = view_rank(view).filter(|r| *r > 0).unwrap_or(i + 1);
-                return (name[..at].to_string(), (rank, view.to_uppercase()));
+                return sure(&name[..at], (rank, view.to_uppercase()));
             }
         }
-        (name.clone(), (0, String::new()))
+        let handed = HANDED.iter().find_map(|h| ends_in(name, h).map(|at| (&name[..at], &h[1..])));
+        if let Some((of, view)) = handed.filter(|(of, _)| self.viewed.contains(&of.to_uppercase())) {
+            return Side { of: of.to_string(), view: (view_rank(view).unwrap_or_default(), view.to_string()), guessed: true };
+        }
+        sure(name, (0, String::new()))
     }
 
     fn fits(&self, patterns: &[String], block: &Block) -> bool {
-        patterns.iter().any(|p| matches_name(p, &block.name) || matches_name(p, &self.side_of(block).0))
+        patterns.iter().any(|p| matches_name(p, &block.name) || matches_name(p, &self.side_of(block).of))
     }
 
     fn skips(&self, insert: &Insert) -> bool {
@@ -476,7 +523,10 @@ impl<'a> Count<'a> {
         if self.known.contains_key(&place) {
             return;
         }
-        let (name, view) = self.side_of(&insert.block);
+        let Side { of: name, view, guessed } = self.side_of(&insert.block);
+        if guessed {
+            self.guessed.insert((insert.block.name.clone(), name.clone()));
+        }
         let equipment = self.names.iter().position(|n| n.eq_ignore_ascii_case(&name)).unwrap_or_else(|| {
             self.names.push(name);
             self.names.len() - 1
@@ -615,6 +665,11 @@ impl<'a> Count<'a> {
             notes.push(format!("not counted, as they are {why}: {}", hidden.join(", ")));
         }
         self.remark_ids(&seen, &mut notes);
+        for (block, of) in &self.guessed {
+            notes.push(format!(
+                "{block} is taken for a view of {of}, which is there from other sides too, and not for a device of its own; if it is one, say `{block}: {block}` in `same_device`"
+            ));
+        }
         if !self.closed.is_empty() {
             notes.push(format!(
                 "{} made of other blocks and counted as one; to count what is inside, name the devices in `blocks`",
