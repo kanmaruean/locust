@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use algo_core::Drawing;
-use algo_core::drawing::{Entity, Shape};
+use algo_core::drawing::{Block, Entity, Insert, Layer, Linetype, Shape, write_dxf};
+use glam::DVec2;
 use serde_json::{Value as Json, json};
 
 use crate::{EvalOutput, GraphDoc, default_registry, evaluate};
@@ -151,4 +154,45 @@ fn variants_of_a_dynamic_block_count_together() {
     assert!(notes.contains("1 as LAMP, 1 as LAMP_U7, 2 as LAMP_U8"), "{notes}");
     let told = run(doc(json!({ "same_device": ["BIG LAMP: LAMP_U8"] }))).unwrap();
     assert_eq!(told.collect_table().unwrap(), "equipment,description,quantity,ids\nLAMP,LAMP,2,\nBIG LAMP,BIG LAMP,2,\n");
+}
+
+/// Two of each block without an ID, one row for each, written to a DXF file and read back.
+fn table_of_file(blocks: &[&str], more: Json) -> (String, Vec<String>) {
+    let mut d = Drawing::default();
+    let layer = d.layer(Layer::new("AV", 7, Linetype::Continuous, 25));
+    for (row, name) in blocks.iter().enumerate() {
+        let mut lines = Drawing::default();
+        let zero = lines.layer(Layer::new("0", 7, Linetype::Continuous, 25));
+        lines.push(zero, Shape::Circle { center: DVec2::ZERO, radius: 100.0 });
+        let block = Arc::new(Block::new(*name, DVec2::ZERO, lines, Vec::new()));
+        for x in [0.0, 1000.0] {
+            d.push(layer, Shape::Insert(Insert::new(Arc::clone(&block), DVec2::new(x, 1000.0 * row as f64))));
+        }
+    }
+    let mut file = Vec::new();
+    write_dxf(&d, &mut file).unwrap();
+    let out = run(json!({
+        "version": "0.1",
+        "nodes": [
+            { "id": "plan", "op": "import_dxf", "inputs": { "file": String::from_utf8(file).unwrap() } },
+            { "id": "list", "op": "equipment_list", "inputs": more }
+        ],
+        "wires": [{ "from": "plan.drawing", "to": "list.drawing" }],
+        "outputs": ["list.table", "list.notes"]
+    }))
+    .unwrap();
+    (out.collect_table().unwrap(), out.outputs[1].1.iter_items().map(|v| v.as_text().unwrap().to_string()).collect())
+}
+
+#[test]
+fn left_and_right_views_from_a_file_add_no_devices() {
+    let (table, notes) = table_of_file(&["SPEAKER-TOP", "SPEAKER-FRONT", "SPEAKER-LEFT", "SPEAKER-RIGHT"], json!({}));
+    assert_eq!(table, "equipment,description,quantity,ids\nSPEAKER,SPEAKER,2,\n", "{notes:?}");
+    assert!(notes.len() == 2 && notes[0].contains("SPEAKER-LEFT is taken for a view of SPEAKER"), "{notes:?}");
+}
+
+#[test]
+fn a_handed_pair_from_a_file_stays_two_devices() {
+    let (table, notes) = table_of_file(&["HORN-LEFT", "HORN-RIGHT"], json!({}));
+    assert_eq!(table, "equipment,description,quantity,ids\nHORN-LEFT,HORN-LEFT,2,\nHORN-RIGHT,HORN-RIGHT,2,\n", "{notes:?}");
 }

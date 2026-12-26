@@ -218,6 +218,41 @@ fn names_tell_sides_apart_unless_told_otherwise() {
     assert_eq!(names(&told), "RACK 1, TV 1");
 }
 
+/// As in a file, where only the names of blocks are left.
+#[test]
+fn left_and_right_are_views_only_beside_others() {
+    let mut d = Drawing::default();
+    let mut row = |name: &str, values: [&str; 2]| {
+        let y = 1000.0 * d.entities.len() as f64;
+        put(&mut d, "AV", &Arc::new(device(name)), &[(0.0, y, values[0]), (1000.0, y, values[1])]);
+    };
+    for name in ["Speaker-Left", "SPEAKER-RIGHT", "SPEAKER-FRONT", "SPEAKER-TOP", "HORN-LEFT", "HORN-RIGHT", "SUB-LEFT-TOP", "SUB-LEFT-FRONT", "SUB-RIGHT-TOP"] {
+        row(name, ["", ""]);
+    }
+    row("AMP-FRONT", ["ID=A1", "ID=A2"]);
+    row("AMP-LEFT", ["ID=A2", "ID=A3"]);
+    let counts = |s: &CountSpec| count(&d, s).lines.iter().map(|l| format!("{} {}", l.name, l.quantity)).collect::<Vec<_>>().join(", ");
+    assert_eq!(counts(&spec()), "Speaker 2, HORN-LEFT 2, HORN-RIGHT 2, SUB-LEFT 2, SUB-RIGHT 2, AMP 3");
+    let notes = count(&d, &spec()).notes;
+    let taken: Vec<&str> = notes.iter().filter_map(|n| n.split_once(" is taken for a view of ")).map(|n| n.0).collect();
+    assert_eq!(taken, ["AMP-LEFT", "SPEAKER-RIGHT", "Speaker-Left"], "{notes:?}");
+    // Names of equipment in `blocks` and `skip_blocks` hold for these views too.
+    assert_eq!(counts(&CountSpec { blocks: vec!["AMP".into()], ..spec() }), "AMP 3");
+    assert_eq!(counts(&CountSpec { skip_blocks: vec!["SPEAKER".into(), "SUB*".into(), "HORN*".into()], ..spec() }), "AMP 3");
+    // The way out that the note names.
+    let own = CountSpec { same_device: vec![("AMP-LEFT".into(), vec!["AMP-LEFT".into()])], blocks: vec!["AMP*".into()], ..spec() };
+    assert_eq!(counts(&own), "AMP 2, AMP-LEFT 2");
+    // Inside a reference, whose blocks say nothing about others when they are left out.
+    let linked = Arc::new(Block::new("PLAN", DVec2::ZERO, d.clone(), Vec::new()).linked(Link { path: "plan.dwg".into(), ..Link::default() }));
+    let mut host = Drawing::default();
+    let layer = host.layer(Layer::new("XREF", 7, Linetype::Continuous, 25));
+    host.push(layer, Shape::Insert(Insert::new(linked, DVec2::ZERO)));
+    put(&mut host, "AV", &Arc::new(device("SPEAKER-LEFT")), &[(0.0, -1000.0, "")]);
+    let totals = |s: &CountSpec| count(&host, s).lines.iter().map(|l| format!("{} {}", l.name, l.quantity)).collect::<Vec<_>>().join(", ");
+    assert_eq!(totals(&spec()), "SPEAKER-LEFT 1");
+    assert_eq!(totals(&CountSpec { in_references: true, blocks: vec!["SPEAKER*".into()], ..spec() }), "Speaker 2");
+}
+
 #[test]
 fn numbers_that_were_never_filled_in_are_none() {
     let mut own = device("AMP");
